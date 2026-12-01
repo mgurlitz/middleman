@@ -262,7 +262,7 @@ func TestExitedMirrorTakesADeliveredPromptWithoutStarting(t *testing.T) {
 		Key: "chat", Agent: "claude", SessionID: "session-1", TranscriptPath: path,
 		Status:    func() ACPMirrorStatus { return ACPMirrorStatus{} },
 		Start:     func() (ACPChat, error) { starts++; return &recordingChat{}, nil },
-		Delivered: func(id string) bool { return id == "p1" },
+		Delivered: func(id string) (bool, error) { return id == "p1", nil },
 	})
 
 	require.NoError(t, chat.Command(ACPCommand{Type: "prompt", ID: "p1", Text: "typed into the pane"}))
@@ -560,4 +560,77 @@ func TestMirroredTranscriptHasMessages(t *testing.T) {
 	assert.True(t, MirroredTranscriptHasMessages("codex", codexReal))
 	assert.False(t, MirroredTranscriptHasMessages("gemini", empty))
 	assert.True(t, MirroredTranscriptHasMessages("gemini", claudeMeta))
+}
+
+func TestMirroredTranscriptIsRoborev(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.jsonl")
+	empty := filepath.Join(dir, "empty.jsonl")
+	require.NoError(t, os.WriteFile(empty, nil, 0o600))
+
+	claudeRoborev := filepath.Join(dir, "claude-roborev.jsonl")
+	require.NoError(t, os.WriteFile(claudeRoborev, []byte(
+		`{"type":"session-owner","sessionId":"r1"}`+"\n"+
+			`{"type":"queue-operation","operation":"enqueue","content":"# Code review"}`+"\n"+
+			`{"type":"attachment","entrypoint":"roborev","sessionId":"r1"}`+"\n"+
+			`{"type":"user","entrypoint":"roborev","message":{"role":"user","content":"Review this diff"}}`+"\n",
+	), 0o600))
+	claudeCLI := filepath.Join(dir, "claude-cli.jsonl")
+	require.NoError(t, os.WriteFile(claudeCLI, []byte(
+		`{"type":"attachment","entrypoint":"cli","sessionId":"c1"}`+"\n"+
+			`{"type":"user","entrypoint":"cli","message":{"role":"user","content":"Fix the bug"}}`+"\n",
+	), 0o600))
+	claudeUntagged := filepath.Join(dir, "claude-untagged.jsonl")
+	require.NoError(t, os.WriteFile(claudeUntagged, []byte(claudeTranscriptFixture), 0o600))
+
+	codexRoborev := filepath.Join(dir, "codex-roborev.jsonl")
+	require.NoError(t, os.WriteFile(codexRoborev, []byte(
+		`{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{"source":"exec","thread_source":"roborev"}}`+"\n"+
+			codexTranscriptFixture,
+	), 0o600))
+	codexCLI := filepath.Join(dir, "codex-cli.jsonl")
+	require.NoError(t, os.WriteFile(codexCLI, []byte(
+		`{"timestamp":"2026-01-02T03:04:05Z","type":"session_meta","payload":{"source":"cli","thread_source":"cli"}}`+"\n"+
+			codexTranscriptFixture,
+	), 0o600))
+
+	assert.False(t, MirroredTranscriptIsRoborev("claude", ""))
+	assert.False(t, MirroredTranscriptIsRoborev("claude", missing))
+	assert.False(t, MirroredTranscriptIsRoborev("claude", empty))
+	assert.True(t, MirroredTranscriptIsRoborev("claude", claudeRoborev))
+	assert.False(t, MirroredTranscriptIsRoborev("claude", claudeCLI))
+	assert.False(t, MirroredTranscriptIsRoborev("claude", claudeUntagged))
+	assert.True(t, MirroredTranscriptIsRoborev("codex", codexRoborev))
+	assert.False(t, MirroredTranscriptIsRoborev("codex", codexCLI))
+	assert.False(t, MirroredTranscriptIsRoborev("gemini", claudeRoborev))
+}
+
+// If an external agent resumes between the initial status read and acquiring
+// the handoff lock, Forge refuses the handoff without writing a saved session
+// or starting a second agent.
+func TestMirrorRefusesHandoffWhenAgentResumesBeforeLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "session.jsonl")
+	require.NoError(t, os.WriteFile(path, []byte(claudeTranscriptFixture), 0o600))
+	manager := newACPTestManager(t, Options{ACPSessionsDir: t.TempDir()})
+	var statusCalls atomic.Int32
+	var starts atomic.Int32
+	chat := manager.MirrorACP(ACPMirror{
+		Key: "chat", Agent: "claude", SessionID: "session-1", TranscriptPath: path,
+		Status: func() ACPMirrorStatus {
+			// Call 1: initial pollMirror in MirrorACP.
+			// Call 2: Command's pre-check sees the agent exited.
+			// Call 3+: under handoffLock, the external agent holds it again.
+			return ACPMirrorStatus{Running: statusCalls.Add(1) >= 3}
+		},
+		Start: func() (ACPChat, error) {
+			starts.Add(1)
+			return &recordingChat{}, nil
+		},
+	})
+
+	err := chat.Command(ACPCommand{Type: "prompt", ID: "p1", Text: "continue"})
+	require.ErrorIs(t, err, ErrACPMirrorStillRunning)
+	assert.Zero(t, starts.Load())
+	assert.Nil(t, chat.Live())
+	assert.NoFileExists(t, manager.acpSessionPath("chat"))
 }
