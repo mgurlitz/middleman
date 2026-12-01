@@ -353,7 +353,7 @@ func normalizeThreadCommentEvent(
 			AuthorIsBot:       isBotIdentity(comment.Author),
 		}
 		if updatedAt := threadUpdatedTime(thread, comment); !updatedAt.IsZero() {
-			meta.ThreadUpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+			meta.ThreadUpdatedAt = updatedAt.UTC().Format(time.RFC3339Nano)
 		}
 		if rawMeta, err := json.Marshal(meta); err == nil && string(rawMeta) != "{}" {
 			event.MetadataJSON = string(rawMeta)

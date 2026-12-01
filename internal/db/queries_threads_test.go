@@ -280,3 +280,69 @@ func TestCommentThreadsFiltersBotsTracksStatusChangesAndGroupsByPR(t *testing.T)
 	require.NoError(err)
 	require.Len(withDrafts, 3)
 }
+
+func TestMarkCommentThreadsSeenPreservesSubsecondTimestamps(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+
+	database := openTestDB(t)
+	ctx := t.Context()
+
+	repoUUID, err := platform.ParseRepositoryUUID("22222222-3333-4444-8555-666666666666")
+	require.NoError(err)
+	repo, err := database.ObserveRepository(ctx, RepoIdentity{
+		Platform:     string(platform.KindAzureDevOps),
+		PlatformHost: "dev.azure.com",
+		Key:          platform.RepositoryUUIDKey(repoUUID),
+		Owner:        "AcmeOrg/Payments",
+		Name:         "Service",
+		RepoPath:     "AcmeOrg/Payments/Service",
+	})
+	require.NoError(err)
+	repoID := repo.Repository.ID
+
+	subsec := time.Date(2026, 5, 20, 12, 0, 0, 847_000_000, time.UTC)
+	pr := MergeRequest{
+		RepoID:         repoID,
+		PlatformID:     77,
+		Number:         77,
+		Title:          "Subsecond comment timestamp PR",
+		Author:         "me@example.com",
+		State:          "open",
+		CreatedAt:      subsec,
+		UpdatedAt:      subsec,
+		LastActivityAt: subsec,
+	}
+	mrID, err := database.UpsertMergeRequest(ctx, &pr)
+	require.NoError(err)
+
+	tid := "901"
+	require.NoError(database.UpsertMREvents(ctx, []MREvent{{
+		MergeRequestID: mrID,
+		EventType:      "issue_comment",
+		Author:         "bob@example.com",
+		Body:           "Comment with fractional seconds",
+		MetadataJSON:   `{"ado_thread_status":"active","thread_updated_at":"2026-05-20T12:00:00Z"}`,
+		CreatedAt:      subsec,
+		DedupeKey:      "mr77:t901:c1",
+		ThreadID:       &tid,
+		Resolvable:     true,
+	}}))
+
+	viewers := []RepoViewerLogin{{RepoID: repoID, Login: "me@example.com"}}
+	marked, err := database.MarkCommentThreadsSeen(ctx, []CommentThreadSeenTarget{{
+		MergeRequestID: mrID,
+		ThreadID:       tid,
+	}}, subsec)
+	require.NoError(err)
+	assert.Equal(1, marked)
+
+	groups, err := database.ListCommentThreadGroups(ctx, CommentThreadListOptions{
+		ViewerLogins:   viewers,
+		PRState:        "open",
+		NeedsAttention: true,
+	})
+	require.NoError(err)
+	assert.Empty(groups)
+}

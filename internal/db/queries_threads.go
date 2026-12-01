@@ -513,7 +513,7 @@ func (d *DB) MarkCommentThreadsSeen(
 	if nowUTC.IsZero() {
 		nowUTC = time.Now().UTC()
 	}
-	seenAtStr := nowUTC.Format(time.RFC3339)
+	seenAtStr := nowUTC.Format(time.RFC3339Nano)
 
 	marked := 0
 	err := d.Tx(ctx, func(tx *sql.Tx) error {
@@ -572,7 +572,7 @@ func (d *DB) MarkCommentThreadsSeen(
 						seen_at = excluded.seen_at`,
 					target.MergeRequestID,
 					tid,
-					updatedAt.UTC().Format(time.RFC3339),
+					updatedAt.UTC().Format(time.RFC3339Nano),
 					status,
 					count,
 					seenAtStr,
