@@ -420,7 +420,8 @@ func isBotIdentity(identity identityDTO) bool {
 		if normalized == "agency" || normalized == "github copilot" {
 			return true
 		}
-		if strings.Contains(normalized, "build service") {
+		if strings.Contains(normalized, "build service") ||
+			strings.HasPrefix(normalized, "gitops") {
 			return true
 		}
 		if strings.HasSuffix(normalized, "[bot]") ||

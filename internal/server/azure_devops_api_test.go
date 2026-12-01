@@ -226,7 +226,16 @@ func TestAPIAzureDevOpsSyncHandlesSpacesInRepoIdentity(t *testing.T) {
 func TestAPIAzureDevOpsCommentThreadsListAndMarkSeen(t *testing.T) {
 	f := newAzureAPIFixture(t, "AcmeOrg/Payments", "Service")
 
-	raw := azureAPIRequest(t, f.srv, http.MethodGet, "/api/v1/threads?pr_state=open", nil)
+	// PR #17 is a draft in the fixture, so default excludes it.
+	defaultResp := azureAPIRequest(t, f.srv, http.MethodGet, "/api/v1/threads?pr_state=open", nil)
+	require.Equal(t, http.StatusOK, defaultResp.Code, defaultResp.Body.String())
+	var defaultListed struct {
+		TotalThreads int `json:"total_threads"`
+	}
+	require.NoError(t, json.Unmarshal(defaultResp.Body.Bytes(), &defaultListed))
+	assert.Equal(t, 0, defaultListed.TotalThreads)
+
+	raw := azureAPIRequest(t, f.srv, http.MethodGet, "/api/v1/threads?pr_state=open&include_drafts=true", nil)
 	require.Equal(t, http.StatusOK, raw.Code, raw.Body.String())
 
 	var listed struct {
@@ -262,7 +271,7 @@ func TestAPIAzureDevOpsCommentThreadsListAndMarkSeen(t *testing.T) {
 	})
 	require.Equal(t, http.StatusOK, seenResp.Code, seenResp.Body.String())
 
-	afterSeen := azureAPIRequest(t, f.srv, http.MethodGet, "/api/v1/threads?pr_state=open&needs_attention=true", nil)
+	afterSeen := azureAPIRequest(t, f.srv, http.MethodGet, "/api/v1/threads?pr_state=open&include_drafts=true&needs_attention=true", nil)
 	require.Equal(t, http.StatusOK, afterSeen.Code, afterSeen.Body.String())
 	var filtered struct {
 		TotalThreads   int `json:"total_threads"`

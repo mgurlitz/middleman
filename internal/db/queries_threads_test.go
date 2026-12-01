@@ -70,8 +70,27 @@ func TestCommentThreadsFiltersBotsTracksStatusChangesAndGroupsByPR(t *testing.T)
 
 	tid100 := "100"
 	tid101 := "101"
+	tid102 := "102"
 	tid200 := "200"
 	tid201 := "201"
+	tid300 := "300"
+
+	// PR #30: draft PR authored by viewer -> hidden unless IncludeDrafts is true
+	pr30 := MergeRequest{
+		RepoID:         repoID,
+		PlatformID:     30,
+		Number:         30,
+		URL:            "https://dev.azure.com/AcmeOrg/Payments/_git/Service/pullrequest/30",
+		Title:          "WIP draft PR",
+		Author:         "me@example.com",
+		State:          "open",
+		IsDraft:        true,
+		CreatedAt:      t0,
+		UpdatedAt:      t0,
+		LastActivityAt: t0,
+	}
+	mr30ID, err := database.UpsertMergeRequest(ctx, &pr30)
+	require.NoError(err)
 
 	require.NoError(database.UpsertMREvents(ctx, []MREvent{
 		// PR #10, Thread 100: top-level bot comment with no human reply -> must be ignored
@@ -84,6 +103,30 @@ func TestCommentThreadsFiltersBotsTracksStatusChangesAndGroupsByPR(t *testing.T)
 			CreatedAt:      t1,
 			DedupeKey:      "mr10:t100:c1",
 			ThreadID:       &tid100,
+			Resolvable:     true,
+		},
+		// PR #10, Thread 102: top-level GitOps bot comment (even without author_is_bot flag) -> must be ignored
+		{
+			MergeRequestID: mr10ID,
+			EventType:      "issue_comment",
+			Author:         "GitOps Deploy",
+			Body:           "Preview environment ready",
+			MetadataJSON:   `{"ado_thread_status":"active","thread_updated_at":"2026-05-20T11:30:00Z"}`,
+			CreatedAt:      t1,
+			DedupeKey:      "mr10:t102:c1",
+			ThreadID:       &tid102,
+			Resolvable:     true,
+		},
+		// PR #30, Thread 300: human comment on draft PR -> excluded by default, included with IncludeDrafts
+		{
+			MergeRequestID: mr30ID,
+			EventType:      "issue_comment",
+			Author:         "bob@example.com",
+			Body:           "Early feedback on draft",
+			MetadataJSON:   `{"ado_thread_status":"active","thread_updated_at":"2026-05-20T12:30:00Z"}`,
+			CreatedAt:      t2,
+			DedupeKey:      "mr30:t300:c1",
+			ThreadID:       &tid300,
 			Resolvable:     true,
 		},
 		// PR #10, Thread 101: human reviewer comment on my PR -> included, needs attention
@@ -225,4 +268,15 @@ func TestCommentThreadsFiltersBotsTracksStatusChangesAndGroupsByPR(t *testing.T)
 	require.NoError(err)
 	require.Len(groups, 1)
 	assert.Equal(10, groups[0].Number)
+
+	// Enabling IncludeDrafts surfaces draft PR #30 as well.
+	withDrafts, err := database.ListCommentThreadGroups(ctx, CommentThreadListOptions{
+		ViewerLogins:  viewers,
+		PRState:       "open",
+		ThreadStatus:  "all",
+		Scope:         "all",
+		IncludeDrafts: true,
+	})
+	require.NoError(err)
+	require.Len(withDrafts, 3)
 }

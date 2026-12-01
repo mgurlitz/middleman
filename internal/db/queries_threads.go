@@ -17,6 +17,7 @@ type CommentThreadListOptions struct {
 	ThreadStatus   string // "all" (default), "unresolved", "resolved"
 	Scope          string // "all" (default), "my_prs", "participated"
 	NeedsAttention bool
+	IncludeDrafts  bool
 	Search         string
 	Limit          int
 }
@@ -151,6 +152,9 @@ func (d *DB) ListCommentThreadGroups(
 	if prState != "all" {
 		where = append(where, "LOWER(mr.state) = ?")
 		args = append(args, prState)
+	}
+	if !opts.IncludeDrafts {
+		where = append(where, "mr.is_draft = 0")
 	}
 
 	query := fmt.Sprintf(`
@@ -821,7 +825,8 @@ func isBotAuthorName(author string) bool {
 	if normalized == "agency" || normalized == "github copilot" {
 		return true
 	}
-	if strings.Contains(normalized, "build service") {
+	if strings.Contains(normalized, "build service") ||
+		strings.HasPrefix(normalized, "gitops") {
 		return true
 	}
 	return strings.HasSuffix(normalized, "[bot]") ||

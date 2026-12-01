@@ -22,6 +22,7 @@ type ListCommentThreadsInput struct {
 	ThreadStatus   string `query:"thread_status" enum:"all,unresolved,resolved" default:"all" doc:"Filter by thread resolution status."`
 	Scope          string `query:"scope" enum:"all,my_prs,participated" default:"all" doc:"Filter by thread ownership/participation."`
 	NeedsAttention bool   `query:"needs_attention" doc:"Only include threads with unread replies or status changes."`
+	IncludeDrafts  bool   `query:"include_drafts" doc:"Include draft pull requests."`
 	Search         string `query:"search" doc:"Filter by PR title, repository, file path, or comment text."`
 	Limit          int    `query:"limit" default:"100" minimum:"1" maximum:"500" doc:"Maximum number of PR groups to return."`
 }
@@ -149,6 +150,7 @@ func (h *Handlers) ListCommentThreads(
 		ThreadStatus:   input.ThreadStatus,
 		Scope:          input.Scope,
 		NeedsAttention: input.NeedsAttention,
+		IncludeDrafts:  input.IncludeDrafts,
 		Search:         input.Search,
 		Limit:          input.Limit,
 	})

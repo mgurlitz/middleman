@@ -40038,6 +40038,7 @@ func (c *Client) ListCommentThreadsWithResponse(ctx context.Context, options *Li
 	var err error
 
 	queryEncoding := map[string]runtime.QueryEncoding{
+		"include_drafts":  {Style: "form", Explode: &[]bool{false}[0]},
 		"limit":           {Style: "form", Explode: &[]bool{false}[0]},
 		"needs_attention": {Style: "form", Explode: &[]bool{false}[0]},
 		"pr_state":        {Style: "form", Explode: &[]bool{false}[0]},
@@ -50260,6 +50261,7 @@ func (c *Client) StoreTerminalPasteImageRaw(ctx context.Context, httpClient *htt
 func (c *Client) ListCommentThreadsRaw(ctx context.Context, httpClient *http.Client, options *ListCommentThreadsRequestOptions, reqEditors ...runtime.RequestEditorFn) (*http.Response, error) {
 
 	queryEncoding := map[string]runtime.QueryEncoding{
+		"include_drafts":  {Style: "form", Explode: &[]bool{false}[0]},
 		"limit":           {Style: "form", Explode: &[]bool{false}[0]},
 		"needs_attention": {Style: "form", Explode: &[]bool{false}[0]},
 		"pr_state":        {Style: "form", Explode: &[]bool{false}[0]},
@@ -58190,6 +58192,7 @@ func NewListCommentThreadsRequest(ctx context.Context, baseURL string, options *
 	c := NewClient(apiClient)
 
 	queryEncoding := map[string]runtime.QueryEncoding{
+		"include_drafts":  {Style: "form", Explode: &[]bool{false}[0]},
 		"limit":           {Style: "form", Explode: &[]bool{false}[0]},
 		"needs_attention": {Style: "form", Explode: &[]bool{false}[0]},
 		"pr_state":        {Style: "form", Explode: &[]bool{false}[0]},
@@ -63196,6 +63199,9 @@ type ListCommentThreadsQuery struct {
 
 	// NeedsAttention Only include threads with unread replies or status changes.
 	NeedsAttention *bool `json:"needs_attention,omitempty"`
+
+	// IncludeDrafts Include draft pull requests.
+	IncludeDrafts *bool `json:"include_drafts,omitempty"`
 
 	// Search Filter by PR title, repository, file path, or comment text.
 	Search *string `json:"search,omitempty"`

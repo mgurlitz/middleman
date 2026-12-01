@@ -30512,6 +30512,13 @@ paths:
           schema:
             description: Only include threads with unread replies or status changes.
             type: boolean
+        - description: Include draft pull requests.
+          explode: false
+          in: query
+          name: include_drafts
+          schema:
+            description: Include draft pull requests.
+            type: boolean
         - description: Filter by PR title, repository, file path, or comment text.
           explode: false
           in: query

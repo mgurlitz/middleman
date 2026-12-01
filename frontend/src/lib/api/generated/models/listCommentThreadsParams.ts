@@ -16,6 +16,8 @@ export type ListCommentThreadsParams = {
   scope?: ListCommentThreadsScope;
   /** Only include threads with unread replies or status changes. */
   needs_attention?: boolean;
+  /** Include draft pull requests. */
+  include_drafts?: boolean;
   /** Filter by PR title, repository, file path, or comment text. */
   search?: string;
   /**

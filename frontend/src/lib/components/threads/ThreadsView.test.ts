@@ -158,5 +158,12 @@ describe("ThreadsView", () => {
         expect.objectContaining({ scope: "my_prs" }),
       );
     });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Include drafts" }));
+    await waitFor(() => {
+      expect(listCommentThreadsMock).toHaveBeenLastCalledWith(
+        expect.objectContaining({ include_drafts: true }),
+      );
+    });
   });
 });

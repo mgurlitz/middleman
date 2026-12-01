@@ -33,6 +33,7 @@
   let threadStatus = $state<ThreadStatusFilter>("all");
   let scope = $state<ScopeFilter>("all");
   let needsAttentionOnly = $state(false);
+  let includeDrafts = $state(false);
   let searchInput = $state("");
   let searchQuery = $state("");
 
@@ -126,6 +127,7 @@
         thread_status: threadStatus,
         scope,
         ...(needsAttentionOnly ? { needs_attention: true } : {}),
+        ...(includeDrafts ? { include_drafts: true } : {}),
         ...(globalRepo ? { repo: globalRepo } : {}),
         ...(trimmedSearch ? { search: trimmedSearch } : {}),
       };
@@ -195,6 +197,7 @@
     void threadStatus;
     void scope;
     void needsAttentionOnly;
+    void includeDrafts;
     void globalRepo;
     void searchQuery;
     void loadThreads();
@@ -362,6 +365,15 @@
           All PRs
         </button>
       </div>
+
+      <button
+        type="button"
+        class={["toggle-pill", includeDrafts && "active"]}
+        aria-pressed={includeDrafts}
+        onclick={() => (includeDrafts = !includeDrafts)}
+      >
+        Include drafts
+      </button>
     </div>
   </header>
 
@@ -670,6 +682,27 @@
   }
 
   .seg-btn.active {
+    background: var(--bg-active, color-mix(in srgb, var(--accent-blue) 18%, transparent));
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .toggle-pill {
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--bg-primary);
+    color: var(--text-secondary);
+    font-size: var(--font-size-xs);
+    padding: 4px 9px;
+    cursor: pointer;
+  }
+
+  .toggle-pill:hover {
+    color: var(--text-primary);
+    background: var(--bg-hover);
+  }
+
+  .toggle-pill.active {
     background: var(--bg-active, color-mix(in srgb, var(--accent-blue) 18%, transparent));
     color: var(--text-primary);
     font-weight: 600;
