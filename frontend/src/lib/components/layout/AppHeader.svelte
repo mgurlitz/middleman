@@ -107,7 +107,7 @@
     | "pulls"
     | "issues"
     | "workspaces";
-  type NavValue = NavDestination | "queues" | "worklists" | "settings" | "design-system";
+  type NavValue = NavDestination | "threads" | "queues" | "worklists" | "settings" | "design-system";
 
   const modeNavOptions: { value: NavDestination; label: string; mode: ModeKey }[] = [
     { value: "activity", label: "Activity", mode: "activity" },
@@ -223,6 +223,7 @@
       getPage() === "repos" ||
       getPage() === "actions" ||
       getPage() === "pulls" ||
+      getPage() === "threads" ||
       getPage() === "queues" ||
       getPage() === "issues" ||
       getPage() === "workspaces" ||
@@ -259,7 +260,9 @@
       .filter((option) => settings.isModeVisible(option.mode))
       .flatMap(({ value, label }) =>
         // Merge queues hold pull requests, so their tab follows PRs.
-        value === "pulls" ? [{ id: value, label }, { id: "queues", label: "Queues" }] : [{ id: value, label }],
+        value === "pulls"
+          ? [{ id: value, label }, { id: "queues", label: "Queues" }, { id: "threads", label: "Threads" }]
+          : [{ id: value, label }],
       );
 
     entries.push({ id: "worklists", label: "Worklists" });
@@ -338,6 +341,9 @@
         navigate(getLastWorkspaceRoute());
       }
     }
+    else if (destination === "threads") {
+      if (getPage() !== "threads") navigate("/threads");
+    }
     else if (destination === "queues") {
       if (getPage() !== "queues") navigate(buildMergeQueuesRoute());
     }
@@ -356,6 +362,7 @@
     else if (value === "pulls") navigateTab("pulls");
     else if (value === "issues") navigateTab("issues");
     else if (value === "workspaces") navigateTab("workspaces");
+    else if (value === "threads") navigateTab("threads");
     else if (value === "queues") navigateTab("queues");
     else if (value === "worklists") navigateTab("worklists");
     else if (value === "settings") navigateTab("settings");

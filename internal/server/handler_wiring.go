@@ -22,6 +22,7 @@ import (
 	"go.kenn.io/forge/internal/server/streamapi"
 	"go.kenn.io/forge/internal/server/syncevents"
 	"go.kenn.io/forge/internal/server/telemetryapi"
+	"go.kenn.io/forge/internal/server/threadapi"
 )
 
 // wireHandlers builds the Handlers of every package split out of this one.
@@ -99,6 +100,10 @@ func (s *Server) wireHandlers() {
 		Db:     s.db,
 		Now:    &s.now,
 		Syncer: &s.syncer,
+	}
+	s.threadapi = &threadapi.Handlers{
+		DB:                               s.db,
+		ResolveAuthenticatedViewerLogins: s.authapi.ResolveAuthenticatedViewerLogins,
 	}
 	s.operationapi = &operationapi.Handlers{
 		BgCtx:                  s.bgCtx,

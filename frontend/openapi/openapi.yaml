@@ -1818,6 +1818,154 @@ components:
             type: string
           type: array
       type: object
+    CommentThreadItemDTO:
+      additionalProperties: false
+      properties:
+        attention_reason:
+          type: string
+        comment_count:
+          format: int64
+          type: integer
+        comments:
+          items:
+            $ref: "#/components/schemas/CommentThreadMessageDTO"
+          type: array
+        file_path:
+          type: string
+        latest_author:
+          type: string
+        latest_author_display_name:
+          type: string
+        latest_author_is_viewer:
+          type: boolean
+        line:
+          format: int64
+          type: integer
+        merge_request_id:
+          format: int64
+          type: integer
+        needs_attention:
+          type: boolean
+        previous_status:
+          type: string
+        resolvable:
+          type: boolean
+        resolved:
+          type: boolean
+        seen_at:
+          type: string
+        side:
+          type: string
+        status:
+          type: string
+        thread_id:
+          type: string
+        updated_at:
+          type: string
+        viewer_participated:
+          type: boolean
+      required:
+        - merge_request_id
+        - thread_id
+        - status
+        - resolvable
+        - resolved
+        - updated_at
+        - comment_count
+        - viewer_participated
+        - latest_author
+        - latest_author_is_viewer
+        - needs_attention
+        - comments
+      type: object
+    CommentThreadMessageDTO:
+      additionalProperties: false
+      properties:
+        author:
+          type: string
+        author_display_name:
+          type: string
+        author_is_bot:
+          type: boolean
+        body:
+          type: string
+        created_at:
+          type: string
+        event_id:
+          format: int64
+          type: integer
+      required:
+        - event_id
+        - author
+        - body
+        - created_at
+      type: object
+    CommentThreadPRGroupDTO:
+      additionalProperties: false
+      properties:
+        attention_count:
+          format: int64
+          type: integer
+        author:
+          type: string
+        author_display_name:
+          type: string
+        is_draft:
+          type: boolean
+        latest_thread_updated_at:
+          type: string
+        merge_request_id:
+          format: int64
+          type: integer
+        name:
+          type: string
+        number:
+          format: int64
+          type: integer
+        owner:
+          type: string
+        platform_host:
+          type: string
+        provider:
+          type: string
+        repo_path:
+          type: string
+        state:
+          type: string
+        threads:
+          items:
+            $ref: "#/components/schemas/CommentThreadItemDTO"
+          type: array
+        title:
+          type: string
+        unresolved_count:
+          format: int64
+          type: integer
+        url:
+          type: string
+        viewer_approved:
+          type: boolean
+        viewer_is_author:
+          type: boolean
+      required:
+        - merge_request_id
+        - provider
+        - platform_host
+        - owner
+        - name
+        - number
+        - title
+        - url
+        - state
+        - is_draft
+        - author
+        - viewer_is_author
+        - viewer_approved
+        - latest_thread_updated_at
+        - attention_count
+        - unresolved_count
+        - threads
+      type: object
     CommitResponse:
       additionalProperties: false
       properties:
@@ -5379,6 +5527,31 @@ components:
         - data
         - generated
       type: object
+    ListCommentThreadsResponseBody:
+      additionalProperties: false
+      properties:
+        $schema:
+          description: A URL to the JSON Schema for this object.
+          examples:
+            - /api/v1/schemas/ListCommentThreadsResponseBody.json
+          format: uri
+          readOnly: true
+          type: string
+        attention_count:
+          format: int64
+          type: integer
+        groups:
+          items:
+            $ref: "#/components/schemas/CommentThreadPRGroupDTO"
+          type: array
+        total_threads:
+          format: int64
+          type: integer
+      required:
+        - groups
+        - total_threads
+        - attention_count
+      type: object
     ListDocsFoldersOutputBody:
       additionalProperties: false
       properties:
@@ -5716,6 +5889,53 @@ components:
         - watched_pr_refresh
         - detail
         - archive
+      type: object
+    MarkCommentThreadsSeenInputBody:
+      additionalProperties: false
+      properties:
+        $schema:
+          description: A URL to the JSON Schema for this object.
+          examples:
+            - /api/v1/schemas/MarkCommentThreadsSeenInputBody.json
+          format: uri
+          readOnly: true
+          type: string
+        targets:
+          items:
+            $ref: "#/components/schemas/MarkThreadSeenTargetDTO"
+          minItems: 1
+          type: array
+      required:
+        - targets
+      type: object
+    MarkCommentThreadsSeenResponseBody:
+      additionalProperties: false
+      properties:
+        $schema:
+          description: A URL to the JSON Schema for this object.
+          examples:
+            - /api/v1/schemas/MarkCommentThreadsSeenResponseBody.json
+          format: uri
+          readOnly: true
+          type: string
+        marked:
+          format: int64
+          type: integer
+      required:
+        - marked
+      type: object
+    MarkThreadSeenTargetDTO:
+      additionalProperties: false
+      properties:
+        merge_request_id:
+          format: int64
+          minimum: 1
+          type: integer
+        thread_id:
+          description: Specific thread ID, or omit to mark all threads on the PR seen.
+          type: string
+      required:
+        - merge_request_id
       type: object
     McpSettingsResponse:
       additionalProperties: false
@@ -30237,6 +30457,120 @@ paths:
       summary: Store a browser clipboard image for terminal paste
       tags:
         - System
+  /threads:
+    get:
+      operationId: list-comment-threads
+      parameters:
+        - description: Filter by repository (comma-separated).
+          explode: false
+          in: query
+          name: repo
+          schema:
+            description: Filter by repository (comma-separated).
+            type: string
+        - description: Filter by pull request state.
+          explode: false
+          in: query
+          name: pr_state
+          schema:
+            default: open
+            description: Filter by pull request state.
+            enum:
+              - open
+              - closed
+              - merged
+              - all
+            type: string
+        - description: Filter by thread resolution status.
+          explode: false
+          in: query
+          name: thread_status
+          schema:
+            default: all
+            description: Filter by thread resolution status.
+            enum:
+              - all
+              - unresolved
+              - resolved
+            type: string
+        - description: Filter by thread ownership/participation.
+          explode: false
+          in: query
+          name: scope
+          schema:
+            default: all
+            description: Filter by thread ownership/participation.
+            enum:
+              - all
+              - my_prs
+              - participated
+            type: string
+        - description: Only include threads with unread replies or status changes.
+          explode: false
+          in: query
+          name: needs_attention
+          schema:
+            description: Only include threads with unread replies or status changes.
+            type: boolean
+        - description: Filter by PR title, repository, file path, or comment text.
+          explode: false
+          in: query
+          name: search
+          schema:
+            description: Filter by PR title, repository, file path, or comment text.
+            type: string
+        - description: Maximum number of PR groups to return.
+          explode: false
+          in: query
+          name: limit
+          schema:
+            default: 100
+            description: Maximum number of PR groups to return.
+            format: int64
+            maximum: 500
+            minimum: 1
+            type: integer
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListCommentThreadsResponseBody"
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemError"
+          description: Error
+      summary: List PR comment threads involving the authenticated user
+      tags:
+        - Threads
+  /threads/seen:
+    post:
+      operationId: mark-comment-threads-seen
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/MarkCommentThreadsSeenInputBody"
+        required: true
+      responses:
+        "200":
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarkCommentThreadsSeenResponseBody"
+          description: OK
+        default:
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/ProblemError"
+          description: Error
+      summary: Mark one or more PR comment threads as seen
+      tags:
+        - Threads
   /tooling-status:
     get:
       operationId: get-tooling-status

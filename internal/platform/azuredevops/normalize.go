@@ -35,6 +35,8 @@ type identityDTO struct {
 	DisplayName string `json:"displayName"`
 	UniqueName  string `json:"uniqueName"`
 	ID          string `json:"id"`
+	IsContainer bool   `json:"isContainer"`
+	Descriptor  string `json:"descriptor"`
 }
 
 type commitRefDTO struct {
@@ -71,9 +73,27 @@ type pullRequestDTO struct {
 	Links                 pullRequestLinksDTO `json:"_links"`
 }
 
+type threadPositionDTO struct {
+	Line   int `json:"line"`
+	Offset int `json:"offset"`
+}
+
+type threadContextDTO struct {
+	FilePath       string             `json:"filePath"`
+	RightFileStart *threadPositionDTO `json:"rightFileStart"`
+	RightFileEnd   *threadPositionDTO `json:"rightFileEnd"`
+	LeftFileStart  *threadPositionDTO `json:"leftFileStart"`
+	LeftFileEnd    *threadPositionDTO `json:"leftFileEnd"`
+}
+
 type threadDTO struct {
-	ID       int64        `json:"id"`
-	Comments []commentDTO `json:"comments"`
+	ID              int64             `json:"id"`
+	Status          string            `json:"status"`
+	PublishedDate   string            `json:"publishedDate"`
+	LastUpdatedDate string            `json:"lastUpdatedDate"`
+	IsDeleted       bool              `json:"isDeleted"`
+	ThreadContext   *threadContextDTO `json:"threadContext"`
+	Comments        []commentDTO      `json:"comments"`
 }
 
 type commentDTO struct {
@@ -283,6 +303,13 @@ func NormalizeMergeRequestTimelineEvents(
 	return events, nil
 }
 
+type threadCommentMetadata struct {
+	ADOThreadStatus   string `json:"ado_thread_status,omitempty"`
+	ThreadUpdatedAt   string `json:"thread_updated_at,omitempty"`
+	AuthorDisplayName string `json:"author_display_name,omitempty"`
+	AuthorIsBot       bool   `json:"author_is_bot,omitempty"`
+}
+
 func normalizeThreadCommentEvent(
 	repo platform.RepoRef,
 	mrNumber int,
@@ -290,11 +317,11 @@ func normalizeThreadCommentEvent(
 	comment commentDTO,
 ) (platform.MergeRequestEvent, bool) {
 	commentType := strings.ToLower(strings.TrimSpace(comment.CommentType))
-	if comment.IsDeleted {
+	if thread.IsDeleted || comment.IsDeleted {
 		return platform.MergeRequestEvent{}, false
 	}
 	body := strings.TrimSpace(comment.Content)
-	author, _ := normalizeIdentity(comment.Author)
+	author, authorDisplay := normalizeIdentity(comment.Author)
 	event := platform.MergeRequestEvent{
 		Repo:               repo,
 		PlatformID:         comment.ID,
@@ -311,6 +338,26 @@ func normalizeThreadCommentEvent(
 		}
 		event.EventType = "issue_comment"
 		event.Body = body
+		if thread.ID > 0 {
+			event.ThreadID = strconv.FormatInt(thread.ID, 10)
+		}
+		status := canonicalThreadStatus(thread.Status)
+		if status != "" && status != "unknown" {
+			event.Resolvable = true
+			event.Resolved = isResolvedThreadStatus(status)
+		}
+		event.PositionJSON = serializeThreadContext(thread.ThreadContext)
+		meta := threadCommentMetadata{
+			ADOThreadStatus:   status,
+			AuthorDisplayName: authorDisplay,
+			AuthorIsBot:       isBotIdentity(comment.Author),
+		}
+		if updatedAt := threadUpdatedTime(thread, comment); !updatedAt.IsZero() {
+			meta.ThreadUpdatedAt = updatedAt.UTC().Format(time.RFC3339)
+		}
+		if rawMeta, err := json.Marshal(meta); err == nil && string(rawMeta) != "{}" {
+			event.MetadataJSON = string(rawMeta)
+		}
 		return event, true
 	case "system":
 		eventType, summary, ok := normalizeSystemCommentEvent(body)
@@ -324,6 +371,103 @@ func normalizeThreadCommentEvent(
 	default:
 		return platform.MergeRequestEvent{}, false
 	}
+}
+
+func canonicalThreadStatus(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "active":
+		return "active"
+	case "pending":
+		return "pending"
+	case "fixed":
+		return "fixed"
+	case "wontfix":
+		return "wontFix"
+	case "closed":
+		return "closed"
+	case "bydesign":
+		return "byDesign"
+	case "unknown":
+		return "unknown"
+	default:
+		return strings.TrimSpace(raw)
+	}
+}
+
+func isResolvedThreadStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "fixed", "wontfix", "closed", "bydesign":
+		return true
+	default:
+		return false
+	}
+}
+
+func isBotIdentity(identity identityDTO) bool {
+	if identity.IsContainer {
+		return true
+	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(identity.Descriptor)), "svc.") {
+		return true
+	}
+	for _, raw := range []string{identity.UniqueName, identity.DisplayName} {
+		normalized := strings.ToLower(strings.TrimSpace(raw))
+		if normalized == "" {
+			continue
+		}
+		if normalized == "agency" || normalized == "github copilot" {
+			return true
+		}
+		if strings.Contains(normalized, "build service") {
+			return true
+		}
+		if strings.HasSuffix(normalized, "[bot]") ||
+			strings.HasSuffix(normalized, "-bot") ||
+			strings.HasSuffix(normalized, "bot") {
+			return true
+		}
+	}
+	return false
+}
+
+func serializeThreadContext(ctx *threadContextDTO) string {
+	if ctx == nil {
+		return ""
+	}
+	filePath := strings.TrimPrefix(strings.TrimSpace(ctx.FilePath), "/")
+	if filePath == "" {
+		return ""
+	}
+	pos := make(map[string]any, 4)
+	if ctx.RightFileStart != nil && ctx.RightFileStart.Line > 0 {
+		pos["new_path"] = filePath
+		pos["new_line"] = ctx.RightFileStart.Line
+	} else if ctx.LeftFileStart != nil && ctx.LeftFileStart.Line > 0 {
+		pos["old_path"] = filePath
+		pos["old_line"] = ctx.LeftFileStart.Line
+	} else {
+		pos["new_path"] = filePath
+	}
+	encoded, err := json.Marshal(pos)
+	if err != nil {
+		return ""
+	}
+	return string(encoded)
+}
+
+func threadUpdatedTime(thread threadDTO, comment commentDTO) time.Time {
+	latest := commentTime(comment)
+	for _, candidate := range []time.Time{
+		parseAzureTime(thread.PublishedDate),
+		parseAzureTime(thread.LastUpdatedDate),
+	} {
+		if candidate.After(latest) {
+			latest = candidate
+		}
+	}
+	return latest
 }
 
 var systemCommentTagPattern = regexp.MustCompile(`<[^>]+>`)

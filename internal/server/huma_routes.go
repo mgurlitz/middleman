@@ -84,6 +84,7 @@ func (s *Server) registerAPI(api huma.API) {
 		Tags:          []string{"Activity"},
 	}, s.notificationapi.MarkNotificationsUndone)
 	s.pullAPI.Register(api)
+	s.threadapi.Register(api)
 	s.registerExternalContextAPI(api)
 	s.issueAPI.Register(api)
 	s.providerapi.RegisterProviderRepoAPI(api)

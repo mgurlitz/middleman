@@ -11767,6 +11767,56 @@ func (o *StoreTerminalPasteImageRequestOptions) GetHeader() (map[string]string, 
 	return runtime.AsMap[string](o.Header)
 }
 
+// ListCommentThreadsRequestOptions is the options needed to make a request to ListCommentThreads.
+type ListCommentThreadsRequestOptions struct {
+	Query *ListCommentThreadsQuery
+}
+
+// GetPathParams returns the path params as a map.
+func (o *ListCommentThreadsRequestOptions) GetPathParams() (map[string]any, error) {
+	return nil, nil
+}
+
+// GetQuery returns the query params as a map.
+func (o *ListCommentThreadsRequestOptions) GetQuery() (map[string]any, error) {
+	return paramcodec.Map(o.Query)
+}
+
+// GetBody returns the payload in any type that can be marshalled to JSON by the client.
+func (o *ListCommentThreadsRequestOptions) GetBody() any {
+	return nil
+}
+
+// GetHeader returns the headers as a map.
+func (o *ListCommentThreadsRequestOptions) GetHeader() (map[string]string, error) {
+	return nil, nil
+}
+
+// MarkCommentThreadsSeenRequestOptions is the options needed to make a request to MarkCommentThreadsSeen.
+type MarkCommentThreadsSeenRequestOptions struct {
+	Body *MarkCommentThreadsSeenBody
+}
+
+// GetPathParams returns the path params as a map.
+func (o *MarkCommentThreadsSeenRequestOptions) GetPathParams() (map[string]any, error) {
+	return nil, nil
+}
+
+// GetQuery returns the query params as a map.
+func (o *MarkCommentThreadsSeenRequestOptions) GetQuery() (map[string]any, error) {
+	return nil, nil
+}
+
+// GetBody returns the payload in any type that can be marshalled to JSON by the client.
+func (o *MarkCommentThreadsSeenRequestOptions) GetBody() any {
+	return o.Body
+}
+
+// GetHeader returns the headers as a map.
+func (o *MarkCommentThreadsSeenRequestOptions) GetHeader() (map[string]string, error) {
+	return nil, nil
+}
+
 // SetActiveWorktreeRequestOptions is the options needed to make a request to SetActiveWorktree.
 type SetActiveWorktreeRequestOptions struct {
 	Body *SetActiveWorktreeBody
@@ -13770,6 +13820,8 @@ type ClientInterface interface {
 	ExportBrowserTracesWithResponse(ctx context.Context, options *ExportBrowserTracesRequestOptions, reqEditors ...runtime.RequestEditorFn) (*ExportBrowserTracesResp, error)
 	WriteTerminalClipboardWithResponse(ctx context.Context, options *WriteTerminalClipboardRequestOptions, reqEditors ...runtime.RequestEditorFn) (*WriteTerminalClipboardResp, error)
 	StoreTerminalPasteImageWithResponse(ctx context.Context, options *StoreTerminalPasteImageRequestOptions, reqEditors ...runtime.RequestEditorFn) (*StoreTerminalPasteImageResp, error)
+	ListCommentThreadsWithResponse(ctx context.Context, options *ListCommentThreadsRequestOptions, reqEditors ...runtime.RequestEditorFn) (*ListCommentThreadsResp, error)
+	MarkCommentThreadsSeenWithResponse(ctx context.Context, options *MarkCommentThreadsSeenRequestOptions, reqEditors ...runtime.RequestEditorFn) (*MarkCommentThreadsSeenResp, error)
 	GetToolingStatusWithResponse(ctx context.Context, reqEditors ...runtime.RequestEditorFn) (*GetToolingStatusResp, error)
 	SetActiveWorktreeWithResponse(ctx context.Context, options *SetActiveWorktreeRequestOptions, reqEditors ...runtime.RequestEditorFn) (*SetActiveWorktreeResp, error)
 	GetVersionWithResponse(ctx context.Context, reqEditors ...runtime.RequestEditorFn) (*GetVersionResp, error)
@@ -39981,6 +40033,153 @@ func (c *Client) StoreTerminalPasteImageWithResponse(ctx context.Context, option
 	}
 }
 
+// ListCommentThreads List PR comment threads involving the authenticated user
+func (c *Client) ListCommentThreadsWithResponse(ctx context.Context, options *ListCommentThreadsRequestOptions, reqEditors ...runtime.RequestEditorFn) (*ListCommentThreadsResp, error) {
+	var err error
+
+	queryEncoding := map[string]runtime.QueryEncoding{
+		"limit":           {Style: "form", Explode: &[]bool{false}[0]},
+		"needs_attention": {Style: "form", Explode: &[]bool{false}[0]},
+		"pr_state":        {Style: "form", Explode: &[]bool{false}[0]},
+		"repo":            {Style: "form", Explode: &[]bool{false}[0]},
+		"scope":           {Style: "form", Explode: &[]bool{false}[0]},
+		"search":          {Style: "form", Explode: &[]bool{false}[0]},
+		"thread_status":   {Style: "form", Explode: &[]bool{false}[0]},
+	}
+	reqParams := runtime.RequestOptionsParameters{
+		RequestURL:    c.apiClient.GetBaseURL() + "/threads",
+		Method:        "GET",
+		Options:       options,
+		QueryEncoding: queryEncoding,
+	}
+
+	req, err := c.apiClient.CreateRequest(ctx, reqParams, reqEditors...)
+	if err != nil {
+		return nil, fmt.Errorf("error creating request: %w", err)
+	}
+
+	resp, err := c.apiClient.ExecuteRequest(ctx, req, "/threads")
+	if err != nil {
+		return nil, fmt.Errorf("error executing request: %w", err)
+	}
+
+	out := &ListCommentThreadsResp{
+		HTTPResponse: resp.Raw,
+		Body:         resp.Content,
+		StatusCode:   resp.StatusCode,
+	}
+	if resp.StatusCode >= 400 && len(resp.Content) > 0 {
+		problem := new(ListCommentThreadsErrorResponse)
+		if err := json.Unmarshal(resp.Content, problem); err != nil {
+			return out, fmt.Errorf("decode API error response: %w", err)
+		}
+		out.Error = problem
+	}
+	switch resp.StatusCode {
+	case 200:
+		out.JSON200 = new(ListCommentThreadsResponse)
+		bodyBytes := resp.Content
+		if len(bodyBytes) > 0 {
+			if err := json.Unmarshal(bodyBytes, out.JSON200); err != nil {
+				return out, &runtime.ResponseDecodeError{
+					StatusCode:    resp.StatusCode,
+					ContentType:   resp.Headers.Get("Content-Type"),
+					ContentLength: len(bodyBytes),
+					TargetType:    "ListCommentThreadsResponse",
+					Body:          bodyBytes,
+					Err:           err,
+				}
+			}
+		}
+		return out, nil
+	default:
+		out.ApplicationProblemPlusJSONDefault = new(ListCommentThreadsErrorResponse)
+		bodyBytes := resp.Content
+		if len(bodyBytes) > 0 {
+			if err := json.Unmarshal(bodyBytes, out.ApplicationProblemPlusJSONDefault); err != nil {
+				return out, &runtime.ResponseDecodeError{
+					StatusCode:    resp.StatusCode,
+					ContentType:   resp.Headers.Get("Content-Type"),
+					ContentLength: len(bodyBytes),
+					TargetType:    "ListCommentThreadsErrorResponse",
+					Body:          bodyBytes,
+					Err:           err,
+				}
+			}
+		}
+		return out, runtime.NewClientAPIError(fmt.Errorf("API error (status %d)", resp.StatusCode), runtime.WithStatusCode(resp.StatusCode))
+	}
+}
+
+// MarkCommentThreadsSeen Mark one or more PR comment threads as seen
+func (c *Client) MarkCommentThreadsSeenWithResponse(ctx context.Context, options *MarkCommentThreadsSeenRequestOptions, reqEditors ...runtime.RequestEditorFn) (*MarkCommentThreadsSeenResp, error) {
+	var err error
+
+	reqParams := runtime.RequestOptionsParameters{
+		RequestURL:  c.apiClient.GetBaseURL() + "/threads/seen",
+		Method:      "POST",
+		Options:     options,
+		ContentType: "application/json",
+	}
+
+	req, err := c.apiClient.CreateRequest(ctx, reqParams, reqEditors...)
+	if err != nil {
+		return nil, fmt.Errorf("error creating request: %w", err)
+	}
+
+	resp, err := c.apiClient.ExecuteRequest(ctx, req, "/threads/seen")
+	if err != nil {
+		return nil, fmt.Errorf("error executing request: %w", err)
+	}
+
+	out := &MarkCommentThreadsSeenResp{
+		HTTPResponse: resp.Raw,
+		Body:         resp.Content,
+		StatusCode:   resp.StatusCode,
+	}
+	if resp.StatusCode >= 400 && len(resp.Content) > 0 {
+		problem := new(MarkCommentThreadsSeenErrorResponse)
+		if err := json.Unmarshal(resp.Content, problem); err != nil {
+			return out, fmt.Errorf("decode API error response: %w", err)
+		}
+		out.Error = problem
+	}
+	switch resp.StatusCode {
+	case 200:
+		out.JSON200 = new(MarkCommentThreadsSeenResponse)
+		bodyBytes := resp.Content
+		if len(bodyBytes) > 0 {
+			if err := json.Unmarshal(bodyBytes, out.JSON200); err != nil {
+				return out, &runtime.ResponseDecodeError{
+					StatusCode:    resp.StatusCode,
+					ContentType:   resp.Headers.Get("Content-Type"),
+					ContentLength: len(bodyBytes),
+					TargetType:    "MarkCommentThreadsSeenResponse",
+					Body:          bodyBytes,
+					Err:           err,
+				}
+			}
+		}
+		return out, nil
+	default:
+		out.ApplicationProblemPlusJSONDefault = new(MarkCommentThreadsSeenErrorResponse)
+		bodyBytes := resp.Content
+		if len(bodyBytes) > 0 {
+			if err := json.Unmarshal(bodyBytes, out.ApplicationProblemPlusJSONDefault); err != nil {
+				return out, &runtime.ResponseDecodeError{
+					StatusCode:    resp.StatusCode,
+					ContentType:   resp.Headers.Get("Content-Type"),
+					ContentLength: len(bodyBytes),
+					TargetType:    "MarkCommentThreadsSeenErrorResponse",
+					Body:          bodyBytes,
+					Err:           err,
+				}
+			}
+		}
+		return out, runtime.NewClientAPIError(fmt.Errorf("API error (status %d)", resp.StatusCode), runtime.WithStatusCode(resp.StatusCode))
+	}
+}
+
 // GetToolingStatus Report git/gh/glab availability, CLI auth, and active GitHub token readiness
 func (c *Client) GetToolingStatusWithResponse(ctx context.Context, reqEditors ...runtime.RequestEditorFn) (*GetToolingStatusResp, error) {
 	var err error
@@ -50057,6 +50256,47 @@ func (c *Client) StoreTerminalPasteImageRaw(ctx context.Context, httpClient *htt
 	return httpClient.Do(req)
 }
 
+// ListCommentThreadsRaw returns an unread response. The caller must close its body.
+func (c *Client) ListCommentThreadsRaw(ctx context.Context, httpClient *http.Client, options *ListCommentThreadsRequestOptions, reqEditors ...runtime.RequestEditorFn) (*http.Response, error) {
+
+	queryEncoding := map[string]runtime.QueryEncoding{
+		"limit":           {Style: "form", Explode: &[]bool{false}[0]},
+		"needs_attention": {Style: "form", Explode: &[]bool{false}[0]},
+		"pr_state":        {Style: "form", Explode: &[]bool{false}[0]},
+		"repo":            {Style: "form", Explode: &[]bool{false}[0]},
+		"scope":           {Style: "form", Explode: &[]bool{false}[0]},
+		"search":          {Style: "form", Explode: &[]bool{false}[0]},
+		"thread_status":   {Style: "form", Explode: &[]bool{false}[0]},
+	}
+	reqParams := runtime.RequestOptionsParameters{
+		RequestURL:    c.apiClient.GetBaseURL() + "/threads",
+		Method:        "GET",
+		Options:       options,
+		QueryEncoding: queryEncoding,
+	}
+	req, err := c.apiClient.CreateRequest(ctx, reqParams, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return httpClient.Do(req)
+}
+
+// MarkCommentThreadsSeenRaw returns an unread response. The caller must close its body.
+func (c *Client) MarkCommentThreadsSeenRaw(ctx context.Context, httpClient *http.Client, options *MarkCommentThreadsSeenRequestOptions, reqEditors ...runtime.RequestEditorFn) (*http.Response, error) {
+
+	reqParams := runtime.RequestOptionsParameters{
+		RequestURL:  c.apiClient.GetBaseURL() + "/threads/seen",
+		Method:      "POST",
+		Options:     options,
+		ContentType: "application/json",
+	}
+	req, err := c.apiClient.CreateRequest(ctx, reqParams, reqEditors...)
+	if err != nil {
+		return nil, err
+	}
+	return httpClient.Do(req)
+}
+
 // GetToolingStatusRaw returns an unread response. The caller must close its body.
 func (c *Client) GetToolingStatusRaw(ctx context.Context, httpClient *http.Client, reqEditors ...runtime.RequestEditorFn) (*http.Response, error) {
 
@@ -57941,6 +58181,49 @@ func NewStoreTerminalPasteImageRequest(ctx context.Context, baseURL string, opti
 	return apiClient.CreateRequest(ctx, reqParams, reqEditors...)
 }
 
+// NewListCommentThreadsRequest constructs a typed request for a caller-owned transport.
+func NewListCommentThreadsRequest(ctx context.Context, baseURL string, options *ListCommentThreadsRequestOptions, reqEditors ...runtime.RequestEditorFn) (*http.Request, error) {
+	apiClient, err := runtime.NewAPIClient(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	c := NewClient(apiClient)
+
+	queryEncoding := map[string]runtime.QueryEncoding{
+		"limit":           {Style: "form", Explode: &[]bool{false}[0]},
+		"needs_attention": {Style: "form", Explode: &[]bool{false}[0]},
+		"pr_state":        {Style: "form", Explode: &[]bool{false}[0]},
+		"repo":            {Style: "form", Explode: &[]bool{false}[0]},
+		"scope":           {Style: "form", Explode: &[]bool{false}[0]},
+		"search":          {Style: "form", Explode: &[]bool{false}[0]},
+		"thread_status":   {Style: "form", Explode: &[]bool{false}[0]},
+	}
+	reqParams := runtime.RequestOptionsParameters{
+		RequestURL:    c.apiClient.GetBaseURL() + "/threads",
+		Method:        "GET",
+		Options:       options,
+		QueryEncoding: queryEncoding,
+	}
+	return apiClient.CreateRequest(ctx, reqParams, reqEditors...)
+}
+
+// NewMarkCommentThreadsSeenRequest constructs a typed request for a caller-owned transport.
+func NewMarkCommentThreadsSeenRequest(ctx context.Context, baseURL string, options *MarkCommentThreadsSeenRequestOptions, reqEditors ...runtime.RequestEditorFn) (*http.Request, error) {
+	apiClient, err := runtime.NewAPIClient(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	c := NewClient(apiClient)
+
+	reqParams := runtime.RequestOptionsParameters{
+		RequestURL:  c.apiClient.GetBaseURL() + "/threads/seen",
+		Method:      "POST",
+		Options:     options,
+		ContentType: "application/json",
+	}
+	return apiClient.CreateRequest(ctx, reqParams, reqEditors...)
+}
+
 // NewGetToolingStatusRequest constructs a typed request for a caller-owned transport.
 func NewGetToolingStatusRequest(ctx context.Context, baseURL string, reqEditors ...runtime.RequestEditorFn) (*http.Request, error) {
 	apiClient, err := runtime.NewAPIClient(baseURL)
@@ -59505,6 +59788,34 @@ type UnsetStarredQueryItemType string
 const (
 	UnsetStarredQueryItemTypeIssue UnsetStarredQueryItemType = "issue"
 	UnsetStarredQueryItemTypePr    UnsetStarredQueryItemType = "pr"
+)
+
+// ListCommentThreadsQueryPrState Filter by pull request state.
+type ListCommentThreadsQueryPrState string
+
+const (
+	ListCommentThreadsQueryPrStateAll    ListCommentThreadsQueryPrState = "all"
+	ListCommentThreadsQueryPrStateClosed ListCommentThreadsQueryPrState = "closed"
+	ListCommentThreadsQueryPrStateMerged ListCommentThreadsQueryPrState = "merged"
+	ListCommentThreadsQueryPrStateOpen   ListCommentThreadsQueryPrState = "open"
+)
+
+// ListCommentThreadsQueryThreadStatus Filter by thread resolution status.
+type ListCommentThreadsQueryThreadStatus string
+
+const (
+	ListCommentThreadsQueryThreadStatusAll        ListCommentThreadsQueryThreadStatus = "all"
+	ListCommentThreadsQueryThreadStatusResolved   ListCommentThreadsQueryThreadStatus = "resolved"
+	ListCommentThreadsQueryThreadStatusUnresolved ListCommentThreadsQueryThreadStatus = "unresolved"
+)
+
+// ListCommentThreadsQueryScope Filter by thread ownership/participation.
+type ListCommentThreadsQueryScope string
+
+const (
+	ListCommentThreadsQueryScopeAll          ListCommentThreadsQueryScope = "all"
+	ListCommentThreadsQueryScopeMyPrs        ListCommentThreadsQueryScope = "my_prs"
+	ListCommentThreadsQueryScopeParticipated ListCommentThreadsQueryScope = "participated"
 )
 
 // GetWorkspaceFilePreviewQueryBase Diff base: head, pushed, or merge-target
@@ -62024,6 +62335,8 @@ type WriteTerminalClipboardBody = TerminalClipboardInputBody
 
 type StoreTerminalPasteImageBody = runtime.File
 
+type MarkCommentThreadsSeenBody = MarkCommentThreadsSeenInputBody
+
 type SetActiveWorktreeBody = SetActiveWorktreeInputBody
 
 type CreateWorkerWorkspaceBody = WorkerCreateRequest
@@ -62866,6 +63179,29 @@ type TriggerSyncQuery struct {
 
 	// OnlyRepo Optional repository filters to sync exclusively. Accepts repeated provider|platform_host/repo_path values or comma-separated values.
 	OnlyRepo []string `json:"only_repo,omitempty"`
+}
+
+type ListCommentThreadsQuery struct {
+	// Repo Filter by repository (comma-separated).
+	Repo *string `json:"repo,omitempty"`
+
+	// PrState Filter by pull request state.
+	PrState *ListCommentThreadsQueryPrState `json:"pr_state,omitempty"`
+
+	// ThreadStatus Filter by thread resolution status.
+	ThreadStatus *ListCommentThreadsQueryThreadStatus `json:"thread_status,omitempty"`
+
+	// Scope Filter by thread ownership/participation.
+	Scope *ListCommentThreadsQueryScope `json:"scope,omitempty"`
+
+	// NeedsAttention Only include threads with unread replies or status changes.
+	NeedsAttention *bool `json:"needs_attention,omitempty"`
+
+	// Search Filter by PR title, repository, file path, or comment text.
+	Search *string `json:"search,omitempty"`
+
+	// Limit Maximum number of PR groups to return.
+	Limit *int64 `json:"limit,omitempty"`
 }
 
 type ListWorklistsQuery struct {
@@ -64404,6 +64740,14 @@ type WriteTerminalClipboardErrorResponse = ProblemError
 type StoreTerminalPasteImageResponse = TerminalPasteImageOutputBody
 
 type StoreTerminalPasteImageErrorResponse = ProblemError
+
+type ListCommentThreadsResponse = ListCommentThreadsResponseBody
+
+type ListCommentThreadsErrorResponse = ProblemError
+
+type MarkCommentThreadsSeenResponse = MarkCommentThreadsSeenResponseBody
+
+type MarkCommentThreadsSeenErrorResponse = ProblemError
 
 type GetToolingStatusResponse = ToolingStatusBody
 
@@ -68095,6 +68439,24 @@ type StoreTerminalPasteImageResp struct {
 	ApplicationProblemPlusJSONDefault *StoreTerminalPasteImageErrorResponse
 }
 
+type ListCommentThreadsResp struct {
+	HTTPResponse                      *http.Response
+	Body                              []byte
+	StatusCode                        int
+	Error                             *ListCommentThreadsErrorResponse
+	JSON200                           *ListCommentThreadsResponse
+	ApplicationProblemPlusJSONDefault *ListCommentThreadsErrorResponse
+}
+
+type MarkCommentThreadsSeenResp struct {
+	HTTPResponse                      *http.Response
+	Body                              []byte
+	StatusCode                        int
+	Error                             *MarkCommentThreadsSeenErrorResponse
+	JSON200                           *MarkCommentThreadsSeenResponse
+	ApplicationProblemPlusJSONDefault *MarkCommentThreadsSeenErrorResponse
+}
+
 type GetToolingStatusResp struct {
 	HTTPResponse                      *http.Response
 	Body                              []byte
@@ -69211,6 +69573,59 @@ type CommentAutocompleteResponse struct {
 	Schema     *string                        `json:"$schema,omitempty"`
 	References []CommentAutocompleteReference `json:"references,omitempty"`
 	Users      []string                       `json:"users,omitempty"`
+}
+
+type CommentThreadItemDTO struct {
+	AttentionReason         *string                   `json:"attention_reason,omitempty"`
+	CommentCount            int64                     `json:"comment_count"`
+	Comments                []CommentThreadMessageDTO `json:"comments"`
+	FilePath                *string                   `json:"file_path,omitempty"`
+	LatestAuthor            string                    `json:"latest_author"`
+	LatestAuthorDisplayName *string                   `json:"latest_author_display_name,omitempty"`
+	LatestAuthorIsViewer    bool                      `json:"latest_author_is_viewer"`
+	Line                    *int64                    `json:"line,omitempty"`
+	MergeRequestID          int64                     `json:"merge_request_id"`
+	NeedsAttention          bool                      `json:"needs_attention"`
+	PreviousStatus          *string                   `json:"previous_status,omitempty"`
+	Resolvable              bool                      `json:"resolvable"`
+	Resolved                bool                      `json:"resolved"`
+	SeenAt                  *string                   `json:"seen_at,omitempty"`
+	Side                    *string                   `json:"side,omitempty"`
+	Status                  string                    `json:"status"`
+	ThreadID                string                    `json:"thread_id"`
+	UpdatedAt               string                    `json:"updated_at"`
+	ViewerParticipated      bool                      `json:"viewer_participated"`
+}
+
+type CommentThreadMessageDTO struct {
+	Author            string  `json:"author"`
+	AuthorDisplayName *string `json:"author_display_name,omitempty"`
+	AuthorIsBot       *bool   `json:"author_is_bot,omitempty"`
+	Body              string  `json:"body"`
+	CreatedAt         string  `json:"created_at"`
+	EventID           int64   `json:"event_id"`
+}
+
+type CommentThreadPRGroupDTO struct {
+	AttentionCount        int64                  `json:"attention_count"`
+	Author                string                 `json:"author"`
+	AuthorDisplayName     *string                `json:"author_display_name,omitempty"`
+	IsDraft               bool                   `json:"is_draft"`
+	LatestThreadUpdatedAt string                 `json:"latest_thread_updated_at"`
+	MergeRequestID        int64                  `json:"merge_request_id"`
+	Name                  string                 `json:"name"`
+	Number                int64                  `json:"number"`
+	Owner                 string                 `json:"owner"`
+	PlatformHost          string                 `json:"platform_host"`
+	Provider              string                 `json:"provider"`
+	RepoPath              *string                `json:"repo_path,omitempty"`
+	State                 string                 `json:"state"`
+	Threads               []CommentThreadItemDTO `json:"threads"`
+	Title                 string                 `json:"title"`
+	UnresolvedCount       int64                  `json:"unresolved_count"`
+	URL                   string                 `json:"url"`
+	ViewerApproved        bool                   `json:"viewer_approved"`
+	ViewerIsAuthor        bool                   `json:"viewer_is_author"`
 }
 
 type CommitResponse struct {
@@ -70792,6 +71207,14 @@ type LineKinds struct {
 	Generated LineCounts `json:"generated"`
 }
 
+type ListCommentThreadsResponseBody struct {
+	// Schema A URL to the JSON Schema for this object.
+	Schema         *string                   `json:"$schema,omitempty"`
+	AttentionCount int64                     `json:"attention_count"`
+	Groups         []CommentThreadPRGroupDTO `json:"groups"`
+	TotalThreads   int64                     `json:"total_threads"`
+}
+
 type ListDocsFoldersOutputBody struct {
 	// Schema A URL to the JSON Schema for this object.
 	Schema  *string              `json:"$schema,omitempty"`
@@ -70911,6 +71334,25 @@ type LocalSyncSpendByKind struct {
 	Detail           int64 `json:"detail"`
 	Discovery        int64 `json:"discovery"`
 	WatchedPrRefresh int64 `json:"watched_pr_refresh"`
+}
+
+type MarkCommentThreadsSeenInputBody struct {
+	// Schema A URL to the JSON Schema for this object.
+	Schema  *string                   `json:"$schema,omitempty"`
+	Targets []MarkThreadSeenTargetDTO `json:"targets"`
+}
+
+type MarkCommentThreadsSeenResponseBody struct {
+	// Schema A URL to the JSON Schema for this object.
+	Schema *string `json:"$schema,omitempty"`
+	Marked int64   `json:"marked"`
+}
+
+type MarkThreadSeenTargetDTO struct {
+	MergeRequestID int64 `json:"merge_request_id"`
+
+	// ThreadID Specific thread ID, or omit to mark all threads on the PR seen.
+	ThreadID *string `json:"thread_id,omitempty"`
 }
 
 type McpSettingsResponse struct {

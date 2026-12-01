@@ -17,6 +17,7 @@ export * as SettingsService from "./settings/settings.ts";
 export * as StacksService from "./stacks/stacks.ts";
 export * as SyncService from "./sync/sync.ts";
 export * as SystemService from "./system/system.ts";
+export * as ThreadsService from "./threads/threads.ts";
 export * as WorkflowsService from "./workflows/workflows.ts";
 export * as WorklistsService from "./worklists/worklists.ts";
 export * as WorkspacesService from "./workspaces/workspaces.ts";

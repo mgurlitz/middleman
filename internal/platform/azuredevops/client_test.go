@@ -188,9 +188,10 @@ func TestClientCapabilitiesExposeReadOnlyAzureDevOpsPOC(t *testing.T) {
 	)
 	require.NoError(t, err)
 	assert.Equal(t, platform.Capabilities{
-		ReadRepositories:  true,
-		ReadMergeRequests: true,
-		ReadComments:      true,
+		ReadRepositories:      true,
+		ReadMergeRequests:     true,
+		ReadComments:          true,
+		ReadAuthenticatedUser: true,
 	}, client.Capabilities())
 }
 
@@ -399,4 +400,135 @@ func TestParseRepoScopeRejectsInvalidAzureOwnerShape(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, platform.ErrInvalidRepoRef)
 	assert.True(t, strings.Contains(err.Error(), "invalid_repo_ref") || strings.Contains(err.Error(), "azure_devops owner"))
+}
+
+func TestNormalizeMergeRequestEventsPreservesThreadMetadata(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	ref := platform.RepoRef{
+		Platform: platform.KindAzureDevOps,
+		Host:     "dev.azure.com",
+		Owner:    "AcmeOrg/Payments",
+		Name:     "Service",
+		RepoPath: "AcmeOrg/Payments/Service",
+	}
+
+	events, err := NormalizeMergeRequestEvents(ref, 17, []threadDTO{
+		{
+			ID:              88,
+			Status:          "wontFix",
+			PublishedDate:   "2026-05-21T10:00:00Z",
+			LastUpdatedDate: "2026-05-21T14:30:00Z",
+			ThreadContext: &threadContextDTO{
+				FilePath:       "/src/checkout.go",
+				RightFileStart: &threadPositionDTO{Line: 42, Offset: 1},
+			},
+			Comments: []commentDTO{
+				{
+					ID:            1,
+					CommentType:   "text",
+					Content:       "Please guard nil pointer",
+					PublishedDate: "2026-05-21T10:00:00Z",
+					Author: identityDTO{
+						DisplayName: "Grace Hopper",
+						UniqueName:  "grace@example.com",
+					},
+				},
+			},
+		},
+		{
+			ID:              89,
+			Status:          "active",
+			PublishedDate:   "2026-05-21T11:00:00Z",
+			LastUpdatedDate: "2026-05-21T11:00:00Z",
+			Comments: []commentDTO{
+				{
+					ID:            2,
+					CommentType:   "text",
+					Content:       "Build coverage report",
+					PublishedDate: "2026-05-21T11:00:00Z",
+					Author: identityDTO{
+						DisplayName: "Project Collection Build Service (AcmeOrg)",
+						Descriptor:  "svc.1234",
+					},
+				},
+			},
+		},
+		{
+			ID:        90,
+			Status:    "active",
+			IsDeleted: true,
+			Comments: []commentDTO{
+				{
+					ID:          3,
+					CommentType: "text",
+					Content:     "Deleted thread comment",
+				},
+			},
+		},
+	})
+	require.NoError(err)
+	require.Len(events, 2)
+
+	assert.Equal("88", events[0].ThreadID)
+	assert.True(events[0].Resolvable)
+	assert.True(events[0].Resolved)
+	assert.JSONEq(`{"new_path":"src/checkout.go","new_line":42}`, events[0].PositionJSON)
+	var meta0 threadCommentMetadata
+	require.NoError(json.Unmarshal([]byte(events[0].MetadataJSON), &meta0))
+	assert.Equal("wontFix", meta0.ADOThreadStatus)
+	assert.Equal("2026-05-21T14:30:00Z", meta0.ThreadUpdatedAt)
+	assert.Equal("Grace Hopper", meta0.AuthorDisplayName)
+	assert.False(meta0.AuthorIsBot)
+
+	assert.Equal("89", events[1].ThreadID)
+	assert.True(events[1].Resolvable)
+	assert.False(events[1].Resolved)
+	assert.Empty(events[1].PositionJSON)
+	var meta1 threadCommentMetadata
+	require.NoError(json.Unmarshal([]byte(events[1].MetadataJSON), &meta1))
+	assert.Equal("active", meta1.ADOThreadStatus)
+	assert.True(meta1.AuthorIsBot)
+}
+
+func TestClientAuthenticatedUserUsesConnectionData(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal("/AcmeOrg/_apis/connectionData", r.URL.Path)
+		assert.Equal("7.1-preview", r.URL.Query().Get("api-version"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"authenticatedUser": {
+				"id": "user-1",
+				"providerDisplayName": "Ada Lovelace",
+				"properties": {
+					"Account": { "$value": "ada@example.com" }
+				}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(
+		"dev.azure.com",
+		WithBaseURLForTesting(srv.URL),
+		WithHTTPClientForTesting(srv.Client()),
+		WithTokenSourceForTesting(staticTokenSource("token-1")),
+	)
+	require.NoError(err)
+
+	ref := platform.RepoRef{
+		Platform: platform.KindAzureDevOps,
+		Host:     "dev.azure.com",
+		Owner:    "AcmeOrg/Payments",
+		Name:     "Service",
+		RepoPath: "AcmeOrg/Payments/Service",
+	}
+	user, err := client.AuthenticatedUser(t.Context(), ref)
+	require.NoError(err)
+	assert.Equal("ada@example.com", user)
+	assert.Equal("org:acmeorg", client.AuthenticatedUserCacheKey(ref))
 }

@@ -54,6 +54,7 @@ type RoutePage =
       anchor?: string | undefined;
     }
   | { page: "workspaces" }
+  | { page: "threads" }
   | { page: "queues"; selected?: NumberedItemRef; tab?: "files" }
   | {
       page: "worklists";
@@ -406,6 +407,9 @@ function parseRoutePage(fullPath: string): RoutePage {
   }
   if (path === "/workspaces" || path.startsWith("/workspaces/")) {
     return { page: "workspaces" };
+  }
+  if (path === "/threads" || path.startsWith("/threads/")) {
+    return { page: "threads" };
   }
   if (path === "/queues" || path.startsWith("/queues/") || /^\/host\/[^/]+\/queues\//.test(path)) {
     const selected = parseHostProviderNumberedPath(parts, "queues");

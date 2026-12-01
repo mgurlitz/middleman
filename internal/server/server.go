@@ -71,6 +71,7 @@ import (
 	"go.kenn.io/forge/internal/server/streamapi"
 	"go.kenn.io/forge/internal/server/syncevents"
 	"go.kenn.io/forge/internal/server/telemetryapi"
+	"go.kenn.io/forge/internal/server/threadapi"
 	"go.kenn.io/forge/internal/server/workflowapi"
 	"go.kenn.io/forge/internal/server/worklistapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
@@ -315,6 +316,7 @@ type Server struct {
 	streamapi       *streamapi.Handlers
 	syncevents      *syncevents.Handlers
 	telemetryapi    *telemetryapi.Handlers
+	threadapi       *threadapi.Handlers
 }
 
 // Hub returns the server's SSE event hub. Callers should never

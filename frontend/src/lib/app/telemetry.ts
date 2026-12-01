@@ -30,7 +30,7 @@ export const SCREEN_NAMES = [
 export type ScreenName = (typeof SCREEN_NAMES)[number];
 
 // A Record keyed by every non-focus page makes a new route a compile error until it is mapped.
-const screenByPage: Record<Exclude<Page, "focus">, ScreenName> = {
+const screenByPage: Record<Exclude<Page, "focus">, ScreenName | null> = {
   activity: "activity",
   "mobile-activity": "activity",
   actions: "actions",
@@ -51,6 +51,7 @@ const screenByPage: Record<Exclude<Page, "focus">, ScreenName> = {
   "design-system": "design-system",
   worklists: "worklists",
   "mobile-worklists": "worklists",
+  threads: null,
   queues: "queues",
 };
 

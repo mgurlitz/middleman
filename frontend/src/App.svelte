@@ -589,6 +589,7 @@
     "mobile-pulls",
     "mobile-worklists",
     "pulls",
+    "threads",
     "queues",
     "repos",
     "worklists",
@@ -1578,6 +1579,17 @@
         {/if}
       {:else if getPage() === "repos"}
         <RepoSummaryPage />
+      {:else if getPage() === "threads"}
+        {#await import("./lib/components/threads/ThreadsView.svelte")}
+          <div class="loading-state" role="status"><Spinner size={18} />Loading threads</div>
+        {:then { default: ThreadsView }}
+          <ThreadsView />
+        {:catch}
+          <div class="loading-state" role="alert">
+            <span>Could not load threads.</span>
+            <button type="button" onclick={() => window.location.reload()}>Reload</button>
+          </div>
+        {/await}
       {:else if getPage() === "queues"}
         {@const queuesRoute = getRoute()}
         {#await import("./lib/components/merge-queues/MergeQueuesPage.svelte")}

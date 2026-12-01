@@ -132,9 +132,10 @@ func (c *Client) Host() string {
 
 func (c *Client) Capabilities() platform.Capabilities {
 	return platform.Capabilities{
-		ReadRepositories:  true,
-		ReadMergeRequests: true,
-		ReadComments:      true,
+		ReadRepositories:      true,
+		ReadMergeRequests:     true,
+		ReadComments:          true,
+		ReadAuthenticatedUser: true,
 	}
 }
 
@@ -351,7 +352,9 @@ func (c *Client) requestJSON(
 	if query == nil {
 		query = url.Values{}
 	}
-	query.Set("api-version", defaultAPIVersion)
+	if query.Get("api-version") == "" {
+		query.Set("api-version", defaultAPIVersion)
+	}
 	base.RawQuery = query.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, method, base.String(), nil)
@@ -539,7 +542,62 @@ func mapTokenSourceError(host string, err error) error {
 	}
 }
 
+type connectionDataDTO struct {
+	AuthenticatedUser struct {
+		ID                  string `json:"id"`
+		ProviderDisplayName string `json:"providerDisplayName"`
+		Properties          struct {
+			Account struct {
+				Value string `json:"$value"`
+			} `json:"Account"`
+		} `json:"properties"`
+	} `json:"authenticatedUser"`
+}
+
+func (c *Client) AuthenticatedUser(ctx context.Context, ref platform.RepoRef) (string, error) {
+	scope, err := parseRepoScope(ref)
+	if err != nil {
+		if projectScope, pErr := parseProjectScope(ref.Owner); pErr == nil {
+			scope = projectScope
+		} else {
+			return "", err
+		}
+	}
+	query := url.Values{}
+	query.Set("api-version", "7.1-preview")
+	var data connectionDataDTO
+	if err := c.requestJSON(ctx, http.MethodGet, []string{
+		scope.Org, "_apis", "connectionData",
+	}, query, &data); err != nil {
+		return "", err
+	}
+	if account := strings.TrimSpace(data.AuthenticatedUser.Properties.Account.Value); account != "" {
+		return account, nil
+	}
+	if display := strings.TrimSpace(data.AuthenticatedUser.ProviderDisplayName); display != "" {
+		return display, nil
+	}
+	return "", &platform.Error{
+		Code:         platform.ErrCodePermissionDenied,
+		Provider:     platform.KindAzureDevOps,
+		PlatformHost: c.host,
+		Err:          errors.New("azure devops connectionData returned an empty authenticated user"),
+	}
+}
+
+func (c *Client) AuthenticatedUserCacheKey(ref platform.RepoRef) string {
+	if scope, err := parseRepoScope(ref); err == nil && scope.Org != "" {
+		return "org:" + strings.ToLower(scope.Org)
+	}
+	if scope, err := parseProjectScope(ref.Owner); err == nil && scope.Org != "" {
+		return "org:" + strings.ToLower(scope.Org)
+	}
+	return "host:" + strings.ToLower(c.host)
+}
+
 var (
-	_ platform.RepositoryReader   = (*Client)(nil)
-	_ platform.MergeRequestReader = (*Client)(nil)
+	_ platform.RepositoryReader                  = (*Client)(nil)
+	_ platform.MergeRequestReader                = (*Client)(nil)
+	_ platform.AuthenticatedUserResolver         = (*Client)(nil)
+	_ platform.AuthenticatedUserCacheKeyResolver = (*Client)(nil)
 )

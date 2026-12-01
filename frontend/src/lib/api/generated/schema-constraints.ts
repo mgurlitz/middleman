@@ -50,6 +50,9 @@ export const schemaConstraints = {
   ItemIdentity: {
     number: { minimum: 1 },
   },
+  MarkThreadSeenTargetDTO: {
+    merge_request_id: { minimum: 1 },
+  },
   NeutralHost: {
     generation: { minimum: 0 },
   },

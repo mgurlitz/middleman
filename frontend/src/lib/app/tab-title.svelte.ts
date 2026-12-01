@@ -25,6 +25,7 @@ const pageLabel: Record<Exclude<Page, "focus">, string> = {
   "design-system": "Design system",
   worklists: "Worklists",
   "mobile-worklists": "Worklists",
+  threads: "Threads",
   queues: "Queues",
 };
 

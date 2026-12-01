@@ -78,6 +78,16 @@ func newAzureAPIFixture(t *testing.T, owner, name string) *azureAPIFixture {
 		}
 		var response any
 		switch r.URL.Path {
+		case "/" + parts[0] + "/_apis/connectionData":
+			response = map[string]any{
+				"authenticatedUser": map[string]any{
+					"id":                  "ada-id",
+					"providerDisplayName": "Ada Lovelace",
+					"properties": map[string]any{
+						"Account": map[string]any{"$value": "ada@example.com"},
+					},
+				},
+			}
 		case basePath:
 			response = repository
 		case basePath + "/pullRequests":
@@ -103,7 +113,13 @@ func newAzureAPIFixture(t *testing.T, owner, name string) *azureAPIFixture {
 					"author": map[string]string{"displayName": "Merge Bot"},
 				})
 			}
-			response = map[string]any{"count": 1, "value": []any{map[string]any{"id": 55, "comments": comments}}}
+			response = map[string]any{"count": 1, "value": []any{map[string]any{
+				"id":              55,
+				"status":          "active",
+				"publishedDate":   "2026-05-21T12:04:00Z",
+				"lastUpdatedDate": "2026-05-21T12:05:00Z",
+				"comments":        comments,
+			}}}
 		case basePath + "/pullRequests/17/iterations":
 			response = map[string]any{"count": 1, "value": []any{map[string]any{
 				"id": 1, "createdDate": "2026-05-21T12:02:00Z", "author": map[string]string{"displayName": "Ada Lovelace"},
@@ -205,6 +221,56 @@ func TestAPIAzureDevOpsSyncHandlesSpacesInRepoIdentity(t *testing.T) {
 	detail := f.detail(t)
 	assert.Equal(t, "Acme Org/Payments Team", detail.Repo.Owner)
 	assert.Equal(t, "Space Repo", detail.Repo.Name)
+}
+
+func TestAPIAzureDevOpsCommentThreadsListAndMarkSeen(t *testing.T) {
+	f := newAzureAPIFixture(t, "AcmeOrg/Payments", "Service")
+
+	raw := azureAPIRequest(t, f.srv, http.MethodGet, "/api/v1/threads?pr_state=open", nil)
+	require.Equal(t, http.StatusOK, raw.Code, raw.Body.String())
+
+	var listed struct {
+		TotalThreads   int `json:"total_threads"`
+		AttentionCount int `json:"attention_count"`
+		Groups         []struct {
+			MergeRequestID int64 `json:"merge_request_id"`
+			Number         int   `json:"number"`
+			ViewerIsAuthor bool  `json:"viewer_is_author"`
+			Threads        []struct {
+				ThreadID       string `json:"thread_id"`
+				Status         string `json:"status"`
+				NeedsAttention bool   `json:"needs_attention"`
+			} `json:"threads"`
+		} `json:"groups"`
+	}
+	require.NoError(t, json.Unmarshal(raw.Body.Bytes(), &listed))
+	assert.Equal(t, 1, listed.TotalThreads)
+	assert.Equal(t, 1, listed.AttentionCount)
+	require.Len(t, listed.Groups, 1)
+	assert.Equal(t, 17, listed.Groups[0].Number)
+	assert.True(t, listed.Groups[0].ViewerIsAuthor)
+	require.Len(t, listed.Groups[0].Threads, 1)
+	assert.Equal(t, "55", listed.Groups[0].Threads[0].ThreadID)
+	assert.Equal(t, "active", listed.Groups[0].Threads[0].Status)
+	assert.True(t, listed.Groups[0].Threads[0].NeedsAttention)
+
+	seenResp := azureAPIRequest(t, f.srv, http.MethodPost, "/api/v1/threads/seen", map[string]any{
+		"targets": []map[string]any{{
+			"merge_request_id": listed.Groups[0].MergeRequestID,
+			"thread_id":        "55",
+		}},
+	})
+	require.Equal(t, http.StatusOK, seenResp.Code, seenResp.Body.String())
+
+	afterSeen := azureAPIRequest(t, f.srv, http.MethodGet, "/api/v1/threads?pr_state=open&needs_attention=true", nil)
+	require.Equal(t, http.StatusOK, afterSeen.Code, afterSeen.Body.String())
+	var filtered struct {
+		TotalThreads   int `json:"total_threads"`
+		AttentionCount int `json:"attention_count"`
+	}
+	require.NoError(t, json.Unmarshal(afterSeen.Body.Bytes(), &filtered))
+	assert.Equal(t, 0, filtered.TotalThreads)
+	assert.Equal(t, 0, filtered.AttentionCount)
 }
 
 func azureAPIRequest(t *testing.T, srv *Server, method, path string, body any) *httptest.ResponseRecorder {
