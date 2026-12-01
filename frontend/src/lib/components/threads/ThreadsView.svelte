@@ -91,6 +91,22 @@
     return thread.line ? `${thread.file_path}:${thread.line}` : thread.file_path;
   }
 
+  function threadExternalURL(group: CommentThreadPRGroupDTO, thread: CommentThreadItemDTO): string {
+    if (!group.url) return "";
+    if (group.provider === "azure_devops" && thread.thread_id) {
+      try {
+        const url = new URL(group.url);
+        url.searchParams.set("_a", "overview");
+        url.searchParams.set("discussionId", thread.thread_id);
+        return url.toString();
+      } catch {
+        const sep = group.url.includes("?") ? "&" : "?";
+        return `${group.url}${sep}_a=overview&discussionId=${encodeURIComponent(thread.thread_id)}`;
+      }
+    }
+    return group.url;
+  }
+
   function displayAuthor(author: string, displayName?: string): string {
     return displayName?.trim() || author;
   }
@@ -457,6 +473,7 @@
                 {@const isExpanded = !!expandedThreads[key]}
                 {@const firstComment = thread.comments[0]}
                 {@const lastComment = thread.comments[thread.comments.length - 1]}
+                {@const threadUrl = threadExternalURL(group, thread)}
                 <div class={["thread-card", thread.needs_attention && "thread-card--attention"]}>
                   <div class="thread-card-top">
                     <button
@@ -501,6 +518,18 @@
                           <CheckIcon size={13} aria-hidden="true" />
                           <span>Mark seen</span>
                         </button>
+                      {/if}
+                      {#if threadUrl}
+                        <a
+                          class="ext-link"
+                          href={threadUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          title="Open thread in provider"
+                          aria-label="Open thread in provider"
+                        >
+                          <ArrowUpRightIcon size={13} aria-hidden="true" />
+                        </a>
                       {/if}
                     </div>
                   </div>

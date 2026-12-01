@@ -114,6 +114,11 @@ describe("ThreadsView", () => {
     expect(screen.getByText("src/checkout.go:42")).toBeTruthy();
     expect(screen.getByText("active → won't fix")).toBeTruthy();
 
+    const threadLink = screen.getByRole("link", { name: "Open thread in provider" });
+    expect(threadLink.getAttribute("href")).toBe(
+      "https://dev.azure.com/AcmeOrg/Payments/_git/Service/pullrequest/17?_a=overview&discussionId=55",
+    );
+
     const expandBtn = screen.getByRole("button", { name: /src\/checkout\.go:42/ });
     await fireEvent.click(expandBtn);
 
