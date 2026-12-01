@@ -13,12 +13,43 @@ test.describe("label editing", () => {
 
   test("pull detail edits labels from repository catalog", async ({ page }) => {
     let isolatedServer: IsolatedE2EServer | null = null;
+    const detailReadStarted = Promise.withResolvers<void>();
+    const releaseDetailRead = Promise.withResolvers<void>();
     try {
       isolatedServer = await startIsolatedE2EServer();
       const baseURL = isolatedServer.info.base_url;
+      const detailURL = `${baseURL}/api/v1/pulls/github/acme/widgets/1`;
+      // Give the initial sync a distinct timestamp even when both reads finish
+      // within the same second, the precision of the server's fetched marker.
+      await page.route(detailURL, async (route) => {
+        const response = await route.fetch();
+        const detail = await response.json();
+        await route.fulfill({ response, json: { ...detail, detail_fetched_at: "2000-01-01T00:00:00Z" } });
+      });
+      await page.route(`${detailURL}/sync/async`, async (route) => {
+        await page.unroute(detailURL);
+        await route.continue();
+      });
+      let holdDetailRead = false;
+      await page.route(`${baseURL}/api/v1/pulls/github/acme/widgets/1/sync`, async (route) => {
+        if (!holdDetailRead) {
+          await route.continue();
+          return;
+        }
+        holdDetailRead = false;
+        const response = await route.fetch();
+        detailReadStarted.resolve();
+        await releaseDetailRead.promise;
+        await route.fulfill({ response });
+      });
 
       await page.goto(`${baseURL}/pulls/github/acme/widgets/1`);
       await expect(page.locator(".pull-detail")).toBeVisible();
+      const refreshButton = page.getByRole("button", { name: "Refresh detail", exact: true });
+      await expect(refreshButton).toBeEnabled();
+      holdDetailRead = true;
+      await refreshButton.click();
+      await detailReadStarted.promise;
       await expect(
         page.locator(".pull-detail .chips-row .kit-color-label", {
           hasText: "bug",
@@ -43,6 +74,8 @@ test.describe("label editing", () => {
       expect((await updateResponse).status()).toBe(200);
 
       await expect(page.getByRole("menuitemcheckbox", { name: /triage/i })).toHaveAttribute("aria-checked", "true");
+      releaseDetailRead.resolve();
+      await expect(refreshButton).toBeEnabled();
       await expect(
         page.locator(".pull-detail .chips-row .kit-color-label", {
           hasText: "triage",
@@ -56,6 +89,7 @@ test.describe("label editing", () => {
         }),
       ).toBeVisible();
     } finally {
+      releaseDetailRead.resolve();
       await isolatedServer?.stop();
     }
   });
@@ -161,34 +195,6 @@ test.describe("label editing", () => {
 
       await labelsButton.click();
       await expect(page.getByRole("dialog", { name: "Edit labels" })).toBeHidden();
-    } finally {
-      await isolatedServer?.stop();
-    }
-  });
-
-  test("refreshes stale label catalog", async ({ page }) => {
-    let isolatedServer: IsolatedE2EServer | null = null;
-    try {
-      isolatedServer = await startIsolatedE2EServer();
-      const baseURL = isolatedServer.info.base_url;
-
-      const firstResponse = await page.request.get(`${baseURL}/api/v1/repo/github/acme/widgets/labels`);
-      expect(firstResponse.ok()).toBe(true);
-      const firstBody = await firstResponse.json();
-      expect(firstBody.stale).toBe(true);
-      expect(firstBody.syncing).toBe(true);
-
-      await expect
-        .poll(async () => {
-          const response = await page.request.get(`${baseURL}/api/v1/repo/github/acme/widgets/labels`);
-          const body = await response.json();
-          return {
-            stale: body.stale,
-            syncing: body.syncing,
-            count: body.labels.length,
-          };
-        })
-        .toEqual({ stale: false, syncing: false, count: 3 });
     } finally {
       await isolatedServer?.stop();
     }

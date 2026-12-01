@@ -3,7 +3,7 @@ import { expect, test } from "@playwright/test";
 import type { ProblemError } from "../../src/lib/api/generated/models/index.js";
 import type { ResolveRepoOutputBody } from "../../src/lib/api/roborev/generated/models/index.js";
 import { createMockApiHandler } from "../../src/test/mockApiFetch.js";
-import { mockApi } from "./support/mockApi";
+import { mockApi, mockSettings } from "./support/mockApi";
 
 type ProblemBody = ProblemError;
 
@@ -170,7 +170,7 @@ type RuntimeSession = {
   workspace_id: string;
   target_key: string;
   label: string;
-  kind: RuntimeTarget["kind"];
+  kind: RuntimeTarget["kind"] | "acp";
   status: "starting" | "running" | "exited" | "error";
   created_at: string;
 };
@@ -434,17 +434,20 @@ async function setupTerminalMocks(
     },
   );
 
-  await page.route(`**/api/v1/workspaces/${ws.id}/runtime`, async (route) => {
-    if (route.request().method() === "GET") {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(runtime),
-      });
-      return;
-    }
-    await route.fulfill({ status: 405 });
-  });
+  await page.route(
+    (url) => url.pathname === `/api/v1/workspaces/${ws.id}/runtime`,
+    async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(runtime),
+        });
+        return;
+      }
+      await route.fulfill({ status: 405 });
+    },
+  );
 
   await page.route(`**/api/v1/workspaces/${ws.id}/runtime/sessions`, async (route) => {
     if (route.request().method() !== "POST") {
@@ -618,8 +621,11 @@ async function setupTerminalMocks(
   return { runtime };
 }
 
-async function installControllableTerminalWebSockets(page: import("@playwright/test").Page): Promise<void> {
-  await page.addInitScript(() => {
+async function installControllableTerminalWebSockets(
+  page: import("@playwright/test").Page,
+  opts?: { acpState?: Record<string, unknown> },
+): Promise<void> {
+  await page.addInitScript((acpState) => {
     class ControllableTerminalWebSocket extends EventTarget {
       static CONNECTING = 0;
       static OPEN = 1;
@@ -634,6 +640,7 @@ async function installControllableTerminalWebSockets(page: import("@playwright/t
       onopen: ((event: Event) => void) | null = null;
       protocol = "";
       readyState = ControllableTerminalWebSocket.OPEN;
+      readonly sent: string[] = [];
       readonly url: string;
 
       constructor(url: string | URL) {
@@ -647,7 +654,12 @@ async function installControllableTerminalWebSockets(page: import("@playwright/t
           const opened = new Event("open");
           this.dispatchEvent(opened);
           this.onopen?.(opened);
-          this.emitControl({ type: "replay_ready" });
+          // ACP chat sockets open with a chat state snapshot instead of terminal replay.
+          if (new URL(this.url).searchParams.get("protocol") === "acp") {
+            if (acpState) this.emitControl(acpState);
+          } else {
+            this.emitControl({ type: "replay_ready" });
+          }
         });
       }
 
@@ -664,7 +676,9 @@ async function installControllableTerminalWebSockets(page: import("@playwright/t
         this.onclose?.(closed);
       }
 
-      send(): void {}
+      send(data?: unknown): void {
+        if (typeof data === "string") this.sent.push(data);
+      }
     }
 
     Object.defineProperty(window, "__kenn_forgeControllableTerminalSockets", {
@@ -672,7 +686,7 @@ async function installControllableTerminalWebSockets(page: import("@playwright/t
       value: [] as ControllableTerminalWebSocket[],
     });
     window.WebSocket = ControllableTerminalWebSocket as unknown as typeof WebSocket;
-  });
+  }, opts?.acpState);
 }
 
 async function emitTerminalControl(
@@ -1076,10 +1090,10 @@ test("phone workspace list keeps its selected terminal alive through linked PR n
 
   await expect(page.locator(".mobile-workspace-list").getByRole("button", { name: "Menu" })).toBeVisible();
   await expect(page.getByRole("searchbox", { name: "Filter workspaces" })).toBeVisible();
-  await page.getByRole("button", { name: "View workspace options" }).click();
-  await expect(page.getByRole("dialog", { name: "View workspace options" })).toBeVisible();
+  await page.getByRole("button", { name: "Workspace filters" }).click();
+  await expect(page.getByRole("dialog", { name: "Workspace filters" })).toBeVisible();
   await expect(page.getByRole("radio", { name: /Org \/ repo/ })).toBeChecked();
-  await page.getByRole("button", { name: "Close View options" }).click();
+  await page.getByRole("button", { name: "Close filters" }).click();
 
   await page.getByRole("searchbox", { name: "Filter workspaces" }).fill("feature/auth");
   await expect(page.getByRole("button", { name: "Open workspace Add auth middleware" })).toBeVisible();
@@ -1180,17 +1194,356 @@ test("phone offers the durable workspace terminal when no runtime session is lau
   await expect(page.getByRole("button", { name: /Stop terminal/ })).toHaveCount(0);
 });
 
+const acpChatSession: RuntimeSession = {
+  key: "ws-123:chat",
+  workspace_id: "ws-123",
+  target_key: "codex-acp",
+  label: "Workspace Chat",
+  kind: "acp",
+  status: "running",
+  created_at: "2026-04-10T12:00:00Z",
+};
+
+const acpChatState = {
+  messages: [
+    { id: "entry-0", previousId: "", version: 1, role: "user", text: "Add retry handling to the sync client." },
+    {
+      id: "entry-1",
+      previousId: "entry-0",
+      version: 1,
+      role: "assistant",
+      text: "Added a bounded retry with backoff and a test for the give-up path.",
+    },
+  ],
+  configOptions: [],
+  configuring: false,
+  messageOffset: 0,
+  messageCount: 2,
+  messageCursor: 2,
+  lastMessageId: "entry-1",
+  permissions: [],
+  busy: false,
+  connected: true,
+  error: "",
+};
+
+for (const { session, options } of [
+  { session: "terminal", options: "Terminal options" },
+  { session: "chat", options: "Chat options" },
+] as const) {
+  test(`phone deletes the open workspace from its ${session} options`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await installControllableTerminalWebSockets(page, session === "chat" ? { acpState: acpChatState } : undefined);
+    await setupTerminalMocks(
+      page,
+      session === "chat" ? { runtime: { ...workspaceRuntime, sessions: [acpChatSession] } } : undefined,
+    );
+
+    await page.goto("/m/workspaces/local/ws-123");
+    if (session === "chat") {
+      await expect(
+        page.getByLabel("Assistant").getByText("Added a bounded retry with backoff and a test for the give-up path."),
+      ).toBeVisible();
+    }
+    await page.getByRole("button", { name: options }).click();
+    await page.getByRole("dialog", { name: options }).getByRole("button", { name: "Delete workspace…" }).click();
+    const confirmation = page.getByRole("dialog", { name: "Delete workspace?" });
+    await expect(confirmation).toBeVisible();
+
+    const deleted = page.waitForRequest(
+      (request) => request.method() === "DELETE" && new URL(request.url()).pathname === "/api/v1/workspaces/ws-123",
+    );
+    await confirmation.getByRole("button", { name: "Delete workspace", exact: true }).click();
+    await deleted;
+    await expect(page).toHaveURL(/\/m\/workspaces$/);
+  });
+}
+
+test("phone sends a quick action prompt to the open ACP chat or launches a new session", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installControllableTerminalWebSockets(page, { acpState: acpChatState });
+  await setupTerminalMocks(page, {
+    runtime: {
+      launch_targets: [
+        { key: "codex-acp", label: "Workspace Chat", kind: "acp", available: true },
+        { key: "helper", label: "Helper", kind: "agent", available: true },
+      ],
+      sessions: [acpChatSession],
+    },
+  });
+  await page.route("**/api/v1/settings", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.fallback();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...mockSettings,
+        quick_actions: [
+          {
+            label: "Review PR",
+            agent: "missing",
+            prompt: "Review this pull request for regressions and edge cases.\nList concrete findings.",
+          },
+          {
+            label: "Fix CI",
+            agent: "helper",
+            prompt: "Inspect the failing CI checks and fix the root cause.",
+          },
+        ],
+      }),
+    });
+  });
+
+  const handoffRequests: Array<Record<string, unknown>> = [];
+  await page.route("**/api/v1/workspaces/ws-123/runtime/agent-handoffs", async (route) => {
+    const body = route.request().postDataJSON() as Record<string, unknown>;
+    handoffRequests.push(body);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        session: {
+          key: "ws-123:helper",
+          workspace_id: "ws-123",
+          target_key: "helper",
+          label: "Helper",
+          kind: "agent",
+          status: "running",
+          created_at: "2026-04-10T12:05:00Z",
+        },
+        initial_message: { state: "delivered", target_key: "helper", message_bytes: 53 },
+      }),
+    });
+  });
+
+  await page.goto("/m/workspaces/local/ws-123");
+  await expect(
+    page.getByLabel("Assistant").getByText("Added a bounded retry with backoff and a test for the give-up path."),
+  ).toBeVisible();
+
+  await page.getByRole("button", { name: "Chat options" }).click();
+  const chatOptions = page.getByRole("dialog", { name: "Chat options" });
+  await expect(chatOptions).toBeVisible();
+  await chatOptions.getByRole("button", { name: /Quick actions/ }).click();
+
+  const quickActions = page.getByRole("dialog", { name: "Quick actions" });
+  await expect(quickActions).toBeVisible();
+  await expect(quickActions.getByRole("button", { name: "Send Review PR to Workspace Chat" })).toBeVisible();
+  await expect(quickActions.getByRole("button", { name: "Send Fix CI to Workspace Chat" })).toBeVisible();
+  await expect(quickActions.getByRole("button", { name: "Launch Fix CI in new Helper session" })).toBeVisible();
+  await expect(quickActions.getByRole("button", { name: /Launch Review PR/ })).toHaveCount(0);
+
+  // Phone layout guard: zero horizontal overflow and buttons stay inside the viewport.
+  const layout = await page.evaluate(() => ({
+    scrollWidth: document.documentElement.scrollWidth,
+    innerWidth: window.innerWidth,
+  }));
+  expect(layout.scrollWidth).toBeLessThanOrEqual(layout.innerWidth);
+  const launchBox = await quickActions
+    .getByRole("button", { name: "Launch Fix CI in new Helper session" })
+    .boundingBox();
+  expect(launchBox).not.toBeNull();
+  expect(launchBox!.x + launchBox!.width).toBeLessThanOrEqual(390);
+
+  await quickActions.getByRole("button", { name: "Send Review PR to Workspace Chat" }).click();
+  await expect(quickActions).toBeHidden();
+
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const sockets = (
+          window as unknown as {
+            __kenn_forgeControllableTerminalSockets: Array<{ url: string; sent: string[] }>;
+          }
+        ).__kenn_forgeControllableTerminalSockets;
+        const chatSocket = sockets.find(({ url }) => new URL(url).searchParams.get("protocol") === "acp");
+        return (chatSocket?.sent ?? []).map((raw) => JSON.parse(raw) as { type: string; text?: string });
+      }),
+    )
+    .toContainEqual(
+      expect.objectContaining({
+        type: "prompt",
+        text: "Review this pull request for regressions and edge cases.\nList concrete findings.",
+      }),
+    );
+
+  // Launching a quick action in a new session still works from the same sheet.
+  await page.getByRole("button", { name: "Chat options" }).click();
+  await page
+    .getByRole("dialog", { name: "Chat options" })
+    .getByRole("button", { name: /Quick actions/ })
+    .click();
+  await page
+    .getByRole("dialog", { name: "Quick actions" })
+    .getByRole("button", { name: "Launch Fix CI in new Helper session" })
+    .click();
+  await expect
+    .poll(() => handoffRequests)
+    .toEqual([
+      {
+        target_key: "helper",
+        message: "Inspect the failing CI checks and fix the root cause.",
+      },
+    ]);
+});
+
+test("phone quick actions truncate long prompt previews without clipping the launch icon on a shell", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await installControllableTerminalWebSockets(page);
+  await setupTerminalMocks(page, {
+    runtime: {
+      launch_targets: [{ key: "helper", label: "Helper", kind: "agent", available: true }],
+      sessions: [],
+    },
+  });
+  const longPrompt =
+    "Investigate every failing check across the full build, inspect the regression in detail, add focused tests, and verify the fix locally before pushing.";
+  await page.route("**/api/v1/settings", async (route) => {
+    if (route.request().method() !== "GET") {
+      await route.fallback();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        ...mockSettings,
+        quick_actions: [{ label: "Fix CI thoroughly across all checks", agent: "helper", prompt: longPrompt }],
+      }),
+    });
+  });
+
+  const handoffRequests: Array<Record<string, unknown>> = [];
+  await page.route("**/api/v1/workspaces/ws-123/runtime/agent-handoffs", async (route) => {
+    handoffRequests.push(route.request().postDataJSON() as Record<string, unknown>);
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({
+        session: {
+          key: "ws-123:helper",
+          workspace_id: "ws-123",
+          target_key: "helper",
+          label: "Helper",
+          kind: "agent",
+          status: "running",
+          created_at: "2026-04-10T12:05:00Z",
+        },
+        initial_message: { state: "delivered", target_key: "helper", message_bytes: longPrompt.length },
+      }),
+    });
+  });
+
+  await page.goto("/m/workspaces/local/ws-123");
+  await expect(page.getByRole("combobox", { name: /Terminal session/ })).toHaveText("Workspace");
+
+  await page.getByRole("button", { name: "Terminal options" }).click();
+  await page
+    .getByRole("dialog", { name: "Terminal options" })
+    .getByRole("button", { name: /Quick actions/ })
+    .click();
+
+  const quickActions = page.getByRole("dialog", { name: "Quick actions" });
+  await expect(quickActions).toBeVisible();
+  const actionButton = quickActions.getByRole("button", { name: "Fix CI thoroughly across all checks" });
+  await expect(actionButton).toBeVisible();
+
+  const metrics = await page.evaluate(() => {
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"][aria-label="Quick actions"]');
+    const body = dialog?.querySelector<HTMLElement>(".kit-modal-body");
+    return {
+      docScrollWidth: document.documentElement.scrollWidth,
+      innerWidth: window.innerWidth,
+      bodyScrollWidth: body?.scrollWidth ?? 0,
+      bodyClientWidth: body?.clientWidth ?? 0,
+    };
+  });
+  expect(metrics.docScrollWidth).toBeLessThanOrEqual(metrics.innerWidth);
+  expect(metrics.bodyScrollWidth).toBeLessThanOrEqual(metrics.bodyClientWidth);
+
+  const buttonBox = await actionButton.boundingBox();
+  const launchIconBox = await actionButton.locator("> svg").boundingBox();
+  expect(buttonBox).not.toBeNull();
+  expect(launchIconBox).not.toBeNull();
+  expect(buttonBox!.x + buttonBox!.width).toBeLessThanOrEqual(390);
+  expect(launchIconBox!.x + launchIconBox!.width).toBeLessThanOrEqual(390);
+  expect(launchIconBox!.width).toBeGreaterThanOrEqual(16);
+
+  await actionButton.click();
+  await expect.poll(() => handoffRequests).toEqual([{ target_key: "helper", message: longPrompt }]);
+});
+
+test("chat messages stay put when a new message makes the conversation scroll", async ({
+  baseURL,
+  browserName,
+  playwright,
+}) => {
+  test.skip(browserName !== "chromium", "--hide-scrollbars is a Chromium launch argument");
+  // Headless Chromium hides scrollbars by default, which would hide the
+  // scrollbar-width shift this test guards against.
+  const browser = await playwright.chromium.launch({ ignoreDefaultArgs: ["--hide-scrollbars"] });
+  try {
+    const page = await browser.newPage({ baseURL: baseURL!, viewport: { width: 1700, height: 900 } });
+    await installControllableTerminalWebSockets(page, { acpState: acpChatState });
+    await setupTerminalMocks(page, { runtime: { ...workspaceRuntime, sessions: [acpChatSession] } });
+
+    await page.goto("/terminal/ws-123");
+    await page.getByRole("tab", { name: "Workspace Chat" }).click();
+    const firstMessage = page.getByLabel("Assistant").first();
+    await expect(firstMessage).toBeVisible();
+    const scroller = page.locator(".conversation");
+    await expect(scroller).toHaveAttribute("data-kit-overlay-scroll-viewport", "");
+    await expect.poll(() => scroller.evaluate((element) => element.scrollHeight > element.clientHeight)).toBe(false);
+    const shortBox = await firstMessage.boundingBox();
+
+    const messages = Array.from({ length: 60 }, (_, index) => ({
+      id: `entry-${index}`,
+      previousId: index === 0 ? "" : `entry-${index - 1}`,
+      version: 1,
+      role: index % 2 === 0 ? "user" : "assistant",
+      text: `Message ${index}`,
+    }));
+    await emitTerminalControl(page, acpChatSession.key, {
+      ...acpChatState,
+      messages,
+      messageCount: messages.length,
+      messageCursor: messages.length,
+      lastMessageId: "entry-59",
+    });
+    await expect(page.getByLabel("Assistant").getByText("Message 59", { exact: true }).first()).toBeVisible();
+    await expect(page.locator(".acp-workspace > .kit-scrollbar--y")).toHaveCount(1);
+
+    const metrics = await scroller.evaluate((element: HTMLElement) => ({
+      scrolls: element.scrollHeight > element.clientHeight,
+      scrollbarWidth: element.offsetWidth - element.clientWidth,
+    }));
+    expect(metrics.scrolls).toBe(true);
+    expect(metrics.scrollbarWidth).toBe(0);
+    expect((await firstMessage.boundingBox())?.x).toBe(shortBox?.x);
+  } finally {
+    await browser.close();
+  }
+});
+
 test("phone keeps the durable workspace terminal available when runtime discovery fails", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await installControllableTerminalWebSockets(page);
   await setupTerminalMocks(page);
-  await page.route("**/api/v1/workspaces/ws-123/runtime", async (route) => {
-    await route.fulfill({
-      status: 503,
-      contentType: "application/problem+json",
-      body: JSON.stringify(problem("serviceUnavailable", 503, "runtime discovery unavailable")),
-    });
-  });
+  await page.route(
+    (url) => url.pathname === "/api/v1/workspaces/ws-123/runtime",
+    async (route) => {
+      await route.fulfill({
+        status: 503,
+        contentType: "application/problem+json",
+        body: JSON.stringify(problem("serviceUnavailable", 503, "runtime discovery unavailable")),
+      });
+    },
+  );
 
   await page.goto("/m/workspaces/local/ws-123");
 
@@ -1705,7 +2058,7 @@ test("phone workspace item fits its tabs and diff controls in two rows", async (
   await expect(page.locator(".files-sidebar")).toBeVisible();
 });
 
-test("phone Fleet workspace keeps its linked item as passive metadata", async ({ page }) => {
+test("phone Fleet workspace terminal opens its linked item", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await setupTerminalMocks(page);
   await page.route("**/api/v1/fleet/hosts/member/workspaces/ws-123", async (route) => {
@@ -1715,21 +2068,27 @@ test("phone Fleet workspace keeps its linked item as passive metadata", async ({
       body: JSON.stringify(testWorkspace),
     });
   });
-  await page.route("**/api/v1/fleet/hosts/member/workspaces/ws-123/runtime", async (route) => {
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify(workspaceRuntime),
-    });
-  });
+  await page.route(
+    (url) => url.pathname === "/api/v1/fleet/hosts/member/workspaces/ws-123/runtime",
+    async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify(workspaceRuntime),
+      });
+    },
+  );
 
   await page.goto("/m/workspaces/fleet/member/ws-123");
 
   await expect(page.getByRole("combobox", { name: /Terminal session/ })).toHaveCount(0);
   await expect(page.getByText("No terminal sessions")).toBeVisible();
-  await expect(page.locator(".mobile-workspace-terminal__item")).toContainText("#42");
-  await expect(page.getByRole("button", { name: "Open linked PR #42" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "Linked PR #42 unavailable for Fleet workspace" })).toBeDisabled();
+  await page.getByRole("button", { name: "Open linked PR #42" }).click();
+
+  await expect(page).toHaveURL(/\/m\/workspaces\/fleet\/member\/ws-123\/item$/);
+  await expect(page.locator(".mobile-workspace-item__badge")).toHaveText("PR #42");
+  await page.getByRole("button", { name: "Back to workspace terminal" }).click();
+  await expect(page).toHaveURL(/\/m\/workspaces\/fleet\/member\/ws-123$/);
 });
 
 test("phone workspace setup failure retries through the shared workflow", async ({ page }) => {
@@ -1860,13 +2219,16 @@ test("typed workspace deletion returns the phone workflow to the workspace list"
 test("missing phone workspace runtime returns to the workspace list", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
   await setupTerminalMocks(page);
-  await page.route("**/api/v1/workspaces/ws-123/runtime", async (route) => {
-    await route.fulfill({
-      status: 404,
-      contentType: "application/problem+json",
-      body: JSON.stringify({ status: 404, code: "workspaceNotFound", detail: "workspace not found" }),
-    });
-  });
+  await page.route(
+    (url) => url.pathname === "/api/v1/workspaces/ws-123/runtime",
+    async (route) => {
+      await route.fulfill({
+        status: 404,
+        contentType: "application/problem+json",
+        body: JSON.stringify({ status: 404, code: "workspaceNotFound", detail: "workspace not found" }),
+      });
+    },
+  );
 
   await page.goto("/m/workspaces/local/ws-123");
 
@@ -1902,13 +2264,16 @@ test("unavailable Fleet runtime stays in context with Reconnect", async ({ page 
       body: JSON.stringify(testWorkspace),
     });
   });
-  await page.route("**/api/v1/fleet/hosts/member/workspaces/ws-123/runtime", async (route) => {
-    await route.fulfill({
-      status: 404,
-      contentType: "application/problem+json",
-      body: JSON.stringify({ status: 404, code: "notFound", detail: "Fleet host unavailable" }),
-    });
-  });
+  await page.route(
+    (url) => url.pathname === "/api/v1/fleet/hosts/member/workspaces/ws-123/runtime",
+    async (route) => {
+      await route.fulfill({
+        status: 404,
+        contentType: "application/problem+json",
+        body: JSON.stringify({ status: 404, code: "notFound", detail: "Fleet host unavailable" }),
+      });
+    },
+  );
 
   await page.goto("/m/workspaces/fleet/member/ws-123");
 
@@ -2534,8 +2899,194 @@ test.describe("workspace launcher", () => {
     await setupTerminalMocks(page);
   });
 
-  test("shows launch choices without attaching a terminal in an empty workspace", async ({ page }) => {
+  async function holdWorkspaceLaunches(page: import("@playwright/test").Page, failureDetail?: string) {
+    let requested!: () => void;
+    let release!: () => void;
+    const launchRequested = new Promise<void>((resolve) => {
+      requested = resolve;
+    });
+    const launchReleased = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let held = true;
+    await page.route("**/api/v1/workspaces/ws-123/runtime/sessions", async (route) => {
+      if (route.request().method() === "POST" && held) {
+        held = false;
+        requested();
+        await launchReleased;
+        if (failureDetail !== undefined) {
+          await route.fulfill({
+            status: 500,
+            contentType: "application/problem+json",
+            body: JSON.stringify(problem("internalError", 500, failureDetail)),
+          });
+          return;
+        }
+      }
+      await route.fallback();
+    });
+    return { launchRequested, release };
+  }
+
+  async function setupLauncherWithEverySection(page: import("@playwright/test").Page, agentLabel: string) {
+    const runtime = structuredClone(workspaceRuntime);
+    runtime.launch_targets[0]!.label = agentLabel;
+    runtime.launch_targets.push({
+      key: "chat",
+      label: "Chat agent",
+      kind: "acp",
+      source: "config",
+      command: ["chat"],
+      available: true,
+    });
+    await setupTerminalMocks(page, { runtime });
+    await page.route("**/api/v1/settings", async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.fallback();
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ...mockSettings,
+          quick_actions: [{ label: "Review", agent: "codex", prompt: "Review this change" }],
+        }),
+      });
+    });
+  }
+
+  for (const { pane, viewport, agentLabel } of [
+    { pane: "wide", viewport: { width: 1280, height: 720 }, agentLabel: "Codex" },
+    {
+      pane: "narrow",
+      viewport: { width: 860, height: 720 },
+      agentLabel: "Codex with a label far too long to fit on one launch card in this pane",
+    },
+  ]) {
+    test(`a launching card leaves the ${pane} panel exactly where it was`, async ({ page }) => {
+      await page.setViewportSize(viewport);
+      await setupLauncherWithEverySection(page, agentLabel);
+      const { launchRequested, release } = await holdWorkspaceLaunches(page);
+      await page.goto("/terminal/ws-123");
+
+      const panel = page.getByRole("dialog", { name: "Launch a session" });
+      const clicked = panel.getByRole("button", { name: agentLabel });
+      const label = clicked.locator(".launch-target-label");
+      const sibling = panel.getByRole("button", { name: "Shell", exact: true });
+      const laterSection = panel.getByRole("button", { name: "Chat agent", exact: true });
+      const quickAction = panel.getByRole("button", { name: "Review" });
+      await expect(quickAction).toBeVisible();
+      const geometry = async () => ({
+        panel: await panel.boundingBox(),
+        clicked: await clicked.boundingBox(),
+        label: await label.boundingBox(),
+        sibling: await sibling.boundingBox(),
+        laterSection: await laterSection.boundingBox(),
+        quickAction: await quickAction.boundingBox(),
+      });
+      const before = await geometry();
+
+      await clicked.click();
+      await launchRequested;
+
+      expect(await geometry()).toEqual(before);
+      await expect(clicked.locator(".kit-spinner")).toBeVisible();
+      expect(await clicked.evaluate((card) => card.scrollWidth <= card.clientWidth)).toBe(true);
+      await expect(clicked).toBeFocused();
+
+      release();
+      await expect(panel).toBeHidden();
+    });
+  }
+
+  test("a launch shows one indicator: the card with the panel open, the centered frame without it", async ({
+    page,
+  }) => {
+    await setupLauncherWithEverySection(page, "Codex");
+    const { launchRequested, release } = await holdWorkspaceLaunches(page);
+    await page.goto("/terminal/ws-123");
+
+    const panel = page.getByRole("dialog", { name: "Launch a session" });
+    await panel.getByRole("button", { name: "Codex" }).click();
+    await launchRequested;
+
+    await expect(panel.getByRole("status")).toHaveText("Launching Codex...");
+    const stage = page.getByRole("region", { name: "Workflow panes" });
+    const frameMessage = stage.locator(".state-message");
+    await expect(frameMessage).toHaveCount(0);
+
+    // Focus stayed on the card, so Escape still reaches the panel.
+    await page.keyboard.press("Escape");
+    await expect(panel).toBeHidden();
+
+    await expect(frameMessage).toHaveText("Launching Codex...");
+    const stageBox = (await stage.boundingBox())!;
+    expect(await frameMessage.boundingBox()).toEqual(stageBox);
+    const textBox = (await frameMessage.getByText("Launching Codex...").boundingBox())!;
+    expect(Math.abs(textBox.y + textBox.height / 2 - (stageBox.y + stageBox.height / 2))).toBeLessThan(1);
+
+    release();
+    await expect(stage.getByRole("tab", { name: "Codex" })).toBeVisible();
+    await expect(frameMessage).toHaveCount(0);
+  });
+
+  test("a launch from the panel hands focus from the card to the new terminal", async ({ page }) => {
+    await setupLauncherWithEverySection(page, "Codex");
+    const { launchRequested, release } = await holdWorkspaceLaunches(page);
+    await page.goto("/terminal/ws-123");
+
+    const panel = page.getByRole("dialog", { name: "Launch a session" });
+    const card = panel.getByRole("button", { name: "Codex" });
+    await card.click();
+    await launchRequested;
+    await expect(card).toBeFocused();
+
+    release();
+
+    await expect(panel).toBeHidden();
+    await expect(
+      page.locator('[data-pane-key="session:ws-123:codex"] .terminal-container .xterm-helper-textarea'),
+    ).toBeFocused();
+  });
+
+  test("a failed launch reports its error and leaves the launching card usable", async ({ page }) => {
+    await setupLauncherWithEverySection(page, "Codex");
+    const { launchRequested, release } = await holdWorkspaceLaunches(page, "launch service unavailable");
+    await page.goto("/terminal/ws-123");
+
+    const panel = page.getByRole("dialog", { name: "Launch a session" });
+    const card = panel.getByRole("button", { name: "Codex" });
+    await card.click();
+    await launchRequested;
+    await expect(panel.getByRole("status")).toHaveText("Launching Codex...");
+
+    release();
+
+    const failure = page.locator(".kit-flash-banner").filter({ hasText: /launch/i });
+    await expect(failure).toBeVisible();
+    await expect(failure).toHaveAttribute("data-kit-tone", "danger");
+    await expect(panel.getByRole("status")).toHaveText("");
+    await expect(card.locator(".kit-spinner")).toHaveCount(0);
+
+    await card.click();
+    await expect(panel).toBeHidden();
+    await expect(
+      page.getByRole("region", { name: "Workflow panes" }).getByRole("tab", { name: "Codex" }),
+    ).toBeVisible();
+  });
+
+  test("shows launch choices without launching a runtime session in an empty workspace", async ({ page }) => {
     const terminalSockets: string[] = [];
+    const sessionLaunches: string[] = [];
+    page.on("request", (request) => {
+      if (
+        request.method() === "POST" &&
+        new URL(request.url()).pathname === "/api/v1/workspaces/ws-123/runtime/sessions"
+      ) {
+        sessionLaunches.push(request.url());
+      }
+    });
     page.on("websocket", (socket) => {
       const url = socket.url();
       if (url.includes("/terminal")) {
@@ -2555,7 +3106,11 @@ test.describe("workspace launcher", () => {
       }),
     ).toBeVisible();
     await expect(page.getByText("Plain shell")).toHaveCount(0);
-    await expect.poll(() => terminalSockets.length).toBe(0);
+    await expect
+      .poll(() => terminalSockets.map((url) => new URL(url).pathname))
+      .toContain("/ws/v1/workspaces/ws-123/terminal");
+    expect(terminalSockets.filter((url) => url.includes("/runtime/sessions/"))).toHaveLength(0);
+    expect(sessionLaunches).toHaveLength(0);
   });
 
   test("shows a restored runtime session immediately", async ({ page }) => {
@@ -2598,7 +3153,7 @@ test.describe("workspace launcher", () => {
 
     const tabs = page.getByRole("region", { name: "Workflow panes" });
     await expect(tabs.getByRole("tab", { name: "Codex" })).toBeVisible();
-    await expect(page.locator(".terminal-container")).toBeVisible();
+    await expect(page.locator('[data-pane-key="session:ws-123:codex"] .terminal-container')).toBeVisible();
     await expect
       .poll(async () => {
         const urls = await page.evaluate(() =>
@@ -2648,7 +3203,7 @@ test.describe("workspace launcher", () => {
     await workflow.getByRole("button", { name: "Move Codex to terminal" }).click();
 
     await expect(workflow.getByRole("tab", { name: "Terminal" })).toHaveAttribute("aria-selected", "true");
-    await expect(page.locator(".tabbed-panel-leaf .terminal-container")).toBeVisible();
+    await expect(workflow.locator('[data-pane-key="terminal"] .terminal-container')).toBeVisible();
   });
 
   test("keeps a closed top-docked terminal reachable when terminal sessions exist", async ({ page }) => {
@@ -2681,14 +3236,20 @@ test.describe("workspace launcher", () => {
     const terminalTab = workflow.getByRole("tab", {
       name: "Terminal",
     });
+    const workspaceTab = workflow.getByRole("tab", { name: "Workspace", exact: true });
+    const terminalPane = workflow.locator('[data-pane-key="terminal"]');
+    await expect(workspaceTab).toHaveAttribute("aria-selected", "true");
+    await expect(workflow.locator('[data-pane-key="home"] .terminal-container')).toBeVisible();
     await expect(terminalTab).toBeVisible();
-    await expect(terminalTab).toHaveAttribute("aria-selected", "true");
-    await expect(page.locator(".tabbed-panel-leaf .terminal-container")).toHaveCount(0);
+    await expect(terminalTab).toHaveAttribute("aria-selected", "false");
+    await expect(terminalPane.locator(".terminal-container")).toHaveCount(0);
 
-    await workflow.getByRole("button", { name: "Open terminal panel", exact: true }).click();
+    await terminalTab.click();
 
+    await expect(workspaceTab).toHaveAttribute("aria-selected", "false");
     await expect(terminalTab).toHaveAttribute("aria-selected", "true");
-    await expect(page.locator(".tabbed-panel-leaf .terminal-container")).toBeVisible();
+    await expect(terminalPane.getByRole("button", { name: "Close terminal panel", exact: true }).first()).toBeVisible();
+    await expect(terminalPane.locator(".terminal-container")).toBeVisible();
   });
 
   test("applies a workflow preset that restores the Shell workflow tab", async ({ page }) => {
@@ -2711,7 +3272,7 @@ test.describe("workspace launcher", () => {
       name: "Workflow panes",
     });
     await expect(workflow.getByRole("tab", { name: "Shell" })).toHaveAttribute("aria-selected", "true");
-    await expect(page.locator(".tabbed-panel-leaf .terminal-container")).toBeVisible();
+    await expect(workflow.locator('[data-pane-key="session:ws-123:plain_shell"] .terminal-container')).toBeVisible();
   });
 
   test("renders workflow panes flush with the workspace stage", async ({ page }) => {
@@ -3044,7 +3605,7 @@ test.describe("workspace launcher", () => {
 
     const tabs = page.getByRole("region", { name: "Workflow panes" });
     await expect(tabs.getByRole("tab", { name: "Codex" })).toBeVisible();
-    await expect(page.locator(".terminal-container")).toBeVisible();
+    await expect(page.locator('[data-pane-key="session:ws-123:codex"] .terminal-container')).toBeVisible();
   });
 
   test("xterm workspace terminal sends resize frames after viewport changes", async ({ page }) => {
@@ -3130,7 +3691,7 @@ test.describe("workspace launcher", () => {
     await expect(launchTarget).toBeVisible();
     await launchTarget.click();
 
-    await expect(page.locator(".terminal-container .xterm")).toBeVisible();
+    await expect(page.locator('[data-pane-key="session:ws-123:codex"] .terminal-container .xterm')).toBeVisible();
     await page.evaluate(() => {
       for (const socket of (
         window as unknown as {
@@ -3150,18 +3711,21 @@ test.describe("workspace launcher", () => {
             window as unknown as {
               __kenn_forgeRecordedTerminalSockets: Array<{
                 sent: unknown[];
+                url: string;
               }>;
             }
-          ).__kenn_forgeRecordedTerminalSockets.some((socket) =>
-            socket.sent.some((frame) => {
-              if (typeof frame !== "string") return false;
-              try {
-                return JSON.parse(frame).type === "claim_resize";
-              } catch {
-                return false;
-              }
-            }),
-          ),
+          ).__kenn_forgeRecordedTerminalSockets
+            .filter((socket) => socket.url.includes("/runtime/sessions/ws-123%3Acodex/terminal"))
+            .some((socket) =>
+              socket.sent.some((frame) => {
+                if (typeof frame !== "string") return false;
+                try {
+                  return JSON.parse(frame).type === "claim_resize";
+                } catch {
+                  return false;
+                }
+              }),
+            ),
         ),
       )
       .toBe(true);
@@ -3187,19 +3751,22 @@ test.describe("workspace launcher", () => {
             window as unknown as {
               __kenn_forgeRecordedTerminalSockets: Array<{
                 sent: unknown[];
+                url: string;
               }>;
             }
-          ).__kenn_forgeRecordedTerminalSockets.some((socket) =>
-            socket.sent.some((frame) => {
-              if (typeof frame !== "string") return false;
-              try {
-                const type = JSON.parse(frame).type;
-                return type === "resize" || type === "claim_resize";
-              } catch {
-                return false;
-              }
-            }),
-          ),
+          ).__kenn_forgeRecordedTerminalSockets
+            .filter((socket) => socket.url.includes("/runtime/sessions/ws-123%3Acodex/terminal"))
+            .some((socket) =>
+              socket.sent.some((frame) => {
+                if (typeof frame !== "string") return false;
+                try {
+                  const type = JSON.parse(frame).type;
+                  return type === "resize" || type === "claim_resize";
+                } catch {
+                  return false;
+                }
+              }),
+            ),
         ),
       )
       .toBe(true);
@@ -3276,7 +3843,7 @@ test.describe("workspace launcher", () => {
     });
     await page.getByRole("button", { name: "Codex" }).click();
 
-    await expect(page.locator(".terminal-container .xterm")).toBeVisible();
+    await expect(page.locator('[data-pane-key="session:ws-123:codex"] .terminal-container .xterm')).toBeVisible();
     await expect
       .poll(() =>
         page.evaluate(() =>
@@ -3286,7 +3853,9 @@ test.describe("workspace launcher", () => {
         ),
       )
       .toBe(true);
-    await expect(page.locator(".terminal-container .xterm-screen canvas")).toHaveCount(0);
+    await expect(
+      page.locator('[data-pane-key="session:ws-123:codex"] .terminal-container .xterm-screen canvas'),
+    ).toHaveCount(0);
   });
 
   test("xterm workspace terminal normalizes Windows multiline paste as one payload", async ({ page }) => {
@@ -3364,7 +3933,7 @@ test.describe("workspace launcher", () => {
     await expect(launchTarget).toBeVisible();
     await launchTarget.click();
 
-    await expect(page.locator(".terminal-container .xterm")).toBeVisible();
+    await expect(page.locator('[data-pane-key="session:ws-123:codex"] .terminal-container .xterm')).toBeVisible();
     await page.evaluate(() => {
       for (const socket of (
         window as unknown as {
@@ -3377,7 +3946,7 @@ test.describe("workspace launcher", () => {
       }
     });
 
-    const terminal = page.locator(".terminal-container").first();
+    const terminal = page.locator('[data-pane-key="session:ws-123:codex"] .terminal-container');
     await terminal.evaluate((element) => {
       const event = new Event("paste", {
         bubbles: true,
@@ -3399,9 +3968,11 @@ test.describe("workspace launcher", () => {
             window as unknown as {
               __kenn_forgeRecordedTerminalSockets: Array<{
                 sent: unknown[];
+                url: string;
               }>;
             }
           ).__kenn_forgeRecordedTerminalSockets
+            .filter((socket) => socket.url.includes("/runtime/sessions/ws-123%3Acodex/terminal"))
             .flatMap((socket) => socket.sent)
             .map((frame) => (Array.isArray(frame) ? decoder.decode(new Uint8Array(frame)) : frame));
         }),
@@ -3662,7 +4233,7 @@ test.describe("workspace launcher", () => {
       firstLeafBorderRight: "0px",
       firstLeafToSplitLeft: 0,
       firstLeafToSplitTop: 0,
-      firstViewportBackground: "rgb(13, 17, 23)",
+      firstViewportBackground: "rgb(246, 245, 242)",
       firstViewportToLeafRight: 0,
       secondLeafBorderLeft: "0px",
       splitToTreeBottom: 0,
@@ -3830,19 +4401,6 @@ test.describe("sidebar toggle behavior", () => {
 
     const terminalWidth = await page.locator(".terminal-area").evaluate((el) => el.getBoundingClientRect().width);
     expect(terminalWidth).toBeGreaterThanOrEqual(300);
-  });
-
-  test("sidebar toggle group visible in terminal header", async ({ page }) => {
-    await page.goto("/terminal/ws-123");
-
-    const segControl = page.locator(".panel-toggle-group");
-    await expect(segControl).toBeVisible();
-    await expect(segControl.locator(".panel-toggle-btn", { hasText: "PR" })).toBeVisible();
-    await expect(
-      segControl.locator(".panel-toggle-btn", {
-        hasText: "Reviews",
-      }),
-    ).toBeVisible();
   });
 
   test("clicking the PR toggle opens sidebar with PR content", async ({ page }) => {
@@ -4116,6 +4674,10 @@ test.describe("sidebar toggle behavior", () => {
   test("moving the focused bottom terminal into Workflow returns focus to the workspace", async ({ page }) => {
     await page.goto("/terminal/ws-123");
     await page.getByRole("button", { name: "Open terminal panel" }).click();
+    // Opening the panel hands the keyboard to its terminal. Wait for that
+    // focus to land before taking it for the move control, or the queued
+    // explicit request arrives after the button focus and takes it back.
+    await expect(page.locator(".terminal-panel.bottom .xterm-helper-textarea")).toBeFocused();
 
     const moveToWorkflow = page.getByRole("button", { name: "Move terminal panel to workflow" });
     await moveToWorkflow.focus();
@@ -4214,16 +4776,19 @@ test.describe("workspace list fleet inventory", () => {
         body: JSON.stringify(remoteWorkspace),
       });
     });
-    await page.route(`**/api/v1/fleet/hosts/${remoteHostKey}/workspaces/member-ws-23/runtime`, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          launch_targets: [],
-          sessions: [],
-        }),
-      });
-    });
+    await page.route(
+      (url) => url.pathname === `/api/v1/fleet/hosts/${remoteHostKey}/workspaces/member-ws-23/runtime`,
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            launch_targets: [],
+            sessions: [],
+          }),
+        });
+      },
+    );
 
     await page.goto("/workspaces");
 
@@ -4443,6 +5008,65 @@ test.describe("sidebar PR tab", () => {
 
     // PR detail component should show PR title
     await expect(page.locator(".right-sidebar .detail-title")).toContainText("Add browser regression coverage");
+  });
+
+  test("stack links change the workspace sidebar PR without leaving the workspace", async ({ page }) => {
+    const api = createMockApiHandler();
+    const members = [
+      { number: 42, title: "Add browser regression coverage", position: 1, base_branch: "main" },
+      { number: 55, title: "Refactor theme system", position: 2, base_branch: "feature/coverage" },
+    ].map((member) => ({
+      ...member,
+      state: "open",
+      ci_status: "success",
+      review_decision: "APPROVED",
+      mergeable_state: "clean",
+      is_draft: false,
+      blocked_by: null,
+    }));
+    await page.route(
+      /\/api\/v1\/pulls\/github\/acme\/widgets\/(42|55)(?:\/stack|\/sync(?:\/async)?)?$/,
+      async (route) => {
+        const url = new URL(route.request().url());
+        const number = Number(url.pathname.split("/")[7]);
+        const stack = {
+          stack_id: 1,
+          stack_name: "theme",
+          position: number === 42 ? 1 : 2,
+          size: 2,
+          health: "healthy",
+          members,
+        };
+        if (url.pathname.endsWith("/stack")) {
+          await route.fulfill({ json: stack });
+          return;
+        }
+        const detail = await api
+          .handle({ method: "GET", url: new URL(`/api/v1/pulls/github/acme/widgets/${number}`, url), bodyText: "" })
+          .json();
+        await route.fulfill({ json: { ...detail, stack } });
+      },
+    );
+
+    await page.goto("/workspaces");
+    await page.locator(".workspace-list-sidebar .ws-row .item-bubble").click();
+    await expect(page).toHaveURL(/\/terminal\/ws-123$/);
+    const sidebar = page.locator(".right-sidebar");
+    await sidebar.getByTestId("stack-chip").click();
+    await sidebar.getByRole("button", { name: "#55 Refactor theme system" }).click();
+
+    await expect(page).toHaveURL(/\/terminal\/ws-123$/);
+    await expect(sidebar.locator(".detail-title")).toHaveText("Refactor theme system");
+    await expect(sidebar.locator(".stack-row--current")).toContainText("#55 Refactor theme system");
+    await page.screenshot({ path: test.info().outputPath("workspace-stack-navigation.png") });
+    await sidebar.getByRole("button", { name: "#42 Add browser regression coverage" }).click();
+    await expect(sidebar.locator(".detail-title")).toHaveText("Add browser regression coverage");
+    await sidebar.getByRole("button", { name: "#55 Refactor theme system" }).click();
+
+    await page.reload();
+    await page.locator(".panel-toggle-btn", { hasText: "PR" }).click();
+    await expect(sidebar.locator(".detail-title")).toHaveText("Refactor theme system");
+    await expect(page).toHaveURL(/\/terminal\/ws-123$/);
   });
 
   test("searches PRs by title and zero-padded number and remembers the viewed PR after reload", async ({ page }) => {
@@ -4828,16 +5452,19 @@ test.describe("workspace list bubble opens right sidebar", () => {
         }
         await route.fulfill({ status: 204 });
       });
-      await page.route(`**/api/v1/workspaces/${ws.id}/runtime`, async (route) => {
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            launch_targets: [],
-            sessions: [],
-          }),
-        });
-      });
+      await page.route(
+        (url) => url.pathname === `/api/v1/workspaces/${ws.id}/runtime`,
+        async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              launch_targets: [],
+              sessions: [],
+            }),
+          });
+        },
+      );
     }
 
     await page.goto(`/terminal/${wsA.id}`);
@@ -4990,16 +5617,19 @@ test.describe("workspace list bubble opens right sidebar", () => {
         }
         await route.fulfill({ status: 204 });
       });
-      await page.route(`**/api/v1/workspaces/${ws.id}/runtime`, async (route) => {
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            launch_targets: [],
-            sessions: [],
-          }),
-        });
-      });
+      await page.route(
+        (url) => url.pathname === `/api/v1/workspaces/${ws.id}/runtime`,
+        async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              launch_targets: [],
+              sessions: [],
+            }),
+          });
+        },
+      );
     }
 
     await page.goto("/workspaces");
@@ -5250,6 +5880,7 @@ test.describe("workspace list sorting", () => {
     id: "ws-new",
     item_number: 3,
     mr_title: "Newest created",
+    item_author: "alice",
     created_at: "2026-05-12T12:00:00Z",
     tmux_last_output_at: "2026-05-12T13:00:00Z",
   };
@@ -5261,6 +5892,7 @@ test.describe("workspace list sorting", () => {
     repo: workspaceRepoRef("kenn-io", "agentsview"),
     item_number: 2,
     mr_title: "Most recently active",
+    item_author: "bob",
     created_at: "2026-05-11T12:00:00Z",
     tmux_last_output_at: "2026-05-14T09:00:00Z",
   };
@@ -5294,6 +5926,161 @@ test.describe("workspace list sorting", () => {
     });
   });
 
+  test("filters workspaces by author and clears back to anyone", async ({ page }) => {
+    await page.goto("/workspaces");
+    const names = page.locator(".workspace-list-sidebar .ws-name");
+    await expect(names).toHaveCount(3);
+    const trigger = page.getByTitle("Filter workspaces", { exact: true });
+    await trigger.click();
+    await page.getByRole("button", { name: /^Author/ }).click();
+    const authors = page.getByRole("dialog", { name: "Author" });
+    await authors.getByRole("button", { name: "alice", exact: true }).click();
+    await expect(names).toHaveText(["Newest created"]);
+    await expect(trigger).toContainText("alice");
+    await authors.getByRole("button", { name: "bob", exact: true }).click();
+    await expect(names).toHaveText(["Most recently active"]);
+    await expect(trigger).toContainText("bob");
+    await page.getByRole("button", { name: "Reset filters" }).click();
+    await expect(names).toHaveCount(3);
+  });
+
+  test("shift-click selects a row range instead of text and offers bulk deletion", async ({ page }) => {
+    await page.goto("/workspaces");
+    const sidebar = page.locator(".workspace-list-sidebar");
+    const rows = sidebar.locator(".ws-row");
+    await expect(rows).toHaveCount(3);
+
+    await rows.filter({ hasText: "Newest created" }).click({ modifiers: ["Shift"] });
+    await rows.filter({ hasText: "Most recently active" }).click({ modifiers: ["Shift"] });
+
+    await expect(sidebar.locator(".ws-row.multi-selected .ws-name")).toHaveText([
+      "Newest created",
+      "Oldest without activity",
+      "Most recently active",
+    ]);
+    expect(await page.evaluate(() => window.getSelection()?.toString() ?? "")).toBe("");
+    await expect(page).toHaveURL(/\/workspaces$/);
+
+    await rows.filter({ hasText: "Oldest without activity" }).click({ button: "right" });
+    await expect(page.getByRole("menuitem", { name: "Delete 3 workspaces..." })).toBeVisible();
+  });
+
+  test("runs a quick action, stops sessions, and pulls across selected workspaces", async ({ page }) => {
+    const requests: string[] = [];
+    await page.route("**/api/v1/settings", async (route) => {
+      if (route.request().method() !== "GET") {
+        await route.fallback();
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          ...mockSettings,
+          quick_actions: [{ label: "Review", agent: "codex", prompt: "Review this change" }],
+          launch_targets: [
+            { key: "codex", label: "Codex", kind: "agent", source: "builtin", command: ["codex"], available: true },
+          ],
+        }),
+      });
+    });
+    await page.route(/\/api\/v1\/workspaces\/ws-[a-z]+\/runtime(\/.*)?$/, async (route) => {
+      const request = route.request();
+      const path = new URL(request.url()).pathname;
+      const workspaceId = path.split("/")[4]!;
+      if (request.method() === "GET" && path.endsWith("/runtime")) {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            launch_targets: [],
+            sessions: [
+              {
+                key: `${workspaceId}-agent`,
+                kind: "agent",
+                label: "Codex",
+                target_key: "codex",
+                workspace_id: workspaceId,
+                status: "running",
+                display_region: "workflow",
+                created_at: "2026-05-12T12:00:00Z",
+              },
+            ],
+          }),
+        });
+        return;
+      }
+      requests.push(`${request.method()} ${path}`);
+      if (request.method() === "DELETE") {
+        await route.fulfill({ status: 204 });
+        return;
+      }
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({
+          session: { key: `${workspaceId}-review`, target_key: "codex" },
+          initial_message: { state: "delivered", target_key: "codex", message_bytes: 18 },
+        }),
+      });
+    });
+    await page.goto("/workspaces");
+    const rows = page.locator(".workspace-list-sidebar .ws-row");
+    await expect(rows).toHaveCount(3);
+    const selectAll = async () => {
+      await rows.filter({ hasText: "Newest created" }).click({ modifiers: ["Shift"] });
+      await rows.filter({ hasText: "Most recently active" }).click({ modifiers: ["Shift"] });
+      await rows.filter({ hasText: "Oldest without activity" }).click({ button: "right" });
+    };
+
+    await selectAll();
+    await page.getByRole("menuitem", { name: /Review in 3 workspaces/ }).click();
+    const runDialog = page.getByRole("dialog", { name: 'Run "Review" in 3 workspaces?' });
+    await runDialog.getByRole("button", { name: "Run in 3 workspaces" }).click();
+    await expect(page.getByText('Started "Review" in 3 workspaces.')).toBeVisible();
+    expect(requests.toSorted()).toEqual([
+      "POST /api/v1/workspaces/ws-mid/runtime/agent-handoffs",
+      "POST /api/v1/workspaces/ws-new/runtime/agent-handoffs",
+      "POST /api/v1/workspaces/ws-old/runtime/agent-handoffs",
+    ]);
+
+    requests.length = 0;
+    await selectAll();
+    await page.getByRole("menuitem", { name: "Stop sessions in 3 workspaces..." }).click();
+    const stopDialog = page.getByRole("dialog", { name: "Stop sessions in 3 workspaces?" });
+    await stopDialog.getByRole("button", { name: "Stop sessions in 3 workspaces" }).click();
+    await expect(page.getByText("Stopped 3 sessions in 3 workspaces.")).toBeVisible();
+    expect(requests.toSorted()).toEqual([
+      "DELETE /api/v1/workspaces/ws-mid/runtime/sessions/ws-mid-agent",
+      "DELETE /api/v1/workspaces/ws-new/runtime/sessions/ws-new-agent",
+      "DELETE /api/v1/workspaces/ws-old/runtime/sessions/ws-old-agent",
+    ]);
+    await expect(rows).toHaveCount(3);
+
+    await page.route(/\/api\/v1\/workspaces\/ws-[a-z]+\/pull$/, async (route) => {
+      const workspaceId = new URL(route.request().url()).pathname.split("/")[4];
+      if (workspaceId === "ws-mid") {
+        await route.fulfill({
+          status: 409,
+          contentType: "application/problem+json",
+          body: JSON.stringify({
+            type: "about:blank",
+            title: "Conflict",
+            status: 409,
+            code: "conflict",
+            detail: "worktree branch is already in sync",
+            details: { reason: "in_sync" },
+          }),
+        });
+        return;
+      }
+      await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ id: workspaceId }) });
+    });
+    await selectAll();
+    await page.getByRole("menuitem", { name: "Pull remote changes in 3 workspaces" }).click();
+    await expect(page.getByText("Pulled 2 of 3 workspaces; 1 already up to date.")).toBeVisible();
+  });
+
   test("offers creation and activity sorts and persists the choice across reloads", async ({ page }) => {
     await page.goto("/workspaces");
 
@@ -5302,9 +6089,9 @@ test.describe("workspace list sorting", () => {
     await expect(names).toHaveText(["Newest created", "Oldest without activity", "Most recently active"]);
     await expect(headers).toHaveCount(2);
 
-    const sortTrigger = page.getByTitle("View workspace options");
+    const sortTrigger = page.getByTitle("Filter workspaces");
     await sortTrigger.click();
-    await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Created" }).click();
+    await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Created", exact: true }).click();
 
     await expect(names).toHaveText(["Newest created", "Most recently active", "Oldest without activity"]);
     await expect(headers).toHaveCount(0);
@@ -5323,7 +6110,7 @@ test.describe("workspace list sorting", () => {
     await expect(headers).toHaveCount(0);
 
     await sortTrigger.click();
-    await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Org / repo" }).click();
+    await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Org / repo", exact: true }).click();
 
     await expect(headers).toHaveCount(2);
     await expect(names).toHaveText(["Newest created", "Oldest without activity", "Most recently active"]);
@@ -5425,7 +6212,7 @@ test.describe("workspace list sorting", () => {
     ]);
     await expect(page.locator(".workspace-list-sidebar .workspace-diff-stats")).toHaveCount(3);
 
-    const viewTrigger = page.getByTitle("View workspace options");
+    const viewTrigger = page.getByTitle("Filter workspaces");
     await viewTrigger.click();
     await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Hide org name" }).click();
 
@@ -5448,10 +6235,10 @@ test.describe("workspace list sorting", () => {
     await expect(page.locator(".workspace-list-sidebar .workspace-diff-stats")).toHaveCount(0);
   });
 
-  test("view trigger hugs the collapse toggle and the dropdown opens end-aligned", async ({ page }) => {
+  test("filter trigger hugs the collapse toggle and the dropdown opens end-aligned", async ({ page }) => {
     await page.goto("/workspaces");
 
-    const trigger = page.getByTitle("View workspace options");
+    const trigger = page.getByTitle("Filter workspaces");
     const toggle = page.getByRole("button", { name: "Collapse Workspaces sidebar" });
     await expect(trigger).toBeVisible();
     await expect(toggle).toBeVisible();
@@ -5475,7 +6262,7 @@ test.describe("workspace list sorting", () => {
     const dropdownBox = await dropdown.boundingBox();
     expect(dropdownBox).not.toBeNull();
 
-    // The wider View menu is end-aligned so it stays inside the
+    // The filter menu is end-aligned so it stays inside the
     // rail while the trigger remains beside the collapse toggle.
     expect(Math.abs(dropdownBox!.x + dropdownBox!.width - (triggerBox!.x + triggerBox!.width))).toBeLessThanOrEqual(
       1.5,
@@ -5548,16 +6335,19 @@ test.describe("delayed-response navigation", () => {
       }
       await route.fulfill({ status: 204 });
     });
-    await page.route(`**/api/v1/workspaces/${wsA.id}/runtime`, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          launch_targets: [],
-          sessions: [],
-        }),
-      });
-    });
+    await page.route(
+      (url) => url.pathname === `/api/v1/workspaces/${wsA.id}/runtime`,
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            launch_targets: [],
+            sessions: [],
+          }),
+        });
+      },
+    );
 
     // wsB — delayed. Resolved manually below so the test can
     // observe the in-place transition.
@@ -5577,17 +6367,20 @@ test.describe("delayed-response navigation", () => {
       }
       await route.fulfill({ status: 204 });
     });
-    await page.route(`**/api/v1/workspaces/${wsB.id}/runtime`, async (route) => {
-      await bDelay;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          launch_targets: [],
-          sessions: [],
-        }),
-      });
-    });
+    await page.route(
+      (url) => url.pathname === `/api/v1/workspaces/${wsB.id}/runtime`,
+      async (route) => {
+        await bDelay;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            launch_targets: [],
+            sessions: [],
+          }),
+        });
+      },
+    );
 
     await page.goto(`/terminal/${wsA.id}`);
 
@@ -5673,16 +6466,19 @@ test.describe("delayed-response navigation", () => {
         }
         await route.fulfill({ status: 204 });
       });
-      await page.route(`**/api/v1/workspaces/${ws.id}/runtime`, async (route) => {
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({
-            ...workspaceRuntime,
-            sessions: [shellSession(ws.id)],
-          }),
-        });
-      });
+      await page.route(
+        (url) => url.pathname === `/api/v1/workspaces/${ws.id}/runtime`,
+        async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({
+              ...workspaceRuntime,
+              sessions: [shellSession(ws.id)],
+            }),
+          });
+        },
+      );
     }
 
     await page.goto(`/terminal/${wsA.id}`);
@@ -5763,16 +6559,19 @@ test.describe("delayed-response navigation", () => {
       }
       await route.fulfill({ status: 204 });
     });
-    await page.route(`**/api/v1/workspaces/${wsA.id}/runtime`, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({
-          ...workspaceRuntime,
-          sessions: [sessionA],
-        }),
-      });
-    });
+    await page.route(
+      (url) => url.pathname === `/api/v1/workspaces/${wsA.id}/runtime`,
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({
+            ...workspaceRuntime,
+            sessions: [sessionA],
+          }),
+        });
+      },
+    );
     // wsB: workspace GET is fast, runtime GET is held.
     await page.route(`**/api/v1/workspaces/${wsB.id}`, async (route) => {
       if (route.request().method() === "GET") {
@@ -5789,18 +6588,21 @@ test.describe("delayed-response navigation", () => {
     const bRuntimeDelay = new Promise<void>((resolve) => {
       releaseBRuntime = resolve;
     });
-    await page.route(`**/api/v1/workspaces/${wsB.id}/runtime`, async (route) => {
-      await bRuntimeDelay;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify(workspaceRuntime),
-      });
-    });
+    await page.route(
+      (url) => url.pathname === `/api/v1/workspaces/${wsB.id}/runtime`,
+      async (route) => {
+        await bRuntimeDelay;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify(workspaceRuntime),
+        });
+      },
+    );
 
     await page.goto(`/terminal/${wsA.id}`);
     // A's session tab should be visible.
-    await expect(page.locator(".workspace-stage .tabbed-panel-tab-panel")).not.toHaveCount(0);
+    await expect(page.getByRole("tab", { name: sessionA.label, exact: true })).toBeVisible();
 
     await page
       .locator(".workspace-list-sidebar .ws-row", {
@@ -5808,17 +6610,22 @@ test.describe("delayed-response navigation", () => {
       })
       .click();
 
-    // The header should have moved to B as soon as wsB's
-    // workspace GET resolves. But because B's runtime fetch is
-    // still in flight, the workspace stage must show the
-    // "Loading workspace runtime..." state, not A's session
-    // panes.
+    // B's own base terminal remains available while its runtime request
+    // is held, without exposing A's session tabs or panes.
     await expect(page.locator(".terminal-main .header-name")).toContainText(wsB.mr_title);
-    await expect(page.locator(".workspace-stage .state-message")).toContainText("Loading workspace runtime");
+    await expect(page.getByRole("tab", { name: "Workspace", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("tab", { name: sessionA.label, exact: true })).toHaveCount(0);
+    await expect(page.locator(`.workspace-stage [data-pane-key="session:${sessionA.key}"]`)).toHaveCount(0);
 
+    const runtimeResponse = page.waitForResponse(
+      (response) => new URL(response.url()).pathname === `/api/v1/workspaces/${wsB.id}/runtime`,
+    );
     releaseBRuntime();
+    await runtimeResponse;
 
-    // Once B's runtime resolves, the loading state goes away.
+    // B stays usable after discovery resolves without resurrecting A.
+    await expect(page.getByRole("tab", { name: "Workspace", exact: true })).toHaveAttribute("aria-selected", "true");
+    await expect(page.getByRole("tab", { name: sessionA.label, exact: true })).toHaveCount(0);
     await expect(page.locator(".workspace-stage .state-message")).toHaveCount(0);
   });
 
@@ -5875,13 +6682,16 @@ test.describe("delayed-response navigation", () => {
         }
         await route.fulfill({ status: 204 });
       });
-      await page.route(`**/api/v1/workspaces/${ws.id}/runtime`, async (route) => {
-        await route.fulfill({
-          status: 200,
-          contentType: "application/json",
-          body: JSON.stringify({ launch_targets: [], sessions: [] }),
-        });
-      });
+      await page.route(
+        (url) => url.pathname === `/api/v1/workspaces/${ws.id}/runtime`,
+        async (route) => {
+          await route.fulfill({
+            status: 200,
+            contentType: "application/json",
+            body: JSON.stringify({ launch_targets: [], sessions: [] }),
+          });
+        },
+      );
     }
     // A's retry never resolves so retryingSetup stays true across the
     // navigation to B.
@@ -6004,13 +6814,16 @@ test.describe("delayed-response navigation", () => {
       }
       await route.fulfill({ status: 204 });
     });
-    await page.route(`**/api/v1/workspaces/${localWorkspace.id}/runtime`, async (route) => {
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ launch_targets: [], sessions: [] }),
-      });
-    });
+    await page.route(
+      (url) => url.pathname === `/api/v1/workspaces/${localWorkspace.id}/runtime`,
+      async (route) => {
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ launch_targets: [], sessions: [] }),
+        });
+      },
+    );
     for (const suffix of ["files", "diff"]) {
       await page.route(`**/api/v1/workspaces/${localWorkspace.id}/${suffix}*`, async (route) => {
         await route.fulfill({
@@ -6038,14 +6851,17 @@ test.describe("delayed-response navigation", () => {
         });
       },
     );
-    await page.route(`**/api/v1/fleet/hosts/member/workspaces/${memberWorkspace.id}/runtime`, async (route) => {
-      await bDelay;
-      await route.fulfill({
-        status: 200,
-        contentType: "application/json",
-        body: JSON.stringify({ launch_targets: [], sessions: [] }),
-      });
-    });
+    await page.route(
+      (url) => url.pathname === `/api/v1/fleet/hosts/member/workspaces/${memberWorkspace.id}/runtime`,
+      async (route) => {
+        await bDelay;
+        await route.fulfill({
+          status: 200,
+          contentType: "application/json",
+          body: JSON.stringify({ launch_targets: [], sessions: [] }),
+        });
+      },
+    );
 
     await page.goto(`/terminal/${localWorkspace.id}`);
     await expect(page.locator(".terminal-main .header-name")).toContainText("Local A");
@@ -6590,4 +7406,371 @@ test.describe("sidebar Reviews tab", () => {
     // Job row should get selected state
     await expect(page.locator(".right-sidebar .job-row").first()).toHaveClass(/selected/);
   });
+});
+
+test.describe("workspace list drag reorder", () => {
+  const repoWorkspace = (id: string, title: string, number: number, branch: string) => ({
+    ...testWorkspace,
+    id,
+    item_number: number,
+    mr_title: title,
+    git_head_ref: branch,
+  });
+  const alpha = repoWorkspace("ws-alpha", "Alpha workspace", 1, "feature/keep-alpha");
+  const bravo = repoWorkspace("ws-bravo", "Bravo workspace", 2, "feature/hide-bravo");
+  const charlie = repoWorkspace("ws-charlie", "Charlie workspace", 3, "feature/keep-charlie");
+  const other = {
+    ...repoWorkspace("ws-other", "Other repo workspace", 4, "feature/other"),
+    repo_name: "gadgets",
+    repo: workspaceRepoRef("acme", "gadgets"),
+  };
+  const delta = {
+    ...repoWorkspace("ws-delta", "Delta workspace", 5, "feature/delta"),
+    repo_name: "gadgets",
+    repo: workspaceRepoRef("acme", "gadgets"),
+  };
+
+  test.beforeEach(async ({ page }) => {
+    await mockApi(page);
+    await page.route("**/api/v1/events", async (route) => {
+      await route.fulfill({ status: 200, contentType: "text/event-stream", body: "" });
+    });
+    await page.route("**/api/v1/snapshot**", async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: "application/json",
+        body: JSON.stringify({ workspaces: [alpha, bravo, charlie, other, delta] }),
+      });
+    });
+  });
+
+  const sidebar = (page: import("@playwright/test").Page) => page.locator(".workspace-list-sidebar");
+  const row = (page: import("@playwright/test").Page, title: string) =>
+    sidebar(page).locator(".ws-row", { hasText: title });
+  const groupTitles = (page: import("@playwright/test").Page, group: string) =>
+    sidebar(page)
+      .locator(".sidebar-list-group", { has: page.getByRole("button", { name: new RegExp(`^${group}`) }) })
+      .locator(".ws-name");
+
+  // Drops onto the top or bottom edge of the target row, which places the
+  // dragged row before or after it.
+  async function dragRow(
+    page: import("@playwright/test").Page,
+    source: string,
+    target: string,
+    side: "before" | "after",
+  ): Promise<void> {
+    const box = await row(page, target).boundingBox();
+    if (!box) throw new Error(`row ${target} is not visible`);
+    await row(page, source).dragTo(row(page, target), {
+      targetPosition: { x: box.width / 2, y: side === "before" ? 3 : box.height - 3 },
+    });
+  }
+
+  test("reorders a repo group and keeps the order after reload", async ({ page }) => {
+    await page.goto("/workspaces");
+    const widgets = groupTitles(page, "acme/widgets");
+    await expect(widgets).toHaveText(["Alpha workspace", "Bravo workspace", "Charlie workspace"]);
+
+    await dragRow(page, "Charlie workspace", "Alpha workspace", "before");
+    await expect(widgets).toHaveText(["Charlie workspace", "Alpha workspace", "Bravo workspace"]);
+    await expect(sidebar(page).locator(".reorder-source, .reorder-drop-before, .reorder-drop-after")).toHaveCount(0);
+
+    await dragRow(page, "Charlie workspace", "Bravo workspace", "after");
+    await expect(widgets).toHaveText(["Alpha workspace", "Bravo workspace", "Charlie workspace"]);
+
+    await dragRow(page, "Alpha workspace", "Bravo workspace", "after");
+    await expect(widgets).toHaveText(["Bravo workspace", "Alpha workspace", "Charlie workspace"]);
+
+    await page.reload();
+    await expect(widgets).toHaveText(["Bravo workspace", "Alpha workspace", "Charlie workspace"]);
+  });
+
+  test("shows where a dragged row will land", async ({ page }) => {
+    await page.goto("/workspaces");
+    await expect(groupTitles(page, "acme/widgets")).toHaveCount(3);
+    const source = (await row(page, "Charlie workspace").boundingBox())!;
+    const target = (await row(page, "Alpha workspace").boundingBox())!;
+    const neighbor = (await row(page, "Bravo workspace").boundingBox())!;
+    const other = (await row(page, "Other repo workspace").boundingBox())!;
+    const x = source.x + source.width / 2;
+
+    await page.mouse.move(x, source.y + source.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, source.y + 4, { steps: 4 });
+    await expect(row(page, "Charlie workspace")).toHaveClass(/reorder-source/);
+
+    await page.mouse.move(x, target.y + 4, { steps: 8 });
+    await expect(row(page, "Alpha workspace")).toHaveClass(/reorder-drop-before/);
+    await page.mouse.move(x, target.y + target.height - 4, { steps: 4 });
+    await expect(row(page, "Alpha workspace")).toHaveClass(/reorder-drop-after/);
+
+    // Directly below Bravo is where Charlie already sits.
+    await page.mouse.move(x, neighbor.y + neighbor.height - 4, { steps: 4 });
+    await expect(sidebar(page).locator(".reorder-drop-before, .reorder-drop-after")).toHaveCount(0);
+    await page.mouse.move(x, other.y + 4, { steps: 6 });
+    await expect(sidebar(page).locator(".reorder-drop-before, .reorder-drop-after")).toHaveCount(0);
+
+    await page.mouse.move(x, target.y + 4, { steps: 6 });
+    await page.mouse.up();
+    await expect(groupTitles(page, "acme/widgets")).toHaveText([
+      "Charlie workspace",
+      "Alpha workspace",
+      "Bravo workspace",
+    ]);
+    await expect(sidebar(page).locator(".reorder-source, .reorder-drop-before, .reorder-drop-after")).toHaveCount(0);
+  });
+
+  test("does not move a workspace into another group", async ({ page }) => {
+    await page.goto("/workspaces");
+    await expect(groupTitles(page, "acme/widgets")).toHaveCount(3);
+    await expect(groupTitles(page, "acme/gadgets")).toHaveText(["Other repo workspace", "Delta workspace"]);
+    const source = (await row(page, "Delta workspace").boundingBox())!;
+    const target = (await row(page, "Alpha workspace").boundingBox())!;
+    const x = source.x + source.width / 2;
+
+    await page.mouse.move(x, source.y + source.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x, source.y + 4, { steps: 4 });
+    await expect(row(page, "Delta workspace")).toHaveClass(/reorder-source/);
+
+    await page.mouse.move(x, target.y + 4, { steps: 10 });
+    await page.mouse.move(x, target.y + target.height - 4, { steps: 4 });
+    await expect(sidebar(page).locator(".reorder-drop-before, .reorder-drop-after")).toHaveCount(0);
+
+    await page.mouse.up();
+    await expect(row(page, "Delta workspace")).not.toHaveClass(/reorder-source/);
+    await expect(groupTitles(page, "acme/widgets")).toHaveText([
+      "Alpha workspace",
+      "Bravo workspace",
+      "Charlie workspace",
+    ]);
+    await expect(groupTitles(page, "acme/gadgets")).toHaveText(["Other repo workspace", "Delta workspace"]);
+  });
+
+  test("reorders pinned workspaces", async ({ page }) => {
+    await page.goto("/workspaces");
+    for (const title of ["Alpha workspace", "Other repo workspace"]) {
+      await row(page, title).click({ button: "right" });
+      await page.getByRole("menuitem", { name: "Pin workspace", exact: true }).click();
+    }
+    const pinned = groupTitles(page, "Pinned");
+    await expect(pinned).toHaveText(["Alpha workspace", "Other repo workspace"]);
+
+    await dragRow(page, "Other repo workspace", "Alpha workspace", "before");
+    await expect(pinned).toHaveText(["Other repo workspace", "Alpha workspace"]);
+
+    await page.reload();
+    await expect(pinned).toHaveText(["Other repo workspace", "Alpha workspace"]);
+  });
+
+  test("keeps rows hidden by a filter in place", async ({ page }) => {
+    await page.goto("/workspaces");
+    const widgets = groupTitles(page, "acme/widgets");
+    await expect(widgets).toHaveCount(3);
+
+    const search = page.getByRole("searchbox", { name: "Filter workspaces" });
+    await search.fill("keep");
+    await expect(widgets).toHaveText(["Alpha workspace", "Charlie workspace"]);
+    await dragRow(page, "Charlie workspace", "Alpha workspace", "before");
+    await expect(widgets).toHaveText(["Charlie workspace", "Alpha workspace"]);
+
+    await search.fill("");
+    await expect(widgets).toHaveText(["Charlie workspace", "Alpha workspace", "Bravo workspace"]);
+  });
+});
+
+test("workspace rows show linked pull request status without growing, and detail it in a card beside the list", async ({
+  page,
+}) => {
+  const wsPlain = {
+    ...testWorkspace,
+    id: "ws-plain",
+    item_number: 101,
+    mr_title: "Add auth middleware",
+    created_at: "2026-04-12T12:00:00Z",
+  };
+  const wsWaiting = {
+    ...testWorkspace,
+    id: "ws-waiting",
+    item_number: 102,
+    created_at: "2026-04-10T12:00:00Z",
+    item_author: "alice",
+    agent_state: "done",
+    agent_state_updated_at: "2026-04-11T12:00:00Z",
+    tmux_pane_title: "agent: retry backoff",
+    commits_ahead: 2,
+    worktree_dirty: true,
+    git_head_ref: "feature/retry-backoff",
+    mr_title: "Add request retry backoff",
+    mr_additions: 591,
+    mr_deletions: 50,
+    mr_review_decision: "approved",
+    mr_deferred_merge_pending: true,
+    mr_comment_count: 2,
+    mr_checks: [
+      ...Array.from({ length: 29 }, (_, index) => ({
+        name: `unit-${index}`,
+        status: "completed",
+        conclusion: "success",
+      })),
+      ...Array.from({ length: 5 }, (_, index) => ({ name: `e2e-${index}`, status: "in_progress" })),
+    ],
+  };
+  const wsBlocked = {
+    ...testWorkspace,
+    id: "ws-blocked",
+    item_number: 103,
+    created_at: "2026-04-11T12:00:00Z",
+    git_head_ref: "fix/date-parsing",
+    mr_title: "Fix date parsing",
+    mr_review_decision: "changes_requested",
+    mr_merge_queued: true,
+    mr_mergeable_state: "dirty",
+    mr_checks: [
+      { name: "lint", status: "completed", conclusion: "failure" },
+      { name: "build", status: "completed", conclusion: "failure" },
+      { name: "unit", status: "completed", conclusion: "success" },
+    ],
+  };
+  // Newer rows above push the two status rows down the list, so the lowest
+  // one has no room below it in a short window.
+  const wsNewer = Array.from({ length: 4 }, (_, index) => ({
+    ...testWorkspace,
+    id: `ws-newer-${index}`,
+    item_number: 201 + index,
+    mr_title: `Newer change ${index + 1}`,
+    created_at: `2026-04-${13 + index}T12:00:00Z`,
+  }));
+  const list = [...wsNewer, wsPlain, wsBlocked, wsWaiting];
+
+  await mockApi(page);
+  await page.addInitScript(() => {
+    localStorage.setItem("kenn-forge:workspaceListSort", "created");
+  });
+  await page.route("**/api/v1/events", async (route) => {
+    await route.fulfill({ status: 200, contentType: "text/event-stream", body: "" });
+  });
+  await page.route("**/api/v1/snapshot**", async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ workspaces: list }),
+    });
+  });
+
+  await page.goto("/workspaces");
+  const rows = page.locator(".workspace-list-sidebar .ws-row");
+  await expect(rows).toHaveCount(list.length);
+  const plainRow = rows.filter({ has: page.getByTitle("Open PR #101") });
+  const waitingRow = rows.filter({ has: page.getByTitle("Open PR #102") });
+  const blockedRow = rows.filter({ has: page.getByTitle("Open PR #103") });
+
+  await expect(waitingRow.getByLabel("PR approved")).toBeVisible();
+  await expect(waitingRow.getByLabel("Merges after CI")).toBeVisible();
+  await expect(waitingRow.getByTestId("ci-token-pending")).toHaveText("5");
+  await expect(waitingRow.getByLabel("2 comments")).toBeVisible();
+  await expect(blockedRow.getByLabel("Changes requested")).toBeVisible();
+  await expect(blockedRow.getByLabel("In merge queue")).toBeVisible();
+  await expect(blockedRow.getByTestId("ci-token-failed")).toHaveText("2");
+  await expect(blockedRow.getByTitle("Has merge conflicts")).toBeVisible();
+  await expect(plainRow.locator(".ws-row-meta .ci")).toHaveCount(0);
+
+  // At the default rail width a row with status icons drops its line counts
+  // to make room, so every row keeps the plain row's height and no meta line
+  // spills past its row.
+  await expect(waitingRow.locator(".workspace-diff-stats")).toBeHidden();
+  const plainHeight = (await plainRow.boundingBox())!.height;
+  for (const row of [waitingRow, blockedRow]) {
+    // Firefox reports fractional heights that differ in the fifth decimal.
+    expect((await row.boundingBox())!.height).toBeCloseTo(plainHeight, 1);
+    const overflow = await row.locator(".ws-row-meta").evaluate((meta) => meta.scrollWidth - meta.clientWidth);
+    expect(overflow).toBeLessThanOrEqual(0);
+  }
+
+  // The card opens beside the list, top edges lined up, and covers no row.
+  const card = page.getByRole("tooltip");
+  const value = (label: string) => card.locator(`dt:text-is("${label}") + dd`);
+  await blockedRow.hover();
+  await expect(card).toContainText("Fix date parsing");
+  await expect(value("Pull request")).toHaveText("#103 Open");
+  await expect(value("Review")).toHaveText("Changes requested");
+  await expect(value("CI").locator("> *")).toHaveText(["2 failed, 1 passed", "lint, build"]);
+  await expect(value("Merge")).toHaveText("Conflicts, In merge queue");
+  const blockedBox = (await blockedRow.boundingBox())!;
+  const blockedCard = (await card.boundingBox())!;
+  expect(blockedCard.x).toBeGreaterThanOrEqual(blockedBox.x + blockedBox.width);
+  expect(Math.abs(blockedCard.y - blockedBox.y)).toBeLessThanOrEqual(1);
+
+  // Without room below the row, the bottom edges line up and the card stays
+  // inside the window.
+  await page.mouse.move(900, 600);
+  await expect(card).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 560 });
+  await waitingRow.hover();
+  await expect(card).toContainText("Add request retry backoff");
+  await expect(card.locator("dt")).toHaveText([
+    "Pull request",
+    "Author",
+    "Review",
+    "CI",
+    "Merge",
+    "Changes",
+    "Comments",
+    "Agent",
+    "Worktree",
+    "Created",
+  ]);
+  // Running checks are a count only; names are for the few that failed.
+  await expect(value("CI").locator("> *")).toHaveText(["5 running, 29 passed"]);
+  await expect(value("Merge")).toHaveText("After CI");
+  await expect(value("Agent").locator("> *").nth(1)).toHaveText("agent: retry backoff");
+  await expect(value("Worktree")).toHaveText("2 ahead, 0 behind upstream, dirty");
+  const waitingBox = (await waitingRow.boundingBox())!;
+  const waitingCard = (await card.boundingBox())!;
+  expect(waitingBox.y + waitingCard.height).toBeGreaterThan(560);
+  expect(waitingCard.x).toBeGreaterThanOrEqual(waitingBox.x + waitingBox.width);
+  expect(Math.abs(waitingCard.y + waitingCard.height - (waitingBox.y + waitingBox.height))).toBeLessThanOrEqual(1);
+  expect(waitingCard.y).toBeGreaterThanOrEqual(0);
+
+  // At the narrowest rail the row sheds the comment count and the passed
+  // check count, so the states that block a merge still fit beside the item
+  // column and the row keeps its height.
+  await page.mouse.move(900, 500);
+  await expect(card).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.evaluate(() => localStorage.setItem("kenn-forge-sidebar-width", "220"));
+  await page.reload();
+  await expect(rows).toHaveCount(list.length);
+  expect((await page.locator(".workspace-list-sidebar").boundingBox())!.width).toBe(220);
+  const narrowPlainHeight = (await plainRow.boundingBox())!.height;
+  for (const row of [waitingRow, blockedRow]) {
+    expect((await row.boundingBox())!.height).toBeCloseTo(narrowPlainHeight, 1);
+    const metaBox = (await row.locator(".ws-row-meta").boundingBox())!;
+    const asideBox = (await row.locator(".ws-row-aside").boundingBox())!;
+    expect(metaBox.x + metaBox.width).toBeLessThanOrEqual(asideBox.x);
+  }
+  await expect(waitingRow.getByLabel("2 comments")).toBeHidden();
+  await expect(waitingRow.getByTestId("ci-token-passed")).toBeHidden();
+  await expect(blockedRow.getByTestId("ci-token-passed")).toBeHidden();
+  const blockedMeta = (await blockedRow.locator(".ws-row-meta").boundingBox())!;
+  for (const icon of [
+    blockedRow.getByLabel("Changes requested"),
+    blockedRow.getByLabel("In merge queue"),
+    blockedRow.getByTestId("ci-token-failed"),
+    blockedRow.getByTitle("Has merge conflicts"),
+  ]) {
+    const box = (await icon.boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(blockedMeta.x);
+    expect(box.x + box.width).toBeLessThanOrEqual(blockedMeta.x + blockedMeta.width + 0.5);
+  }
+  const waitingMeta = (await waitingRow.locator(".ws-row-meta").boundingBox())!;
+  for (const icon of [
+    waitingRow.getByLabel("PR approved"),
+    waitingRow.getByLabel("Merges after CI"),
+    waitingRow.getByTestId("ci-token-pending"),
+  ]) {
+    const box = (await icon.boundingBox())!;
+    expect(box.x + box.width).toBeLessThanOrEqual(waitingMeta.x + waitingMeta.width + 0.5);
+  }
 });

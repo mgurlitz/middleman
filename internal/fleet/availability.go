@@ -13,10 +13,10 @@ const (
 	OpTerminalAttach  = "terminalAttach"
 )
 
-// ReasonSummaryOnly explains why a spoke cannot route an operation through the
-// hub to another spoke. The summary remains useful, but the operation
-// must be performed from the hub or the owning spoke.
-const ReasonSummaryOnly = "This host is visible as a summary only."
+// ReasonSummaryOnly explains why a spoke cannot use one of the hub's devboxes.
+// Only the hub holds devbox connections, so the operation must be performed
+// from the hub.
+const ReasonSummaryOnly = "This devbox is available only from the hub's Forge."
 
 // operationDef maps an operation key to its
 // CommandCapabilities field check and fallback reason.
@@ -117,9 +117,9 @@ type RealCapabilityPolicy struct{}
 
 func (RealCapabilityPolicy) Apply(map[string]HostOperationAvailability, bool) {}
 
-// SummaryOnlyPolicy suppresses every operation on a non-self host in a spoke
-// observer's view. Nodes consume the hub's aggregate for display but
-// deliberately do not create two-hop routing paths through the hub.
+// SummaryOnlyPolicy suppresses every operation on a devbox in a spoke
+// observer's view. Spokes route other members' operations through the hub,
+// but devbox connections belong to the hub alone.
 type SummaryOnlyPolicy struct{}
 
 func (SummaryOnlyPolicy) Apply(
@@ -151,26 +151,6 @@ func (p HubReadOnlyPolicy) Apply(result map[string]HostOperationAvailability, re
 	for _, op := range p.Ops {
 		result[op] = unavailable(reason)
 	}
-}
-
-// HostKeyedPolicy resolves a per-host policy from the host key before the
-// standard Apply pass. A hub uses it to suppress operations it cannot route
-// to a specific host — enrolled members take writes over the federation
-// proxies, but a host the hub has no route to is read-only.
-// Enrichment consults ForHost when the policy implements it; the returned
-// policy's Apply runs as usual.
-type HostKeyedPolicy interface {
-	AvailabilityPolicy
-	ForHost(hostKey string) AvailabilityPolicy
-}
-
-// policyForHost resolves the effective policy for a remote host.
-func policyForHost(policy AvailabilityPolicy, hostKey string) AvailabilityPolicy {
-	keyed, ok := policy.(HostKeyedPolicy)
-	if !ok {
-		return policy
-	}
-	return keyed.ForHost(hostKey)
 }
 
 // DefaultMutationOps lists the write operations a read-only hub suppresses.

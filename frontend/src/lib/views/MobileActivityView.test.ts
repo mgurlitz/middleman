@@ -1,15 +1,17 @@
+import { SvelteMap } from "svelte/reactivity";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { ActivityItem, ActivitySubject, WorkspaceActivitySubject } from "../api/types.js";
 import MobileActivityView from "./MobileActivityViewRuntimeHarness.svelte";
-import { takeMobileListPosition } from "../stores/mobile-list-return.js";
+import { rememberMobileListPosition, takeMobileListPosition } from "../stores/mobile-list-return.js";
 
 function branchActivityItem(id: string, overrides: Partial<ActivityItem> = {}): ActivityItem {
   return {
     id,
     cursor: id,
     activity_type: "default_branch_commit",
-    author: "alice",
+    author: "Alice Example",
+    commit_author: "alice",
     author_name: "Alice Example",
     body_preview: "Refresh cache warmer",
     branch_name: "main",
@@ -36,6 +38,8 @@ function branchActivityItem(id: string, overrides: Partial<ActivityItem> = {}): 
   } as ActivityItem;
 }
 
+const scrollScope = new SvelteMap([["scope", "initial"]]);
+
 const items = vi.hoisted(() => ({ value: [] as ActivityItem[] }));
 const itemActivity = vi.hoisted(() => ({ value: [] as ActivitySubject[] }));
 const workspaceActivity = vi.hoisted(() => ({ value: [] as WorkspaceActivitySubject[] }));
@@ -50,10 +54,10 @@ const itemActivityCapped = vi.hoisted(() => ({ value: false }));
 const activityLoading = vi.hoisted(() => ({ value: false }));
 const activityError = vi.hoisted(() => ({ value: null as string | null }));
 const showFlash = vi.hoisted(() => vi.fn());
-const involvesMe = vi.hoisted(() => ({ value: false }));
-const unassigned = vi.hoisted(() => ({ value: false }));
+const involvesMe = vi.hoisted(() => ({ value: undefined as "require" | "exclude" | undefined }));
+const unassigned = vi.hoisted(() => ({ value: undefined as "require" | "exclude" | undefined }));
 const enabledEvents = vi.hoisted(() => ({
-  value: new Set(["comment", "review", "commit", "force_push"]),
+  value: new Set(["comment", "review", "commit", "force_push", "iteration", "merged"]),
 }));
 const enabledItemTypes = vi.hoisted(() => ({
   value: new Set<"pr" | "issue">(["pr", "issue"]),
@@ -61,6 +65,22 @@ const enabledItemTypes = vi.hoisted(() => ({
 const setEnabledEvents = vi.hoisted(() =>
   vi.fn((events: Set<string>) => {
     enabledEvents.value = events;
+  }),
+);
+const hideDrafts = vi.hoisted(() => ({ value: false }));
+const onlyClosedMerged = vi.hoisted(() => ({ value: false }));
+const onlyBots = vi.hoisted(() => ({ value: false }));
+const onlyDrafts = vi.hoisted(() => ({ value: false }));
+const pullAttributeFilters = vi.hoisted(() => ({ value: [] as string[] }));
+const mergeQueued = vi.hoisted(() => ({ value: undefined as "require" | "exclude" | undefined }));
+const setMergeQueued = vi.hoisted(() =>
+  vi.fn((value: "require" | "exclude" | undefined) => {
+    mergeQueued.value = value;
+  }),
+);
+const setHideDrafts = vi.hoisted(() =>
+  vi.fn((value: boolean) => {
+    hideDrafts.value = value;
   }),
 );
 const setHideClosedMerged = vi.hoisted(() =>
@@ -87,6 +107,8 @@ const markNotificationSeen = vi.hoisted(() => vi.fn(async () => undefined));
 const loadActivity = vi.hoisted(() => vi.fn(async () => undefined));
 const setFullEventProjectionRequired = vi.hoisted(() => vi.fn());
 const setActivityPageLimit = vi.hoisted(() => vi.fn());
+const loadOlderItems = vi.hoisted(() => vi.fn());
+const olderItemsAvailable = vi.hoisted(() => ({ value: false }));
 const loadThreadPreview = vi.hoisted(() => vi.fn());
 const selectedAuthor = vi.hoisted(() => ({ value: undefined as string | undefined }));
 const setActivityAuthor = vi.hoisted(() =>
@@ -126,6 +148,7 @@ vi.mock("../context.js", () => ({
       startActivityPolling: vi.fn(),
       stopActivityPolling: vi.fn(),
       getActivitySearch: () => "",
+      getActivityScopeKey: () => scrollScope.get("scope"),
       getActivityAuthor: () => selectedAuthor.value,
       getActivityAuthors: () => ["Alice", "Bob"],
       isActivityAuthorsLoading: () => false,
@@ -138,15 +161,59 @@ vi.mock("../context.js", () => ({
       getEnabledItemTypes: () => enabledItemTypes.value,
       getEnabledEvents: () => enabledEvents.value,
       getShowNotifications: () => showNotifications.value,
+      getStarred: () => false,
+      setStarred: vi.fn(),
+      getReferencedByPR: () => undefined,
+      setReferencedByPR: vi.fn(),
+      getHideBotAuthoredIssues: () => false,
+      setHideBotAuthoredIssues: vi.fn(),
+      getTimeRangeDefault: () => "7d",
+      getViewModeDefault: () => "threaded",
+      getLabelFilters: () => new Map(),
+      cycleLabelFilter: vi.fn(),
+      clearLabelFilters: vi.fn(),
+      getViewMode: () => "threaded",
+      setViewMode: vi.fn(),
+      getRollUpCommits: () => false,
+      setRollUpCommits: vi.fn(),
       getInvolvesMe: () => involvesMe.value,
       getUnassigned: () => unassigned.value,
       getHideClosedMerged: () => hideClosedMerged.value,
       getHideBots: () => hideBots.value,
+      getHideDrafts: () => hideDrafts.value,
+      getMergeQueued: () => mergeQueued.value,
+      getActivityState: () => (onlyClosedMerged.value ? "closed" : hideClosedMerged.value ? "open" : "all"),
+      getBots: () => (onlyBots.value ? "require" : hideBots.value ? "exclude" : undefined),
+      getDraft: () => (onlyDrafts.value ? "require" : hideDrafts.value ? "exclude" : undefined),
+      getPullAttributeFilters: () => pullAttributeFilters.value,
+      setActivityState: vi.fn((state: "open" | "closed" | "all") => {
+        onlyClosedMerged.value = state === "closed";
+        setHideClosedMerged(state === "open");
+      }),
+      setBots: vi.fn((value: "require" | "exclude" | undefined) => {
+        onlyBots.value = value === "require";
+        hideBots.value = value === "exclude";
+      }),
+      setDraft: vi.fn((value: "require" | "exclude" | undefined) => {
+        onlyDrafts.value = value === "require";
+        setHideDrafts(value === "exclude");
+      }),
+      setPullAttributeFilters: vi.fn((next: string[]) => {
+        pullAttributeFilters.value = next;
+      }),
       getUseWorkspaceActivityForRecency: () => useWorkspaceActivityForRecency.value,
       getHideDefaultBranchActivity: () => false,
       isActivityLoading: () => activityLoading.value,
       isActivityCapped: () => activityCapped.value,
       isItemActivityCapped: () => itemActivityCapped.value,
+      getOlderItems: () => ({
+        loading: false,
+        problem: null,
+        retry: (more: () => void) => more(),
+      }),
+      canLoadOlderItems: () => olderItemsAvailable.value,
+      isLoadingOlderItems: () => false,
+      loadOlderItems,
       setActivityFilterTypes: vi.fn(),
       setActivitySearch: vi.fn(),
       setActivityAuthor,
@@ -155,10 +222,10 @@ vi.mock("../context.js", () => ({
       setEnabledItemTypes,
       setHideClosedMerged,
       setShowNotifications,
-      setInvolvesMe: vi.fn((value: boolean) => {
+      setInvolvesMe: vi.fn((value: "require" | "exclude" | undefined) => {
         involvesMe.value = value;
       }),
-      setUnassigned: vi.fn((value: boolean) => {
+      setUnassigned: vi.fn((value: "require" | "exclude" | undefined) => {
         unassigned.value = value;
       }),
       setFullEventProjectionRequired,
@@ -166,9 +233,12 @@ vi.mock("../context.js", () => ({
       loadThreadPreview,
       markNotificationSeen,
       setHideBots: vi.fn(),
+      setHideDrafts,
+      setMergeQueued,
       setHideDefaultBranchActivity: vi.fn(),
       syncToURL: vi.fn(),
     },
+    issues: { canFilterReferencedByPR: () => true },
     settings: {
       getWorkspaceSettings: () => ({ show_agent_status_in_lists: false }),
       getConfiguredRepos: () => [
@@ -201,9 +271,11 @@ vi.mock("../context.js", () => ({
       hasConfiguredRepos: () => true,
     },
     sync: {
-      subscribeSyncComplete: vi.fn(() => () => undefined),
+      subscribeSyncCompleteWithoutLiveUpdates: vi.fn(() => () => undefined),
     },
     grouping: {
+      getGroupByRepo: () => true,
+      setGroupByRepo: vi.fn(),
       getHideOrgName: () => hideOrgName.value,
       setHideOrgName,
     },
@@ -211,9 +283,12 @@ vi.mock("../context.js", () => ({
 }));
 
 beforeEach(() => {
+  scrollScope.set("scope", "initial");
+  olderItemsAvailable.value = false;
+  loadOlderItems.mockClear();
   hideBots.value = false;
-  involvesMe.value = false;
-  unassigned.value = false;
+  involvesMe.value = undefined;
+  unassigned.value = undefined;
   useWorkspaceActivityForRecency.value = false;
 });
 
@@ -228,7 +303,7 @@ describe("MobileActivityView branch activity", () => {
     itemActivityCapped.value = false;
     activityLoading.value = false;
     activityError.value = null;
-    enabledEvents.value = new Set(["comment", "review", "commit", "force_push"]);
+    enabledEvents.value = new Set(["comment", "review", "commit", "force_push", "iteration", "merged"]);
     enabledItemTypes.value = new Set(["pr", "issue"]);
     onSelectItem.mockClear();
     setEnabledItemTypes.mockClear();
@@ -237,6 +312,14 @@ describe("MobileActivityView branch activity", () => {
     setActivityAuthor.mockClear();
     setEnabledEvents.mockClear();
     setHideClosedMerged.mockClear();
+    onlyClosedMerged.value = false;
+    onlyBots.value = false;
+    onlyDrafts.value = false;
+    pullAttributeFilters.value = [];
+    hideDrafts.value = false;
+    mergeQueued.value = undefined;
+    setMergeQueued.mockClear();
+    setHideDrafts.mockClear();
     loadActivity.mockClear();
     setFullEventProjectionRequired.mockClear();
     setActivityPageLimit.mockClear();
@@ -249,19 +332,6 @@ describe("MobileActivityView branch activity", () => {
     vi.unstubAllGlobals();
   });
 
-  it("keeps search and icon-only filters in one compact toolbar", () => {
-    render(MobileActivityView, { props: { onSelectItem } });
-
-    const search = screen.getByPlaceholderText("Search activity");
-    const filters = screen.getByRole("button", { name: "Filters" });
-    const toolbar = search.closest(".mobile-triage-search-bar");
-
-    expect(toolbar).toBeTruthy();
-    expect(filters.closest(".mobile-triage-search-bar")).toBe(toolbar);
-    expect(filters.textContent?.trim()).toBe("");
-    expect(filters.querySelector("svg")).toBeTruthy();
-  });
-
   it("exposes the desktop event-type filters", async () => {
     render(MobileActivityView, { props: { onSelectItem } });
 
@@ -271,19 +341,39 @@ describe("MobileActivityView branch activity", () => {
 
     await fireEvent.click(comments);
 
-    expect([...setEnabledEvents.mock.calls[0]![0]]).toEqual(["review", "commit", "force_push"]);
+    expect([...setEnabledEvents.mock.calls[0]![0]]).toEqual(["review", "commit", "force_push", "iteration", "merged"]);
   });
 
-  it("reloads unassigned activity from the mobile filter panel", async () => {
+  it("requires or excludes unassigned activity from the mobile filter panel", async () => {
     render(MobileActivityView, { props: { onSelectItem } });
     const mountedReads = loadActivity.mock.calls.length;
 
     await fireEvent.click(screen.getByRole("button", { name: "Filters" }));
-    const control = screen.getByRole<HTMLInputElement>("switch", { name: "Unassigned" });
-    expect(control.checked).toBe(false);
-    await fireEvent.click(control);
+    // A switch has no third state, so a filter with an opposite is a three-way choice.
+    expect(screen.queryByRole("switch", { name: "Unassigned" })).toBeNull();
+    await fireEvent.click(screen.getByRole("combobox", { name: /Unassigned/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "No" }));
 
-    expect(unassigned.value).toBe(true);
+    expect(unassigned.value).toBe("exclude");
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 1);
+
+    await fireEvent.click(screen.getByRole("combobox", { name: /Unassigned/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "Any" }));
+    expect(unassigned.value).toBeUndefined();
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 2);
+  });
+
+  it.each([undefined, "exclude"] as const)("shows and overrides the merge queued filter set to %s", async (initial) => {
+    mergeQueued.value = initial;
+    render(MobileActivityView, { props: { onSelectItem } });
+    const mountedReads = loadActivity.mock.calls.length;
+    const filters = screen.getByRole("button", { name: "Filters" });
+    expect(filters.getAttribute("aria-pressed")).toBe(String(initial !== undefined));
+
+    await fireEvent.click(filters);
+    await fireEvent.click(screen.getByRole("combobox", { name: /Merge queued/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "Yes" }));
+    expect(setMergeQueued).toHaveBeenCalledWith("require");
     expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 1);
   });
 
@@ -296,10 +386,6 @@ describe("MobileActivityView branch activity", () => {
     const repoPicker = screen.getByRole("button", { name: "Select repository: Global" });
     const filterPanel = screen.getByLabelText("Activity filters");
     expect(filterPanel.firstElementChild?.contains(repoPicker)).toBe(true);
-    const authorPicker = screen.getByRole("button", { name: "Filter authors: Anyone" });
-    const authorRow = authorPicker.closest(".mobile-author-filter");
-    expect(authorRow?.querySelector(".mobile-author-icon")).toBeTruthy();
-    expect(authorRow?.textContent).toContain("All authors");
     await fireEvent.click(repoPicker);
     loadActivity.mockClear();
     await fireEvent.mouseDown(screen.getByRole("option", { name: "Backend" }));
@@ -310,16 +396,45 @@ describe("MobileActivityView branch activity", () => {
     expect(screen.queryByRole("button", { name: "Delete preset Backend" })).toBeNull();
   });
 
-  it("exposes closed and merged visibility", async () => {
+  it("chooses Open, Closed, or All states like the pull request list", async () => {
+    render(MobileActivityView, { props: { onSelectItem } });
+    const mountedReads = loadActivity.mock.calls.length;
+
+    await fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    await fireEvent.click(screen.getByRole("combobox", { name: /State/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "Open" }));
+    expect(setHideClosedMerged).toHaveBeenCalledWith(true);
+
+    await fireEvent.click(screen.getByRole("combobox", { name: /State/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "Closed" }));
+    expect(onlyClosedMerged.value).toBe(true);
+    expect(setHideClosedMerged).toHaveBeenLastCalledWith(false);
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 2);
+  });
+
+  it("hides drafts through the Draft choice and reloads", async () => {
+    render(MobileActivityView, { props: { onSelectItem } });
+    const mountedReads = loadActivity.mock.calls.length;
+
+    await fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    await fireEvent.click(screen.getByRole("combobox", { name: /Draft/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "No" }));
+
+    expect(setHideDrafts).toHaveBeenCalledWith(true);
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 1);
+  });
+
+  it("offers Any, Passing, and Failed CI", async () => {
     render(MobileActivityView, { props: { onSelectItem } });
 
     await fireEvent.click(screen.getByRole("button", { name: "Filters" }));
-    const control = screen.getByRole<HTMLInputElement>("switch", { name: "Hide closed/merged" });
-    expect(control.checked).toBe(false);
+    await fireEvent.click(screen.getByRole("combobox", { name: /CI/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "Failed CI" }));
+    expect(pullAttributeFilters.value).toEqual(["failed_ci"]);
 
-    await fireEvent.click(control);
-
-    expect(setHideClosedMerged).toHaveBeenCalledWith(true);
+    await fireEvent.click(screen.getByRole("combobox", { name: /CI/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "Any" }));
+    expect(pullAttributeFilters.value).toEqual([]);
   });
 
   it("renders branch activity without a fake PR or issue number", () => {
@@ -348,6 +463,14 @@ describe("MobileActivityView branch activity", () => {
 
     view.unmount();
     expect(setActivityPageLimit).toHaveBeenLastCalledWith(30);
+  });
+
+  it("returns to the top when the activity scope changes", async () => {
+    const { container } = render(MobileActivityView, { props: { onSelectItem } });
+    const viewport = container.querySelector<HTMLElement>(".kit-scrollbox__viewport")!;
+    viewport.scrollTop = 250;
+    scrollScope.set("scope", "filtered");
+    await waitFor(() => expect(viewport.scrollTop).toBe(0));
   });
 
   it("autoloads one direct-activity chunk when the end sentinel enters the viewport", async () => {
@@ -395,16 +518,20 @@ describe("MobileActivityView branch activity", () => {
     await waitFor(() => expect(container.querySelectorAll("article")).toHaveLength(31));
   });
 
-  it("does not render truncation warnings or a manual load control", () => {
-    activityCapped.value = true;
+  it("loads older items after reaching the phone page limit", async () => {
+    const observed = stubIntersectionObserver();
+    rememberMobileListPosition("activity", { scrollTop: 0, pageLimit: 500 });
+    olderItemsAvailable.value = true;
     itemActivityCapped.value = true;
-
-    render(MobileActivityView, { props: { onSelectItem } });
-
-    expect(screen.queryByText(/most recent activity/)).toBeNull();
-    expect(screen.queryByText(/most recently active pull requests and issues/)).toBeNull();
-    expect(screen.queryByRole("button", { name: "Load 30 more" })).toBeNull();
-  });
+    items.value = Array.from({ length: 501 }, (_, index) =>
+      branchActivityItem(`branch-${index}`, { branch_name: `branch-${index}` }),
+    );
+    const { container } = render(MobileActivityView, { props: { onSelectItem } });
+    expect(container.querySelectorAll("article")).toHaveLength(501);
+    const sentinel = container.querySelector(".kit-list-end")!;
+    observed.get(sentinel)!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    expect(loadOlderItems).toHaveBeenCalledOnce();
+  }, 20000);
 
   it("reports connection errors through the shared Kit UI warning banner", async () => {
     activityError.value = "Could not reach Kenn Forge";
@@ -515,7 +642,7 @@ describe("MobileActivityView branch activity", () => {
     });
 
     await fireEvent.click(getByRole("button", { name: /^Filters/ }));
-    const button = getByRole<HTMLInputElement>("switch", { name: "Hide org" });
+    const button = getByRole<HTMLInputElement>("switch", { name: "Hide org name" });
     expect(button.checked).toBe(false);
 
     await fireEvent.click(button);
@@ -531,8 +658,9 @@ describe("MobileActivityView branch activity", () => {
     expect(screen.getByPlaceholderText("Search activity")).toBeTruthy();
 
     await fireEvent.click(filters);
-    await fireEvent.click(screen.getByRole("button", { name: "Filter authors: Anyone" }));
-    await fireEvent.mouseDown(screen.getByRole("option", { name: "Alice" }));
+    // Author opens the same author list as desktop Activity.
+    await fireEvent.click(screen.getByRole("button", { name: /^Author/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Alice" }));
 
     expect(setActivityAuthor).toHaveBeenCalledWith("Alice");
 
@@ -543,9 +671,17 @@ describe("MobileActivityView branch activity", () => {
     expect(screen.queryByRole("button", { name: "Clear author filter Alice" })).toBeNull();
 
     await fireEvent.click(screen.getByRole("button", { name: /Filters.*Alice/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Filter authors: Alice" }));
-    await fireEvent.mouseDown(screen.getByRole("option", { name: "Anyone" }));
+    await fireEvent.click(screen.getByRole("button", { name: /^Author/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Anyone" }));
     expect(setActivityAuthor).toHaveBeenLastCalledWith(undefined);
+  });
+
+  it("shows the linked author on a default-branch commit", () => {
+    render(MobileActivityView, {
+      props: { onSelectItem },
+    });
+
+    expect(screen.getByRole("button", { name: /Commit.*a1b2c3d.*alice/ })).toBeTruthy();
   });
 
   it("does not select a PR or issue when tapping a branch event", async () => {
@@ -555,7 +691,7 @@ describe("MobileActivityView branch activity", () => {
       props: { onSelectItem },
     });
 
-    const event = screen.getByRole("button", { name: /Commit.*a1b2c3d.*Alice Example/ });
+    const event = screen.getByRole("button", { name: /Commit.*a1b2c3d/ });
     await fireEvent.click(event);
 
     expect(onSelectItem).not.toHaveBeenCalled();

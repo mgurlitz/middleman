@@ -18,8 +18,11 @@ type DB struct {
 	ro                *sql.DB
 	rwStmts           *stmtCache
 	roStmts           *stmtCache
+	closeMu           sync.Mutex
+	beforeClose       []func()
 	mrSnapshotLocksMu sync.Mutex
 	mrSnapshotLocks   map[mergeRequestSnapshotLockKey]*mergeRequestSnapshotLock
+	retirementGuard   *workspaceRetirementGuard
 }
 
 type mergeRequestSnapshotLockKey struct {
@@ -66,7 +69,12 @@ func Open(path string) (*DB, error) {
 // test suites can keep per-test DB isolation without paying migration setup on
 // every fixture.
 func OpenPreparedForTest(path string) (*DB, error) {
-	return open(path, false)
+	d, err := open(path, false)
+	if err != nil {
+		return nil, err
+	}
+	d.retirementGuard = &workspaceRetirementGuard{}
+	return d, nil
 }
 
 // Connection pool sizing. The writer is a single connection because SQLite
@@ -107,13 +115,22 @@ const connectionDSN = "?_pragma=busy_timeout(5000)" +
 	"&_pragma=mmap_size(268435456)" +
 	"&_pragma=temp_store(MEMORY)"
 
+// writerTxLock makes every transaction on the writer pool begin with BEGIN
+// IMMEDIATE. A deferred transaction that reads before it writes cannot wait
+// for the write lock: when another process holds it, SQLite fails the first
+// write with SQLITE_BUSY at once and skips busy_timeout. A replicator such as
+// Litestream takes the write lock for each WAL checkpoint, so deferred writes
+// failed whenever they overlapped one. IMMEDIATE takes the lock at BEGIN,
+// where busy_timeout applies.
+const writerTxLock = "&_txlock=immediate"
+
 func open(path string, initialize bool) (*DB, error) {
-	rw, err := openPool(path, writePoolSize)
+	rw, err := openPool(path+connectionDSN+writerTxLock, writePoolSize)
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
 
-	ro, err := openPool(path, readPoolSize)
+	ro, err := openPool(path+connectionDSN, readPoolSize)
 	if err != nil {
 		rw.Close()
 		return nil, fmt.Errorf("open db read-only: %w", err)
@@ -138,8 +155,8 @@ func open(path string, initialize bool) (*DB, error) {
 // openPool opens one connection pool whose idle limit matches its open limit,
 // so connections (and the statements compiled on them) survive idle periods
 // instead of being closed and re-opened with the DSN pragmas on every burst.
-func openPool(path string, size int) (*sql.DB, error) {
-	pool, err := sql.Open("sqlite", path+connectionDSN)
+func openPool(dsn string, size int) (*sql.DB, error) {
+	pool, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
@@ -148,6 +165,9 @@ func openPool(path string, size int) (*sql.DB, error) {
 	return pool, nil
 }
 
+// init runs startup schema work to completion without a caller context. A
+// migration stopped partway reports that the database must be recreated, and
+// the daemon handles a shutdown signal once Open returns.
 func (d *DB) init() error {
 	if _, err := d.rw.ExecContext(context.Background(), "PRAGMA journal_mode=WAL"); err != nil {
 		return fmt.Errorf("enable WAL: %w", err)
@@ -208,8 +228,21 @@ func (d *DB) Optimize(ctx context.Context) (err error) {
 	return nil
 }
 
-// Close finalizes cached statements and closes both connection pools.
+// BeforeClose registers work that must finish while the database is still open.
+// Register callbacks before closing, and stop their producers before Close.
+func (d *DB) BeforeClose(fn func()) {
+	d.closeMu.Lock()
+	defer d.closeMu.Unlock()
+	d.beforeClose = append(d.beforeClose, fn)
+}
+
+// Close drains registered work, finalizes cached statements, and closes both pools.
 func (d *DB) Close() error {
+	d.closeMu.Lock()
+	defer d.closeMu.Unlock()
+	for _, fn := range d.beforeClose {
+		fn()
+	}
 	return errors.Join(
 		d.roStmts.Close(),
 		d.rwStmts.Close(),

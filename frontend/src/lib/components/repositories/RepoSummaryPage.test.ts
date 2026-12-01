@@ -237,7 +237,9 @@ describe("RepoSummaryPage", () => {
     expect(screen.getByText("v2.8.1")).toBeTruthy();
     expect(screen.getByText("8 commits")).toBeTruthy();
     expect(screen.getByText("Investigate repo summary card")).toBeTruthy();
-    expect(screen.getByTitle("alice").getAttribute("src")).toContain("https://github.com/alice.png?size=40");
+    expect(screen.getByTitle("alice").querySelector("img")?.getAttribute("src")).toContain(
+      "https://github.com/alice.png?size=40",
+    );
     expect(screen.getByRole("button", { name: "Release v2.8.0" })).toBeTruthy();
 
     const commitDot = screen.getByRole("button", {
@@ -613,6 +615,11 @@ describe("RepoSummaryPage", () => {
 
     expect(await screen.findByRole("button", { name: /acme\s*\/\s*fresh/ })).toBeTruthy();
     expect(screen.getByRole("button", { name: /acme\s*\/\s*stale/ })).toBeTruthy();
+    expect(
+      screen
+        .getAllByTitle("72 commits since v0.9.0. Marked stale at 50 or more.")
+        .map((chip) => chip.textContent?.trim()),
+    ).toEqual(["Stale"]);
 
     await fireEvent.click(screen.getByRole("button", { name: "Stale" }));
     expect(screen.queryByRole("button", { name: /acme\s*\/\s*fresh/ })).toBeNull();
@@ -974,10 +981,10 @@ describe("RepoSummaryPage", () => {
     render(RepoSummaryPage);
     expect(await screen.findByDisplayValue("Fence an unknown outcome")).toBeTruthy();
     await waitFor(() => {
-      expect(flash.getFlash()).toMatchObject({
-        message: expect.stringMatching(/outcome is unknown.*check the issue list before retrying/i),
-        tone: "danger",
-      });
+      expect(
+        screen.getByText(/couldn't confirm whether it created the issue.*check the issue list before trying again/i),
+      ).toBeTruthy();
+      expect(flash.getFlash()).toBeNull();
       expect(screen.getByRole("button", { name: "Create issue" })).toHaveProperty("disabled", true);
     });
 
@@ -987,6 +994,85 @@ describe("RepoSummaryPage", () => {
     await waitFor(() => {
       expect(screen.getByRole("button", { name: "Create issue" })).toHaveProperty("disabled", false);
     });
+  });
+
+  it.each([
+    ["github", "", undefined, "https://github.com/acme/widgets/issues"],
+    ["gh", "GitHub.Com", "javascript:alert(1)//", "https://github.com/acme/widgets/issues"],
+    ["gitlab", "gitlab.com", undefined, "https://gitlab.com/acme/widgets/-/issues"],
+    ["forgejo", "", undefined, "https://codeberg.org/acme/widgets/issues"],
+    ["bitbucket", "Bitbucket.Org", undefined, "https://bitbucket.org/acme/widgets/issues"],
+    [
+      "gitea",
+      "git.example.test:3000",
+      "http://git.example.test:3000/acme/widgets",
+      "http://git.example.test:3000/acme/widgets/issues",
+    ],
+  ])("offers the %s issue list", async (provider, host, webURL, expected) => {
+    const summary = {
+      ...repoSummaryFixture({ provider, platformHost: host, owner: "acme", name: "widgets" }),
+      web_url: webURL,
+    };
+    mockGet.mockResolvedValue({ data: [summary] });
+    mockPost.mockRejectedValueOnce(new Error("connection lost"));
+
+    render(RepoSummaryPage);
+    await screen.findByRole("button", { name: /acme\s*\/\s*widgets/ });
+    await fireEvent.click(screen.getByRole("button", { name: "New issue" }));
+    await fireEvent.input(screen.getByPlaceholderText("Issue title"), { target: { value: "Keep this draft" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Create issue" }));
+    const link = await screen.findByRole("link", { name: "Open issue list" });
+    expect(link.getAttribute("href")).toBe(expected);
+    expect(link.getAttribute("target")).toBe("_blank");
+    expect(link.getAttribute("rel")).toBe("noopener noreferrer");
+  });
+
+  it.each([
+    [undefined, "error"],
+    [undefined, "unsafe"],
+    ["javascript:alert(1)//", "unsafe"],
+  ])("recovers a missing issue list address with cached address %s and first read %s", async (webURL, firstRead) => {
+    const summary = repoSummaryFixture({
+      provider: "gitea",
+      platformHost: "git.example.test:3000",
+      owner: "acme",
+      name: "widgets",
+    });
+    let reads = 0;
+    mockGet.mockImplementation((path: string) => {
+      if (path.includes("web-url")) {
+        reads++;
+        if (reads === 1) {
+          return Promise.resolve(
+            firstRead === "error" ? { error: "provider unavailable" } : { data: { web_url: "javascript:alert(1)//" } },
+          );
+        }
+        return Promise.resolve({ data: { web_url: "http://git.example.test:3000/prefix/acme/widgets" } });
+      }
+      return Promise.resolve({
+        data: [{ ...summary, web_url: webURL, repo: { ...summary.repo, platform_repo_id: 42 } }],
+      });
+    });
+    mockPost.mockRejectedValue(new Error("connection lost"));
+
+    render(RepoSummaryPage);
+    await screen.findByRole("button", { name: /acme\s*\/\s*widgets/ });
+    await fireEvent.click(screen.getByRole("button", { name: "New issue" }));
+    await fireEvent.input(screen.getByPlaceholderText("Issue title"), { target: { value: "Keep this draft" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Create issue" }));
+    await screen.findByText("Could not load the issue list.", { exact: false });
+    expect(screen.queryByRole("link", { name: "Open issue list" })).toBeNull();
+    expect(mockGet).toHaveBeenCalledWith(
+      "/host/{platform_host}/repo/{provider}/{owner}/{name}/web-url",
+      expect.objectContaining({ params: expect.objectContaining({ query: { platform_repo_id: 42 } }) }),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect((await screen.findByRole("link", { name: "Open issue list" })).getAttribute("href")).toBe(
+      "http://git.example.test:3000/prefix/acme/widgets/issues",
+    );
+    expect(screen.getByDisplayValue("Keep this draft")).toBeTruthy();
+    expect(mockPost).toHaveBeenCalledTimes(1);
+    expect(reads).toBe(2);
   });
 
   it("allows issue creation to retry after a rejected request", async () => {
@@ -1016,12 +1102,12 @@ describe("RepoSummaryPage", () => {
     await fireEvent.submit(createButton);
 
     await waitFor(() => {
-      expect(flash.getFlash()).toMatchObject({
-        message: expect.stringMatching(
-          /issue transport unavailable.*outcome is unknown.*check the issue list before retrying/i,
+      expect(
+        screen.getByText(
+          /couldn't confirm whether it created the issue.*check the issue list before trying again.*issue transport unavailable/i,
         ),
-        tone: "danger",
-      });
+      ).toBeTruthy();
+      expect(flash.getFlash()).toBeNull();
       expect((screen.getByRole("button", { name: "Create issue" }) as HTMLButtonElement).disabled).toBe(true);
     });
 
@@ -1083,12 +1169,12 @@ describe("RepoSummaryPage", () => {
     await fireEvent.submit(screen.getByRole("button", { name: "Create issue" }));
 
     await waitFor(() => {
-      expect(flash.getFlash()).toMatchObject({
-        message: expect.stringMatching(
-          /provider response unavailable.*outcome is unknown.*check the issue list before retrying/i,
+      expect(
+        screen.getByText(
+          /couldn't confirm whether it created the issue.*check the issue list before trying again.*provider response unavailable/i,
         ),
-        tone: "danger",
-      });
+      ).toBeTruthy();
+      expect(flash.getFlash()).toBeNull();
       expect((screen.getByRole("button", { name: "Create issue" }) as HTMLButtonElement).disabled).toBe(true);
     });
 
@@ -1372,5 +1458,201 @@ describe("RepoSummaryPage", () => {
         }) as HTMLTextAreaElement
       ).value,
     ).toBe("Draft issue body with @alice");
+  });
+
+  it("surfaces vulnerability counters, security filters, severity sorting, and alert details", async () => {
+    mockGet.mockImplementation(async (path: string) => {
+      if (path === "/repos/summary") {
+        return {
+          data: [
+            {
+              ...repoSummaryFixture({
+                provider: "github",
+                platformHost: "github.com",
+                owner: "acme",
+                name: "alpha",
+              }),
+              default_platform_host: "github.com",
+              open_pr_count: 0,
+              security: {
+                status: "available",
+                stale: false,
+                partial: false,
+                open_count: 3,
+                critical_count: 1,
+                high_count: 2,
+                medium_count: 0,
+                low_count: 0,
+                unknown_count: 0,
+                highest_severity: "critical",
+                distinct_cve_count: 2,
+                fix_available_count: 1,
+                last_synced_at: "2026-05-01T12:00:00Z",
+                scanners: [
+                  {
+                    scanner_id: "github_dependabot",
+                    scanner_name: "GitHub Dependabot",
+                    kind: "dependency",
+                    source: "provider",
+                    status: "ok",
+                    open_count: 3,
+                    last_synced_at: "2026-05-01T12:00:00Z",
+                  },
+                ],
+              },
+            },
+            {
+              ...repoSummaryFixture({
+                provider: "github",
+                platformHost: "github.com",
+                owner: "acme",
+                name: "beta",
+              }),
+              open_pr_count: 2,
+              security: {
+                status: "available",
+                stale: false,
+                partial: false,
+                open_count: 1,
+                critical_count: 0,
+                high_count: 0,
+                medium_count: 1,
+                low_count: 0,
+                unknown_count: 0,
+                highest_severity: "medium",
+                distinct_cve_count: 0,
+                fix_available_count: 0,
+                last_synced_at: "2026-05-01T12:00:00Z",
+                scanners: [],
+              },
+            },
+            {
+              ...repoSummaryFixture({
+                provider: "gitlab",
+                platformHost: "gitlab.com",
+                owner: "group",
+                name: "gamma",
+              }),
+              security: {
+                status: "unsupported",
+                stale: false,
+                partial: false,
+                open_count: 0,
+                critical_count: 0,
+                high_count: 0,
+                medium_count: 0,
+                low_count: 0,
+                unknown_count: 0,
+                distinct_cve_count: 0,
+                fix_available_count: 0,
+                scanners: [],
+              },
+            },
+          ],
+          error: undefined,
+        };
+      }
+      if (path === "/repo/{provider}/{owner}/{name}/security-alerts") {
+        return {
+          data: {
+            summary: {
+              status: "available",
+              stale: false,
+              partial: false,
+              open_count: 3,
+              critical_count: 1,
+              high_count: 2,
+              medium_count: 0,
+              low_count: 0,
+              unknown_count: 0,
+              highest_severity: "critical",
+              distinct_cve_count: 2,
+              fix_available_count: 1,
+              last_synced_at: "2026-05-01T12:00:00Z",
+              scanners: [
+                {
+                  scanner_id: "github_dependabot",
+                  scanner_name: "GitHub Dependabot",
+                  kind: "dependency",
+                  source: "provider",
+                  status: "ok",
+                  open_count: 3,
+                  last_synced_at: "2026-05-01T12:00:00Z",
+                },
+              ],
+            },
+            alerts: [
+              {
+                scanner_id: "github_dependabot",
+                scanner_name: "GitHub Dependabot",
+                kind: "dependency",
+                external_id: "1",
+                state: "open",
+                severity: "critical",
+                title: "HTTP/2 request smuggling",
+                cve_id: "CVE-2026-1001",
+                advisory_id: "GHSA-aaaa-bbbb-cccc",
+                identifiers: [
+                  { type: "CVE", value: "CVE-2026-1001" },
+                  { type: "GHSA", value: "GHSA-aaaa-bbbb-cccc" },
+                ],
+                package_name: "golang.org/x/net",
+                package_ecosystem: "go",
+                manifest_path: "go.mod",
+                patched_version: "0.25.0",
+                fix_available: true,
+                web_url: "https://github.com/acme/alpha/security/dependabot/1",
+              },
+              {
+                scanner_id: "custom_local_scanner",
+                scanner_name: "",
+                kind: "dependency",
+                external_id: "2",
+                state: "open",
+                severity: "high",
+                title: "Outdated transitive dependency",
+                fix_available: false,
+              },
+            ],
+          },
+          error: undefined,
+        };
+      }
+      return { data: { repositories: [], complete: true }, error: undefined };
+    });
+
+    render(RepoSummaryPage);
+
+    await screen.findByRole("button", { name: /acme\s*\/\s*alpha/ });
+    const vulnCounter = screen.getByRole("button", { name: /4\s+Open vulnerabilities/ });
+    expect(vulnCounter.textContent).toContain("partial");
+    expect(screen.getByText("Security: Unsupported")).toBeTruthy();
+
+    // Clicking the summary counter filters to affected repositories (excludes gamma).
+    await fireEvent.click(vulnCounter);
+    expect(screen.getByRole("button", { name: /acme\s*\/\s*alpha/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: /acme\s*\/\s*beta/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /group\s*\/\s*gamma/ })).toBeNull();
+
+    // Combining with Has CVE narrows to alpha even though alpha has 0 PRs.
+    await fireEvent.click(screen.getByRole("button", { name: /Security/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Has CVE" }));
+    expect(screen.getByRole("button", { name: /acme\s*\/\s*alpha/ })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /acme\s*\/\s*beta/ })).toBeNull();
+
+    // Clicking the repository security indicator opens the alert detail modal.
+    await fireEvent.click(screen.getByRole("button", { name: /3 vulnerabilities · 1 critical · 2 high/ }));
+    const dialog = await screen.findByRole("dialog", { name: /Security alerts for acme\/alpha/ });
+    await waitFor(() => {
+      expect(dialog.textContent).toContain("HTTP/2 request smuggling");
+    });
+    expect(dialog.textContent).toContain("CVE-2026-1001");
+    expect(dialog.textContent).toContain("go/golang.org/x/net");
+    expect(dialog.textContent).toContain("go.mod");
+    expect(dialog.textContent).toContain("Fix: 0.25.0");
+    const alertRows = dialog.querySelectorAll(".security-modal__alert-row");
+    expect(alertRows).toHaveLength(2);
+    expect(alertRows[0]?.textContent).toContain("GitHub Dependabot");
+    expect(alertRows[1]?.textContent).toContain("custom_local_scanner");
   });
 });

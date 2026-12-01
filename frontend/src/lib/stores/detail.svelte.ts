@@ -1,14 +1,15 @@
+import { createAcknowledgedProjections } from "./acknowledged-projections.js";
 import { Effect, Result } from "effect";
-import { SvelteSet } from "svelte/reactivity";
+import { SvelteMap } from "svelte/reactivity";
 import type { AppExecution, AppRuntime } from "../app/runtime.js";
 import { ApiProblemError, TransientTransportError } from "../api/effect-errors.js";
 import { executeGeneratedApiRequest, type GeneratedApi } from "../api/generated-api.js";
 import { retryIdempotentRead } from "../api/retry-policy.js";
+import { nextIdlePeriod } from "../browser/idle.js";
 import type {
   ApprovePRInputBody,
   EditPRContentInputBody,
   GithubStateInputBody,
-  KanbanStatus,
   Label,
   MergeParams,
   PREvent,
@@ -17,6 +18,7 @@ import type {
   UnsetStarredParams,
 } from "../api/types.js";
 import type { ApplySuggestionRequest } from "../utils/markdown-suggestions.js";
+import { recordUntrackedRepoOpen } from "../utils/itemRefHandler.js";
 import {
   isProblem,
   ProblemCodes,
@@ -51,7 +53,7 @@ import {
   type ProviderMutationService,
   type VersionedCommand,
 } from "./ordered-mutations.js";
-import { normalizeKanbanStatus } from "./workflow.svelte.js";
+import { finishPullMerge, isPullMerging as isMerging, pullMergeKey, startPullMerge } from "./pull-merges.svelte.js";
 import { createRecentDetails } from "./recent-details.js";
 import {
   repositoryKeyAllows,
@@ -95,8 +97,6 @@ export interface DetailStoreOptions {
   onDetailSynchronized?: () => void;
   pulls?: {
     loadPulls: () => void;
-    optimisticKanbanUpdate?: (ref: ProviderRouteRef, number: number, status: KanbanStatus) => void;
-    getPullKanbanStatus?: (ref: ProviderRouteRef, number: number) => KanbanStatus | undefined;
     optimisticStarUpdate?: (ref: ProviderRouteRef, number: number, starred: boolean) => void;
   };
   sync?: {
@@ -109,8 +109,12 @@ export interface ProviderActionCallbacks extends MutationCallbacks {
   readonly onProblem?: (problem: ProblemBody) => void;
 }
 
+// "Queued" acknowledges a deferred (merge after CI) request; "Enqueued"
+// means the provider added the pull request to its merge queue, which
+// merges it later. Neither implies the provider merge completed.
 export type MergePullOutcome =
   | { readonly _tag: "Queued" }
+  | { readonly _tag: "Enqueued" }
   | { readonly _tag: "Merged"; readonly cleanupWarning?: string };
 
 export type MergePullCallbacks = Omit<ProviderActionCallbacks, "onSuccess"> & {
@@ -223,7 +227,6 @@ function needsWorkflowApprovalSync(detail: PullDetail | null, enabled: boolean):
 }
 
 export function createDetailStore(opts: DetailStoreOptions) {
-  const mergingPulls = new SvelteSet<string>();
   const runtime = opts.runtime;
   const getPage = opts.getPage ?? (() => "");
   const onDetailSynchronized = opts.onDetailSynchronized ?? (() => {});
@@ -235,6 +238,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
   // Detail envelopes are replaced immutably. Keeping the large event array raw
   // avoids proxying thousands of timeline objects that are never mutated in place.
   let detail = $state.raw<PullDetail | null>(null);
+  const branchUpdates = new SvelteMap<string, { head: string; phase: "submitting" | "requested" | "uncertain" }>();
   // Earlier requests cannot validate a later visit restored from cache.
   let detailCacheTick = $state(0);
   // Lifecycle tick captured when the request that produced the current
@@ -244,6 +248,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
   // Reactive so reconcile effects rerun even when a refreshed envelope's
   // content is identical and `detail` itself is not reassigned.
   let detailEnvelopeTick = $state(0);
+  const acknowledgedMembership = createAcknowledgedProjections();
   let loading = $state(false);
   let syncing = $state(false);
   let storeError = $state<string | null>(null);
@@ -254,6 +259,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
   let detailRequestSequence = 0;
   const latestSuccessfulDetailRequestSequenceBySelection = new Map<string, number>();
   let activeSelectionKey: string | null = null;
+  let detailVisitKey: string | null = null;
   // Tracks the PR (if any) whose local body has been edited since
   // the last server confirmation. While set, background sync paths
   // preserve the local body when applying refreshed server data for
@@ -572,7 +578,12 @@ export function createDetailStore(opts: DetailStoreOptions) {
     pendingCommentMutationStates.set(commentID, { ...current, count: current.count - 1 });
   }
 
-  function rebasePullMutations(ref: DetailRequestRef, authoritative: PullDetail, installEnvelope: () => boolean) {
+  function rebasePullMutations(
+    ref: DetailRequestRef,
+    authoritative: PullDetail,
+    envelopeTick: number,
+    installEnvelope: () => boolean,
+  ) {
     if (!repositoryKeyAllows(ref.repositoryKey, repositoryKeyFromWire(authoritative.repo)))
       return Effect.succeed(false);
     return Effect.gen(function* () {
@@ -625,16 +636,6 @@ export function createDetailStore(opts: DetailStoreOptions) {
           }
         }),
       });
-      const kanban = normalizeKanbanStatus(authoritative.merge_request.KanbanStatus);
-      rebaseEntries.push({
-        key: pullMutationKey(ref, "kanban"),
-        confirmed: Effect.sync(() => {
-          if (isDetailShowingRef(ref) && detail !== null) {
-            detail = { ...detail, merge_request: { ...detail.merge_request, KanbanStatus: kanban } };
-          }
-          pullsDep?.optimisticKanbanUpdate?.(ref, ref.number, kanban);
-        }),
-      });
       const starred = Boolean(authoritative.merge_request.Starred);
       rebaseEntries.push({
         key: pullMutationKey(ref, "star"),
@@ -652,7 +653,9 @@ export function createDetailStore(opts: DetailStoreOptions) {
           confirmed: applyPullCommentState(ref, commentID, state),
         });
       }
-      return yield* mutations.rebaseAll(
+      return yield* acknowledgedMembership.rebase(
+        mutations,
+        envelopeTick,
         Effect.sync(() => {
           const applied = installEnvelope();
           if (applied && detailEnvelopeTick >= detailCacheTick) detailCacheTick = 0;
@@ -669,19 +672,36 @@ export function createDetailStore(opts: DetailStoreOptions) {
     }
   }
 
+  // The list reloads wait for an idle period so they never compete with
+  // installing and painting the detail that triggered them.
   function reconcileListsAfterDetailSync(): void {
-    refreshPullsIfActive();
-    onDetailSynchronized();
+    runtime.runCommand(
+      nextIdlePeriod.pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            refreshPullsIfActive();
+            onDetailSynchronized();
+          }),
+        ),
+      ),
+      { operation: "reconcile lists after pull request detail", safeContext: {}, onFailure: () => {} },
+    );
   }
 
+  // shownNumber is the pull request whose detail started the action, when the
+  // action targets another one, as a native stack merge of another member does.
+  // The shown pull request must still be on screen and is refreshed after; the
+  // target orders the mutation with other actions on it.
   function runPullAction(
     routeRef: ProviderRouteRef,
     number: number,
     operation: string,
     commit: (ref: DetailRequestRef) => Effect.Effect<void, ProviderMutationError, GeneratedApi>,
     callbacks: ProviderActionCallbacks,
+    shownNumber: number = number,
   ): void {
-    const ref = detailRequestRef(routeRef.owner, routeRef.name, number, routeRef);
+    const ref = detailRequestRef(routeRef.owner, routeRef.name, shownNumber, routeRef);
+    const targetRef = shownNumber === number ? ref : detailRequestRef(routeRef.owner, routeRef.name, number, routeRef);
     if (!isDetailShowingRef(ref)) {
       const message = "The selected pull request changed before the provider action started.";
       invokeMutationFailure(callbacks.onFailure, message);
@@ -695,16 +715,16 @@ export function createDetailStore(opts: DetailStoreOptions) {
     let mutationSettled = false;
     const program = Effect.gen(function* () {
       const mutations = yield* ProviderMutations;
-      yield* submitDetailMutation(mutations, ref, {
-        key: pullMutationKey(ref, "actions"),
+      yield* submitDetailMutation(mutations, targetRef, {
+        key: pullMutationKey(targetRef, "actions"),
         baseline: undefined,
         optimistic: undefined,
         apply: () => Effect.void,
-        commit: commit(ref),
+        commit: commit(targetRef),
         refreshOnStale: executeGeneratedApiRequest(`sync after ${operation}`, (client, signal) =>
-          providerUsesHostRoute(ref)
-            ? client.PullRequestsService.syncPullOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-            : client.PullRequestsService.syncPull({ ...providerRouteParams(ref), number: number }, { signal }),
+          providerUsesHostRoute(targetRef)
+            ? client.PullRequestsService.syncPullOnHost({ ...providerHostRouteParams(targetRef), number }, { signal })
+            : client.PullRequestsService.syncPull({ ...providerRouteParams(targetRef), number }, { signal }),
         ).pipe(Effect.asVoid),
       });
       const shouldReconcile = yield* Effect.sync(() => {
@@ -714,7 +734,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
       yield* Effect.sync(refreshPullsIfActive);
       yield* invokeMutationCallback(callbacks.onSuccess);
       yield* invokeMutationCallback(callbacks.onSettled);
-      if (shouldReconcile) yield* refreshDetailOnlyEffect(ref.owner, ref.name, number, ref);
+      if (shouldReconcile) yield* refreshDetailOnlyEffect(ref.owner, ref.name, shownNumber, ref);
     }).pipe(
       Effect.ensuring(
         Effect.gen(function* () {
@@ -775,6 +795,57 @@ export function createDetailStore(opts: DetailStoreOptions) {
               }),
         ).pipe(Effect.asVoid),
       callbacks,
+    );
+  }
+
+  function pullBranchUpdate(ref: ProviderRouteRef, number: number) {
+    const key = pullMergeKey(ref, number);
+    return key === undefined ? undefined : branchUpdates.get(key)?.phase;
+  }
+
+  function updatePullBranch(ref: ProviderRouteRef, number: number, expectedHeadSha: string): void {
+    const key = pullMergeKey(ref, number);
+    // runPullAction would report a navigated-away detail as a failure, which
+    // must not fence this item as uncertain.
+    if (key === undefined || branchUpdates.has(key)) return;
+    if (!isDetailShowingRef(detailRequestRef(ref.owner, ref.name, number, ref))) return;
+    branchUpdates.set(key, { head: expectedHeadSha, phase: "submitting" });
+    runPullAction(
+      ref,
+      number,
+      "update pull request branch",
+      (requestRef) =>
+        executeGeneratedApiRequest("POST update pull request branch", (client, signal) =>
+          providerUsesHostRoute(requestRef)
+            ? client.PullRequestsService.updatePullBranchOnHost(
+                { ...providerHostRouteParams(requestRef), number },
+                { expected_head_sha: expectedHeadSha },
+                { signal },
+              )
+            : client.PullRequestsService.updatePullBranch(
+                { ...providerRouteParams(requestRef), number },
+                { expected_head_sha: expectedHeadSha },
+                { signal },
+              ),
+        ).pipe(Effect.asVoid),
+      {
+        onSuccess: () => {
+          branchUpdates.set(key, { head: expectedHeadSha, phase: "requested" });
+          showFlash("Branch update requested. Waiting for the provider to update the head.", { tone: "info" });
+          if (isDetailShowingRef(detailRequestRef(ref.owner, ref.name, number, ref))) {
+            syncDetailNow(ref.owner, ref.name, number, ref);
+          }
+        },
+        // runPullAction reports onProblem before onFailure. Explicit rejections
+        // clear the fence; unknown outcomes and transport failures stay fenced.
+        onProblem: (problem) => {
+          if (problem.code !== ProblemCodes.mutationOutcomeUnknown) branchUpdates.delete(key);
+        },
+        onFailure: (message) => {
+          if (branchUpdates.has(key)) branchUpdates.set(key, { head: expectedHeadSha, phase: "uncertain" });
+          showFlash(message, { tone: "danger" });
+        },
+      },
     );
   }
 
@@ -846,20 +917,49 @@ export function createDetailStore(opts: DetailStoreOptions) {
     );
   }
 
-  function mergeKey(ref: ProviderRouteRef, number: number): string | undefined {
-    const repositoryKey = ref.repositoryKey;
-    if (!repositoryKey) return undefined;
-    return JSON.stringify([
-      canonicalProvider(ref.provider),
-      resolvedPlatformHost(ref.provider, ref.platformHost),
-      repositoryKeyString(repositoryKey),
-      number,
-    ]);
+  function isPullMerging(ref: ProviderRouteRef, number: number): boolean {
+    return isMerging(ref, number);
   }
 
-  function isPullMerging(ref: ProviderRouteRef, number: number): boolean {
-    const key = mergeKey(ref, number);
-    return key !== undefined && mergingPulls.has(key);
+  function cancelDeferredMerge(ref: ProviderRouteRef, number: number): void {
+    const key = pullMergeKey(ref, number);
+    if (key === undefined || !startPullMerge(key)) return;
+    runPullAction(
+      ref,
+      number,
+      "cancel deferred merge",
+      (ref) =>
+        executeGeneratedApiRequest("DELETE deferred pull request merge", (client, signal) =>
+          providerUsesHostRoute(ref)
+            ? client.PullRequestsService.cancelDeferredMergePullOnHost(
+                { ...providerHostRouteParams(ref), number },
+                { signal },
+              )
+            : client.PullRequestsService.cancelDeferredMergePull({ ...providerRouteParams(ref), number }, { signal }),
+        ).pipe(Effect.asVoid),
+      {
+        onSettled: () => finishPullMerge(key),
+      },
+    );
+  }
+
+  function dequeuePull(ref: ProviderRouteRef, number: number): void {
+    const key = pullMergeKey(ref, number);
+    if (key === undefined || !startPullMerge(key)) return;
+    runPullAction(
+      ref,
+      number,
+      "remove from merge queue",
+      (ref) =>
+        executeGeneratedApiRequest("DELETE pull request merge queue entry", (client, signal) =>
+          providerUsesHostRoute(ref)
+            ? client.PullRequestsService.dequeuePullOnHost({ ...providerHostRouteParams(ref), number }, { signal })
+            : client.PullRequestsService.dequeuePull({ ...providerRouteParams(ref), number }, { signal }),
+        ).pipe(Effect.asVoid),
+      {
+        onSettled: () => finishPullMerge(key),
+      },
+    );
   }
 
   function mergePull(
@@ -868,16 +968,17 @@ export function createDetailStore(opts: DetailStoreOptions) {
     input: MergeParams,
     deferred: boolean,
     callbacks: MergePullCallbacks = {},
+    shownNumber: number = number,
   ): void {
-    const key = mergeKey(ref, number);
+    const key = pullMergeKey(ref, number);
     if (key === undefined) {
       invokeMutationFailure(callbacks.onFailure, "Refresh the pull request to verify its repository before merging.");
       callbacks.onSettled?.();
       return;
     }
-    if (mergingPulls.has(key)) return;
-    mergingPulls.add(key);
+    if (!startPullMerge(key)) return;
     let workspaceCleanupWarning: string | undefined;
+    let addedToMergeQueue = false;
     const commit = (ref: DetailRequestRef) =>
       deferred
         ? executeGeneratedApiRequest("POST deferred pull request merge", (client, signal) =>
@@ -901,6 +1002,11 @@ export function createDetailStore(opts: DetailStoreOptions) {
                 }),
           ).pipe(
             Effect.flatMap((result) => {
+              if (!result.merged && result.queued === true) {
+                return Effect.sync(() => {
+                  addedToMergeQueue = true;
+                });
+              }
               if (!result.merged) {
                 return Effect.fail(
                   new ApiProblemError({
@@ -922,28 +1028,40 @@ export function createDetailStore(opts: DetailStoreOptions) {
             }),
             Effect.asVoid,
           );
-    runPullAction(ref, number, deferred ? "schedule pull request merge" : "merge pull request", commit, {
-      ...callbacks,
-      onSettled: () => {
-        mergingPulls.delete(key);
-        callbacks.onSettled?.();
+    runPullAction(
+      ref,
+      number,
+      deferred ? "schedule pull request merge" : "merge pull request",
+      commit,
+      {
+        ...callbacks,
+        onSettled: () => {
+          finishPullMerge(key);
+          callbacks.onSettled?.();
+        },
+        onSuccess: () => {
+          onDetailSynchronized();
+          if (addedToMergeQueue) {
+            showFlash(`Added ${ref.repoPath} #${number} to the merge queue.`, { tone: "success" });
+            callbacks.onSuccess?.({ _tag: "Enqueued" });
+            return;
+          }
+          if (workspaceCleanupWarning) {
+            showFlash(`Pull request merged, but the workspace was not pruned: ${workspaceCleanupWarning}`, {
+              tone: "warning",
+            });
+          }
+          callbacks.onSuccess?.(
+            deferred
+              ? { _tag: "Queued" }
+              : workspaceCleanupWarning === undefined
+                ? { _tag: "Merged" }
+                : { _tag: "Merged", cleanupWarning: workspaceCleanupWarning },
+          );
+        },
       },
-      onSuccess: () => {
-        onDetailSynchronized();
-        if (workspaceCleanupWarning) {
-          showFlash(`Pull request merged, but the workspace was not pruned: ${workspaceCleanupWarning}`, {
-            tone: "warning",
-          });
-        }
-        callbacks.onSuccess?.(
-          deferred
-            ? { _tag: "Queued" }
-            : workspaceCleanupWarning === undefined
-              ? { _tag: "Merged" }
-              : { _tag: "Merged", cleanupWarning: workspaceCleanupWarning },
-        );
-      },
-    });
+      shownNumber,
+    );
   }
 
   // A refreshed payload whose content matches the displayed detail must
@@ -963,6 +1081,25 @@ export function createDetailStore(opts: DetailStoreOptions) {
   }
 
   function applyDetailAvailability(next: PullDetail): void {
+    const key = pullMergeKey(
+      {
+        provider: next.repo.provider,
+        platformHost: next.repo.platform_host,
+        repositoryKey: repositoryKeyFromWire(next.repo),
+      },
+      next.merge_request.Number,
+    );
+    const update = key === undefined ? undefined : branchUpdates.get(key);
+    if (
+      key !== undefined &&
+      update &&
+      update.phase !== "submitting" &&
+      ((next.platform_head_sha && next.platform_head_sha !== update.head) || next.merge_request.State !== "open")
+    ) {
+      branchUpdates.delete(key);
+      showFlash("Branch changed. Pull request refreshed.", { tone: "info" });
+    }
+
     const sameItem =
       detail !== null &&
       !!repositoryKeyFromWire(next.repo) &&
@@ -1053,6 +1190,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
     ++syncGeneration;
     ++selectionGeneration;
     activeSelectionKey = null;
+    acknowledgedMembership.clear();
     activeLoad = null;
     latestSuccessfulDetailRequestSequenceBySelection.clear();
     detail = null;
@@ -1077,6 +1215,28 @@ export function createDetailStore(opts: DetailStoreOptions) {
     );
   }
 
+  function beginDetailVisit(owner: string, name: string, number: number, options: DetailRequestOptions): void {
+    const requestRef = detailRequestRef(owner, name, number, options);
+    const visitKey = providerItemKey({
+      provider: requestRef.provider,
+      platformHost: concretePlatformHost(requestRef),
+      owner,
+      name,
+      number,
+    });
+    if (detailVisitKey !== visitKey) {
+      detailVisitKey = visitKey;
+      recordUntrackedRepoOpen(runtime, {
+        provider: requestRef.provider,
+        host: concretePlatformHost(requestRef),
+        owner,
+        name,
+        item_type: "pr",
+        number,
+      });
+    }
+  }
+
   function startDetailLoad(owner: string, name: string, number: number, options: DetailRequestOptions): void {
     const syncMode = options.sync ?? true;
     const requestRef = detailRequestRef(owner, name, number, options);
@@ -1084,7 +1244,9 @@ export function createDetailStore(opts: DetailStoreOptions) {
     // sync mode joins the in-flight load and may promote the sync
     // intent if its requested mode is stronger.
     const key = prKey(requestRef);
+    beginDetailVisit(owner, name, number, options);
     if (activeSelectionKey !== key) {
+      acknowledgedMembership.clear();
       rememberDetail();
       const previous = requestRef.repositoryKey
         ? recentDetails.get(JSON.stringify([key, requestRef.repoPath]))
@@ -1182,7 +1344,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
       }
       reconcileListsAfterDetailSync();
       if (gen !== syncGeneration) return;
-      const applied = yield* rebasePullMutations(requestRef, data, () => {
+      const applied = yield* rebasePullMutations(requestRef, data, envelopeTick, () => {
         if (gen !== syncGeneration || activeSelectionKey !== key) return false;
         const didApply = applyEnvelopeAt(envelopeTick, () => {
           applyDetailAvailability(data);
@@ -1389,7 +1551,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
               latestSuccessfulDetailRequestSequenceBySelection.set(key, requestSequence);
               const next: PullDetail = { ...data, events: data.events ?? [] };
               let supersededWhileInstalling = false;
-              const applied = yield* rebasePullMutations(ref, next, () => {
+              const applied = yield* rebasePullMutations(ref, next, envelopeTick, () => {
                 const installStatus = ownership();
                 if (installStatus === "irrelevant") return false;
                 if (installStatus === "superseded") {
@@ -1437,7 +1599,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
         Effect.tap(() => Effect.sync(reconcileListsAfterDetailSync)),
         Effect.flatMap((next) =>
           Effect.gen(function* () {
-            const applied = yield* rebasePullMutations(ref, next, () => {
+            const applied = yield* rebasePullMutations(ref, next, envelopeTick, () => {
               if (!isCurrent()) return false;
               storeError = null;
               const didApply = applyEnvelopeAt(envelopeTick, () => {
@@ -1446,7 +1608,15 @@ export function createDetailStore(opts: DetailStoreOptions) {
               if (didApply) noteObservedFetchedAt(next.detail_fetched_at);
               return didApply;
             });
-            return applied;
+            // An overlapping read may already carry this synchronized action context.
+            return (
+              applied ||
+              (isCurrent() &&
+                detail?.merge_request.State === next.merge_request.State &&
+                detail?.reviewed_head_sha === next.reviewed_head_sha &&
+                detail?.platform_head_sha === next.platform_head_sha &&
+                detail?.merge_request.HeadRepoCloneURL === next.merge_request.HeadRepoCloneURL)
+            );
           }),
         ),
         Effect.ensuring(
@@ -1477,6 +1647,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
     const ref = detailRequestRef(owner, name, number, identity);
     activeLoad = null;
     if (activeSelectionKey !== prKey(ref)) {
+      acknowledgedMembership.clear();
       detailLoaded = false;
       discussionLoaded = false;
     }
@@ -1521,7 +1692,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
       const workflow = yield* DetailWorkflow;
       const next = yield* workflow.refreshCI(key, request);
       if (gen !== syncGeneration) return;
-      yield* rebasePullMutations(ref, next, () => {
+      yield* rebasePullMutations(ref, next, envelopeTick, () => {
         if (gen !== syncGeneration || !isDetailShowingRef(ref)) return false;
         storeError = null;
         const didApply = applyEnvelopeAt(envelopeTick, () => {
@@ -1557,102 +1728,6 @@ export function createDetailStore(opts: DetailStoreOptions) {
         const message = detailReadErrorMessage(failure);
         showFlash(message, { tone: "danger" });
         invokeMutationFailure(callbacks.onFailure, message);
-      },
-    });
-  }
-
-  function updateKanbanState(routeRef: ProviderRouteRef, number: number, status: KanbanStatus): void {
-    const ref = detailRequestRef(routeRef.owner, routeRef.name, number, routeRef);
-    const prevDetailStatus =
-      isDetailShowingRef(ref) && detail !== null ? normalizeKanbanStatus(detail.merge_request.KanbanStatus) : undefined;
-    const prevPullsStatus = pullsDep?.getPullKanbanStatus?.(ref, number);
-    type KanbanProjection = {
-      readonly detail?: KanbanStatus;
-      readonly pulls?: KanbanStatus;
-    };
-    let mutationSettled = false;
-    let mutationTick = 0;
-    const apply = (projection: KanbanProjection) =>
-      Effect.sync(() => {
-        if (projection.detail !== undefined && isDetailShowingRef(ref) && detail !== null) {
-          detail = {
-            ...detail,
-            merge_request: { ...detail.merge_request, KanbanStatus: projection.detail },
-          };
-          detailEnvelopeTick = Math.max(detailEnvelopeTick, mutationTick);
-        }
-        if (projection.pulls !== undefined) {
-          pullsDep?.optimisticKanbanUpdate?.(ref, number, projection.pulls);
-        }
-      });
-    const program = Effect.gen(function* () {
-      const mutations = yield* ProviderMutations;
-      mutationTick = nextWorkspaceLifecycleTick();
-      const commit = executeGeneratedApiRequest<void>("PUT pull request kanban state", (client, signal) =>
-        providerUsesHostRoute(ref)
-          ? client.PullRequestsService.setKanbanStateOnHost(
-              { ...providerHostRouteParams(ref), number: number },
-              { status },
-              { signal },
-            )
-          : client.PullRequestsService.setKanbanState(
-              { ...providerRouteParams(ref), number: number },
-              { status },
-              { signal },
-            ),
-      ).pipe(Effect.as<KanbanProjection>({ detail: status, pulls: status }));
-      const refreshOnStale = executeGeneratedApiRequest(
-        "sync pull request after stale kanban mutation",
-        (client, signal) =>
-          providerUsesHostRoute(ref)
-            ? client.PullRequestsService.syncPullOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-            : client.PullRequestsService.syncPull({ ...providerRouteParams(ref), number: number }, { signal }),
-      ).pipe(
-        Effect.map((next): KanbanProjection => {
-          const confirmed = normalizeKanbanStatus(next.merge_request.KanbanStatus);
-          return { detail: confirmed, pulls: confirmed };
-        }),
-      );
-      yield* submitDetailMutation(mutations, ref, {
-        key: pullMutationKey(ref, "kanban"),
-        baseline: {
-          ...(prevDetailStatus !== undefined && { detail: prevDetailStatus }),
-          ...(prevPullsStatus !== undefined && { pulls: prevPullsStatus }),
-        },
-        optimistic: {
-          ...(prevDetailStatus !== undefined && { detail: status }),
-          pulls: status,
-        },
-        apply,
-        commit,
-        refreshOnStale,
-      });
-      mutationSettled = true;
-      refreshPullsIfActive();
-      if (isDetailShowingRef(ref)) {
-        yield* refreshDetailOnlyEffect(ref.owner, ref.name, number, ref);
-      }
-    });
-    runtime.runCommand(program, {
-      operation: "update pull request kanban state",
-      safeContext: {
-        provider: ref.provider,
-        platformHost: concretePlatformHost(ref),
-        owner: ref.owner,
-        name: ref.name,
-        number,
-      },
-      onFailure: (failure) => {
-        if (mutationSettled) {
-          showFlash("Kanban state was updated, but the latest pull request could not be refreshed.", {
-            tone: "danger",
-          });
-          return;
-        }
-        const message = providerMutationFailureMessage(failure, "failed to update kanban state");
-        showFlash(message, { tone: "danger" });
-        pullsDep?.loadPulls();
-        if (isDetailShowingRef(ref)) loadDetail(ref.owner, ref.name, number, ref);
       },
     });
   }
@@ -1732,13 +1807,19 @@ export function createDetailStore(opts: DetailStoreOptions) {
             detail = { ...detail, merge_request: { ...detail.merge_request, labels: nextLabels } };
           }
         });
+      const acknowledge = (confirmed: Label[]) =>
+        Effect.sync(() => {
+          if (activeSelectionKey === prKey(ref) || activeSelectionKey === prKey({ ...ref, repositoryKey: undefined })) {
+            acknowledgedMembership.record(key, nextWorkspaceLifecycleTick(), apply(confirmed));
+          }
+        });
       yield* submitDetailMutation(mutations, ref, {
         key,
         baseline: previousLabels,
         optimistic: labels,
         apply,
-        commit,
-        refreshOnStale,
+        commit: commit.pipe(Effect.tap(acknowledge)),
+        refreshOnStale: refreshOnStale.pipe(Effect.tap(acknowledge)),
       });
       yield* Effect.sync(refreshPullsIfActive);
       yield* invokeMutationCallback(callbacks.onSuccess);
@@ -1805,13 +1886,19 @@ export function createDetailStore(opts: DetailStoreOptions) {
             };
           }
         });
+      const acknowledge = (confirmed: string[]) =>
+        Effect.sync(() => {
+          if (activeSelectionKey === prKey(ref) || activeSelectionKey === prKey({ ...ref, repositoryKey: undefined })) {
+            acknowledgedMembership.record(key, nextWorkspaceLifecycleTick(), apply(confirmed));
+          }
+        });
       yield* submitDetailMutation(mutations, ref, {
         key,
         baseline: previousAssignees,
         optimistic: assignees,
         apply,
-        commit,
-        refreshOnStale,
+        commit: commit.pipe(Effect.tap(acknowledge)),
+        refreshOnStale: refreshOnStale.pipe(Effect.tap(acknowledge)),
       });
       yield* Effect.sync(refreshPullsIfActive);
       yield* invokeMutationCallback(callbacks.onSuccess);
@@ -1878,13 +1965,19 @@ export function createDetailStore(opts: DetailStoreOptions) {
             };
           }
         });
+      const acknowledge = (confirmed: string[]) =>
+        Effect.sync(() => {
+          if (activeSelectionKey === prKey(ref) || activeSelectionKey === prKey({ ...ref, repositoryKey: undefined })) {
+            acknowledgedMembership.record(key, nextWorkspaceLifecycleTick(), apply(confirmed));
+          }
+        });
       yield* submitDetailMutation(mutations, ref, {
         key,
         baseline: previousReviewers,
         optimistic: reviewers,
         apply,
-        commit,
-        refreshOnStale,
+        commit: commit.pipe(Effect.tap(acknowledge)),
+        refreshOnStale: refreshOnStale.pipe(Effect.tap(acknowledge)),
       });
       yield* Effect.sync(refreshPullsIfActive);
       yield* invokeMutationCallback(callbacks.onSuccess);
@@ -2013,7 +2106,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
         ).pipe(
           Effect.map((response): PullDetail => ({ ...response, events: response.events ?? [] })),
           Effect.tap((response) =>
-            rebasePullMutations(ref, response, () => {
+            rebasePullMutations(ref, response, refreshTick, () => {
               if (!isDetailShowingRef(ref)) return false;
               return applyEnvelopeAt(refreshTick, () => {
                 applyRefreshedDetail(withPreservedLocalBody(response));
@@ -2041,7 +2134,7 @@ export function createDetailStore(opts: DetailStoreOptions) {
       }
       const confirmed = confirmedDetail;
       if (confirmed !== undefined) {
-        yield* rebasePullMutations(ref, confirmed.detail, () => {
+        yield* rebasePullMutations(ref, confirmed.detail, confirmed.envelopeTick, () => {
           if (!isDetailShowingRef(ref)) return false;
           return applyEnvelopeAt(confirmed.envelopeTick, () => {
             applyRefreshedDetail(withPreservedLocalBody(confirmed.detail));
@@ -2652,15 +2745,10 @@ export function createDetailStore(opts: DetailStoreOptions) {
         optimistic: undefined,
         apply: () => Effect.void,
         commit,
-        refreshOnStale: executeGeneratedApiRequest(
-          "sync pull request after stale discussion reply",
-          (client, signal) =>
-            providerUsesHostRoute(ref)
-              ? client.PullRequestsService.syncPullOnHost(
-                  { ...providerHostRouteParams(ref), number: number },
-                  { signal },
-                )
-              : client.PullRequestsService.syncPull({ ...providerRouteParams(ref), number: number }, { signal }),
+        refreshOnStale: executeGeneratedApiRequest("sync pull request after stale discussion reply", (client, signal) =>
+          providerUsesHostRoute(ref)
+            ? client.PullRequestsService.syncPullOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
+            : client.PullRequestsService.syncPull({ ...providerRouteParams(ref), number: number }, { signal }),
         ).pipe(Effect.asVoid),
       });
       const shouldReconcile = yield* Effect.sync(() => {
@@ -2831,6 +2919,10 @@ export function createDetailStore(opts: DetailStoreOptions) {
     getDetailLoaded,
     getDiscussionLoaded,
     clearDetail,
+    beginDetailVisit,
+    endDetailVisit: () => {
+      detailVisitKey = null;
+    },
     loadDetail,
     refreshDetailOnly,
     refreshDetailOnlyEffect,
@@ -2838,7 +2930,6 @@ export function createDetailStore(opts: DetailStoreOptions) {
     syncDetailEffect,
     syncDetailNow,
     refreshPendingCI,
-    updateKanbanState,
     setPullState,
     setPullLabels,
     setPullAssignees,
@@ -2846,8 +2937,12 @@ export function createDetailStore(opts: DetailStoreOptions) {
     approvePull,
     requestPullChanges,
     markPullReady,
+    updatePullBranch,
+    pullBranchUpdate,
     approvePullWorkflows,
     mergePull,
+    cancelDeferredMerge,
+    dequeuePull,
     isPullMerging,
     updatePRContent,
     setLocalPRBody,

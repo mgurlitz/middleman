@@ -14,10 +14,11 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/shurcooL/githubv4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/forge/internal/db"
 	platformgithub "go.kenn.io/forge/platform/github"
 )
 
@@ -114,6 +115,7 @@ func TestConvertGQLCommentsPreservesMinimizedVisibility(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			visibility := tt.convert()
 			require.Contains(t, visibility, fullDatabaseID)
 			assert.Equal(t, platformgithub.CommentVisibility{Hidden: true, Reason: "OFF_TOPIC"}, visibility[fullDatabaseID])
@@ -150,6 +152,7 @@ func TestConvertGQLCommentsRecordsObservedVisibleComments(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			visibility := tt.convert()
 			require.Contains(t, visibility, int64(74))
 			assert.Equal(t, platformgithub.CommentVisibility{}, visibility[74])
@@ -237,6 +240,7 @@ func TestGraphQLFetcherPaginatesCommentVisibility(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			var cursor string
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				var request struct {
@@ -275,7 +279,8 @@ func TestGraphQLFetcherFetchesCurrentCommentVisibility(t *testing.T) {
 			name:     "pull request",
 			queryKey: "pullRequest(number:",
 			fetch: func(ctx context.Context, fetcher *GraphQLFetcher) (map[int64]platformgithub.CommentVisibility, error) {
-				return fetcher.FetchPullRequestCommentVisibility(ctx, "owner", "repo", 7)
+				visibility, _, err := fetcher.FetchPullRequestCommentVisibility(ctx, "owner", "repo", 7)
+				return visibility, err
 			},
 		},
 		{
@@ -289,6 +294,7 @@ func TestGraphQLFetcherFetchesCurrentCommentVisibility(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, _ := io.ReadAll(r.Body)
 				assert.Contains(t, string(body), tt.queryKey)
@@ -325,6 +331,7 @@ func TestAdaptComment(t *testing.T) {
 		UpdatedAt:      now,
 	}
 	gql.Author.Login = "bob"
+	gql.Author.Typename = "Bot"
 
 	c := adaptComment(&gql)
 
@@ -332,6 +339,7 @@ func TestAdaptComment(t *testing.T) {
 	assert.Equal("LGTM", c.GetBody())
 	assert.Equal("https://github.com/acme/widgets/issues/7#issuecomment-100", c.GetHTMLURL())
 	assert.Equal("bob", c.GetUser().GetLogin())
+	assert.Equal("Bot", c.GetUser().GetType())
 }
 
 func TestAdaptReview(t *testing.T) {
@@ -347,6 +355,7 @@ func TestAdaptReview(t *testing.T) {
 		SubmittedAt: now,
 	}
 	gql.Author.Login = "carol"
+	gql.Author.Typename = "User"
 
 	r := adaptReview(&gql)
 
@@ -354,6 +363,7 @@ func TestAdaptReview(t *testing.T) {
 	assert.Equal("Looks good", r.GetBody())
 	assert.Equal("APPROVED", r.GetState())
 	assert.Equal("carol", r.GetUser().GetLogin())
+	assert.Equal("User", r.GetUser().GetType())
 }
 
 func TestAdaptCommit(t *testing.T) {
@@ -474,6 +484,42 @@ func TestNormalizeGraphQLChecksBreaksSuiteTieByRunID(t *testing.T) {
 	assert.Empty(checks[0].Conclusion)
 }
 
+func TestNormalizeGraphQLChecksKeepsCancelledRunOfNewerSuite(t *testing.T) {
+	t.Parallel()
+
+	assert := assert.New(t)
+	require := require.New(t)
+
+	// A rerun in an older suite passed after a newer suite's run of the same
+	// check was cancelled, so the passing run has the higher ID. GitHub still
+	// shows the cancelled run.
+	passed := platformgithub.GraphQLCheckRunFields{
+		DatabaseId: 40_000_000_200,
+		Name:       "required gate",
+		Status:     "COMPLETED",
+		Conclusion: "SUCCESS",
+	}
+	passed.CheckSuite.DatabaseId = 7_000_000_001
+	cancelled := platformgithub.GraphQLCheckRunFields{
+		DatabaseId: 40_000_000_100,
+		Name:       "required gate",
+		Status:     "COMPLETED",
+		Conclusion: "CANCELLED",
+	}
+	cancelled.CheckSuite.DatabaseId = 7_000_000_002
+	contexts := []platformgithub.GraphQLCheckContext{
+		{Typename: "CheckRun", CheckRun: passed},
+		{Typename: "CheckRun", CheckRun: cancelled},
+	}
+
+	runs, statuses := splitCheckContexts(contexts)
+	checks := normalizeCIChecks(runs, statuses)
+
+	require.Len(checks, 1)
+	assert.Equal("cancelled", checks[0].Conclusion)
+	assert.Equal([]db.MergeQueueFailedCheck{{Name: "required gate"}}, mergeGroupFailedChecks(contexts))
+}
+
 func TestAdaptCheckRunURLSanitization(t *testing.T) {
 	t.Parallel()
 
@@ -528,22 +574,6 @@ func TestGraphqlRateTransport(t *testing.T) {
 	assert.Equal(1, rt.RequestsThisHour())
 	assert.Equal(4999, rt.Remaining())
 	assert.Equal(5000, rt.RateLimit())
-}
-
-func TestGraphQLFetcherRateTracker(t *testing.T) {
-	t.Parallel()
-
-	d := openTestDB(t)
-	rt := NewRateTracker(d, "github.com", "host", "graphql")
-	f := NewGraphQLFetcher(testTokenSource("fake-token"), "github.com", rt, nil)
-	require.Same(t, rt, f.RateTracker())
-}
-
-func TestGraphQLFetcherRateTrackerNil(t *testing.T) {
-	t.Parallel()
-
-	f := NewGraphQLFetcher(testTokenSource("fake-token"), "github.com", nil, nil)
-	require.Nil(t, f.RateTracker())
 }
 
 func TestGraphQLFetcherRateTrackerNilReceiver(t *testing.T) {
@@ -770,6 +800,11 @@ func TestGraphQLFetcherFetchRepoPRsIncludesTimelineEvents(t *testing.T) {
 				"id":"RE_1",
 				"actor":{"login":"opener"},
 				"createdAt":"` + now + `"
+			},{
+				"__typename":"AddedToMergeQueueEvent",
+				"id":"AMQE_1",
+				"actor":{"login":"queuer"},
+				"createdAt":"` + now + `"
 			}],"pageInfo":{"hasNextPage":false,"endCursor":""}}
 		}],"pageInfo":{"hasNextPage":false,"endCursor":""}}}}}`))
 	}))
@@ -784,11 +819,11 @@ func TestGraphQLFetcherFetchRepoPRsIncludesTimelineEvents(t *testing.T) {
 	require.NotNil(result)
 	require.Len(result.PullRequests, 1)
 	require.Len(result.PullRequests[0].Comments, 2)
-	assert.Equal("MEMBER", result.PullRequests[0].Comments[0].GetAuthorAssociation()) //nolint:staticcheck // Fixture represents GraphQL, not an Events payload.
+	assert.Equal("MEMBER", result.PullRequests[0].Comments[0].GetAuthorAssociation()) // Fixture represents GraphQL, not an Events payload.
 	assert.Nil(result.PullRequests[0].Comments[1].AuthorAssociation)                  //nolint:staticcheck // Fixture represents GraphQL, not an Events payload.
 	require.True(sawTimelineItems)
 	require.True(sawNativeStackFields)
-	require.Len(result.PullRequests[0].TimelineEvents, 7)
+	require.Len(result.PullRequests[0].TimelineEvents, 8)
 	require.NotNil(result.PullRequests[0].NativeStack)
 	assert.Equal(7, result.PullRequests[0].NativeStack.Number)
 
@@ -827,6 +862,10 @@ func TestGraphQLFetcherFetchRepoPRsIncludesTimelineEvents(t *testing.T) {
 	assert.Equal("reopened", reopened.EventType)
 	assert.Equal("RE_1", reopened.NodeID)
 	assert.Equal("opener", reopened.Actor)
+	queued := result.PullRequests[0].TimelineEvents[7]
+	assert.Equal("added_to_merge_queue", queued.EventType)
+	assert.Equal("AMQE_1", queued.NodeID)
+	assert.Equal("queuer", queued.Actor)
 	assert.True(result.PullRequests[0].TimelineComplete)
 }
 
@@ -879,7 +918,7 @@ func TestGraphQLFetcherFetchRepoIssuesUsesIssueTimelineFragments(t *testing.T) {
 					"number":22,
 					"title":"Fix issue",
 					"url":"https://github.com/owner/repo/pull/22",
-					"repository":{"owner":{"login":"owner"},"name":"repo"}
+					"repository":{"owner":{"login":"owner"},"name":"repo","databaseId":1987654321}
 				}
 			},{
 				"__typename":"ClosedEvent",
@@ -909,6 +948,7 @@ func TestGraphQLFetcherFetchRepoIssuesUsesIssueTimelineFragments(t *testing.T) {
 	assert.Equal("bob", result.Issues[0].TimelineEvents[0].Assignee)
 	assert.Equal("cross_referenced", result.Issues[0].TimelineEvents[1].EventType)
 	assert.Equal(22, result.Issues[0].TimelineEvents[1].SourceNumber)
+	assert.Equal(int64(1987654321), result.Issues[0].TimelineEvents[1].SourceRepoID)
 	assert.Equal("Fix issue", result.Issues[0].TimelineEvents[1].SourceTitle)
 	assert.Equal("closed", result.Issues[0].TimelineEvents[2].EventType)
 	assert.Equal("closer", result.Issues[0].TimelineEvents[2].Actor)
@@ -1380,4 +1420,55 @@ func TestNormalizeBulkCI_LatestCheckRunPerNameWins(t *testing.T) {
 	require.Len(t, checks, 1)
 	assert.Equal("build", checks[0].Name)
 	assert.Equal("success", checks[0].Conclusion)
+}
+
+func TestFetchRepoPRsByIDChunksAndDropsClosedNodes(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	var batches [][]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Query     string
+			Variables struct {
+				IDs []string `json:"ids"`
+			}
+		}
+		if !assert.NoError(json.NewDecoder(r.Body).Decode(&request)) {
+			return
+		}
+		assert.Contains(request.Query, "... on PullRequest")
+		batches = append(batches, request.Variables.IDs)
+		var nodes []any
+		for _, id := range request.Variables.IDs {
+			number, err := strconv.Atoi(id)
+			assert.NoError(err)
+			if number == 2 {
+				nodes = append(nodes, nil)
+				continue
+			}
+			node := bulkRefreshTestNode(number, time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), false)
+			if number == 3 {
+				node["state"] = "CLOSED"
+			}
+			nodes = append(nodes, node)
+		}
+		assert.NoError(json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"nodes": nodes}}))
+	}))
+	t.Cleanup(server.Close)
+	fetcher := NewGraphQLFetcherWithClient(githubv4.NewEnterpriseClient(server.URL, server.Client()), nil)
+	result, err := fetcher.FetchRepoPRsByID(t.Context(), "owner", "repo", []string{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"}, false)
+	require.NoError(err)
+	assert.Equal([][]string{{"1", "2", "3", "4", "5", "6", "7", "8", "9", "10"}, {"11"}}, batches)
+	var numbers []int
+	for _, pr := range result.PullRequests {
+		numbers = append(numbers, pr.PR.GetNumber())
+	}
+	assert.Equal([]int{1, 4, 5, 6, 7, 8, 9, 10, 11}, numbers)
+}
+
+func TestClosedTimelineBotLogin(t *testing.T) {
+	event, ok := adaptPullRequestTimelineEvent(&platformgithub.GraphQLPullRequestTimelineItem{Typename: "ClosedEvent", ClosedEvent: platformgithub.GraphQLLifecycleEvent{Actor: &platformgithub.GraphQLActorRef{Login: "automation", Typename: "Bot"}}})
+	require.True(t, ok)
+	assert.Equal(t, "automation[bot]", event.Actor)
 }

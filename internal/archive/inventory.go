@@ -23,7 +23,6 @@ func (s *Service) inventoryPage(ctx context.Context, repo resolvedRepository, st
 		RepoID: repo.ID, ItemType: itemType,
 		RefreshReason:  db.ArchiveRefreshReasonInitial,
 		ScanGeneration: scan.Generation, InputCursor: scan.Cursor(),
-		Now: s.now(),
 	}
 	if !archiveInventorySupported(repo, itemType) {
 		commit.Exhausted = true
@@ -46,7 +45,6 @@ func (s *Service) inventoryPage(ctx context.Context, repo resolvedRepository, st
 		switch itemType {
 		case db.ArchiveItemTypeIssue:
 			page, err := repo.Issues.ListIssuesPage(requestCtx, repo.Ref, query)
-			preempted := archivePreempted(ctx, requestCtx)
 			featureDisabled := archiveInventoryFeatureDisabled(err, itemType)
 			deferred := complete(err, true)
 			if featureDisabled {
@@ -58,9 +56,6 @@ func (s *Service) inventoryPage(ctx context.Context, repo resolvedRepository, st
 				return &featureDeferredError{FeatureDeferral: *deferred, providerAttempted: true}
 			}
 			if err != nil {
-				if preempted {
-					return errRequestPreempted
-				}
 				return s.recordScanFailure(ctx, repo, kind, scan.Generation, fmt.Errorf(
 					"list historical issues for %s: %w", archiveRepoIdentityKey(repo.Ref), err,
 				))
@@ -72,7 +67,6 @@ func (s *Service) inventoryPage(ctx context.Context, repo resolvedRepository, st
 			}
 		case db.ArchiveItemTypeMergeRequest:
 			page, err := repo.MergeRequests.ListMergeRequestsPage(requestCtx, repo.Ref, query)
-			preempted := archivePreempted(ctx, requestCtx)
 			featureDisabled := archiveInventoryFeatureDisabled(err, itemType)
 			deferred := complete(err, true)
 			if featureDisabled {
@@ -84,9 +78,6 @@ func (s *Service) inventoryPage(ctx context.Context, repo resolvedRepository, st
 				return &featureDeferredError{FeatureDeferral: *deferred, providerAttempted: true}
 			}
 			if err != nil {
-				if preempted {
-					return errRequestPreempted
-				}
 				return s.recordScanFailure(ctx, repo, kind, scan.Generation, fmt.Errorf(
 					"list historical merge requests for %s: %w", archiveRepoIdentityKey(repo.Ref), err,
 				))
@@ -133,6 +124,7 @@ func archiveInventoryFeatureDisabled(err error, itemType db.ArchiveItemType) boo
 // and blocked scans are already durably recorded. Both halt the current
 // traversal without failing it.
 func (s *Service) commitInventoryPage(ctx context.Context, commit db.ArchiveInventoryCommit) (bool, error) {
+	commit.Now = s.now()
 	err := s.db.CommitArchiveInventoryPage(ctx, commit)
 	if _, ok := errors.AsType[*db.StaleArchiveScanError](err); ok {
 		return true, nil

@@ -38,6 +38,8 @@
     flattenBelowPx?: number;
     /** Route-bound tab, when the surface has one. */
     routeTabKey?: string | undefined;
+    /** A new request reveals the route tab even when its key has not changed. */
+    routeNavigation?: object | null;
     /** A tab was clicked. Surfaces route this through navigate(). */
     onSelectTab?: ((tabKey: string) => void) | undefined;
     /**
@@ -65,6 +67,7 @@
     leafLabel = "Detail pane group",
     flattenBelowPx = 720,
     routeTabKey = undefined,
+    routeNavigation = null,
     onSelectTab = undefined,
     onFocusPane = undefined,
     paneLeafExtras = undefined,
@@ -114,6 +117,10 @@
     // strip would snap straight back to the route's pane.
     return flattenTabbedPanelTree(tree, layout.lastFocusedTabKey() ?? routeTabKey ?? undefined);
   });
+  // What TabbedPanelTree draws. It keeps the stored shape, so a pane becoming
+  // unavailable (an inline workspace released when the selection moves on) hides
+  // its leaf instead of moving the surviving panes and remounting them.
+  const drawnTree = $derived(flattened ? activeTree : layout.drawTree(availableTabs));
 
   // Leaves that render at all: everything when nothing holds the zoom, and only
   // the zoomed leaf when something does. A zoom covers its siblings entirely, so
@@ -394,15 +401,18 @@
   // including as a consequence of a zoom being placed. Re-asserting on every such
   // change silently undid any zoom on a non-route leaf the moment it was made
   // (Expand Terminal, Maximize pane), so it applies only when the route names a
-  // different pane than last applied, or names one that just became available.
+  // different pane, becomes available, or receives an explicit navigation request.
   let appliedRouteTabKey: string | null = null;
+  let appliedRouteNavigation: object | null = null;
   $effect(() => {
     const key = routeTabKey;
+    const navigation = routeNavigation;
     if (!key || !tabs.some((tab) => tab.key === key && tab.available)) {
       appliedRouteTabKey = null;
       return;
     }
-    if (appliedRouteTabKey === key) return;
+    if (appliedRouteTabKey === key && (!navigation || appliedRouteNavigation === navigation)) return;
+    appliedRouteNavigation = navigation;
     appliedRouteTabKey = key;
     lastReportedFocus = key;
     untrack(() => {
@@ -447,11 +457,11 @@
   onfocusin={handleLayoutFocusIn}
   onfocusout={handleLayoutFocusOut}
 >
-  {#if activeTree}
+  {#if activeTree && drawnTree}
     <div class="detail-pane-tree">
       <TabbedPanelTree
         dragScope={layout.dragScope}
-        node={activeTree}
+        node={drawnTree}
         tabs={descriptors}
         activeTabKey={activeInputTabKey}
         {tablistLabel}

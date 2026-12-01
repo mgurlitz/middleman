@@ -13,6 +13,32 @@ import (
 
 var ErrWorkspaceSetupInProgress = errors.New("workspace setup is still in progress")
 
+// activityPageScanFactor bounds an activity walk to this many index entries per
+// requested row. Pages with sparser repository membership sort their own rows.
+const activityPageScanFactor = 80
+
+// activityPageWalks reports whether enough allow-listed rows occur within the
+// activity index scan bound. On error it keeps the repository-led plan.
+func (d *DB) activityPageWalks(ctx context.Context, table, activity string, repoIDs []int64, limit, offset int) bool {
+	offset = max(offset, 0)
+	bound := (limit + offset) * activityPageScanFactor
+	if limit <= 0 {
+		return false
+	}
+	var matched int
+	probeArgs := []any{bound}
+	repoCond := repoIDCondition("recent.repo_id", repoIDs, &probeArgs)
+	probeArgs = append(probeArgs, limit+offset)
+	err := d.roStmts.QueryRowContext(ctx, fmt.Sprintf(`WITH recent AS (
+		SELECT +repo_id AS repo_id FROM %s ORDER BY %s DESC, id DESC LIMIT ?
+	)
+	SELECT count(*) FROM (
+		SELECT 1 FROM recent
+		WHERE %s LIMIT ?
+	)`, table, activity, repoCond), probeArgs...).Scan(&matched)
+	return err == nil && matched >= limit+offset
+}
+
 // listSearchCondition returns a SQL condition and args for a free-text search.
 // Unquoted whitespace-separated terms are ANDed; negated terms (see
 // ParseSearchQuery) must match none of the searched fields. Within each term,
@@ -145,6 +171,14 @@ func sqlPlaceholders(count int) string {
 		parts[i] = "?"
 	}
 	return strings.Join(parts, ",")
+}
+
+// exactItemKeysCondition selects exact keys before ordering, so an unanalyzed
+// database seeks the unique index instead of walking repository activity history.
+func exactItemKeysCondition(table, alias string, conds []string) string {
+	keys := alias + ".repo_id, " + alias + ".number"
+	return "(" + keys + ") IN (SELECT " + keys + " FROM " + table + " " + alias +
+		" JOIN forge_repos r ON r.id = " + alias + ".repo_id WHERE " + strings.Join(conds, " AND ") + ")"
 }
 
 func canonicalRepoIdentifier(host, owner, name string) (string, string, string) {
@@ -871,22 +905,188 @@ func (d *DB) ReplaceMergeRequestLabels(ctx context.Context, repoID, mrID int64, 
 	})
 }
 
+// ListLabelsForSubjects returns the current labels of each pull request and
+// issue key. Keys with no labels, or whose item Forge has not synced, are absent.
+func (d *DB) ListLabelsForSubjects(
+	ctx context.Context, keys []WorkspaceSubjectKey,
+) (map[WorkspaceSubjectKey][]Label, error) {
+	out := make(map[WorkspaceSubjectKey][]Label)
+	tables := []struct{ itemType, items, links, linkColumn string }{
+		{WorkspaceItemTypePullRequest, "forge_merge_requests", "forge_merge_request_labels", "merge_request_id"},
+		{WorkspaceItemTypeIssue, "forge_issues", "forge_issue_labels", "issue_id"},
+	}
+	for _, table := range tables {
+		var pairs [][2]int64
+		for _, key := range keys {
+			if key.ItemType == table.itemType {
+				pairs = append(pairs, [2]int64{key.RepoID, int64(key.ItemNumber)})
+			}
+		}
+		if len(pairs) == 0 {
+			continue
+		}
+		payload, err := json.Marshal(pairs)
+		if err != nil {
+			return nil, fmt.Errorf("encode %s label keys: %w", table.itemType, err)
+		}
+		// Table names come from the fixed list above, never from input.
+		query := `
+			SELECT item.repo_id, item.number, l.name, l.description, l.color, l.is_default
+			FROM json_each(?) k
+			JOIN ` + table.items + ` item
+			  ON item.repo_id = CAST(json_extract(k.value, '$[0]') AS INTEGER)
+			 AND item.number = CAST(json_extract(k.value, '$[1]') AS INTEGER)
+			JOIN ` + table.links + ` link ON link.` + table.linkColumn + ` = item.id
+			JOIN forge_labels l ON l.id = link.label_id
+			ORDER BY item.repo_id, item.number, l.name, l.id`
+		if err := d.scanSubjectLabels(ctx, query, string(payload), table.itemType, out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+// pullRequestItems lists the pull requests among keys.
+func pullRequestItems(keys []WorkspaceSubjectKey) []RepoItemNumber {
+	items := []RepoItemNumber{}
+	for _, key := range keys {
+		if key.ItemType == WorkspaceItemTypePullRequest {
+			items = append(items, RepoItemNumber{RepoID: key.RepoID, Number: key.ItemNumber})
+		}
+	}
+	return items
+}
+
+// ListPullHeadRepoCloneURLs returns the stored head clone URL of each synced pull request among keys.
+func (d *DB) ListPullHeadRepoCloneURLs(
+	ctx context.Context, keys []WorkspaceSubjectKey,
+) (map[WorkspaceSubjectKey]string, error) {
+	out := make(map[WorkspaceSubjectKey]string)
+	items := pullRequestItems(keys)
+	if len(items) == 0 {
+		return out, nil
+	}
+	var args []any
+	cond := repoItemCondition("p", items, &args)
+	rows, err := d.roQueryContext(ctx,
+		"SELECT p.repo_id, p.number, p.head_repo_clone_url FROM forge_merge_requests p WHERE "+cond, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list pull head repositories: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		key := WorkspaceSubjectKey{ItemType: WorkspaceItemTypePullRequest}
+		var cloneURL string
+		if err := rows.Scan(&key.RepoID, &key.ItemNumber, &cloneURL); err != nil {
+			return nil, fmt.Errorf("scan pull head repository: %w", err)
+		}
+		out[key] = cloneURL
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list pull head repositories: %w", err)
+	}
+	return out, nil
+}
+
+// ListWorkspaceSubjectsMatchingFilters returns the keys that Activity's PR attributes and item
+// filters in opts keep, as they decide for activity rows; with neither, every key.
+func (d *DB) ListWorkspaceSubjectsMatchingFilters(
+	ctx context.Context, keys []WorkspaceSubjectKey, opts ListActivityOpts,
+) (map[WorkspaceSubjectKey]struct{}, error) {
+	out := make(map[WorkspaceSubjectKey]struct{})
+	encoded := make([][3]any, 0, len(keys))
+	for _, key := range keys {
+		switch key.ItemType {
+		case WorkspaceItemTypePullRequest:
+			encoded = append(encoded, [3]any{key.RepoID, ItemTypePR, key.ItemNumber})
+		case WorkspaceItemTypeIssue:
+			encoded = append(encoded, [3]any{key.RepoID, ItemTypeIssue, key.ItemNumber})
+		}
+	}
+	keysJSON, err := json.Marshal(encoded)
+	if err != nil {
+		return nil, fmt.Errorf("encode workspace subjects: %w", err)
+	}
+	args := []any{string(keysJSON)}
+	clauses := opts.clauses(&args)
+	if cond := activityPullAttributeClause(
+		opts.PullAttributes, false, false, false, opts.DeferredMergeItems, opts.WorkspaceItems, &args,
+	); cond != "" {
+		clauses = append(clauses, cond)
+	}
+	if len(clauses) == 0 {
+		for _, key := range keys {
+			out[key] = struct{}{}
+		}
+		return out, nil
+	}
+	if len(encoded) == 0 {
+		return out, nil
+	}
+	rows, err := d.roQueryContext(ctx, `
+		WITH subjects(repo_id, item_type, item_number) AS (
+			SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?)
+		)
+		SELECT repo_id, item_type, item_number FROM subjects WHERE `+strings.Join(clauses, " AND "), args...)
+	if err != nil {
+		return nil, fmt.Errorf("list workspace subjects matching filters: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var key WorkspaceSubjectKey
+		var itemType string
+		if err := rows.Scan(&key.RepoID, &itemType, &key.ItemNumber); err != nil {
+			return nil, fmt.Errorf("scan workspace subject matching filters: %w", err)
+		}
+		key.ItemType = WorkspaceItemTypePullRequest
+		if itemType == ItemTypeIssue {
+			key.ItemType = WorkspaceItemTypeIssue
+		}
+		out[key] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list workspace subjects matching filters: %w", err)
+	}
+	return out, nil
+}
+
+func (d *DB) scanSubjectLabels(
+	ctx context.Context, query, payload, itemType string, out map[WorkspaceSubjectKey][]Label,
+) error {
+	rows, err := d.roQueryContext(ctx, query, payload)
+	if err != nil {
+		return fmt.Errorf("query %s labels: %w", itemType, err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		key := WorkspaceSubjectKey{ItemType: itemType}
+		var label Label
+		if err := rows.Scan(&key.RepoID, &key.ItemNumber, &label.Name, &label.Description, &label.Color, &label.IsDefault); err != nil {
+			return fmt.Errorf("scan %s label: %w", itemType, err)
+		}
+		out[key] = append(out[key], label)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate %s labels: %w", itemType, err)
+	}
+	return nil
+}
+
 func (d *DB) loadLabelsForMergeRequests(ctx context.Context, ids []int64) (map[int64][]Label, error) {
 	if len(ids) == 0 {
 		return map[int64][]Label{}, nil
 	}
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = id
+	payload, err := json.Marshal(ids)
+	if err != nil {
+		return nil, fmt.Errorf("encode merge request label ids: %w", err)
 	}
-	query := fmt.Sprintf(`
+	rows, err := d.roQueryContext(ctx, `
 		SELECT ml.merge_request_id, l.id, l.repo_id, COALESCE(l.platform_id, 0),
 		       l.platform_external_id, l.name, l.description, l.color, l.is_default, l.updated_at
 		FROM forge_merge_request_labels ml
 		JOIN forge_labels l ON l.id = ml.label_id
-		WHERE ml.merge_request_id IN (%s)
-		ORDER BY l.name, l.id`, sqlPlaceholders(len(ids)))
-	rows, err := d.roQueryContext(ctx, query, args...)
+		WHERE ml.merge_request_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+		ORDER BY l.name, l.id`, string(payload))
 	if err != nil {
 		return nil, fmt.Errorf("query merge request labels: %w", err)
 	}
@@ -911,18 +1111,17 @@ func (d *DB) loadLabelsForIssues(ctx context.Context, ids []int64) (map[int64][]
 	if len(ids) == 0 {
 		return map[int64][]Label{}, nil
 	}
-	args := make([]any, len(ids))
-	for i, id := range ids {
-		args[i] = id
+	payload, err := json.Marshal(ids)
+	if err != nil {
+		return nil, fmt.Errorf("encode issue label ids: %w", err)
 	}
-	query := fmt.Sprintf(`
+	rows, err := d.roQueryContext(ctx, `
 		SELECT il.issue_id, l.id, l.repo_id, COALESCE(l.platform_id, 0),
 		       l.platform_external_id, l.name, l.description, l.color, l.is_default, l.updated_at
 		FROM forge_issue_labels il
 		JOIN forge_labels l ON l.id = il.label_id
-		WHERE il.issue_id IN (%s)
-		ORDER BY l.name, l.id`, sqlPlaceholders(len(ids)))
-	rows, err := d.roQueryContext(ctx, query, args...)
+		WHERE il.issue_id IN (SELECT CAST(value AS INTEGER) FROM json_each(?))
+		ORDER BY l.name, l.id`, string(payload))
 	if err != nil {
 		return nil, fmt.Errorf("query issue labels: %w", err)
 	}
@@ -953,7 +1152,6 @@ func (d *DB) PurgeOtherHosts(ctx context.Context, keepHost string) error {
 		queries := []string{
 			`DELETE FROM forge_starred_items WHERE repo_id IN (SELECT id FROM forge_repos WHERE platform_host != ?)`,
 			`DELETE FROM forge_mr_worktree_links WHERE merge_request_id IN (SELECT id FROM forge_merge_requests WHERE repo_id IN (SELECT id FROM forge_repos WHERE platform_host != ?))`,
-			`DELETE FROM forge_item_workflow_state WHERE repo_id IN (SELECT id FROM forge_repos WHERE platform_host != ?)`,
 			`DELETE FROM forge_mr_events WHERE merge_request_id IN (SELECT id FROM forge_merge_requests WHERE repo_id IN (SELECT id FROM forge_repos WHERE platform_host != ?))`,
 			`DELETE FROM forge_merge_requests WHERE repo_id IN (SELECT id FROM forge_repos WHERE platform_host != ?)`,
 			`DELETE FROM forge_issue_events WHERE issue_id IN (SELECT id FROM forge_issues WHERE repo_id IN (SELECT id FROM forge_repos WHERE platform_host != ?))`,
@@ -982,7 +1180,7 @@ func (d *DB) ListRepos(ctx context.Context) ([]Repo, error) {
 		        bitbucket_repository_uuid,
 		        owner, name, repo_path,
 		        owner_key, name_key, repo_path_key,
-		        web_url, clone_url, default_branch,
+		        web_url, clone_url, default_branch, is_private,
 		        last_sync_started_at, last_sync_completed_at,
 		        last_sync_error, allow_squash_merge, allow_merge_commit,
 		        allow_rebase_merge, viewer_can_merge,
@@ -1006,7 +1204,7 @@ func (d *DB) ListRepos(ctx context.Context) ([]Repo, error) {
 			&r.ID, &r.Platform, &r.PlatformHost, keyID, keyUUID,
 			&r.Owner, &r.Name, &r.RepoPath,
 			&r.OwnerKey, &r.NameKey, &r.RepoPathKey,
-			&r.WebURL, &r.CloneURL, &r.DefaultBranch,
+			&r.WebURL, &r.CloneURL, &r.DefaultBranch, &r.Private,
 			&r.LastSyncStartedAt, &r.LastSyncCompletedAt,
 			&r.LastSyncError,
 			&r.AllowSquashMerge, &r.AllowMergeCommit, &r.AllowRebaseMerge,
@@ -1098,7 +1296,7 @@ func (d *DB) getRepoByID(ctx context.Context, id int64, activeOnly bool) (*Repo,
 		        bitbucket_repository_uuid,
 		        owner, name, repo_path,
 		        owner_key, name_key, repo_path_key,
-		        web_url, clone_url, default_branch,
+		        web_url, clone_url, default_branch, is_private,
 		        last_sync_started_at, last_sync_completed_at,
 		        last_sync_error, allow_squash_merge, allow_merge_commit,
 		        allow_rebase_merge, viewer_can_merge,
@@ -1114,7 +1312,7 @@ func (d *DB) getRepoByID(ctx context.Context, id int64, activeOnly bool) (*Repo,
 		&r.ID, &r.Platform, &r.PlatformHost, keyID, keyUUID,
 		&r.Owner, &r.Name, &r.RepoPath,
 		&r.OwnerKey, &r.NameKey, &r.RepoPathKey,
-		&r.WebURL, &r.CloneURL, &r.DefaultBranch,
+		&r.WebURL, &r.CloneURL, &r.DefaultBranch, &r.Private,
 		&r.LastSyncStartedAt, &r.LastSyncCompletedAt,
 		&r.LastSyncError,
 		&r.AllowSquashMerge, &r.AllowMergeCommit, &r.AllowRebaseMerge,
@@ -1204,6 +1402,7 @@ func (d *DB) UpdateRepoViewerCanMerge(ctx context.Context, id int64, viewerCanMe
 func parseMergeRequestUserLists(mr *MergeRequest) {
 	mr.Assignees = ParseUserNamesJSON(mr.AssigneesJSON)
 	mr.RequestedReviewers = ParseUserNamesJSON(mr.ReviewersJSON)
+	_ = json.Unmarshal([]byte(mr.DiffSizeHistoryJSON), &mr.DiffSizeHistory)
 }
 
 // ParseUserNamesJSON distinguishes a provider that never reported a user
@@ -1384,7 +1583,7 @@ func upsertMergeRequestSnapshot(
 ) (int64, int64, bool, error) {
 	result, err := executor.ExecContext(ctx, `
 		INSERT INTO forge_merge_requests
-		    (repo_id, platform_id, platform_external_id, number, url, title, author, author_association, author_display_name,
+		    (repo_id, platform_id, platform_external_id, number, url, title, author, author_account_type, author_association, author_display_name,
 		     state, is_draft, is_locked, body, head_branch, base_branch,
 		     platform_head_sha, platform_base_sha, head_repo_clone_url,
 		     additions, deletions, files_changed, merge_commit_sha, comment_count,
@@ -1393,15 +1592,16 @@ func upsertMergeRequestSnapshot(
 		     detail_fetched_at, ci_had_pending,
 		     created_at, updated_at,
 		     last_activity_at, merged_at, closed_at, mergeable_state, mergeable_state_observed_at,
-		     assignees_json, reviewers_json, head_repo_identity_stale,
+		     assignees_json, reviewers_json, auto_merge_enabled, head_repo_identity_stale,
 		     snapshot_revision)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 1)
 		ON CONFLICT(repo_id, number) DO UPDATE SET
 		    platform_id          = excluded.platform_id,
 		    platform_external_id = COALESCE(NULLIF(excluded.platform_external_id, ''), forge_merge_requests.platform_external_id),
 		    url                  = excluded.url,
 		    title                = excluded.title,
 		    author               = excluded.author,
+		    author_account_type = CASE WHEN forge_merge_requests.author = excluded.author AND excluded.author_account_type IS NULL THEN forge_merge_requests.author_account_type ELSE excluded.author_account_type END,
 		    author_association = CASE WHEN forge_merge_requests.author = excluded.author THEN COALESCE(excluded.author_association, forge_merge_requests.author_association) ELSE excluded.author_association END,
 		    author_display_name  = excluded.author_display_name,
 		    state                = excluded.state,
@@ -1443,6 +1643,7 @@ func upsertMergeRequestSnapshot(
 		    closed_at            = excluded.closed_at,
 		    mergeable_state      = excluded.mergeable_state,
 		    mergeable_state_observed_at = excluded.mergeable_state_observed_at,
+		    auto_merge_enabled   = excluded.auto_merge_enabled,
 		    assignees_json       = CASE WHEN excluded.assignees_json = ''
 		                                THEN forge_merge_requests.assignees_json
 		                                ELSE excluded.assignees_json END,
@@ -1452,7 +1653,7 @@ func upsertMergeRequestSnapshot(
 		    snapshot_revision    = forge_merge_requests.snapshot_revision + 1
 		WHERE excluded.updated_at >= forge_merge_requests.updated_at`,
 		mr.RepoID, mr.PlatformID, mr.PlatformExternalID, mr.Number, mr.URL, mr.Title,
-		mr.Author, mr.AuthorAssociation, mr.AuthorDisplayName,
+		mr.Author, mr.AuthorAccountType, mr.AuthorAssociation, mr.AuthorDisplayName,
 		mr.State, mr.IsDraft, mr.IsLocked, mr.Body, mr.HeadBranch, mr.BaseBranch,
 		mr.PlatformHeadSHA, mr.PlatformBaseSHA, mr.HeadRepoCloneURL,
 		mr.Additions, mr.Deletions, mr.FilesChanged, mr.MergeCommitSHA,
@@ -1461,7 +1662,7 @@ func upsertMergeRequestSnapshot(
 		mr.DetailFetchedAt, mr.CIHadPending,
 		mr.CreatedAt, mr.UpdatedAt,
 		mr.LastActivityAt, mr.MergedAt, mr.ClosedAt, mr.MergeableState, mr.MergeableStateObservedAt,
-		mr.AssigneesJSON, mr.ReviewersJSON,
+		mr.AssigneesJSON, mr.ReviewersJSON, mr.AutoMergeEnabled,
 		mr.HeadRepoCloneURLUnknown,
 		mr.HeadRepoCloneURLUnknown,
 		mr.AdditionsKnown, mr.DeletionsKnown,
@@ -1480,6 +1681,21 @@ func upsertMergeRequestSnapshot(
 	).Scan(&id, &revision)
 	if err != nil {
 		return 0, 0, false, fmt.Errorf("get mr id after upsert: %w", err)
+	}
+	if rowsAffected > 0 {
+		if err := recordPRDiffSize(ctx, executor, id, mr); err != nil {
+			return 0, 0, false, err
+		}
+		// A close ends a kept workspace deletion in the same write, so a
+		// reopen before the next cleanup pass cannot revive it.
+		if mr.State == MergeRequestStateClosed {
+			if _, err := executor.ExecContext(ctx,
+				`DELETE FROM forge_merge_workspace_cleanups WHERE repo_id = ? AND number = ?`,
+				mr.RepoID, mr.Number,
+			); err != nil {
+				return 0, 0, false, fmt.Errorf("drop workspace cleanup of closed mr: %w", err)
+			}
+		}
 	}
 	return id, revision, rowsAffected > 0, nil
 }
@@ -1547,7 +1763,7 @@ func (d *DB) GetMergeRequest(
 		       p.platform_head_sha, p.platform_base_sha,
 		       p.diff_head_sha, p.diff_base_sha, p.merge_base_sha,
 		       p.head_repo_clone_url, p.head_repo_identity_stale,
-		       p.additions, p.deletions, p.files_changed, p.merge_commit_sha,
+		       p.additions, p.deletions, p.diff_size_history_json, p.files_changed, p.merge_commit_sha,
 		       p.comment_count, p.review_decision, p.review_decision_observed_at,
 		       p.ci_status, p.ci_checks_json, p.ci_observed_at,
 		       p.created_at, p.updated_at, p.last_activity_at,
@@ -1555,13 +1771,11 @@ func (d *DB) GetMergeRequest(
 		       p.detail_fetched_at, p.ci_had_pending,
 		       p.workflow_approval_checked_at, p.workflow_approval_head_sha,
 		       p.workflow_approval_required, p.workflow_approval_count,
+		       p.merge_rules, p.auto_merge_enabled,
 		       p.assignees_json, p.reviewers_json,
-		       COALESCE(k.status, '') AS kanban_status,
 		       (s.number IS NOT NULL) AS starred
 		FROM forge_merge_requests p
 		JOIN forge_repos r ON r.id = p.repo_id
-		LEFT JOIN forge_item_workflow_state k
-		    ON k.repo_id = p.repo_id AND k.item_type = 'pr' AND k.item_number = p.number
 		LEFT JOIN forge_starred_items s
 		    ON s.item_type = 'pr' AND s.repo_id = p.repo_id AND s.number = p.number
 		WHERE r.platform = ? AND r.platform_host = ?
@@ -1583,7 +1797,7 @@ func (d *DB) GetMergeRequest(
 		&mr.PlatformHeadSHA, &mr.PlatformBaseSHA,
 		&mr.DiffHeadSHA, &mr.DiffBaseSHA, &mr.MergeBaseSHA,
 		&mr.HeadRepoCloneURL, &mr.HeadRepoIdentityStale,
-		&mr.Additions, &mr.Deletions, &mr.FilesChanged, &mr.MergeCommitSHA,
+		&mr.Additions, &mr.Deletions, &mr.DiffSizeHistoryJSON, &mr.FilesChanged, &mr.MergeCommitSHA,
 		&mr.CommentCount, &mr.ReviewDecision, &mr.ReviewDecisionObservedAt,
 		&mr.CIStatus, &mr.CIChecksJSON, &mr.CIObservedAt,
 		&mr.CreatedAt, &mr.UpdatedAt, &mr.LastActivityAt,
@@ -1591,8 +1805,9 @@ func (d *DB) GetMergeRequest(
 		&mr.DetailFetchedAt, &mr.CIHadPending,
 		&mr.WorkflowApprovalCheckedAt, &mr.WorkflowApprovalHeadSHA,
 		&mr.WorkflowApprovalRequired, &mr.WorkflowApprovalCount,
+		&mr.MergeRules, &mr.AutoMergeEnabled,
 		&mr.AssigneesJSON, &mr.ReviewersJSON,
-		&mr.KanbanStatus, &mr.Starred,
+		&mr.Starred,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -1644,7 +1859,7 @@ func (d *DB) getMergeRequestByRepoIDAndNumber(
 		       p.platform_head_sha, p.platform_base_sha,
 		       p.diff_head_sha, p.diff_base_sha, p.merge_base_sha,
 		       p.head_repo_clone_url, p.head_repo_identity_stale,
-		       p.additions, p.deletions, p.files_changed, p.merge_commit_sha,
+		       p.additions, p.deletions, p.diff_size_history_json, p.files_changed, p.merge_commit_sha,
 		       p.comment_count, p.review_decision, p.review_decision_observed_at,
 		       p.ci_status, p.ci_checks_json, p.ci_observed_at,
 		       p.created_at, p.updated_at, p.last_activity_at,
@@ -1652,12 +1867,10 @@ func (d *DB) getMergeRequestByRepoIDAndNumber(
 		       p.detail_fetched_at, p.ci_had_pending,
 		       p.workflow_approval_checked_at, p.workflow_approval_head_sha,
 		       p.workflow_approval_required, p.workflow_approval_count,
+		       p.merge_rules, p.auto_merge_enabled,
 		       p.assignees_json, p.reviewers_json,
-		       COALESCE(k.status, '') AS kanban_status,
 		       (s.number IS NOT NULL) AS starred
 		FROM forge_merge_requests p
-		LEFT JOIN forge_item_workflow_state k
-		    ON k.repo_id = p.repo_id AND k.item_type = 'pr' AND k.item_number = p.number
 		LEFT JOIN forge_starred_items s
 		    ON s.item_type = 'pr' AND s.repo_id = p.repo_id AND s.number = p.number
 		WHERE p.repo_id = ? AND p.number = ?`+removedFilter,
@@ -1669,7 +1882,7 @@ func (d *DB) getMergeRequestByRepoIDAndNumber(
 		&mr.PlatformHeadSHA, &mr.PlatformBaseSHA,
 		&mr.DiffHeadSHA, &mr.DiffBaseSHA, &mr.MergeBaseSHA,
 		&mr.HeadRepoCloneURL, &mr.HeadRepoIdentityStale,
-		&mr.Additions, &mr.Deletions, &mr.FilesChanged, &mr.MergeCommitSHA,
+		&mr.Additions, &mr.Deletions, &mr.DiffSizeHistoryJSON, &mr.FilesChanged, &mr.MergeCommitSHA,
 		&mr.CommentCount, &mr.ReviewDecision, &mr.ReviewDecisionObservedAt,
 		&mr.CIStatus, &mr.CIChecksJSON, &mr.CIObservedAt,
 		&mr.CreatedAt, &mr.UpdatedAt, &mr.LastActivityAt,
@@ -1677,8 +1890,9 @@ func (d *DB) getMergeRequestByRepoIDAndNumber(
 		&mr.DetailFetchedAt, &mr.CIHadPending,
 		&mr.WorkflowApprovalCheckedAt, &mr.WorkflowApprovalHeadSHA,
 		&mr.WorkflowApprovalRequired, &mr.WorkflowApprovalCount,
+		&mr.MergeRules, &mr.AutoMergeEnabled,
 		&mr.AssigneesJSON, &mr.ReviewersJSON,
-		&mr.KanbanStatus, &mr.Starred,
+		&mr.Starred,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -1696,14 +1910,128 @@ func (d *DB) getMergeRequestByRepoIDAndNumber(
 }
 
 // ListMergeRequests returns merge requests matching the given options.
-// Results are ordered by last_activity_at DESC.
+// Results are ordered by last_activity_at DESC, or created_at DESC, last_activity_at DESC, id DESC with ByCreated.
 func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) ([]MergeRequest, error) {
+	return d.listMergeRequests(ctx, d.roStmts, opts)
+}
+
+// filterSectionsCondition ORs the options within each section and ANDs the
+// sections. Only mutually exclusive options, such as draft and ready, share a
+// section, so every other selected filter narrows the list.
+// mergeQueuedCondition matches an open pull request in its provider merge
+// queue, with provider auto-merge on, or held by this server's worker for a
+// merge after CI.
+func mergeQueuedCondition(alias string, held []RepoItemNumber, args *[]any) string {
+	cond := alias + `.auto_merge_enabled OR EXISTS (
+		SELECT 1 FROM forge_merge_queue_states q
+		WHERE q.repo_id = ` + alias + `.repo_id AND q.number = ` + alias + `.number AND q.queued
+	)`
+	if len(held) > 0 {
+		cond += " OR " + repoItemCondition(alias, held, args)
+	}
+	return "(" + alias + ".state = 'open' AND (" + cond + "))"
+}
+
+func filterSectionsCondition(sections ...[]string) string {
+	var selected []string
+	for _, options := range sections {
+		if len(options) > 0 {
+			selected = append(selected, "("+strings.Join(options, " OR ")+")")
+		}
+	}
+	if len(selected) == 0 {
+		return ""
+	}
+	return "(" + strings.Join(selected, " AND ") + ")"
+}
+
+// pullAttributeSections turns PR inclusion filters into SQL sections over a merge request aliased p.
+// Mutually exclusive filters share a section and match either; the caller ANDs the sections.
+// has_workspace and no_workspace read workspaces, the pull requests with a workspace on this server.
+func pullAttributeSections(attributes []string, held, workspaces []RepoItemNumber, args *[]any) [][]string {
+	// Empty and JSON null decode as no checks; invalid check arrays cannot match by check content.
+	const checks = `CASE
+		WHEN trim(p.ci_checks_json) = '' THEN '[]'
+		WHEN json_valid(p.ci_checks_json) THEN CASE json_type(p.ci_checks_json)
+			WHEN 'null' THEN '[]' WHEN 'array' THEN p.ci_checks_json END
+		END`
+	const pending = `COALESCE(json_extract(c.value, '$.status'), '') IN ('in_progress', 'queued', 'pending', 'waiting')`
+	var review, approval, ci, conflicts, mergeQueue, merging, workspace, fork, roborev []string
+	// Sections are emitted in a fixed order, so their arguments must follow that order too.
+	var mergingArgs, workspaceArgs []any
+	hasWorkspace := func() string {
+		if workspaces == nil {
+			workspaces = []RepoItemNumber{}
+		}
+		return repoItemCondition("p", workspaces, &workspaceArgs)
+	}
+	for _, attribute := range attributes {
+		switch attribute {
+		case "has_workspace":
+			workspace = append(workspace, hasWorkspace())
+		case "no_workspace":
+			workspace = append(workspace, notCondition(hasWorkspace()))
+		case "fork":
+			fork = append(fork, mergeRequestIsForkSQL)
+		case "not_fork":
+			fork = append(fork, notCondition(mergeRequestIsForkSQL))
+		case "merge_queued":
+			merging = append(merging, mergeQueuedCondition("p", held, &mergingArgs))
+		case "not_merge_queued":
+			merging = append(merging, notCondition(mergeQueuedCondition("p", held, &mergingArgs)))
+		case "approved":
+			approval = append(approval, "upper(trim(p.review_decision)) = 'APPROVED'")
+		case "not_approved":
+			approval = append(approval, notCondition("upper(trim(p.review_decision)) = 'APPROVED'"))
+		case "draft":
+			review = append(review, "p.is_draft")
+		case "not_draft":
+			review = append(review, "NOT p.is_draft")
+		case "ready":
+			review = append(review, "(p.state = 'open' AND NOT p.is_draft)")
+		case "merge_conflicts":
+			conflicts = append(conflicts, "(p.mergeable_state = 'dirty' OR ("+stackConflictBlockedCondition("p")+"))")
+		case "no_merge_conflicts":
+			conflicts = append(conflicts, notCondition("(p.mergeable_state = 'dirty' OR ("+stackConflictBlockedCondition("p")+"))"))
+		case "merge_queue":
+			mergeQueue = append(mergeQueue, `(p.state = 'open' AND EXISTS (
+				SELECT 1 FROM forge_merge_queue_states q
+				WHERE q.repo_id = p.repo_id AND q.number = p.number
+				  AND (q.queued OR (q.removal_reason != '' AND q.removed_at IS NOT NULL))
+			))`)
+		case "failed_ci":
+			ci = append(ci, `(lower(trim(p.ci_status)) IN ('failure', 'failed', 'error') OR (
+				NOT EXISTS (SELECT 1 FROM json_each(`+checks+`) c WHERE c.type NOT IN ('object', 'null'))
+				AND EXISTS (SELECT 1 FROM json_each(`+checks+`) c WHERE CASE WHEN c.type = 'object' THEN
+					NOT (`+pending+`) AND json_extract(c.value, '$.conclusion') IN ('failure', 'cancelled', 'timed_out', 'action_required', 'stale', 'startup_failure')
+					ELSE 0 END)
+			))`)
+		case "roborev_findings":
+			roborev = append(roborev, roborevHeadVerdictSQL("p")+" = '"+RoborevVerdictFindings+"'")
+		case "roborev_clean":
+			roborev = append(roborev, roborevHeadVerdictSQL("p")+" = '"+RoborevVerdictClean+"'")
+		case "passed_ci":
+			ci = append(ci, `(lower(trim(p.ci_status)) IN ('', 'success')
+				AND (`+checks+`) IS NOT NULL
+				AND (lower(trim(p.ci_status)) != '' OR json_array_length(`+checks+`) > 0)
+				AND NOT EXISTS (
+					SELECT 1 FROM json_each(`+checks+`) c WHERE CASE WHEN c.type = 'object' THEN
+						(`+pending+`) OR COALESCE(json_extract(c.value, '$.conclusion'), '') NOT IN ('success', 'skipped', 'neutral')
+						ELSE 1 END
+				))`)
+		}
+	}
+	*args = append(append(*args, mergingArgs...), workspaceArgs...)
+	return [][]string{review, approval, ci, conflicts, mergeQueue, merging, workspace, fork, roborev}
+}
+
+func (d *DB) listMergeRequests(ctx context.Context, q queryer, opts ListMergeRequestsOpts) ([]MergeRequest, error) {
 	state := opts.State
 	if state == "" {
 		state = "open"
 	}
 	var conds []string
-	var args []any
+	args := []any{}
 	conds = append(conds, `NOT EXISTS (
 		SELECT 1 FROM forge_archive_items ai
 		WHERE ai.repo_id = p.repo_id
@@ -1712,17 +2040,62 @@ func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) 
 		  AND ai.lifecycle_state = 'removed_upstream'
 	)`)
 
-	switch state {
-	case "all":
-		// no state filter
-	case "closed":
-		conds = append(conds, "(p.state IN ('closed', 'merged') OR p.is_locked)")
-	default:
-		conds = append(conds, "p.state = ?")
-		args = append(args, state)
-		if state == "open" {
-			conds = append(conds, "NOT p.is_locked")
+	pageAttributeMatches := len(opts.Attributes) > 0 && len(opts.RepoFilters) == 0 && opts.RepoPath == "" && opts.RepoOwner == ""
+	pageAll := !pageAttributeMatches && len(opts.AllowedRepoIDs) > 0 && state != "open" && len(opts.RepoFilters) == 0 &&
+		opts.Items == nil && opts.Numbers == nil && opts.Label == "" && len(opts.Labels) == 0 && !opts.Starred && opts.ViewerLogins == nil &&
+		len(opts.WorkspaceActivity) == 0
+	allowedRepoColumn := "p.repo_id"
+	if len(opts.RepoFilters) == 1 || pageAttributeMatches {
+		// Keep the allow-list from driving selected-repository and global activity pages.
+		allowedRepoColumn = "+p.repo_id"
+	}
+	allowedRepoCondIndex := len(conds)
+	if cond := repoIDCondition(allowedRepoColumn, opts.AllowedRepoIDs, &args); cond != "" {
+		conds = append(conds, cond)
+	}
+	if cond := repoItemCondition("p", opts.Items, &args); cond != "" {
+		conds = append(conds, cond)
+	}
+
+	stateCondStart, stateArgStart := len(conds), len(args)
+	if opts.ProviderState {
+		switch state {
+		case "open":
+			conds = append(conds, "p.state = 'open' AND p.merged_at IS NULL")
+		case "merged":
+			conds = append(conds, "(p.state = 'merged' OR p.merged_at IS NOT NULL)")
+		case "closed":
+			conds = append(conds, "(p.state IN ('closed', 'merged') OR p.merged_at IS NOT NULL)")
 		}
+	} else {
+		switch state {
+		case "all":
+			// no state filter
+		case "closed":
+			conds = append(conds, "(p.state IN ('closed', 'merged') OR p.is_locked)")
+		case "closed_unmerged":
+			conds = append(conds, "p.state = 'closed'")
+		default:
+			conds = append(conds, "p.state = ?")
+			args = append(args, state)
+			if state == "open" {
+				conds = append(conds, "NOT p.is_locked")
+			}
+		}
+	}
+	var narrowing []string
+	var narrowingArgs []any
+	if len(opts.Attributes) > 0 {
+		narrowing = append(narrowing, conds[stateCondStart:]...)
+		narrowingArgs = append(narrowingArgs, args[stateArgStart:]...)
+	}
+	if opts.HeadBranch != "" {
+		conds = append(conds, "p.head_branch = ?")
+		args = append(args, opts.HeadBranch)
+	}
+	if opts.BaseBranch != "" {
+		conds = append(conds, "p.base_branch = ?")
+		args = append(args, opts.BaseBranch)
 	}
 
 	if opts.RepoID != 0 {
@@ -1755,6 +2128,11 @@ func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) 
 	} else {
 		conds = append(conds, "r.lifecycle_state = 'active'")
 	}
+	if cond := repoIDCondition("p.number", opts.Numbers, &args); cond != "" {
+		conds = append(conds, cond)
+		conds = []string{exactItemKeysCondition("forge_merge_requests", "p", conds)}
+	}
+	filterCondStart, filterArgStart := len(conds), len(args)
 	if opts.Label != "" {
 		conds = append(conds, `EXISTS (
 			SELECT 1 FROM forge_merge_request_labels mrl
@@ -1763,17 +2141,7 @@ func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) 
 		)`)
 		args = append(args, opts.Label)
 	}
-	if opts.KanbanState != "" {
-		if opts.KanbanState == string(KanbanStatusNew) {
-			conds = append(conds, "COALESCE(k.status, 'new') = ?")
-		} else {
-			conds = append(conds, "k.status = ?")
-		}
-		args = append(args, opts.KanbanState)
-	}
-	if opts.Starred {
-		conds = append(conds, "s.number IS NOT NULL")
-	}
+	conds = append(conds, labelFilterConditions(ItemTypePR, "p.id", opts.Labels, opts.ExcludeLabels, &args)...)
 	if opts.Search != "" {
 		// Zero padding opts into an exact PR number before pagination, so old
 		// PRs remain reachable without changing ordinary substring searches.
@@ -1784,20 +2152,49 @@ func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) 
 			args = append(args, number)
 		} else if cond, condArgs := listSearchCondition("p", opts.Search); cond != "" {
 			conds = append(conds, cond)
-			args = append(args, condArgs...)
+			if condArgs != nil {
+				args = append(args, condArgs...)
+			}
 		}
 	}
-	var inclusion []string
+	if len(opts.Attributes) > 0 {
+		narrowing = append(narrowing, conds[filterCondStart:]...)
+		narrowingArgs = append(narrowingArgs, args[filterArgStart:]...)
+	}
+	// Every selected filter must match; mutually exclusive options share a section and match either.
+	var involved, unassigned []string
+	var inclusionArgs []any
 	if opts.Unassigned {
-		inclusion = append(inclusion, unassignedCondition("p"))
+		unassigned = append(unassigned, unassignedCondition("p"))
+	}
+	if opts.Assigned {
+		unassigned = append(unassigned, notCondition(unassignedCondition("p")))
 	}
 	if opts.ViewerLogins != nil {
-		inclusion = append(inclusion, mergeRequestInvolvementCondition("p", opts.ViewerLogins, &args))
+		involvement := mergeRequestInvolvementCondition("p", opts.ViewerLogins, &inclusionArgs)
+		if opts.ViewerUninvolved {
+			involvement = notCondition(involvement)
+		}
+		involved = append(involved, involvement)
 	}
-	if len(inclusion) > 0 {
-		conds = append(conds, "("+strings.Join(inclusion, " OR ")+")")
+	attributeSections := pullAttributeSections(opts.Attributes, opts.DeferredMergeItems, opts.WorkspaceItems, &inclusionArgs)
+	if inclusion := filterSectionsCondition(append([][]string{involved, unassigned}, attributeSections...)...); inclusion != "" {
+		if len(narrowing) > 0 {
+			// SQLite can reorder WHERE terms; evaluate narrowing filters before inclusion subqueries.
+			inclusion = "CASE WHEN " + strings.Join(narrowing, " AND ") + " THEN " + inclusion + " ELSE 0 END"
+			args = append(args, narrowingArgs...)
+		} else {
+			// One opaque term keeps SQLite paging in activity order instead of planning around one section.
+			inclusion = "CASE WHEN " + inclusion + " THEN 1 ELSE 0 END"
+		}
+		conds = append(conds, inclusion)
+		args = append(args, inclusionArgs...)
 	}
 
+	pageAll = pageAll && d.activityPageWalks(ctx, "forge_merge_requests", "last_activity_at", opts.AllowedRepoIDs, opts.Limit, opts.Offset)
+	if pageAll {
+		conds[allowedRepoCondIndex] = "+" + conds[allowedRepoCondIndex]
+	}
 	where := ""
 	if len(conds) > 0 {
 		where = "WHERE " + strings.Join(conds, " AND ")
@@ -1808,6 +2205,28 @@ func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) 
 		return nil, fmt.Errorf("list merge requests: %w", err)
 	}
 	args = append(activityArgs, args...)
+	createdOrder := ""
+	if opts.ByCreated {
+		createdOrder = "p.created_at DESC, "
+	}
+	repoJoin := "JOIN"
+	if pageAttributeMatches || pageAll {
+		// Page in activity order before looking up each repository.
+		repoJoin = "CROSS JOIN"
+	}
+	var from string
+	if opts.Starred {
+		// Start with the sparse stars instead of walking the activity index.
+		from = `FROM forge_starred_items s
+		CROSS JOIN forge_merge_requests p
+		    ON s.item_type = 'pr' AND p.repo_id = s.repo_id AND p.number = s.number
+		JOIN forge_repos r ON r.id = p.repo_id`
+	} else {
+		from = fmt.Sprintf(`FROM forge_merge_requests p
+		%s forge_repos r ON r.id = p.repo_id
+		LEFT JOIN forge_starred_items s
+		    ON s.item_type = 'pr' AND s.repo_id = p.repo_id AND s.number = p.number`, repoJoin)
+	}
 	query := fmt.Sprintf(`%s
 		SELECT p.id, p.snapshot_revision, p.repo_id, p.platform_id, p.platform_external_id, p.number, p.url, p.title,
 		       p.author, p.author_display_name, p.state, p.is_draft, p.is_locked,
@@ -1815,27 +2234,24 @@ func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) 
 		       p.platform_head_sha, p.platform_base_sha,
 		       p.diff_head_sha, p.diff_base_sha, p.merge_base_sha,
 		       p.head_repo_clone_url, p.head_repo_identity_stale,
-		       p.additions, p.deletions, p.files_changed, p.merge_commit_sha,
+		       p.additions, p.deletions, p.diff_size_history_json, p.files_changed, p.merge_commit_sha,
 		       p.comment_count, p.review_decision, p.review_decision_observed_at,
 		       p.ci_status, p.ci_checks_json, p.ci_observed_at,
 		       p.created_at, p.updated_at, p.last_activity_at,
 		       p.merged_at, p.closed_at, p.mergeable_state, p.mergeable_state_observed_at,
 		       p.detail_fetched_at, p.ci_had_pending,
+		       p.workflow_approval_checked_at, p.workflow_approval_head_sha,
+		       p.workflow_approval_required, p.workflow_approval_count,
+		       p.merge_rules, p.auto_merge_enabled,
 		       p.assignees_json, p.reviewers_json,
-		       COALESCE(k.status, '') AS kanban_status,
 		       (s.number IS NOT NULL) AS starred
-		FROM forge_merge_requests p
-		JOIN forge_repos r ON r.id = p.repo_id
-		LEFT JOIN forge_item_workflow_state k
-		    ON k.repo_id = p.repo_id AND k.item_type = 'pr' AND k.item_number = p.number
-		LEFT JOIN forge_starred_items s
-		    ON s.item_type = 'pr' AND s.repo_id = p.repo_id AND s.number = p.number
 		%s
 		%s
-		ORDER BY %s DESC, p.id DESC`, activityCTE, activityJoin, where, activityOrder)
+		%s
+		ORDER BY %s%s DESC, p.id DESC`, activityCTE, from, activityJoin, where, createdOrder, activityOrder)
 	query = appendLimitOffset(query, &args, opts.Limit, opts.Offset)
 
-	rows, err := d.roQueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list merge requests: %w", err)
 	}
@@ -1852,14 +2268,17 @@ func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) 
 			&mr.PlatformHeadSHA, &mr.PlatformBaseSHA,
 			&mr.DiffHeadSHA, &mr.DiffBaseSHA, &mr.MergeBaseSHA,
 			&mr.HeadRepoCloneURL, &mr.HeadRepoIdentityStale,
-			&mr.Additions, &mr.Deletions, &mr.FilesChanged, &mr.MergeCommitSHA,
+			&mr.Additions, &mr.Deletions, &mr.DiffSizeHistoryJSON, &mr.FilesChanged, &mr.MergeCommitSHA,
 			&mr.CommentCount, &mr.ReviewDecision, &mr.ReviewDecisionObservedAt,
 			&mr.CIStatus, &mr.CIChecksJSON, &mr.CIObservedAt,
 			&mr.CreatedAt, &mr.UpdatedAt, &mr.LastActivityAt,
 			&mr.MergedAt, &mr.ClosedAt, &mr.MergeableState, &mr.MergeableStateObservedAt,
 			&mr.DetailFetchedAt, &mr.CIHadPending,
+			&mr.WorkflowApprovalCheckedAt, &mr.WorkflowApprovalHeadSHA,
+			&mr.WorkflowApprovalRequired, &mr.WorkflowApprovalCount,
+			&mr.MergeRules, &mr.AutoMergeEnabled,
 			&mr.AssigneesJSON, &mr.ReviewersJSON,
-			&mr.KanbanStatus, &mr.Starred,
+			&mr.Starred,
 		); err != nil {
 			return nil, fmt.Errorf("scan merge request: %w", err)
 		}
@@ -1885,17 +2304,35 @@ func (d *DB) ListMergeRequests(ctx context.Context, opts ListMergeRequestsOpts) 
 // UpsertMREvents bulk-inserts events after normalizing CreatedAt to UTC.
 // When a duplicate dedupe key is seen again, the conflict path refreshes
 // mutable fields so edited events and legacy local-offset timestamps are
-// repaired during normal sync.
+// repaired during normal sync. The call advances each parent's snapshot_revision
+// so in-flight syncs that read the provider earlier cannot overwrite these events.
 func (d *DB) UpsertMREvents(ctx context.Context, events []MREvent) error {
 	if len(events) == 0 {
 		return nil
 	}
 	return d.Tx(ctx, func(tx *sql.Tx) error {
-		return upsertMREventsTx(ctx, tx, events)
+		if err := upsertMREventsTx(ctx, tx, events); err != nil {
+			return err
+		}
+		parentIDs := make(map[int64]struct{})
+		for _, event := range events {
+			parentIDs[event.MergeRequestID] = struct{}{}
+		}
+		return advanceEventParentRevisionsTx(ctx, tx, "forge_merge_requests", parentIDs)
 	})
 }
 
-// updateMREventMetadataTx rewrites only metadata_json for the matching event
+func advanceEventParentRevisionsTx(ctx context.Context, tx *sql.Tx, table string, parentIDs map[int64]struct{}) error {
+	for id := range parentIDs {
+		if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+			UPDATE %s SET snapshot_revision = snapshot_revision + 1 WHERE id = ?`, table), id); err != nil {
+			return fmt.Errorf("advance event parent revision: %w", err)
+		}
+	}
+	return nil
+}
+
+// updateMREventMetadataTx rewrites metadata_json and its cached commit author for the matching event
 // dedupe keys. Derived-state writers (commit liveness) ride this inside the
 // same revision-guarded transaction as the rest of their round's snapshot, so
 // a stale round can never land metadata and newer full-row event fields are
@@ -1911,8 +2348,8 @@ func updateMREventMetadataTx(
 	}
 	stmt, err := tx.PrepareContext(ctx, `
 		UPDATE forge_mr_events
-		SET metadata_json = ?
-		WHERE merge_request_id = ? AND dedupe_key = ?`)
+		SET metadata_json = ?1, commit_author = `+mrEventCommitAuthorSQL("event_type", "?1")+`
+		WHERE merge_request_id = ?2 AND dedupe_key = ?3`)
 	if err != nil {
 		return fmt.Errorf("prepare update mr event metadata: %w", err)
 	}
@@ -1930,6 +2367,12 @@ func updateMREventMetadataTx(
 	return nil
 }
 
+func mrEventCommitAuthorSQL(eventType, metadata string) string {
+	return fmt.Sprintf(`CASE WHEN %s = 'commit' AND json_valid(%s)
+		AND json_type(%s, '$.commit_author') = 'text'
+		THEN json_extract(%s, '$.commit_author') ELSE '' END`, eventType, metadata, metadata, metadata)
+}
+
 func upsertMREventsTx(ctx context.Context, tx *sql.Tx, events []MREvent) error {
 	if len(events) == 0 {
 		return nil
@@ -1937,8 +2380,8 @@ func upsertMREventsTx(ctx context.Context, tx *sql.Tx, events []MREvent) error {
 	stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO forge_mr_events
 			    (merge_request_id, platform_id, platform_external_id, event_type, author, author_association, summary, body,
-			     metadata_json, created_at, dedupe_key, direct_url, thread_id, position_json, resolvable, resolved)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			     metadata_json, created_at, dedupe_key, direct_url, thread_id, position_json, resolvable, resolved, commit_author, repo_id)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, `+mrEventCommitAuthorSQL("?4", "?9")+`, (SELECT repo_id FROM forge_merge_requests WHERE id = ?1))
 			ON CONFLICT(merge_request_id, dedupe_key) DO UPDATE SET
 			    platform_id   = excluded.platform_id,
 			    platform_external_id = excluded.platform_external_id,
@@ -1954,6 +2397,7 @@ func upsertMREventsTx(ctx context.Context, tx *sql.Tx, events []MREvent) error {
 		    author_association = CASE WHEN forge_mr_events.author = excluded.author THEN COALESCE(excluded.author_association, forge_mr_events.author_association) ELSE excluded.author_association END,
 			    body          = excluded.body,
 			    metadata_json = excluded.metadata_json,
+			    commit_author = excluded.commit_author,
 			    created_at    = excluded.created_at,
 			    direct_url    = COALESCE(NULLIF(excluded.direct_url, ''), direct_url),
 			    -- Events without a thread id come from provider responses
@@ -2073,10 +2517,11 @@ func (d *DB) UpsertMergedActorEvent(
 		case err == nil:
 			if _, updateErr := tx.ExecContext(ctx, `
 				UPDATE forge_mr_events
-				SET author = ?,
+				SET metadata_json = CASE WHEN lower(author) <> lower(?) AND json_valid(metadata_json) THEN json_remove(metadata_json,'$.actor_account_type') ELSE metadata_json END,
+				    author = ?,
 				    summary = CASE WHEN TRIM(summary) = '' THEN ? ELSE summary END,
 				    created_at = ?
-				WHERE id = ?`, event.Author, event.Summary, event.CreatedAt, authoredID); updateErr != nil {
+				WHERE id = ?`, event.Author, event.Author, event.Summary, event.CreatedAt, authoredID); updateErr != nil {
 				return fmt.Errorf("align authored merged event: %w", updateErr)
 			}
 			if _, deleteErr := tx.ExecContext(ctx, `
@@ -2101,7 +2546,8 @@ func (d *DB) UpsertMergedActorEvent(
 		case err == nil:
 			if _, err := tx.ExecContext(ctx, `
 				UPDATE forge_mr_events
-				SET author = ?,
+				SET metadata_json = CASE WHEN json_valid(metadata_json) THEN json_remove(metadata_json,'$.actor_account_type') ELSE metadata_json END,
+				    author = ?,
 				    summary = CASE WHEN TRIM(summary) = '' THEN ? ELSE summary END,
 				    created_at = ?
 				WHERE id = ?`, event.Author, event.Summary, event.CreatedAt, actorlessID); err != nil {
@@ -2173,10 +2619,12 @@ func replaceMRCommentEventsTx(
 			WHERE merge_request_id = ? AND event_type = 'issue_comment'`
 	args := []any{mrID}
 	if len(events) > 0 {
-		query += ` AND dedupe_key NOT IN (` + sqlPlaceholders(len(events)) + `)`
+		query += ` AND dedupe_key NOT IN (SELECT value FROM json_each(?))`
+		keys := make([]string, len(events))
 		for i := range events {
-			args = append(args, events[i].DedupeKey)
+			keys[i] = events[i].DedupeKey
 		}
+		args = append(args, jsonStringList(keys))
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("delete missing mr comment events: %w", err)
@@ -2252,66 +2700,6 @@ func (d *DB) UpdateThreadResolved(ctx context.Context, mrID int64, threadID stri
 		return fmt.Errorf("update thread resolved: %w", err)
 	}
 	return nil
-}
-
-// --- Kanban ---
-
-func (d *DB) mergeRequestWorkflowRef(ctx context.Context, mrID int64) (int64, int, error) {
-	var repoID int64
-	var number int
-	err := d.roQueryRowContext(ctx,
-		`SELECT repo_id, number FROM forge_merge_requests WHERE id = ?`,
-		mrID,
-	).Scan(&repoID, &number)
-	if err != nil {
-		return 0, 0, fmt.Errorf("lookup merge request workflow ref: %w", err)
-	}
-	return repoID, number, nil
-}
-
-// EnsureKanbanState creates a PR workflow row with status "new" if one does not exist.
-func (d *DB) EnsureKanbanState(ctx context.Context, mrID int64) error {
-	repoID, number, err := d.mergeRequestWorkflowRef(ctx, mrID)
-	if err != nil {
-		return fmt.Errorf("ensure kanban state: %w", err)
-	}
-	return d.EnsureItemWorkflowState(ctx, repoID, ItemTypePR, number)
-}
-
-// SetKanbanState sets the PR workflow status for a merge request (upsert).
-func (d *DB) SetKanbanState(ctx context.Context, mrID int64, status string) error {
-	repoID, number, err := d.mergeRequestWorkflowRef(ctx, mrID)
-	if err != nil {
-		return fmt.Errorf("set kanban state: %w", err)
-	}
-	_, err = d.SetItemWorkflowState(ctx, SetItemWorkflowStateParams{
-		RepoID:     repoID,
-		ItemType:   ItemTypePR,
-		ItemNumber: number,
-		Status:     status,
-		Source:     "ui",
-	})
-	return err
-}
-
-// GetKanbanState returns the PR workflow state for a merge request, or nil if not found.
-func (d *DB) GetKanbanState(ctx context.Context, mrID int64) (*KanbanState, error) {
-	var k KanbanState
-	err := d.roQueryRowContext(ctx,
-		`SELECT p.id, w.status, w.updated_at
-		   FROM forge_merge_requests p
-		   JOIN forge_item_workflow_state w
-		     ON w.repo_id = p.repo_id AND w.item_type = 'pr' AND w.item_number = p.number
-		  WHERE p.id = ?`,
-		mrID,
-	).Scan(&k.MergeRequestID, &k.Status, &k.UpdatedAt)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("get kanban state: %w", err)
-	}
-	return &k, nil
 }
 
 // GetPreviouslyOpenMRNumbers returns MR numbers that are open in the DB but
@@ -2512,6 +2900,20 @@ func (d *DB) UpdateMRDerivedFields(
 		return fmt.Errorf("update mr derived fields: %w", err)
 	}
 	return nil
+}
+
+// GetMRReviewDecision returns the stored review decision and when it was observed.
+func (d *DB) GetMRReviewDecision(ctx context.Context, mrID int64) (string, *time.Time, error) {
+	var decision string
+	var observedAt *time.Time
+	err := d.roQueryRowContext(ctx, `
+		SELECT review_decision, review_decision_observed_at
+		FROM forge_merge_requests
+		WHERE id = ?`, mrID).Scan(&decision, &observedAt)
+	if err != nil {
+		return "", nil, fmt.Errorf("get mr review decision: %w", err)
+	}
+	return decision, observedAt, nil
 }
 
 // UpdateMRReviewActivity updates the review decision after a complete comment
@@ -2923,14 +3325,11 @@ func (d *DB) GetIssue(
 		       i.author, i.state, i.body, i.comment_count, i.labels_json, i.assignees_json,
 		       i.detail_fetched_at,
 		       i.created_at, i.updated_at, i.last_activity_at, i.closed_at,
-		       (s.number IS NOT NULL) AS starred,
-		       COALESCE(w.status, '') AS workflow_status
+		       (s.number IS NOT NULL) AS starred
 		FROM forge_issues i
 		JOIN forge_repos r ON r.id = i.repo_id
 		LEFT JOIN forge_starred_items s
 		    ON s.item_type = 'issue' AND s.repo_id = i.repo_id AND s.number = i.number
-		LEFT JOIN forge_item_workflow_state w
-		    ON w.repo_id = i.repo_id AND w.item_type = 'issue' AND w.item_number = i.number
 		WHERE r.platform = ? AND r.platform_host = ?
 		  AND r.owner_key = ? AND r.name_key = ?
 		  AND r.lifecycle_state = 'active'
@@ -2949,7 +3348,7 @@ func (d *DB) GetIssue(
 		&issue.Body, &issue.CommentCount, &issue.LabelsJSON, &issue.AssigneesJSON,
 		&issue.DetailFetchedAt,
 		&issue.CreatedAt, &issue.UpdatedAt, &issue.LastActivityAt,
-		&issue.ClosedAt, &issue.Starred, &issue.WorkflowStatus,
+		&issue.ClosedAt, &issue.Starred,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -3000,13 +3399,10 @@ func (d *DB) getIssueByRepoIDAndNumber(
 		       i.author, i.state, i.body, i.comment_count, i.labels_json, i.assignees_json,
 		       i.detail_fetched_at,
 		       i.created_at, i.updated_at, i.last_activity_at, i.closed_at,
-		       (s.number IS NOT NULL) AS starred,
-		       COALESCE(w.status, '') AS workflow_status
+		       (s.number IS NOT NULL) AS starred
 		FROM forge_issues i
 		LEFT JOIN forge_starred_items s
 		    ON s.item_type = 'issue' AND s.repo_id = i.repo_id AND s.number = i.number
-		LEFT JOIN forge_item_workflow_state w
-		    ON w.repo_id = i.repo_id AND w.item_type = 'issue' AND w.item_number = i.number
 		WHERE i.repo_id = ? AND i.number = ?`+removedFilter,
 		repoID, number,
 	).Scan(
@@ -3015,7 +3411,7 @@ func (d *DB) getIssueByRepoIDAndNumber(
 		&issue.Body, &issue.CommentCount, &issue.LabelsJSON, &issue.AssigneesJSON,
 		&issue.DetailFetchedAt,
 		&issue.CreatedAt, &issue.UpdatedAt, &issue.LastActivityAt,
-		&issue.ClosedAt, &issue.Starred, &issue.WorkflowStatus,
+		&issue.ClosedAt, &issue.Starred,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -3038,6 +3434,10 @@ func (d *DB) getIssueByRepoIDAndNumber(
 func (d *DB) ListIssues(
 	ctx context.Context, opts ListIssuesOpts,
 ) ([]Issue, error) {
+	return d.listIssues(ctx, d.roStmts, opts)
+}
+
+func (d *DB) listIssues(ctx context.Context, q queryer, opts ListIssuesOpts) ([]Issue, error) {
 	state := opts.State
 	if state == "" {
 		state = "open"
@@ -3052,13 +3452,29 @@ func (d *DB) ListIssues(
 		  AND ai.lifecycle_state = 'removed_upstream'
 	)`)
 
+	pageAll := len(opts.AllowedRepoIDs) > 0 && state != "open" && len(opts.RepoFilters) == 0 &&
+		opts.Items == nil && opts.Numbers == nil && !opts.Starred && opts.Assignee == "" && !opts.ReferencedByPR && !opts.NotReferencedByPR && len(opts.Labels) == 0 && opts.ViewerLogins == nil &&
+		len(opts.WorkspaceActivity) == 0
+	allowedRepoCondIndex := len(conds)
+	if cond := repoIDCondition("i.repo_id", opts.AllowedRepoIDs, &args); cond != "" {
+		conds = append(conds, cond)
+	}
+	if cond := repoItemCondition("i", opts.Items, &args); cond != "" {
+		conds = append(conds, cond)
+	}
+
 	switch state {
 	case "all":
 		// no state filter
 	case "closed":
 		conds = append(conds, "i.state = 'closed'")
 	default:
-		conds = append(conds, "i.state = ?")
+		stateCond := "i.state = ?"
+		if opts.AllowedRepoIDs != nil && opts.Limit == 0 {
+			// Keep unpaged scoped reads seeking repositories instead of walking all open issues.
+			stateCond = "likely(i.state = ?)"
+		}
+		conds = append(conds, stateCond)
 		args = append(args, state)
 	}
 
@@ -3082,8 +3498,9 @@ func (d *DB) ListIssues(
 		conds = append(conds, "r.owner_key = ? AND r.name_key = ?")
 		args = append(args, owner, name)
 	}
-	if opts.Starred {
-		conds = append(conds, "s.number IS NOT NULL")
+	if cond := repoIDCondition("i.number", opts.Numbers, &args); cond != "" {
+		conds = append(conds, cond)
+		conds = []string{exactItemKeysCondition("forge_issues", "i", conds)}
 	}
 	if opts.Search != "" {
 		cond, condArgs := listSearchCondition("i", opts.Search)
@@ -3100,23 +3517,34 @@ func (d *DB) ListIssues(
 		conds = append(conds, `EXISTS (SELECT 1 FROM json_each(COALESCE(NULLIF(i.assignees_json, ''), '[]')) WHERE value = ?)`)
 		args = append(args, opts.Assignee)
 	}
-	var inclusion []string
 	if opts.Unassigned {
-		inclusion = append(inclusion, unassignedCondition("i"))
+		conds = append(conds, unassignedCondition("i"))
+	}
+	if opts.Assigned {
+		conds = append(conds, notCondition(unassignedCondition("i")))
 	}
 	if opts.ViewerLogins != nil {
-		inclusion = append(inclusion, issueInvolvementCondition("i", opts.ViewerLogins, &args))
+		involvement := issueInvolvementCondition("i", opts.ViewerLogins, &args)
+		if opts.ViewerUninvolved {
+			involvement = notCondition(involvement)
+		}
+		conds = append(conds, involvement)
 	}
 	if opts.ReferencedByPR {
-		inclusion = append(inclusion, `EXISTS (
-			SELECT 1 FROM forge_issue_pr_references ref
-			WHERE ref.issue_id = i.id
-		)`)
+		conds = append(conds, referencedByPRCondition("i"))
 	}
-	if len(inclusion) > 0 {
-		conds = append(conds, "("+strings.Join(inclusion, " OR ")+")")
+	if opts.NotReferencedByPR {
+		conds = append(conds, "NOT "+referencedByPRCondition("i"))
+	}
+	conds = append(conds, labelFilterConditions(ItemTypeIssue, "i.id", opts.Labels, opts.ExcludeLabels, &args)...)
+	if opts.HideBots {
+		conds = append(conds, "NOT "+botAuthorCondition("i.author", "r.platform"))
 	}
 
+	pageAll = pageAll && d.activityPageWalks(ctx, "forge_issues", "+last_activity_at", opts.AllowedRepoIDs, opts.Limit, opts.Offset)
+	if pageAll {
+		conds[allowedRepoCondIndex] = "+" + conds[allowedRepoCondIndex]
+	}
 	where := ""
 	if len(conds) > 0 {
 		where = "WHERE " + strings.Join(conds, " AND ")
@@ -3127,25 +3555,37 @@ func (d *DB) ListIssues(
 		return nil, fmt.Errorf("list issues: %w", err)
 	}
 	args = append(activityArgs, args...)
+	repoJoin := "JOIN"
+	if pageAll {
+		repoJoin = "CROSS JOIN"
+		activityOrder = "+" + activityOrder
+	}
+	var from string
+	if opts.Starred {
+		// Start with the sparse stars instead of walking the activity index.
+		from = `FROM forge_starred_items s
+		CROSS JOIN forge_issues i
+		    ON s.item_type = 'issue' AND i.repo_id = s.repo_id AND i.number = s.number
+		JOIN forge_repos r ON r.id = i.repo_id`
+	} else {
+		from = fmt.Sprintf(`FROM forge_issues i
+		%s forge_repos r ON r.id = i.repo_id
+		LEFT JOIN forge_starred_items s
+		    ON s.item_type = 'issue' AND s.repo_id = i.repo_id AND s.number = i.number`, repoJoin)
+	}
 	query := fmt.Sprintf(`%s
 		SELECT i.id, i.snapshot_revision, i.repo_id, i.platform_id, i.platform_external_id, i.number, i.url, i.title,
 		       i.author, i.state, i.body, i.comment_count, i.labels_json, i.assignees_json,
 		       i.detail_fetched_at,
 		       i.created_at, i.updated_at, i.last_activity_at, i.closed_at,
-		       (s.number IS NOT NULL) AS starred,
-		       COALESCE(w.status, '') AS workflow_status
-		FROM forge_issues i
-		JOIN forge_repos r ON r.id = i.repo_id
-		LEFT JOIN forge_starred_items s
-		    ON s.item_type = 'issue' AND s.repo_id = i.repo_id AND s.number = i.number
-		LEFT JOIN forge_item_workflow_state w
-		    ON w.repo_id = i.repo_id AND w.item_type = 'issue' AND w.item_number = i.number
+		       (s.number IS NOT NULL) AS starred
 		%s
 		%s
-		ORDER BY %s DESC, i.id DESC`, activityCTE, activityJoin, where, activityOrder)
+		%s
+		ORDER BY %s DESC, i.id DESC`, activityCTE, from, activityJoin, where, activityOrder)
 	query = appendLimitOffset(query, &args, opts.Limit, opts.Offset)
 
-	rows, err := d.roQueryContext(ctx, query, args...)
+	rows, err := q.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list issues: %w", err)
 	}
@@ -3161,7 +3601,7 @@ func (d *DB) ListIssues(
 			&issue.Body, &issue.CommentCount, &issue.LabelsJSON, &issue.AssigneesJSON,
 			&issue.DetailFetchedAt,
 			&issue.CreatedAt, &issue.UpdatedAt, &issue.LastActivityAt,
-			&issue.ClosedAt, &issue.Starred, &issue.WorkflowStatus,
+			&issue.ClosedAt, &issue.Starred,
 		); err != nil {
 			return nil, fmt.Errorf("scan issue: %w", err)
 		}
@@ -3495,6 +3935,67 @@ func (d *DB) UpdateMRWorkflowApproval(
 	return nil
 }
 
+// ListBlockedOpenMergeRequestRules returns the stored merge rules of the
+// repository's open pull requests whose synced state is blocked, keyed by
+// number.
+func (d *DB) ListBlockedOpenMergeRequestRules(
+	ctx context.Context, repoID int64,
+) (map[int]string, error) {
+	rows, err := d.roQueryContext(ctx, `
+		SELECT number, merge_rules FROM forge_merge_requests
+		WHERE repo_id = ? AND state = 'open' AND mergeable_state = 'blocked'`,
+		repoID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list blocked open mr merge rules: %w", err)
+	}
+	defer rows.Close()
+	rules := map[int]string{}
+	for rows.Next() {
+		var number int
+		var r string
+		if err := rows.Scan(&number, &r); err != nil {
+			return nil, fmt.Errorf("scan mr merge rules: %w", err)
+		}
+		rules[number] = r
+	}
+	return rules, rows.Err()
+}
+
+// UpdateMergeRequestMergeRules stores how branch protection and repository
+// rules treat the merge credential's merge of the pull request.
+func (d *DB) UpdateMergeRequestMergeRules(
+	ctx context.Context, repoID int64, number int, rules string,
+) error {
+	_, err := d.execContext(ctx, `
+		UPDATE forge_merge_requests
+		SET merge_rules = ?
+		WHERE repo_id = ? AND number = ?`,
+		rules, repoID, number,
+	)
+	if err != nil {
+		return fmt.Errorf("update mr merge rules: %w", err)
+	}
+	return nil
+}
+
+// SetMergeRequestAutoMergeEnabled records the accepted provider auto-merge
+// state until the next sync reads it.
+func (d *DB) SetMergeRequestAutoMergeEnabled(
+	ctx context.Context, repoID int64, number int, enabled bool,
+) error {
+	_, err := d.execContext(ctx, `
+		UPDATE forge_merge_requests
+		SET auto_merge_enabled = ?
+		WHERE repo_id = ? AND number = ?`,
+		enabled, repoID, number,
+	)
+	if err != nil {
+		return fmt.Errorf("set mr auto-merge enabled: %w", err)
+	}
+	return nil
+}
+
 // UpdateIssueDetailFetched marks an issue as having had its
 // detail fetched.
 func (d *DB) UpdateIssueDetailFetched(
@@ -3525,13 +4026,22 @@ func (d *DB) UpdateIssueDetailFetched(
 
 // UpsertIssueEvents bulk-inserts issue events after normalizing CreatedAt to
 // UTC. Duplicate keys refresh mutable fields so edited events and older local
-// timestamp encodings are repaired during normal sync.
+// timestamp encodings are repaired during normal sync. The call advances each
+// parent's snapshot_revision so in-flight syncs that read the provider earlier
+// cannot overwrite these events.
 func (d *DB) UpsertIssueEvents(ctx context.Context, events []IssueEvent) error {
 	if len(events) == 0 {
 		return nil
 	}
 	return d.Tx(ctx, func(tx *sql.Tx) error {
-		return upsertIssueEventsTx(ctx, tx, events)
+		if err := upsertIssueEventsTx(ctx, tx, events); err != nil {
+			return err
+		}
+		parentIDs := make(map[int64]struct{})
+		for _, event := range events {
+			parentIDs[event.IssueID] = struct{}{}
+		}
+		return advanceEventParentRevisionsTx(ctx, tx, "forge_issues", parentIDs)
 	})
 }
 
@@ -3542,8 +4052,8 @@ func upsertIssueEventsTx(ctx context.Context, tx *sql.Tx, events []IssueEvent) e
 	stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO forge_issue_events
 			    (issue_id, platform_id, platform_external_id, event_type, author, summary, body,
-			     metadata_json, created_at, dedupe_key, direct_url, thread_id)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			     metadata_json, created_at, dedupe_key, direct_url, thread_id, repo_id)
+			VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, (SELECT repo_id FROM forge_issues WHERE id = ?1))
 			ON CONFLICT(issue_id, dedupe_key) DO UPDATE SET
 			    issue_id       = excluded.issue_id,
 			    platform_id    = excluded.platform_id,
@@ -3684,10 +4194,12 @@ func replaceIssueCommentEventsTx(
 			WHERE issue_id = ? AND event_type = 'issue_comment'`
 	args := []any{issueID}
 	if len(events) > 0 {
-		query += ` AND dedupe_key NOT IN (` + sqlPlaceholders(len(events)) + `)`
+		query += ` AND dedupe_key NOT IN (SELECT value FROM json_each(?))`
+		keys := make([]string, len(events))
 		for i := range events {
-			args = append(args, events[i].DedupeKey)
+			keys[i] = events[i].DedupeKey
 		}
+		args = append(args, jsonStringList(keys))
 	}
 	if _, err := tx.ExecContext(ctx, query, args...); err != nil {
 		return fmt.Errorf("delete missing issue comment events: %w", err)
@@ -3751,6 +4263,107 @@ type CommentAutocompleteItem struct {
 	Number int64
 }
 
+// Candidate lookup cost is proportional to distinct users in the repository,
+// rather than the number of pull requests, issues, or events.
+const commentAutocompleteUsersSQL = `
+		WITH RECURSIVE repo AS (
+			SELECT id
+			FROM forge_repos
+			WHERE platform = ?1 AND platform_host = ?2 AND owner_key = ?3 AND name_key = ?4
+			  AND lifecycle_state = 'active'
+		), current_mr AS (
+			SELECT mr.id, mr.author, mr.assignees_json, mr.reviewers_json, mr.last_activity_at
+			FROM forge_merge_requests mr
+			WHERE ?5 = 'pull' AND mr.repo_id = (SELECT id FROM repo) AND mr.number = ?6
+		), current_issue AS (
+			SELECT i.id, i.author, i.assignees_json, i.last_activity_at
+			FROM forge_issues i
+			WHERE ?7 = 'issue' AND i.repo_id = (SELECT id FROM repo) AND i.number = ?8
+		), participants AS (
+			SELECT author AS login, last_activity_at AS last_seen FROM current_mr
+			UNION
+			SELECT json_each.value, current_mr.last_activity_at FROM current_mr, json_each(
+				CASE WHEN json_valid(current_mr.assignees_json) THEN current_mr.assignees_json ELSE '[]' END
+			)
+			UNION
+			SELECT json_each.value, current_mr.last_activity_at FROM current_mr, json_each(
+				CASE WHEN json_valid(current_mr.reviewers_json) THEN current_mr.reviewers_json ELSE '[]' END
+			)
+			UNION
+			SELECT e.author, e.created_at FROM forge_mr_events e
+			WHERE e.merge_request_id = (SELECT id FROM current_mr)
+			UNION
+			SELECT author AS login, last_activity_at AS last_seen FROM current_issue
+			UNION
+			SELECT json_each.value, current_issue.last_activity_at FROM current_issue, json_each(
+				CASE WHEN json_valid(current_issue.assignees_json) THEN current_issue.assignees_json ELSE '[]' END
+			)
+			UNION
+			SELECT e.author, e.created_at FROM forge_issue_events e
+			WHERE e.issue_id = (SELECT id FROM current_issue)
+		), logins(login) AS (
+			SELECT MIN(a) FROM (
+				SELECT MIN(author) AS a FROM forge_merge_requests WHERE repo_id = (SELECT id FROM repo) AND author > ''
+				UNION ALL SELECT MIN(author) FROM forge_issues WHERE repo_id = (SELECT id FROM repo) AND author > ''
+				UNION ALL SELECT MIN(author) FROM forge_mr_events WHERE repo_id = (SELECT id FROM repo) AND author > ''
+				UNION ALL SELECT MIN(author) FROM forge_issue_events WHERE repo_id = (SELECT id FROM repo) AND author > ''
+			)
+			UNION ALL
+			SELECT (SELECT MIN(a) FROM (
+				SELECT MIN(author) AS a FROM forge_merge_requests WHERE repo_id = (SELECT id FROM repo) AND author > l.login
+				UNION ALL SELECT MIN(author) FROM forge_issues WHERE repo_id = (SELECT id FROM repo) AND author > l.login
+				UNION ALL SELECT MIN(author) FROM forge_mr_events WHERE repo_id = (SELECT id FROM repo) AND author > l.login
+				UNION ALL SELECT MIN(author) FROM forge_issue_events WHERE repo_id = (SELECT id FROM repo) AND author > l.login
+			)) FROM logins l WHERE l.login IS NOT NULL
+		), matched AS (
+			SELECT login FROM logins WHERE login IS NOT NULL AND (?9 = '' OR LOWER(login) LIKE ?10)
+		), seen AS (
+			SELECT l.login, (
+				SELECT MAX(v) FROM (
+					SELECT (SELECT mr.last_activity_at FROM forge_merge_requests mr
+						WHERE mr.repo_id = (SELECT id FROM repo) AND mr.author = l.login
+						  AND NOT EXISTS (SELECT 1 FROM forge_archive_items a WHERE a.repo_id = mr.repo_id AND a.item_type = 'merge_request' AND a.item_number = mr.number AND a.lifecycle_state = 'removed_upstream')
+						ORDER BY mr.last_activity_at DESC LIMIT 1) AS v
+					UNION ALL
+					SELECT (SELECT i.last_activity_at FROM forge_issues i
+						WHERE i.repo_id = (SELECT id FROM repo) AND i.author = l.login
+						  AND NOT EXISTS (SELECT 1 FROM forge_archive_items a WHERE a.repo_id = i.repo_id AND a.item_type = 'issue' AND a.item_number = i.number AND a.lifecycle_state = 'removed_upstream')
+						ORDER BY i.last_activity_at DESC LIMIT 1)
+					UNION ALL
+					SELECT (SELECT e.created_at FROM forge_mr_events e CROSS JOIN forge_merge_requests mr ON mr.id = e.merge_request_id
+						WHERE e.repo_id = (SELECT id FROM repo) AND e.author = l.login
+						  AND mr.repo_id = e.repo_id
+						  AND NOT EXISTS (SELECT 1 FROM forge_archive_items a WHERE a.repo_id = mr.repo_id AND a.item_type = 'merge_request' AND a.item_number = mr.number AND a.lifecycle_state = 'removed_upstream')
+						ORDER BY e.created_at DESC LIMIT 1)
+					UNION ALL
+					SELECT (SELECT e.created_at FROM forge_issue_events e CROSS JOIN forge_issues i ON i.id = e.issue_id
+						WHERE e.repo_id = (SELECT id FROM repo) AND e.author = l.login
+						  AND i.repo_id = e.repo_id
+						  AND NOT EXISTS (SELECT 1 FROM forge_archive_items a WHERE a.repo_id = i.repo_id AND a.item_type = 'issue' AND a.item_number = i.number AND a.lifecycle_state = 'removed_upstream')
+						ORDER BY e.created_at DESC LIMIT 1)
+				)) AS last_seen
+			FROM matched l
+		), candidates AS (
+			SELECT login, last_seen FROM participants
+			UNION ALL
+			SELECT login, last_seen FROM seen WHERE last_seen IS NOT NULL
+		), ranked AS (
+			SELECT login, MAX(last_seen) AS last_seen,
+			  EXISTS (SELECT 1 FROM participants p WHERE p.login = candidates.login) AS participant
+			FROM candidates
+			WHERE login <> ''
+			  AND (?9 = '' OR LOWER(login) LIKE ?10)
+			GROUP BY login
+		)
+		SELECT login
+		FROM ranked
+		ORDER BY
+			participant DESC,
+			CASE WHEN ?11 <> '' AND LOWER(login) LIKE ?12 THEN 0 ELSE 1 END,
+			last_seen DESC,
+			login ASC
+		LIMIT ?13`
+
 // ListCommentAutocompleteUsers returns repo-scoped username suggestions for comment mentions.
 // When item is non-nil, users already participating in that item sort first.
 func (d *DB) ListCommentAutocompleteUsers(
@@ -3774,106 +4387,7 @@ func (d *DB) ListCommentAutocompleteUsers(
 		itemNumber = item.Number
 	}
 
-	rows, err := d.roQueryContext(ctx, `
-		WITH repo AS (
-			SELECT id
-			FROM forge_repos
-			WHERE platform = ? AND platform_host = ? AND owner_key = ? AND name_key = ?
-			  AND lifecycle_state = 'active'
-		), current_mr AS (
-			SELECT mr.id, mr.author, mr.assignees_json, mr.reviewers_json, mr.last_activity_at
-			FROM forge_merge_requests mr
-			WHERE ? = 'pull' AND mr.repo_id = (SELECT id FROM repo) AND mr.number = ?
-		), current_issue AS (
-			SELECT i.id, i.author, i.assignees_json, i.last_activity_at
-			FROM forge_issues i
-			WHERE ? = 'issue' AND i.repo_id = (SELECT id FROM repo) AND i.number = ?
-		), participants AS (
-			SELECT author AS login, last_activity_at AS last_seen FROM current_mr
-			UNION
-			SELECT json_each.value, current_mr.last_activity_at FROM current_mr, json_each(
-				CASE WHEN json_valid(current_mr.assignees_json) THEN current_mr.assignees_json ELSE '[]' END
-			)
-			UNION
-			SELECT json_each.value, current_mr.last_activity_at FROM current_mr, json_each(
-				CASE WHEN json_valid(current_mr.reviewers_json) THEN current_mr.reviewers_json ELSE '[]' END
-			)
-			UNION
-			SELECT e.author, e.created_at FROM forge_mr_events e
-			WHERE e.merge_request_id = (SELECT id FROM current_mr)
-			UNION
-			SELECT author AS login, last_activity_at AS last_seen FROM current_issue
-			UNION
-			SELECT json_each.value, current_issue.last_activity_at FROM current_issue, json_each(
-				CASE WHEN json_valid(current_issue.assignees_json) THEN current_issue.assignees_json ELSE '[]' END
-			)
-			UNION
-			SELECT e.author, e.created_at FROM forge_issue_events e
-			WHERE e.issue_id = (SELECT id FROM current_issue)
-		), candidates AS (
-			SELECT login, last_seen FROM participants
-			UNION ALL
-			SELECT mr.author AS login, mr.last_activity_at AS last_seen
-			FROM forge_merge_requests mr
-			WHERE mr.repo_id = (SELECT id FROM repo)
-			  AND NOT EXISTS (
-				SELECT 1 FROM forge_archive_items a
-				WHERE a.repo_id = mr.repo_id
-				  AND a.item_type = 'merge_request'
-				  AND a.item_number = mr.number
-				  AND a.lifecycle_state = 'removed_upstream'
-			  )
-			UNION ALL
-			SELECT i.author AS login, i.last_activity_at AS last_seen
-			FROM forge_issues i
-			WHERE i.repo_id = (SELECT id FROM repo)
-			  AND NOT EXISTS (
-				SELECT 1 FROM forge_archive_items a
-				WHERE a.repo_id = i.repo_id
-				  AND a.item_type = 'issue'
-				  AND a.item_number = i.number
-				  AND a.lifecycle_state = 'removed_upstream'
-			  )
-			UNION ALL
-			SELECT e.author AS login, e.created_at AS last_seen
-			FROM forge_mr_events e
-			JOIN forge_merge_requests mr ON mr.id = e.merge_request_id
-			WHERE mr.repo_id = (SELECT id FROM repo)
-			  AND NOT EXISTS (
-				SELECT 1 FROM forge_archive_items a
-				WHERE a.repo_id = mr.repo_id
-				  AND a.item_type = 'merge_request'
-				  AND a.item_number = mr.number
-				  AND a.lifecycle_state = 'removed_upstream'
-			  )
-			UNION ALL
-			SELECT e.author AS login, e.created_at AS last_seen
-			FROM forge_issue_events e
-			JOIN forge_issues i ON i.id = e.issue_id
-			WHERE i.repo_id = (SELECT id FROM repo)
-			  AND NOT EXISTS (
-				SELECT 1 FROM forge_archive_items a
-				WHERE a.repo_id = i.repo_id
-				  AND a.item_type = 'issue'
-				  AND a.item_number = i.number
-				  AND a.lifecycle_state = 'removed_upstream'
-			  )
-		), ranked AS (
-			SELECT login, MAX(last_seen) AS last_seen,
-			  EXISTS (SELECT 1 FROM participants p WHERE p.login = candidates.login) AS participant
-			FROM candidates
-			WHERE login <> ''
-			  AND (? = '' OR LOWER(login) LIKE ?)
-			GROUP BY login
-		)
-		SELECT login
-		FROM ranked
-		ORDER BY
-			participant DESC,
-			CASE WHEN ? <> '' AND LOWER(login) LIKE ? THEN 0 ELSE 1 END,
-			last_seen DESC,
-			login ASC
-		LIMIT ?`,
+	rows, err := d.roQueryContext(ctx, commentAutocompleteUsersSQL,
 		platform, platformHost, owner, name,
 		itemKind, itemNumber,
 		itemKind, itemNumber,
@@ -3900,23 +4414,7 @@ func (d *DB) ListCommentAutocompleteUsers(
 	return users, nil
 }
 
-// ListCommentAutocompleteReferences returns repo-scoped item reference suggestions.
-func (d *DB) ListCommentAutocompleteReferences(
-	ctx context.Context,
-	platform, platformHost, owner, name, query, itemKind string,
-	limit int,
-) ([]CommentAutocompleteReference, error) {
-	platform = canonicalRepoPlatform(platform)
-	platformHost, owner, name = canonicalRepoLookupIdentifier(platformHost, owner, name)
-	if limit <= 0 {
-		limit = 10
-	}
-	query = strings.TrimSpace(query)
-	itemKind = strings.TrimSpace(itemKind)
-	titleQuery := "%" + strings.ToLower(query) + "%"
-	numberPrefix := query + "%"
-
-	rows, err := d.roQueryContext(ctx, `
+const commentAutocompleteReferenceCandidatesSQL = `
 		WITH repo AS (
 			SELECT id
 			FROM forge_repos
@@ -3944,7 +4442,46 @@ func (d *DB) ListCommentAutocompleteReferences(
 			        AND ai.item_number = i.number
 			        AND ai.lifecycle_state = 'removed_upstream'
 			  )
+		)`
+
+// Keep activity in the ordered result so SQLite can merge the activity indexes
+// before projecting the reference fields. The outer ORDER BY guarantees result order.
+const commentAutocompleteRecentReferencesSQL = commentAutocompleteReferenceCandidatesSQL + `,
+		recent AS (
+			SELECT * FROM candidates
+			WHERE (? = '' OR kind = ?)
+			ORDER BY last_activity_at DESC, number DESC
+			LIMIT ?
 		)
+		SELECT kind, number, title, state
+		FROM recent
+		ORDER BY last_activity_at DESC, number DESC`
+
+// ListCommentAutocompleteReferences returns repo-scoped item reference suggestions.
+func (d *DB) ListCommentAutocompleteReferences(
+	ctx context.Context,
+	platform, platformHost, owner, name, query, itemKind string,
+	limit int,
+) ([]CommentAutocompleteReference, error) {
+	return d.listCommentAutocompleteReferences(ctx, d.roStmts, platform, platformHost, owner, name, query, itemKind, limit)
+}
+
+func (d *DB) listCommentAutocompleteReferences(
+	ctx context.Context, q queryer,
+	platform, platformHost, owner, name, query, itemKind string,
+	limit int,
+) ([]CommentAutocompleteReference, error) {
+	platform = canonicalRepoPlatform(platform)
+	platformHost, owner, name = canonicalRepoLookupIdentifier(platformHost, owner, name)
+	if limit <= 0 {
+		limit = 10
+	}
+	query = strings.TrimSpace(query)
+	itemKind = strings.TrimSpace(itemKind)
+	titleQuery := "%" + strings.ToLower(query) + "%"
+	numberPrefix := query + "%"
+
+	querySQL := commentAutocompleteReferenceCandidatesSQL + `
 		SELECT kind, number, title, state
 		FROM candidates
 		WHERE (? = '' OR kind = ?)
@@ -3958,14 +4495,24 @@ func (d *DB) ListCommentAutocompleteReferences(
 			CASE WHEN ? <> '' AND LOWER(title) LIKE ? THEN 0 ELSE 1 END,
 			last_activity_at DESC,
 			number DESC
-		LIMIT ?`,
+		LIMIT ?`
+	args := []any{
 		platform, platformHost, owner, name,
 		itemKind, itemKind,
 		query, numberPrefix, titleQuery,
 		query, numberPrefix,
 		query, titleQuery,
 		limit,
-	)
+	}
+	if query == "" {
+		querySQL = commentAutocompleteRecentReferencesSQL
+		args = []any{
+			platform, platformHost, owner, name,
+			itemKind, itemKind,
+			limit,
+		}
+	}
+	rows, err := q.QueryContext(ctx, querySQL, args...)
 	if err != nil {
 		return nil, fmt.Errorf("list comment autocomplete references: %w", err)
 	}
@@ -4407,7 +4954,7 @@ func scanWorkspaceRow(
 		&ws.ItemType, &ws.ItemNumber, &ws.ItemKey, &ws.AssociatedPRNumber,
 		&ws.GitHeadRef, &ws.MRHeadRepo, &ws.WorkspaceBranch,
 		&ws.WorktreePath, &ws.TmuxSession, &ws.TerminalBackend, &ws.Status,
-		&ws.ErrorMessage, &ws.CreatedAt, &kataMetadataJSON,
+		&ws.ErrorMessage, &ws.CreatedAt, &kataMetadataJSON, &ws.ExternalWorktree,
 	)
 	if err != nil {
 		return nil, err
@@ -4441,6 +4988,7 @@ func (d *DB) InsertWorkspace(
 		return err
 	}
 	ws.ItemKey = prepared.itemKey
+	d.noteWorkspaceInserted(ws)
 	return nil
 }
 
@@ -4505,15 +5053,15 @@ func insertPreparedWorkspace(
 		     item_type, item_number, item_key, associated_pr_number,
 		     git_head_ref, mr_head_repo, workspace_branch,
 		     worktree_path, tmux_session, terminal_backend, status,
-		     error_message, kata_metadata)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		     error_message, kata_metadata, external_worktree)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ws.ID, ws.Platform, ws.PlatformHost, ws.RepoOwner, ws.RepoName,
 		sql.NullInt64{Int64: prepared.repoID, Valid: prepared.repoID != 0},
 		prepared.repoOwnerKey, prepared.repoNameKey, prepared.repoPathKey,
 		ws.ItemType, ws.ItemNumber, prepared.itemKey, ws.AssociatedPRNumber,
 		ws.GitHeadRef, ws.MRHeadRepo, ws.WorkspaceBranch,
 		ws.WorktreePath, ws.TmuxSession, ws.TerminalBackend, ws.Status,
-		ws.ErrorMessage, prepared.kataMetadataJSON,
+		ws.ErrorMessage, prepared.kataMetadataJSON, ws.ExternalWorktree,
 	)
 	if err != nil {
 		return fmt.Errorf("insert workspace: %w", err)
@@ -4530,7 +5078,7 @@ func (d *DB) GetWorkspace(
 		       item_type, item_number, item_key, associated_pr_number,
 		       git_head_ref, mr_head_repo, workspace_branch,
 		       worktree_path, tmux_session, terminal_backend, status,
-		       error_message, created_at, kata_metadata
+		       error_message, created_at, kata_metadata, external_worktree
 		FROM forge_workspaces WHERE id = ?`, id,
 	))
 	if errors.Is(err, sql.ErrNoRows) {
@@ -4590,7 +5138,7 @@ func (d *DB) GetWorkspaceLinkedToMRForProvider(
 		       item_type, item_number, item_key, associated_pr_number,
 		       git_head_ref, mr_head_repo, workspace_branch,
 		       worktree_path, tmux_session, terminal_backend, status,
-		       error_message, created_at, kata_metadata
+		       error_message, created_at, kata_metadata, external_worktree
 			FROM forge_workspaces
 			WHERE (` + predicate + `)
 			  AND (
@@ -4644,7 +5192,7 @@ func (d *DB) getWorkspaceByMR(
 		       item_type, item_number, item_key, associated_pr_number,
 		       git_head_ref, mr_head_repo, workspace_branch,
 		       worktree_path, tmux_session, terminal_backend, status,
-		       error_message, created_at, kata_metadata
+		       error_message, created_at, kata_metadata, external_worktree
 			FROM forge_workspaces
 			WHERE item_type = ? AND item_number = ?
 			  AND (` + predicate + `)`
@@ -4702,7 +5250,7 @@ func (d *DB) getWorkspaceByIssue(
 		       item_type, item_number, item_key, associated_pr_number,
 		       git_head_ref, mr_head_repo, workspace_branch,
 		       worktree_path, tmux_session, terminal_backend, status,
-		       error_message, created_at, kata_metadata
+		       error_message, created_at, kata_metadata, external_worktree
 		FROM forge_workspaces
 		WHERE item_type = ? AND item_number = ?
 		  AND (` + predicate + `)`
@@ -4742,7 +5290,7 @@ func (d *DB) GetWorkspaceByItemKeyForProvider(
 		       item_type, item_number, item_key, associated_pr_number,
 		       git_head_ref, mr_head_repo, workspace_branch,
 		       worktree_path, tmux_session, terminal_backend, status,
-		       error_message, created_at, kata_metadata
+		       error_message, created_at, kata_metadata, external_worktree
 		FROM forge_workspaces
 		WHERE item_type = ? AND item_key = ?
 		  AND (` + predicate + `)`
@@ -4774,7 +5322,7 @@ func (d *DB) GetKataWorkspaceByIssue(
 		       item_type, item_number, item_key, associated_pr_number,
 		       git_head_ref, mr_head_repo, workspace_branch,
 		       worktree_path, tmux_session, terminal_backend, status,
-		       error_message, created_at, kata_metadata
+		       error_message, created_at, kata_metadata, external_worktree
 		FROM forge_workspaces
 		WHERE item_type = ?
 		  AND json_extract(kata_metadata, '$.daemon_id') = ?
@@ -4806,7 +5354,7 @@ func (d *DB) ListWorkspaces(
 		       w.item_type, w.item_number, w.item_key, w.associated_pr_number,
 		       w.git_head_ref, w.mr_head_repo, w.workspace_branch,
 		       w.worktree_path, w.tmux_session, w.terminal_backend, w.status,
-		       w.error_message, w.created_at, w.kata_metadata
+		       w.error_message, w.created_at, w.kata_metadata, w.external_worktree
 		FROM forge_workspaces w
 		LEFT JOIN forge_repos r
 		  ON r.id = w.repo_id AND r.lifecycle_state = 'active'
@@ -5232,7 +5780,8 @@ func (d *DB) ListWorkspaceRuntimeSessions(
 ) ([]WorkspaceRuntimeSession, error) {
 	rows, err := d.roQueryContext(ctx, `
 		SELECT workspace_id, session_key, target_key, label, kind, display_region, scope,
-		       tmux_session, created_at
+		       tmux_session, created_at, conversation_agent, conversation_id,
+		       conversation_end_reason
 		FROM forge_workspace_runtime_sessions
 		WHERE workspace_id = ?
 		ORDER BY created_at, session_key`, workspaceID,
@@ -5252,7 +5801,8 @@ func (d *DB) ListAllWorkspaceRuntimeSessions(
 ) ([]WorkspaceRuntimeSession, error) {
 	rows, err := d.roQueryContext(ctx, `
 		SELECT workspace_id, session_key, target_key, label, kind, display_region, scope,
-		       tmux_session, created_at
+		       tmux_session, created_at, conversation_agent, conversation_id,
+		       conversation_end_reason
 		FROM forge_workspace_runtime_sessions
 		ORDER BY workspace_id, created_at, session_key`,
 	)
@@ -5272,7 +5822,8 @@ func (d *DB) ListWorkspaceRuntimeTmuxSessions(
 ) ([]WorkspaceRuntimeSession, error) {
 	rows, err := d.roQueryContext(ctx, `
 		SELECT workspace_id, session_key, target_key, label, kind, display_region, scope,
-		       tmux_session, created_at
+		       tmux_session, created_at, conversation_agent, conversation_id,
+		       conversation_end_reason
 		FROM forge_workspace_runtime_sessions
 		WHERE workspace_id = ? AND tmux_session != ''
 		ORDER BY created_at, session_key`, workspaceID,
@@ -5292,7 +5843,8 @@ func (d *DB) ListAllWorkspaceRuntimeTmuxSessions(
 ) ([]WorkspaceRuntimeSession, error) {
 	rows, err := d.roQueryContext(ctx, `
 		SELECT workspace_id, session_key, target_key, label, kind, display_region, scope,
-		       tmux_session, created_at
+		       tmux_session, created_at, conversation_agent, conversation_id,
+		       conversation_end_reason
 		FROM forge_workspace_runtime_sessions
 		WHERE tmux_session != ''
 		ORDER BY workspace_id, created_at, session_key`,
@@ -5329,6 +5881,111 @@ func (d *DB) UpdateWorkspaceRuntimeSessionLabel(
 	return rows > 0, nil
 }
 
+// RuntimeSessionConversation returns the conversation saved on a runtime
+// session, with its workspace's worktree, and whether that session is
+// recorded.
+func (d *DB) RuntimeSessionConversation(ctx context.Context, sessionKey string) (RuntimeConversation, bool, error) {
+	var conversation RuntimeConversation
+	err := d.roQueryRowContext(ctx, `
+		SELECT w.worktree_path, r.created_at, r.conversation_agent, r.conversation_id,
+		       r.conversation_end_reason
+		FROM forge_workspace_runtime_sessions r
+		JOIN forge_workspaces w ON w.id = r.workspace_id
+		WHERE r.session_key = ?`, sessionKey,
+	).Scan(
+		&conversation.WorktreePath, &conversation.CreatedAt,
+		&conversation.Agent, &conversation.ID, &conversation.EndReason,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RuntimeConversation{}, false, nil
+	}
+	if err != nil {
+		return RuntimeConversation{}, false, fmt.Errorf("read runtime session conversation: %w", err)
+	}
+	conversation.CreatedAt = conversation.CreatedAt.UTC()
+	return conversation, true, nil
+}
+
+// RecordWorkspaceRuntimeConversation saves the conversation an agent runtime
+// last reported, so recovery can resume it after its activity report is
+// gone. A report means the conversation runs, so any end reason is cleared.
+// It writes only when something changed and reports whether a row was
+// updated.
+func (d *DB) RecordWorkspaceRuntimeConversation(
+	ctx context.Context,
+	sessionKey string,
+	agent string,
+	conversationID string,
+) (bool, error) {
+	res, err := d.execContext(ctx, `
+		UPDATE forge_workspace_runtime_sessions
+		SET conversation_agent = ?, conversation_id = ?, conversation_end_reason = ''
+		WHERE session_key = ? AND (conversation_agent != ? OR conversation_id != ? OR
+		      conversation_end_reason != '')`,
+		agent, conversationID, sessionKey, agent, conversationID,
+	)
+	if err != nil {
+		return false, fmt.Errorf("record workspace runtime conversation: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("record workspace runtime conversation rows: %w", err)
+	}
+	return rows > 0, nil
+}
+
+// ImportWorkspaceRuntimeConversation saves a conversation on a runtime row
+// that has none yet, and reports whether it did. A row that already saves one
+// keeps it.
+func (d *DB) ImportWorkspaceRuntimeConversation(
+	ctx context.Context,
+	sessionKey string,
+	agent string,
+	conversationID string,
+) (bool, error) {
+	res, err := d.execContext(ctx, `
+		UPDATE forge_workspace_runtime_sessions
+		SET conversation_agent = ?, conversation_id = ?, conversation_end_reason = ''
+		WHERE session_key = ? AND conversation_id = ''`,
+		agent, conversationID, sessionKey,
+	)
+	if err != nil {
+		return false, fmt.Errorf("import workspace runtime conversation: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("import workspace runtime conversation rows: %w", err)
+	}
+	return rows > 0, nil
+}
+
+// RecordWorkspaceRuntimeConversationEnd saves why the conversation saved on a
+// runtime ended, as its SessionEnd hook reported. A hook from any other
+// conversation changes nothing. It reports whether a row was updated.
+func (d *DB) RecordWorkspaceRuntimeConversationEnd(
+	ctx context.Context,
+	sessionKey string,
+	agent string,
+	conversationID string,
+	reason string,
+) (bool, error) {
+	res, err := d.execContext(ctx, `
+		UPDATE forge_workspace_runtime_sessions
+		SET conversation_end_reason = ?
+		WHERE session_key = ? AND conversation_agent = ? AND conversation_id = ? AND
+		      conversation_end_reason != ?`,
+		reason, sessionKey, agent, conversationID, reason,
+	)
+	if err != nil {
+		return false, fmt.Errorf("record workspace runtime conversation end: %w", err)
+	}
+	rows, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("record workspace runtime conversation end rows: %w", err)
+	}
+	return rows > 0, nil
+}
+
 func scanWorkspaceRuntimeSessions(
 	rows *sql.Rows,
 ) ([]WorkspaceRuntimeSession, error) {
@@ -5339,7 +5996,8 @@ func scanWorkspaceRuntimeSessions(
 			&session.WorkspaceID, &session.SessionKey,
 			&session.TargetKey, &session.Label, &session.Kind,
 			&session.DisplayRegion, &session.Scope, &session.TmuxSession,
-			&session.CreatedAt,
+			&session.CreatedAt, &session.ConversationAgent, &session.ConversationID,
+			&session.ConversationEndReason,
 		); err != nil {
 			return nil, fmt.Errorf("scan workspace runtime session: %w", err)
 		}
@@ -5430,8 +6088,8 @@ const workspaceSummaryColumns = `
 	w.item_type, w.item_number, w.item_key, w.associated_pr_number,
 	w.git_head_ref, w.mr_head_repo, w.workspace_branch,
 	w.worktree_path, w.tmux_session, w.terminal_backend, w.status,
-	w.error_message, w.created_at, w.kata_metadata,
-	r.id, r.platform_repo_id, r.bitbucket_repository_uuid,
+	w.error_message, w.created_at, w.kata_metadata, w.external_worktree,
+	r.id, r.platform_repo_id, r.bitbucket_repository_uuid, r.is_private,
 	CASE
 	    WHEN r.id IS NULL THEN 0
 	    WHEN w.item_type = 'pull_request' THEN NOT EXISTS (
@@ -5481,6 +6139,10 @@ const workspaceSummaryColumns = `
 	CASE
 	    WHEN w.item_type = 'issue' THEN i.last_activity_at
 	    ELSE m.last_activity_at
+	END,
+	CASE
+	    WHEN w.item_type = 'issue' THEN i.author
+	    ELSE m.author
 	END`
 
 // workspaceSummaryJoins is the FROM/JOIN clause shared by
@@ -5532,15 +6194,15 @@ func scanWorkspaceSummary(
 		&s.ItemType, &s.ItemNumber, &s.ItemKey, &s.AssociatedPRNumber,
 		&s.GitHeadRef, &s.MRHeadRepo, &s.WorkspaceBranch,
 		&s.WorktreePath, &s.TmuxSession, &s.TerminalBackend, &s.Status,
-		&s.ErrorMessage, &s.CreatedAt, &kataMetadataJSON,
-		&repoID, keyID, keyUUID,
+		&s.ErrorMessage, &s.CreatedAt, &kataMetadataJSON, &s.ExternalWorktree,
+		&repoID, keyID, keyUUID, &s.RepoPrivate,
 		&s.SourceItemVisible, &s.AssociatedPRVisible,
 		&s.SourceTitle, &s.SourceState, &s.SourceURL,
 		&s.MRIsDraft, &s.MRCIStatus,
 		&s.MRReviewDecision, &s.MRAdditions, &s.MRDeletions,
 		&s.MRCommentCount, &s.MRMergeableState,
 		&s.MRHeadBranch,
-		&itemLastActivityAt,
+		&itemLastActivityAt, &s.ItemAuthor,
 	)
 	if err != nil {
 		return nil, err

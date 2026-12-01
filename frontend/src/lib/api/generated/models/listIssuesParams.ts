@@ -3,26 +3,34 @@
  */
 
 export type ListIssuesParams = {
-  /**
-   * Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories.
-   */
+  /** Item numbers in every repo unless repo is set; before pagination. */
+  numbers?: number[];
+  /** Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories. */
   repo?: string;
   state?: string;
   starred?: boolean;
-  /**
-   * Only include issues involving the authenticated viewer.
-   */
+  /** Only include issues involving the authenticated viewer. */
   involves_me?: boolean;
-  /**
-   * Only include issues with no assignees.
-   */
+  /** Only include issues with no assignees. */
   unassigned?: boolean;
-  /**
-   * Only include issues referenced by a pull request.
-   */
+  /** Only include issues referenced by a pull request. */
   referenced_by_pr?: boolean;
   q?: string;
+  /** Rank titles, descriptions, and comments by meaning. Requires q and semantic search on the Forge that syncs providers. */
+  semantic?: boolean;
   assignee?: string;
   limit?: number;
   offset?: number;
+  /** Only include issues that do not involve the authenticated viewer. With involves_me, neither filter applies. */
+  not_involves_me?: boolean;
+  /** Drop issues with no assignees. With unassigned, neither filter applies. */
+  assigned?: boolean;
+  /** Only include issues no pull request references. With referenced_by_pr, neither filter applies. */
+  not_referenced_by_pr?: boolean;
+  /** Only include issues carrying every named label. Names match without case across repositories; applied before pagination. */
+  labels?: string[];
+  /** Drop issues carrying any named label. Names match without case across repositories; applied before pagination. */
+  exclude_labels?: string[];
+  /** Drop issues a bot account opened: a -bot login suffix on any provider, [bot] on GitHub, and project or group access token users on GitLab. */
+  hide_bots?: boolean;
 };

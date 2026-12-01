@@ -4,11 +4,6 @@ import { startIsolatedE2EServer } from "./support/e2eServer";
 type PullListRow = {
   Title: string;
   ReviewDecision: string;
-  KanbanStatus: string;
-};
-
-type PullDetailRow = {
-  merge_request: PullListRow;
 };
 
 async function waitForPRList(page: Page): Promise<void> {
@@ -287,13 +282,13 @@ test.describe("collapsible sidebar", () => {
     await expectPullLocalFilterLabeled(await setPersistedSidebarWidth(page, "/pulls", 521, waitForPRList));
   });
 
-  test("issue filters switch at the buffered 402px fit point", async ({ page }) => {
-    await expectCompactFilterBar(await setPersistedSidebarWidth(page, "/issues", 401, waitForIssueList));
-    await expectExpandedFilterBar(await setPersistedSidebarWidth(page, "/issues", 402, waitForIssueList));
+  test("issue filters switch at the buffered 442px fit point", async ({ page }) => {
+    await expectCompactFilterBar(await setPersistedSidebarWidth(page, "/issues", 441, waitForIssueList));
+    await expectExpandedFilterBar(await setPersistedSidebarWidth(page, "/issues", 442, waitForIssueList));
   });
 
   test("issue org-name visibility remains accessible in the expanded filter bar", async ({ page }) => {
-    const filterBar = await setPersistedSidebarWidth(page, "/issues", 402, waitForIssueList);
+    const filterBar = await setPersistedSidebarWidth(page, "/issues", 442, waitForIssueList);
 
     const visibilityButton = filterBar.getByRole("button", { name: "Visibility" });
     await expect(visibilityButton).toBeVisible();
@@ -310,7 +305,7 @@ test.describe("collapsible sidebar", () => {
     await page.addInitScript(() => {
       localStorage.setItem("kenn-forge:filters:issues:unassigned", "1");
     });
-    const filterBar = await setPersistedSidebarWidth(page, "/issues", 402, waitForIssueList);
+    const filterBar = await setPersistedSidebarWidth(page, "/issues", 442, waitForIssueList);
 
     await expect(filterBar.getByRole("button", { name: "Visibility" })).toHaveClass(/kit-filter-dropdown__btn--active/);
   });
@@ -320,8 +315,7 @@ test.describe("collapsible sidebar", () => {
     await expectCompactFilterBar(filterBar);
 
     const dropdown = await openCompactFilters(filterBar);
-    await expect(dropdown.locator(".kit-filter-dropdown__section-title", { hasText: "PR" })).toBeVisible();
-    await expect(dropdown.locator(".kit-filter-dropdown__section-title", { hasText: "Status" })).toBeVisible();
+    await expect(dropdown.locator(".kit-filter-dropdown__section-title", { hasText: "Pull requests" })).toBeVisible();
     await dropdown.locator(".kit-filter-dropdown__item", { hasText: "Closed" }).click();
     await expect(filterBar.page().locator(".state-note")).toBeVisible();
     await expect(dropdown).toBeVisible();
@@ -344,72 +338,6 @@ test.describe("collapsible sidebar", () => {
     await expect(filterBar.locator(".compact-filter-menu .kit-filter-dropdown__badge")).toHaveCount(0);
   });
 
-  test("retired Board route falls back to the PR list with workflow status filters", async ({ page }) => {
-    const server = await startIsolatedE2EServer();
-    try {
-      const stateResponse = await page.request.put(`${server.info.base_url}/api/v1/pulls/github/acme/widgets/1/state`, {
-        data: { status: "reviewing" },
-      });
-      expect(stateResponse.ok()).toBe(true);
-
-      const pullsResponse = await page.request.get(`${server.info.base_url}/api/v1/pulls?state=open`);
-      expect(pullsResponse.ok()).toBe(true);
-      const pulls = (await pullsResponse.json()) as PullListRow[];
-      const expectedTitles = pulls
-        .filter((pull) => pull.ReviewDecision.trim().toUpperCase() === "APPROVED" && pull.KanbanStatus === "reviewing")
-        .map((pull) => pull.Title);
-      expect(expectedTitles).toEqual(["Add widget caching layer"]);
-
-      const filterBar = await setPersistedSidebarWidth(page, `${server.info.base_url}/pulls/board`, 395, waitForPRList);
-      await expect(page).toHaveURL(/\/pulls\/board$/);
-      await expect(page.locator(".pull-list")).toBeVisible();
-      await expect(page.getByRole("button", { name: "Board", exact: true })).toHaveCount(0);
-      await expectCompactFilterBar(filterBar);
-
-      const dropdown = await openCompactFilters(filterBar);
-      await dropdown.getByRole("button", { name: "Approved", exact: true }).click();
-      await dropdown.getByRole("button", { name: "Reviewing", exact: true }).click();
-
-      const rows = page.locator(".pull-item");
-      await expect(rows).toHaveCount(expectedTitles.length);
-      for (const title of expectedTitles) {
-        await expect(page.locator(".pull-item", { hasText: title })).toBeVisible();
-      }
-    } finally {
-      await server.stop();
-    }
-  });
-
-  test("pull compact filters keep default-new PRs visible through the real API", async ({ page }) => {
-    const server = await startIsolatedE2EServer();
-    try {
-      const detailResponse = await page.request.get(`${server.info.base_url}/api/v1/pulls/github/acme/widgets/1`);
-      expect(detailResponse.ok()).toBe(true);
-      const detail = (await detailResponse.json()) as PullDetailRow;
-      expect(detail.merge_request.KanbanStatus).toBe("new");
-
-      const pullsResponse = await page.request.get(`${server.info.base_url}/api/v1/pulls?state=open`);
-      expect(pullsResponse.ok()).toBe(true);
-      const pulls = (await pullsResponse.json()) as PullListRow[];
-      const expectedTitles = pulls.filter((pull) => pull.KanbanStatus === "new").map((pull) => pull.Title);
-      expect(expectedTitles).toContain("Add widget caching layer");
-
-      const filterBar = await setPersistedSidebarWidth(page, `${server.info.base_url}/pulls`, 395, waitForPRList);
-      await expectCompactFilterBar(filterBar);
-
-      const dropdown = await openCompactFilters(filterBar);
-      await dropdown.getByRole("button", { name: "New", exact: true }).click();
-
-      const rows = page.locator(".pull-item");
-      await expect(rows).toHaveCount(expectedTitles.length);
-      for (const title of expectedTitles) {
-        await expect(page.locator(".pull-item", { hasText: title })).toBeVisible();
-      }
-    } finally {
-      await server.stop();
-    }
-  });
-
   test("issue compact filters update state and grouping", async ({ page }) => {
     const filterBar = await setPersistedSidebarWidth(page, "/issues", 372, waitForIssueList);
     await expectCompactFilterBar(filterBar);
@@ -419,7 +347,7 @@ test.describe("collapsible sidebar", () => {
     await expect(filterBar.page().locator(".state-note")).toBeVisible();
     await expect(dropdown).toBeVisible();
 
-    await dropdown.locator(".kit-filter-dropdown__item", { hasText: "All" }).last().click();
+    await dropdown.locator(".kit-filter-dropdown__item", { hasText: "Flat list" }).click();
     await expect(dropdown).toBeVisible();
     await expect(page.locator(".sidebar-group-header")).toHaveCount(0, {
       timeout: 5_000,

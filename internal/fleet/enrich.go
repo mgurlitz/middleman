@@ -16,7 +16,7 @@ func ProjectForObserver(
 ) Snapshot {
 	view := withFreshObserverState(aggregate, local, observer)
 	if observer.Role == RoleSpoke {
-		view = localSpokeProjection(view, string(observer.NodeID))
+		view = withoutDevboxItems(view)
 	}
 	active := ActivePlatformHost(view.Projects)
 	identity := DefaultIdentity()
@@ -36,21 +36,28 @@ func ProjectForObserver(
 	return resp
 }
 
-// localSpokeProjection keeps the fleet host directory available for direct
-// navigation while limiting a spoke's workspace surface to state it can act
-// on locally. The hub remains the one place that projects the full fleet.
-func localSpokeProjection(view NeutralSnapshot, observer string) NeutralSnapshot {
+// withoutDevboxItems keeps the fleet-wide workspace surface for a spoke,
+// which reaches other members through the hub, but drops work on the hub's
+// devboxes: only the hub holds devbox connections. Devbox hosts stay in the
+// directory for navigation.
+func withoutDevboxItems(view NeutralSnapshot) NeutralSnapshot {
+	devboxes := make(map[string]bool)
+	for _, host := range view.Hosts {
+		if host.FederationRole == RoleDevbox {
+			devboxes[string(host.NodeID)] = true
+		}
+	}
 	view.Projects = slices.DeleteFunc(slices.Clone(view.Projects), func(project RawProject) bool {
-		return project.HostKey != observer
+		return devboxes[project.HostKey]
 	})
 	view.Worktrees = slices.DeleteFunc(slices.Clone(view.Worktrees), func(worktree RawWorktree) bool {
-		return worktree.HostKey != observer
+		return devboxes[worktree.HostKey]
 	})
 	view.Sessions = slices.DeleteFunc(slices.Clone(view.Sessions), func(session RawSession) bool {
-		return session.HostKey != observer
+		return devboxes[session.HostKey]
 	})
 	view.Workspaces = slices.DeleteFunc(slices.Clone(view.Workspaces), func(workspace RawWorkspace) bool {
-		return workspace.HostKey != observer
+		return devboxes[workspace.HostKey]
 	})
 	return view
 }
@@ -188,14 +195,23 @@ func replaceObserverWorkspaces(
 }
 
 func copyProviderWorkspaceFields(target *RawWorkspace, source RawWorkspace) {
+	if source.RepoPrivate != nil {
+		target.RepoPrivate = source.RepoPrivate
+	}
+	target.ItemAuthor = source.ItemAuthor
 	target.ItemLastActivityAt = source.ItemLastActivityAt
 	target.MRTitle = source.MRTitle
 	target.MRState = source.MRState
 	target.MRIsDraft = source.MRIsDraft
+	target.MRMergeQueued = source.MRMergeQueued
 	target.MRCIStatus = source.MRCIStatus
 	target.MRReviewDecision = source.MRReviewDecision
 	target.MRAdditions = source.MRAdditions
 	target.MRDeletions = source.MRDeletions
+	target.MRDeferredMergePending = source.MRDeferredMergePending
+	target.MRMergeableState = source.MRMergeableState
+	target.MRCommentCount = source.MRCommentCount
+	target.MRChecks = source.MRChecks
 }
 
 // MapConnectionState maps internal connection states to the protocol enum
@@ -236,7 +252,7 @@ func buildHost(host NeutralHost, observer Observer, identity Identity) HostSumma
 	if isSelf {
 		kind = "self"
 		transport = "local"
-	} else if observer.Role == RoleSpoke {
+	} else if observer.Role == RoleSpoke && host.FederationRole == RoleDevbox {
 		policy = SummaryOnlyPolicy{}
 	}
 	h := HostSummary{
@@ -432,6 +448,7 @@ func buildWorkspaceSummaries(
 				Key:      repository.Key,
 				RepoPath: repository.Owner + "/" + repository.Name,
 				Owner:    repository.Owner, Name: repository.Name,
+				Private: workspace.RepoPrivate,
 			},
 			PlatformHost: repository.PlatformHost,
 			RepoOwner:    repository.Owner, RepoName: repository.Name,
@@ -447,11 +464,17 @@ func buildWorkspaceSummaries(
 			Status:              workspace.Status, ErrorMessage: workspace.ErrorMessage,
 			CreatedAt:          workspace.CreatedAt,
 			ItemLastActivityAt: workspace.ItemLastActivityAt,
+			ItemAuthor:         workspace.ItemAuthor,
 			MRTitle:            workspace.MRTitle, MRState: lowerPtr(workspace.MRState),
 			MRIsDraft: workspace.MRIsDraft, MRCIStatus: lowerPtr(workspace.MRCIStatus),
 			MRReviewDecision: lowerPtr(workspace.MRReviewDecision),
 			MRAdditions:      workspace.MRAdditions, MRDeletions: workspace.MRDeletions,
-			CommitsAhead: workspace.CommitsAhead, CommitsBehind: workspace.CommitsBehind,
+			MRMergeQueued:          workspace.MRMergeQueued,
+			MRDeferredMergePending: workspace.MRDeferredMergePending,
+			MRMergeableState:       lowerPtr(workspace.MRMergeableState),
+			MRCommentCount:         workspace.MRCommentCount,
+			MRChecks:               lowerChecks(workspace.MRChecks),
+			CommitsAhead:           workspace.CommitsAhead, CommitsBehind: workspace.CommitsBehind,
 			CommitsVsPRHead:       workspace.CommitsVsPRHead,
 			BranchUpstreamMissing: workspace.BranchUpstreamMissing,
 			WorktreeDirty:         workspace.WorktreeDirty,

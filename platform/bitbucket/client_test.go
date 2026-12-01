@@ -26,8 +26,9 @@ var cloudRepositoryUUID = uuid.MustParse("11111111-1111-4111-8111-111111111111")
 var ref = platform.RepoRef{Platform: platform.KindBitbucket, Host: "bitbucket.org", Owner: "team", Name: "widgets", Key: platform.RepositoryUUIDKey(cloudRepositoryUUID)}
 
 func client(t *testing.T, token string, handle func(*http.Request) (int, string)) *bitbucket.Client {
-	assert := assert.New(t)
 	t.Helper()
+
+	assert := assert.New(t)
 	c, err := bitbucket.NewClient("bitbucket.org", credential(token), platform.RoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		assert.Equal("api.bitbucket.org", r.URL.Host)
 		code, body := handle(r)
@@ -165,7 +166,7 @@ func TestMergeAndStaleHead(t *testing.T) {
 				assert.Equal("Title\n\nDetails", body["message"])
 				return 200, `{"id":7,"state":"MERGED","merge_commit":{"hash":"merged"}}`
 			})
-			result, err := c.MergeMergeRequest(t.Context(), ref, 7, "Title", "Details", "squash", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+			result, err := c.MergeMergeRequest(t.Context(), ref, 7, "Title", "Details", "squash", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false)
 			if head == "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" {
 				require.ErrorIs(t, err, platform.ErrStaleState)
 				assert.Zero(writes)
@@ -310,4 +311,28 @@ func TestThreadResolutionUsesRootComment(t *testing.T) {
 	require.NoError(t, c.ResolveDiffReviewThread(t.Context(), ref, 7, "12"))
 	require.NoError(t, c.UnresolveDiffReviewThread(t.Context(), ref, 7, "12"))
 	assert.Equal(t, []string{"POST", "DELETE"}, methods)
+}
+
+func TestRepositoryReportsPrivacy(t *testing.T) {
+	tests := []struct {
+		name    string
+		privacy string
+		want    *bool
+	}{
+		{name: "private", privacy: `,"is_private":true`, want: new(true)},
+		{name: "public", privacy: `,"is_private":false`, want: new(false)},
+		{name: "omitted"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			lookup := ref
+			lookup.Key = platform.RepositoryKey{}
+			c := client(t, "secret", func(*http.Request) (int, string) {
+				return 200, `{"uuid":"{11111111-1111-4111-8111-111111111111}","full_name":"team/widgets"` + tt.privacy + `}`
+			})
+			repo, err := c.GetRepository(t.Context(), lookup)
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, repo.Private)
+		})
+	}
 }

@@ -1,5 +1,10 @@
-import { Effect } from "effect";
-import { executeGeneratedApiRequest } from "../api/generated-api.js";
+import { startBrowserTelemetry, type BrowserTelemetryOptions } from "@kenn-io/kit-ui/utils/browser-telemetry";
+import { getCaptureTelemetryEventUrl } from "../api/generated/system/system.js";
+import { orvalRequest } from "../api/runtime.js";
+import type { WorkspaceDetail } from "../components/terminal/workspace-detail.js";
+import { canonicalProvider } from "../api/provider-routes.js";
+import { documentVisible } from "../browser/document-visible.svelte.js";
+import type { AppRuntime } from "./runtime.js";
 import type { Page, Route } from "../stores/router.svelte.js";
 
 // Must match the daemon's screen allowlist in internal/telemetry/telemetry.go.
@@ -18,6 +23,8 @@ export const SCREEN_NAMES = [
   "project-intake",
   "design-system",
   "onboarding",
+  "worklists",
+  "queues",
 ] as const;
 
 export type ScreenName = (typeof SCREEN_NAMES)[number];
@@ -42,6 +49,9 @@ const screenByPage: Record<Exclude<Page, "focus">, ScreenName> = {
   settings: "settings",
   "project-intake": "project-intake",
   "design-system": "design-system",
+  worklists: "worklists",
+  "mobile-worklists": "worklists",
+  queues: "queues",
 };
 
 export function visibleScreen(route: Route, ready: boolean, onboarding: boolean): ScreenName | null {
@@ -51,18 +61,132 @@ export function visibleScreen(route: Route, ready: boolean, onboarding: boolean)
   return screenByPage[route.page];
 }
 
-/** Reports each screen at most once per UTC day per page; the daemon still dedupes across tabs. */
-export function createScreenViewReporter(now: () => Date = () => new Date()) {
-  const reportedDay = new Map<ScreenName, string>();
-  return Effect.fn("Telemetry.reportScreenViewed")(function* (screen: ScreenName) {
-    const day = now().toISOString().slice(0, 10);
-    if (reportedDay.get(screen) === day) return;
-    yield* executeGeneratedApiRequest("report screen view", (client, signal) =>
-      client.SystemService.captureTelemetryEvent(
-        { event: "screen_viewed", properties: { screen, surface: "web" } },
-        { signal },
-      ),
-    ).pipe(Effect.timeout("8 seconds"));
-    reportedDay.set(screen, day);
+// Must match the daemon's provider allowlist in internal/telemetry/telemetry.go.
+export const PR_PROVIDERS = ["github", "gitlab", "forgejo", "gitea", "bitbucket"] as const;
+// WorkspaceDetail["item_type"] must match the daemon's item_type allowlist in internal/telemetry/telemetry.go.
+type CoreAction =
+  | { event: "pr_viewed"; properties: { provider: (typeof PR_PROVIDERS)[number] } }
+  | { event: "workspace_opened"; properties: { item_type: WorkspaceDetail["item_type"] } };
+
+export type Outcome = { event: "search_empty" } | { event: "error_shown"; kind: CoreAction["event"] };
+
+const coreKey = (action: CoreAction) =>
+  action.event === "pr_viewed"
+    ? `pr_viewed:${action.properties.provider}`
+    : `workspace_opened:${action.properties.item_type}`;
+
+/** Posts through the daemon client, aborting a stalled request or receipt body after 8 seconds. */
+const postReceipt: BrowserTelemetryOptions["post"] = async (route, event, visitOptions) => {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 8_000);
+  try {
+    const response = await orvalRequest(route, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(event),
+      keepalive: visitOptions?.keepalive ?? false,
+      signal: controller.signal,
+    });
+    if (response.status !== 202) {
+      clearTimeout(timeout);
+      return response;
+    }
+    return {
+      status: response.status,
+      json: async () => {
+        try {
+          return await response.json();
+        } finally {
+          clearTimeout(timeout);
+        }
+      },
+    };
+  } catch (error) {
+    clearTimeout(timeout);
+    throw error;
+  }
+};
+
+const reporters = new WeakMap<
+  AppRuntime,
+  {
+    reportScreen: (screen: ScreenName) => void;
+    reportAction: (action: CoreAction) => void;
+    reportOutcome: (outcome: Outcome) => void;
+  }
+>();
+
+export function startRuntimeTelemetry(
+  runtime: AppRuntime,
+  options: Partial<Pick<BrowserTelemetryOptions, "storageKey" | "post">> = {},
+) {
+  // Kit UI holds visits until the permission check and sends each daily key once per UTC day.
+  const reporter = startBrowserTelemetry({
+    route: getCaptureTelemetryEventUrl(),
+    surface: "web",
+    storageKey: options.storageKey ?? "kit-ui.app-opened.web",
+    post: options.post ?? postReceipt,
   });
+  reporters.set(runtime, {
+    reportScreen: (screen) => reporter.reportScreen(screen),
+    reportOutcome: (outcome) =>
+      reporter.reportVisit({
+        event: outcome.event,
+        properties: { surface: "web", ...(outcome.event === "error_shown" ? { kind: outcome.kind } : {}) },
+      }),
+    reportAction: (action) =>
+      reporter.reportDaily(coreKey(action), {
+        event: action.event,
+        properties: { ...action.properties, surface: "web" },
+      }),
+  });
+  return {
+    ...reporter,
+    stop: () => {
+      reporters.delete(runtime);
+      reporter.stop();
+    },
+  };
+}
+
+export function reportScreen(runtime: AppRuntime, screen: ScreenName): void {
+  reporters.get(runtime)?.reportScreen(screen);
+}
+
+function reportCoreAction(runtime: AppRuntime, action: CoreAction): void {
+  reporters.get(runtime)?.reportAction(action);
+}
+
+export function reportPRViewed(runtime: AppRuntime, rawProvider: string): void {
+  const provider = PR_PROVIDERS.find((value) => value === canonicalProvider(rawProvider));
+  if (provider) reportCoreAction(runtime, { event: "pr_viewed", properties: { provider } });
+}
+
+export function reportWorkspaceOpened(runtime: AppRuntime, itemType: WorkspaceDetail["item_type"]): void {
+  reportCoreAction(runtime, { event: "workspace_opened", properties: { item_type: itemType } });
+}
+
+export function reportOutcome(runtime: AppRuntime, outcome: Outcome): void {
+  reporters.get(runtime)?.reportOutcome(outcome);
+}
+
+export function reportWorkspaceOpenError(runtime: AppRuntime): void {
+  if (documentVisible()) reportOutcome(runtime, { event: "error_shown", kind: "workspace_opened" });
+}
+
+export function searchEmptyReporter(runtime: AppRuntime) {
+  let attempt: { lastQuery?: string } = {};
+  return {
+    textChanged: () => {
+      attempt = {};
+    },
+    submission: (query: string | undefined) => {
+      const submitted = attempt;
+      return () => {
+        if (query === undefined || query === submitted.lastQuery) return;
+        submitted.lastQuery = query;
+        reportOutcome(runtime, { event: "search_empty" });
+      };
+    },
+  };
 }

@@ -246,7 +246,7 @@ test.describe("detail action buttons", () => {
           response.request().method() === "POST" &&
           new URL(response.url()).pathname === "/api/v1/pulls/github/acme/widgets/1/merge",
       );
-      await modal.getByRole("button", { name: "Merge Anyway" }).click();
+      await modal.getByRole("button", { name: "Merge now" }).click();
       expect((await mergeResponse).status()).toBe(200);
 
       await expect(page).toHaveURL(/\/workspaces$/);
@@ -303,7 +303,7 @@ test.describe("detail action buttons", () => {
         const url = new URL(response.url());
         return response.request().method() === "POST" && url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge";
       });
-      const immediateMerge = modal.getByRole("button", { name: "Merge Anyway" });
+      const immediateMerge = modal.getByRole("button", { name: "Merge now" });
       await expect(immediateMerge).toBeVisible();
       await immediateMerge.click();
 
@@ -368,7 +368,7 @@ test.describe("detail action buttons", () => {
           response.request().method() === "POST" &&
           new URL(response.url()).pathname === "/api/v1/pulls/github/acme/widgets/1/merge/deferred",
       );
-      await modal.getByRole("button", { name: "Merge after CI is complete" }).click();
+      await modal.getByRole("button", { name: "Merge after CI" }).click();
       expect((await deferredRequest).postDataJSON()).toMatchObject({ delete_workspace_id: createdWorkspace.id });
       expect((await deferredResponse).status()).toBe(202);
 
@@ -427,7 +427,7 @@ test.describe("detail action buttons", () => {
         const url = new URL(response.url());
         return response.request().method() === "POST" && url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge";
       });
-      await modal.getByRole("button", { name: "Merge Anyway" }).click();
+      await modal.getByRole("button", { name: "Merge now" }).click();
 
       const mergeResponse = await mergeResponsePromise;
       expect(mergeResponse.status()).toBe(200);
@@ -528,7 +528,7 @@ test.describe("detail action buttons", () => {
         const url = new URL(response.url());
         return response.request().method() === "POST" && url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge";
       });
-      await modal.getByRole("button", { name: "Merge Anyway" }).click();
+      await modal.getByRole("button", { name: "Merge now" }).click();
 
       const mergeResponse = await mergeResponsePromise;
       expect(mergeResponse.status()).toBe(200);
@@ -654,14 +654,16 @@ test.describe("detail action buttons", () => {
       });
     });
     // The real create inserts the workspace row before returning 202, so a
-    // real detail fetch after creation always carries the workspace ref.
+    // real detail fetch or sync after creation carries the workspace ref.
     // The mocked create must keep the detail envelope consistent: the
     // client rightly treats a post-create envelope WITHOUT the workspace
     // as authoritative absence (deleted elsewhere) and drops the ref.
     await page.route(
-      (url) => url.pathname === "/api/v1/issues/github/acme/widgets/10",
+      (url) =>
+        url.pathname === "/api/v1/issues/github/acme/widgets/10" ||
+        url.pathname === "/api/v1/issues/github/acme/widgets/10/sync",
       async (route) => {
-        if (route.request().method() !== "GET" || createCalls === 0) {
+        if (!["GET", "POST"].includes(route.request().method()) || createCalls === 0) {
           await route.fallback();
           return;
         }
@@ -808,14 +810,16 @@ test.describe("detail action buttons", () => {
         });
       });
       // The real create inserts the workspace row before returning 202, so a
-      // real detail fetch after creation always carries the workspace ref.
+      // real detail fetch or sync after creation carries the workspace ref.
       // The mocked create must keep the detail envelope consistent: the
       // client rightly treats a post-create envelope WITHOUT the workspace
       // as authoritative absence (deleted elsewhere) and drops the ref.
       await page.route(
-        (url) => url.pathname === "/api/v1/issues/github/acme/widgets/10",
+        (url) =>
+          url.pathname === "/api/v1/issues/github/acme/widgets/10" ||
+          url.pathname === "/api/v1/issues/github/acme/widgets/10/sync",
         async (route) => {
-          if (route.request().method() !== "GET" || !workspaceCreated) {
+          if (!["GET", "POST"].includes(route.request().method()) || !workspaceCreated) {
             await route.fallback();
             return;
           }
@@ -954,14 +958,16 @@ test.describe("detail action buttons", () => {
       });
     });
     // The real create inserts the workspace row before returning 202, so a
-    // real detail fetch after creation always carries the workspace ref.
+    // real detail fetch or sync after creation carries the workspace ref.
     // The mocked create must keep the detail envelope consistent: the
     // client rightly treats a post-create envelope WITHOUT the workspace
     // as authoritative absence (deleted elsewhere) and drops the ref.
     await page.route(
-      (url) => url.pathname === "/api/v1/issues/github/acme/widgets/10",
+      (url) =>
+        url.pathname === "/api/v1/issues/github/acme/widgets/10" ||
+        url.pathname === "/api/v1/issues/github/acme/widgets/10/sync",
       async (route) => {
-        if (route.request().method() !== "GET" || !workspaceCreated) {
+        if (!["GET", "POST"].includes(route.request().method()) || !workspaceCreated) {
           await route.fallback();
           return;
         }
@@ -1032,28 +1038,7 @@ test.describe("detail action buttons", () => {
     await expect(page.locator(".detail-pane-workspace-slot .workspace-host-wrapper")).toBeVisible();
   });
 
-  test("supported pull request actions use shared ActionButton component", async ({ page }) => {
-    await page.goto("/pulls");
-    await page.locator(".pull-item").first().waitFor({ state: "visible", timeout: 10_000 });
-    await page.locator(".pull-item").filter({ hasText: "Add widget caching layer" }).first().click();
-    await expect(page.locator(".pull-detail")).toBeVisible();
-
-    const approve = activePullAction(page, ".btn--approve");
-    const merge = activePullAction(page, ".btn--merge");
-    const close = activePullAction(page, ".btn--close");
-
-    await expect(approve).toBeVisible();
-    await expect(merge).toBeVisible();
-    await expect(close).toBeVisible();
-
-    // All action buttons use the shared kit-button base class
-    for (const btn of [approve, merge, close]) {
-      const classes = await btn.getAttribute("class");
-      expect(classes).toContain("kit-button");
-    }
-  });
-
-  test("pending CI merge action enqueues deferred merge and closes the modal", async ({ page }) => {
+  test("pending CI merge action enqueues deferred merge, and the queued button cancels it", async ({ page }) => {
     let isolatedServer: IsolatedE2EServer | null = null;
     try {
       isolatedServer = await startIsolatedE2EServer();
@@ -1073,31 +1058,40 @@ test.describe("detail action buttons", () => {
           url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge/deferred"
         );
       });
-      await modal.getByRole("button", { name: "Merge after CI is complete" }).click();
+      await modal.getByRole("button", { name: "Merge after CI" }).click();
       expect((await deferResponse).status()).toBe(202);
 
       await expect(modal).toHaveCount(0);
       await expect(page.locator(".pull-detail")).toBeVisible();
 
-      // While the background merge waits on CI, the merge action reads as
-      // queued. It stays clickable so the user can force an immediate
-      // merge, but a second deferred queue is not offered (it would 409).
-      const queued = page.getByRole("button", { name: "Merge queued" });
+      // While the background merge waits on CI, the merge action says so,
+      // and clicking it cancels the queued merge without opening
+      // the merge dialog.
+      const queued = page.getByRole("button", { name: "Merging after CI" });
       await expect(queued).toBeVisible();
       await expect(queued).toBeEnabled();
+      const cancelResponse = page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return (
+          response.request().method() === "DELETE" &&
+          url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge/deferred"
+        );
+      });
       await queued.click();
+      expect((await cancelResponse).status()).toBe(200);
+      await expect(page.getByRole("dialog", { name: "Merge Pull Request" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Merging after CI" })).toHaveCount(0);
+
+      // The normal merge action is back. Merging now must go through the
+      // real /merge endpoint and land the merged state in the UI.
+      await page.locator(".btn--merge").first().click();
       const reopened = page.getByRole("dialog", { name: "Merge Pull Request" });
       await expect(reopened).toBeVisible();
-      await expect(reopened.getByRole("button", { name: "Merge after CI is complete" })).toHaveCount(0);
-
-      // Completing the immediate merge from the queued state must go
-      // through the real /merge endpoint, supersede the queued worker,
-      // and land the merged state in the UI.
       const mergeResponse = page.waitForResponse((response) => {
         const url = new URL(response.url());
         return response.request().method() === "POST" && url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge";
       });
-      await reopened.getByRole("button", { name: "Squash and merge" }).click();
+      await reopened.getByRole("button", { name: "Merge now" }).click();
       expect((await mergeResponse).status()).toBe(200);
       await expect(reopened).toHaveCount(0);
 
@@ -1131,13 +1125,13 @@ test.describe("detail action buttons", () => {
       await page.locator(".btn--merge").first().click();
       const modal = page.getByRole("dialog", { name: "Merge Pull Request" });
       await expect(modal).toBeVisible();
-      await expect(modal.getByRole("button", { name: "Merge after CI is complete" })).toBeVisible();
+      await expect(modal.getByRole("button", { name: "Merge after CI" })).toBeVisible();
 
       const mergeResponse = page.waitForResponse((response) => {
         const url = new URL(response.url());
         return response.request().method() === "POST" && url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge";
       });
-      await modal.getByRole("button", { name: "Merge Anyway" }).click();
+      await modal.getByRole("button", { name: "Merge now" }).click();
       expect((await mergeResponse).status()).toBe(200);
 
       expect(mergeRequestPaths).toEqual(["/api/v1/pulls/github/acme/widgets/1/merge"]);
@@ -1170,7 +1164,7 @@ test.describe("detail action buttons", () => {
           url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge/deferred"
         );
       });
-      await modal.getByRole("button", { name: "Merge after CI is complete" }).click();
+      await modal.getByRole("button", { name: "Merge after CI" }).click();
       expect((await deferResponse).status()).toBe(202);
 
       await expect(modal).toHaveCount(0);
@@ -1196,7 +1190,7 @@ test.describe("detail action buttons", () => {
         const url = new URL(response.url());
         return response.request().method() === "POST" && url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge";
       });
-      await modal.getByRole("button", { name: "Merge Anyway" }).click();
+      await modal.getByRole("button", { name: "Merge now" }).click();
       expect((await mergeResponse).status()).toBe(502);
 
       await expect(page.locator(".kit-flash-stack").getByRole("status")).toContainText("provider rejected merge");
@@ -1207,7 +1201,7 @@ test.describe("detail action buttons", () => {
 
       await page.reload();
       await expect(page.locator(".pull-detail")).toBeVisible();
-      await expect(page.getByRole("button", { name: "State: Open" })).toBeVisible();
+      await expect(page.locator(".pull-detail .chips-row .kit-chip").first()).toHaveText("Open");
     } finally {
       await server.stop();
     }
@@ -1240,13 +1234,14 @@ test.describe("detail action buttons", () => {
         const url = new URL(response.url());
         return response.request().method() === "POST" && url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge";
       });
-      await modal.getByRole("button", { name: "Merge Anyway" }).click();
+      await modal.getByRole("button", { name: "Merge now" }).click();
       const response = await mergeResponse;
       expect(response.status()).toBe(409);
       expect(await response.json()).toMatchObject({ details: { reason: "not_open" } });
 
       await expect(modal).toHaveCount(0);
-      await expect(page.locator(".action-error--state")).toContainText("no longer open");
+      // Refresh can replace the conflict notice before Playwright observes it.
+      await expect(page.locator(".pull-detail").getByRole("button", { name: "Reopen", exact: true })).toBeVisible();
       await expect(page.locator(".btn--merge")).toHaveCount(0);
       expect(mergeRequests).toBe(1);
 
@@ -1291,7 +1286,7 @@ test.describe("detail action buttons", () => {
         const url = new URL(response.url());
         return response.request().method() === "POST" && url.pathname === "/api/v1/pulls/github/acme/widgets/1/merge";
       });
-      await modal.getByRole("button", { name: "Merge Anyway" }).click();
+      await modal.getByRole("button", { name: "Merge now" }).click();
       const response = await mergeResponse;
       expect(response.status()).toBe(409);
       expect(await response.json()).toMatchObject({ details: { reason: "stale_state" } });
@@ -1394,8 +1389,10 @@ test.describe("detail action buttons", () => {
       const commitSuggestion = page.getByRole("button", { name: "Commit suggestion" });
       await expect(commitSuggestion).toBeVisible();
 
-      const closeResponse = await page.request.post(`${baseURL}/__e2e/merge/conflict/not-open`);
-      expect(closeResponse.ok()).toBe(true);
+      // Reject at the provider boundary so background detail reads keep the
+      // locally open PR visible while conflict recovery cannot refresh it.
+      const rejectionResponse = await page.request.post(`${baseURL}/__e2e/review-suggestion/not-open`);
+      expect(rejectionResponse.ok()).toBe(true);
       await page.route("**/api/v1/pulls/github/acme/widgets/1/sync", async (route) => {
         await route.fulfill({
           status: 503,
@@ -1421,12 +1418,15 @@ test.describe("detail action buttons", () => {
         ),
       ).toBeVisible();
       await expect(page.getByText("Could not refresh the pull request. Try again.")).toBeVisible();
+      const detailResponse = await page.request.get(`${baseURL}/api/v1/pulls/github/acme/widgets/1`);
+      expect(detailResponse.ok()).toBe(true);
+      expect(await detailResponse.json()).toMatchObject({ merge_request: { State: "open" } });
       await expect(activePullAction(page, ".btn--approve")).toBeDisabled();
       await expect(activePullAction(page, ".btn--merge")).toBeDisabled();
 
       await page.unroute("**/api/v1/pulls/github/acme/widgets/1/sync");
-      const reopenResponse = await page.request.post(`${baseURL}/__e2e/merge/conflict/open`);
-      expect(reopenResponse.ok()).toBe(true);
+      const resetResponse = await page.request.post(`${baseURL}/__e2e/review-suggestion/clear-conflict`);
+      expect(resetResponse.ok()).toBe(true);
       await page.getByRole("button", { name: "Refresh reviewed state" }).click();
       await expect(
         page.getByText(
@@ -1611,6 +1611,35 @@ test.describe("detail action buttons", () => {
     }
   });
 
+  test("double-clicking approve submits an approval without a comment", async ({ page }) => {
+    let isolatedServer: IsolatedE2EServer | null = null;
+    try {
+      isolatedServer = await startIsolatedE2EServer();
+
+      const baseURL = isolatedServer.info.base_url;
+      await page.goto(`${baseURL}/pulls/github/acme/widgets/1`);
+      await expect(page.locator(".pull-detail")).toBeVisible();
+
+      const approvalResponse = page.waitForResponse((response) => {
+        return (
+          response.request().method() === "POST" &&
+          response.url() === `${baseURL}/api/v1/pulls/github/acme/widgets/1/approve`
+        );
+      });
+      await activePullAction(page, ".btn--approve").dblclick();
+
+      const response = await approvalResponse;
+      expect(response.status()).toBe(200);
+      expect(response.request().postDataJSON() as { body?: string }).toMatchObject({ body: "" });
+      expect((await response.json()) as { status?: string }).toMatchObject({
+        status: "approved",
+      });
+      await expect(page.getByRole("dialog", { name: "Submit pull request review" })).toHaveCount(0);
+    } finally {
+      await isolatedServer?.stop();
+    }
+  });
+
   test("self-contained actions close the narrow actions menu after success", async ({ page }) => {
     let isolatedServer: IsolatedE2EServer | null = null;
     try {
@@ -1761,6 +1790,49 @@ test.describe("detail action buttons", () => {
     await expect(dialog).toBeVisible();
     await expect(comment).toHaveValue("Keep this review draft while the pane resizes.");
     await expect(activePullAction(page, ".btn--approve")).toHaveCount(1);
+  });
+
+  test("convert to draft and ready for review round-trip through the API", async ({ page }) => {
+    let isolatedServer: IsolatedE2EServer | null = null;
+    let api: APIRequestContext | null = null;
+    try {
+      isolatedServer = await startIsolatedE2EServer();
+      api = await playwrightRequest.newContext({
+        baseURL: isolatedServer.info.base_url,
+      });
+
+      const server = isolatedServer;
+      const apiContext = api;
+      const isDraft = async () => {
+        const response = await apiContext.get("/api/v1/pulls/github/acme/widgets/1");
+        const detail = await response.json();
+        return detail.merge_request.IsDraft;
+      };
+
+      await page.goto(`${server.info.base_url}/pulls/github/acme/widgets/1`);
+      await expect(page.locator(".pull-detail")).toBeVisible();
+
+      const stateResponsePromise = page.waitForResponse(
+        (response) =>
+          response.request().method() === "POST" &&
+          response.url() === `${server.info.base_url}/api/v1/pulls/github/acme/widgets/1/github-state`,
+      );
+      await activePullAction(page, ".btn--draft").click();
+      expect((await stateResponsePromise).status()).toBe(200);
+
+      await expect(activePullAction(page, ".btn--ready")).toBeVisible();
+      await expect(page.locator(".btn--draft")).toHaveCount(0);
+      await expect.poll(isDraft).toBe(true);
+
+      await activePullAction(page, ".btn--ready").click();
+
+      await expect(activePullAction(page, ".btn--draft")).toBeVisible();
+      await expect(page.locator(".btn--ready")).toHaveCount(0);
+      await expect.poll(isDraft).toBe(false);
+    } finally {
+      await api?.dispose();
+      await isolatedServer?.stop();
+    }
   });
 
   test("ready for review updates API state and removes the draft action", async ({ page }) => {

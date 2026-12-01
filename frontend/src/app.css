@@ -1,18 +1,83 @@
 /* Shared design tokens come from kit-ui; Forge adds app-specific tokens
    and increases the quiet dark palette's surface contrast below. */
 @import "@kenn-io/kit-ui/theme.css";
-/* The quiet identity (system type, AA muted text, sentence-case labels);
-   index.html and initTheme select it with data-kit-theme="quiet". */
+/* The quiet identity (AA muted text, sentence-case labels); index.html and
+   initTheme select it with data-kit-theme="quiet". Forge overrides quiet's
+   OS system font stacks below with the bundled Inter and MesloLGS NF
+   faces so typography stays consistent across Windows, Linux, and macOS. */
 @import "@kenn-io/kit-ui/themes.css";
 /* Mermaid viewer chrome plus the --mermaid- tokens (opt-in kit module). */
 @import "@kenn-io/kit-ui/mermaid.css";
 /* Expand buttons on markdown images; the expanded view is kit MediaViewer. */
 @import "@kenn-io/kit-ui/markdown-images.css";
+@import "./e-reader.css";
 
-/* kit's themes.css tints scrollbars under every named theme; Forge's scroll
-   panes keep browser-native scrollbars (tests/e2e/viewport-fit.spec.ts). */
+/* Bundle only the two brand faces Forge uses (not kit-ui's full theme-pack
+   fonts.css). Vite inlines these .woff2 files as data URLs in production
+   builds, and hold-first-paint.js waits for them to decode before first
+   paint. The MesloLGS NF files here hold only the core text ranges from
+   scripts/build-meslo-fonts.py; the terminal adds the extended faces
+   (lib/components/terminal/terminal-fonts.css). */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  src: url("@kenn-io/kit-ui/fonts/inter-var.woff2") format("woff2");
+}
+
+@font-face {
+  font-family: "MesloLGS NF";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/meslo/MesloLGS-NF-Regular.woff2") format("woff2");
+  unicode-range:
+    U+0000-017F, U+0192, U+02C6-02DD, U+2000-206F, U+20A0-20CF, U+2100-214F, U+2190-22FF, U+2318, U+2325, U+2387,
+    U+238B, U+23CE-23CF, U+2500-25FF, U+2713-2718, U+FFFD;
+}
+
+@font-face {
+  font-family: "MesloLGS NF";
+  font-style: normal;
+  font-weight: 700;
+  font-display: swap;
+  src: url("./fonts/meslo/MesloLGS-NF-Bold.woff2") format("woff2");
+  unicode-range:
+    U+0000-017F, U+0192, U+02C6-02DD, U+2000-206F, U+20A0-20CF, U+2100-214F, U+2190-22FF, U+2318, U+2325, U+2387,
+    U+238B, U+23CE-23CF, U+2500-25FF, U+2713-2718, U+FFFD;
+}
+
+@font-face {
+  font-family: "MesloLGS NF";
+  font-style: italic;
+  font-weight: 400;
+  font-display: swap;
+  src: url("./fonts/meslo/MesloLGS-NF-Italic.woff2") format("woff2");
+  unicode-range:
+    U+0000-017F, U+0192, U+02C6-02DD, U+2000-206F, U+20A0-20CF, U+2100-214F, U+2190-22FF, U+2318, U+2325, U+2387,
+    U+238B, U+23CE-23CF, U+2500-25FF, U+2713-2718, U+FFFD;
+}
+
+@font-face {
+  font-family: "MesloLGS NF";
+  font-style: italic;
+  font-weight: 700;
+  font-display: swap;
+  src: url("./fonts/meslo/MesloLGS-NF-Bold-Italic.woff2") format("woff2");
+  unicode-range:
+    U+0000-017F, U+0192, U+02C6-02DD, U+2000-206F, U+20A0-20CF, U+2100-214F, U+2190-22FF, U+2318, U+2325, U+2387,
+    U+238B, U+23CE-23CF, U+2500-25FF, U+2713-2718, U+FFFD;
+}
+
+:root[data-kit-theme="quiet"] {
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+}
+
+/* Every theme, e-reader included, uses the bundled monospace face. kit's
+   brand.css default names JetBrains Mono, which Forge does not ship. */
 :root[data-kit-theme] {
-  scrollbar-color: auto;
+  --font-mono: "MesloLGS NF", "SF Mono", Menlo, Consolas, monospace;
 }
 
 /* kit's SplitResizeHandle sits at z-index 1, below xterm's canvas and
@@ -43,10 +108,6 @@
   --budget-red: var(--accent-red);
   --budget-blue: var(--accent-blue);
   --budget-bar-bg: var(--border-muted);
-  --kanban-new: var(--text-muted);
-  --kanban-reviewing: var(--accent-amber);
-  --kanban-waiting: var(--accent-purple);
-  --kanban-awaiting-merge: var(--accent-green);
   --sidebar-list-bg: var(--bg-surface);
   --sidebar-list-border: var(--border-default);
   --sidebar-list-border-muted: var(--border-muted);
@@ -87,44 +148,45 @@
   --diff-stale-border: color-mix(in srgb, var(--accent-amber) 55%, var(--border-default));
 
   --text-on-accent: var(--bg-surface);
-  --terminal-bg: #0d1117; /* kit-ui-check-ignore: xterm surface stays dark in both themes */
+  --terminal-bg: #f6f5f2; /* kit-ui-check-ignore: matches the light xterm theme */
   --bubble-ink: #0a0d14; /* kit-ui-check-ignore: dark ink for light accent bubble fills in both themes */
 }
 
 /* App-specific tokens — dark theme */
 :root.dark {
+  --terminal-bg: #0d1117; /* kit-ui-check-ignore: matches the dark xterm theme */
   --budget-bar-bg: var(--border-muted);
-  --kanban-new: var(--text-muted);
   --diff-stale-text: var(--accent-amber);
   --sidebar-row-hover-bg: color-mix(in srgb, var(--bg-surface-hover) 82%, var(--text-muted) 18%);
-  --bg-row-selected: color-mix(in srgb, var(--sidebar-row-hover-bg) 38%, var(--bg-surface));
+  --bg-row-selected: color-mix(in srgb, var(--sidebar-row-hover-bg) 65%, var(--bg-surface));
 }
 
-/* Slate quiet light palette: a visibly slate-blue, dimmed chrome and
-   reading surface with slate ink around 10:1 instead of near-black on
-   near-white, so long reading sessions have no glare. Steps match dark:
-   inset and hover sit just below the surface. Muted text stays AA on the
-   hover step. Accent text also sits on its own color-mix tint (up to 16%),
-   so each accent darkens until it stays AA on that tint over the inset
-   step. Keep kit's high-contrast palette authoritative when
-   enabled. */
+/* Quiet light palette: an off-white reading surface (never pure white) on
+   a light warm-gray chrome canvas, so panes separate without glare. Ink
+   is soft warm-black around 13:1; secondary and muted text step down
+   clearly so metadata reads as metadata. Inset and hover sit just below
+   the surface, matching dark's even steps, and muted text stays AA on the
+   hover step and the canvas. Accent text also sits on its own color-mix
+   tint (up to 16%), so each accent is the brightest shade that stays AA
+   on that tint over every step. Keep kit's high-contrast palette
+   authoritative when enabled. */
 :root[data-kit-theme="quiet"]:not(.dark):not(.high-contrast) {
-  --bg-primary: #bfccdc; /* kit-ui-check-ignore: slate chrome canvas */
-  --bg-surface: #cdd8e6; /* kit-ui-check-ignore: slate reading surface without glare */
-  --bg-inset: #c5d1e0; /* kit-ui-check-ignore: one step below the surface */
-  --bg-surface-hover: #bdc9da; /* kit-ui-check-ignore: two steps below the surface */
-  --border-default: #9fadc1; /* kit-ui-check-ignore: control edges on the slate surface */
-  --border-muted: #b2bfd0; /* kit-ui-check-ignore: dividers on the slate surface */
-  --text-primary: #212a38; /* kit-ui-check-ignore: soft slate ink, about 10:1 on the surface */
-  --text-secondary: #35404f; /* kit-ui-check-ignore: slate secondary ink */
-  --text-muted: #4a5362; /* kit-ui-check-ignore: AA on the hover step */
-  --accent-blue: #004598; /* kit-ui-check-ignore: AA on its 16% tint */
-  --accent-amber: #763606; /* kit-ui-check-ignore: AA on its 16% tint */
-  --accent-purple: #4c29b6; /* kit-ui-check-ignore: AA on its 16% tint */
-  --accent-green: #03523c; /* kit-ui-check-ignore: AA on its 16% tint */
-  --accent-red: #891c1c; /* kit-ui-check-ignore: AA on its 16% tint */
-  --accent-teal: #094f62; /* kit-ui-check-ignore: AA on its 16% tint */
-  --status-waiting: #564729; /* kit-ui-check-ignore: AA on its 16% tint */
+  --bg-primary: #e5e4e0; /* kit-ui-check-ignore: light warm-gray chrome canvas */
+  --bg-surface: #f6f5f2; /* kit-ui-check-ignore: off-white reading surface without glare */
+  --bg-inset: #eeede9; /* kit-ui-check-ignore: one step below the surface */
+  --bg-surface-hover: #e7e6e2; /* kit-ui-check-ignore: two steps below the surface */
+  --border-default: #c3c0ba; /* kit-ui-check-ignore: control edges on the off-white surface */
+  --border-muted: #dcdad5; /* kit-ui-check-ignore: dividers on the off-white surface */
+  --text-primary: #2a2927; /* kit-ui-check-ignore: soft warm-black ink, about 13:1 on the surface */
+  --text-secondary: #484641; /* kit-ui-check-ignore: secondary ink */
+  --text-muted: #64615b; /* kit-ui-check-ignore: AA on the hover step and canvas */
+  --accent-blue: #1d54a2; /* kit-ui-check-ignore: AA on its 16% tint */
+  --accent-amber: #85440b; /* kit-ui-check-ignore: AA on its 16% tint */
+  --accent-purple: #6739b5; /* kit-ui-check-ignore: AA on its 16% tint */
+  --accent-green: #1b613a; /* kit-ui-check-ignore: AA on its 16% tint */
+  --accent-red: #9f271e; /* kit-ui-check-ignore: AA on its 16% tint */
+  --accent-teal: #105e6e; /* kit-ui-check-ignore: AA on its 16% tint */
+  --status-waiting: #68532f; /* kit-ui-check-ignore: AA on its 16% tint */
   --diff-stale-text: var(--accent-amber);
 }
 
@@ -186,7 +248,7 @@ body {
     --font-size-2xl: 1.375rem;
   }
   #app :is(input:not([type="checkbox"], [type="radio"], [type="range"]), textarea, select) {
-    font-size: var(--font-size-touch-field);
+    font-size: max(var(--font-size-touch-field), var(--font-size-acp, var(--font-size-touch-field)));
   }
 }
 
@@ -200,7 +262,7 @@ body {
   --font-size-2xl: 1.375rem;
 }
 .kit-type-touch #app :is(input:not([type="checkbox"], [type="radio"], [type="range"]), textarea, select) {
-  font-size: var(--font-size-touch-field);
+  font-size: max(var(--font-size-touch-field), var(--font-size-acp, var(--font-size-touch-field)));
 }
 
 #app {
@@ -337,6 +399,94 @@ a:hover {
   font-size: var(--font-size-root);
   font-weight: 600;
   margin: 8px 0 4px;
+}
+.markdown-body .markdown-video-frame {
+  display: block;
+  margin: 8px 0;
+  overflow: hidden;
+  border: var(--border-width) solid var(--border-muted);
+  border-radius: var(--radius-md);
+}
+.markdown-body .markdown-video-header {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-2) var(--space-4);
+  color: var(--text-secondary);
+  background: var(--bg-surface);
+  border: 0;
+  font: inherit;
+  font-size: var(--font-size-sm);
+  text-align: left;
+  cursor: pointer;
+}
+.markdown-body .markdown-video-header:hover {
+  color: var(--text-primary);
+  background: var(--bg-surface-hover);
+}
+.markdown-body .markdown-video-header:focus-visible {
+  outline: var(--focus-ring);
+  outline-offset: -2px;
+}
+.markdown-body .markdown-video-header svg {
+  flex: none;
+}
+.markdown-body .markdown-video-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.markdown-body .markdown-video-duration {
+  flex: none;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+.markdown-body .markdown-video-chevron {
+  transition: transform var(--transition-fast) var(--transition-ease, ease);
+}
+.markdown-body .markdown-video-header[aria-expanded="false"] .markdown-video-chevron {
+  transform: rotate(180deg);
+}
+.markdown-body .markdown-video-header[aria-expanded="false"] ~ * {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .markdown-body .markdown-video-chevron {
+    transition: none;
+  }
+}
+.markdown-body .markdown-video-error {
+  display: block;
+  padding: var(--space-4);
+  color: var(--text-muted);
+  border-top: var(--border-width) solid var(--border-muted);
+}
+/* An idle player does not preload, so it has no intrinsic size; a fixed
+   frame keeps it from resizing on first play. */
+.markdown-body video.markdown-video {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  max-height: 640px;
+  height: auto;
+  object-fit: contain;
+  border-top: var(--border-width) solid var(--border-muted);
+  background: var(--bg-inset);
+}
+/* The kit-ui player that replaces the <video> (markdown-video-player.svelte.ts)
+   keeps the same fixed frame. */
+.markdown-body .markdown-video-player {
+  border-top: var(--border-width) solid var(--border-muted);
+  border-radius: 0;
+}
+.markdown-body .markdown-video-player video {
+  aspect-ratio: 16 / 9;
+  max-height: 640px;
+  height: auto;
 }
 .markdown-body img {
   max-width: 100%;

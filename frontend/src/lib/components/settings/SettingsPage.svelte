@@ -1,9 +1,11 @@
 <script lang="ts">
+  import SettingsIcon from "@lucide/svelte/icons/settings";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
   import { Effect } from "effect";
   import { onMount } from "svelte";
-  import { SearchInput, SettingsLayout, SettingsSection, Toggle, type SettingsCategory } from "@kenn-io/kit-ui";
+  import { SearchInput, SelectDropdown, SettingsLayout, SettingsSection, Toggle, type SettingsCategory } from "@kenn-io/kit-ui";
   import { getStores } from "../../context.js";
+  import { PULL_TABLE_PARTS, type PullTablePart } from "../../stores/pulls.svelte.js";
   import type { Settings } from "../../api/types.js";
   import { getAppRuntime } from "../../app/runtime-context.js";
   import { StartupWorkflow, startupErrorMessage } from "../../app/startup-workflow.js";
@@ -12,6 +14,7 @@
   import RepoSettings from "./RepoSettings.svelte";
   import ActivitySettings from "./ActivitySettings.svelte";
   import TerminalSettings from "./TerminalSettings.svelte";
+  import AppearanceSettings from "./AppearanceSettings.svelte";
   import ACPSettings from "./ACPSettings.svelte";
   import { beginACPSettingsHydration, hydrateACPSettings } from "../../stores/acp-settings-persistence.js";
   import ModeVisibilitySettings from "./ModeVisibilitySettings.svelte";
@@ -43,9 +46,21 @@
   // source of category order, sidebar labels, and per-panel section header
   // copy. The old scroll-spy page let the nav and section orders drift
   // apart; here they cannot.
+  const nativeHost = window.ReactNativeWebView;
   let searchQuery = $state("");
   const runtime = getAppRuntime();
-  const { settings: settingsStore } = getStores();
+  const { settings: settingsStore, pulls } = getStores();
+
+  const pullTablePartLabels: Record<PullTablePart, string> = {
+    repo: "Repository",
+    author: "Author",
+    labels: "Labels",
+    ci: "CI",
+    review: "Review",
+    stack: "Stack",
+    star: "Star",
+    when: "When",
+  };
   let settings = $state.raw<Settings | null>(null);
   let loading = $state(true);
   let error = $state<string | null>(null);
@@ -226,6 +241,12 @@
           <ArrowLeftIcon size="15" strokeWidth="2" aria-hidden="true" />
           <span>Back to app</span>
         </button>
+        {#if nativeHost}
+          <button class="back-button" type="button" onclick={() => nativeHost.postMessage(JSON.stringify({ type: "connection-settings" }))}>
+            <SettingsIcon size="15" strokeWidth="2" aria-hidden="true" />
+            <span>Connection settings</span>
+          </button>
+        {/if}
         <SearchInput
           bind:value={searchQuery}
           placeholder="Search settings..."
@@ -289,6 +310,29 @@
                 settingsStore.setPullRequestSettings(pull_requests);
               }}
             />
+          {:else if meta.id === "settings-appearance"}
+            <div class="appearance-group">
+              <AppearanceSettings />
+              <SelectDropdown
+                title="PR list layout"
+                value={pulls.getListLayout()}
+                options={[
+                  { value: "rows", label: "Two-line rows" },
+                  { value: "table", label: "Table in a wide sidebar" },
+                ]}
+                onchange={(value) => pulls.setListLayout(value === "table" ? "table" : "rows")}
+              />
+              <fieldset class="table-parts">
+                <legend>Shown in the PR table</legend>
+                {#each PULL_TABLE_PARTS as part (part)}
+                  <Toggle
+                    label={pullTablePartLabels[part]}
+                    checked={pulls.isTablePartShown(part)}
+                    onchange={(shown) => pulls.setTablePartShown(part, shown)}
+                  />
+                {/each}
+              </fieldset>
+            </div>
           {:else if meta.id === "settings-detail"}
             <DetailSettings
               detail={loaded.detail}
@@ -387,6 +431,27 @@
 </div>
 
 <style>
+  .appearance-group {
+    display: grid;
+    gap: 0.75rem;
+  }
+
+  .table-parts {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(9rem, 1fr));
+    gap: var(--space-4) var(--space-6);
+    margin: 0;
+    padding: 0;
+    border: 0;
+  }
+
+  .table-parts legend {
+    padding: 0;
+    margin-bottom: var(--space-4);
+    font-size: var(--font-size-sm);
+    color: var(--text-secondary);
+  }
+
   .workspace-settings-group + .workspace-settings-group {
     margin-top: var(--space-6);
     padding-top: var(--space-6);

@@ -11,16 +11,20 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"uuid"
 
 	"github.com/danielgtaylor/huma/v2"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/federationauth"
+	"go.kenn.io/forge/internal/fleet"
 	"go.kenn.io/forge/internal/gitclone"
 	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/providerplane"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/server/itemapi"
+	"go.kenn.io/forge/internal/server/pullapi"
 	"go.kenn.io/forge/internal/server/spokeapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/platform"
@@ -61,7 +65,7 @@ type GetRepoCommitDiffHostInput struct {
 
 type GetRepoCommitDiffOutput = httpapi.BodyOutput[itemapi.DiffResponse]
 
-type listReposOutput = httpapi.BodyOutput[[]itemapi.RepoCatalogResponse]
+type listReposOutput = httpapi.BodyOutput[[]itemapi.RepoListItemResponse]
 
 type listRepoSummariesOutput = httpapi.BodyOutput[[]itemapi.RepoSummaryResponse]
 
@@ -84,8 +88,15 @@ type listActivityThreadEventsInput struct {
 	AtOrBefore              string   `query:"at_or_before"`
 	Limit                   int      `query:"limit" minimum:"10" maximum:"250" default:"100"`
 	HideClosedMerged        bool     `query:"hide_closed_merged"`
+	ClosedMerged            bool     `query:"closed_merged" doc:"Keep only activity for closed or merged pull requests and issues. Wins over hide_closed_merged."`
 	HideBots                bool     `query:"hide_bots"`
+	Bots                    bool     `query:"bots" doc:"Keep only bot-authored activity. Wins over hide_bots."`
+	HideDrafts              bool     `query:"hide_drafts" doc:"Exclude activity for draft pull requests."`
+	HideMergeQueued         bool     `query:"hide_merge_queued" doc:"Exclude activity for open pull requests in a merge queue or set to merge after CI."`
+	MergeQueued             bool     `query:"merge_queued" doc:"Keep only activity for open pull requests in a merge queue or set to merge after CI. Wins over hide_merge_queued."`
+	Attributes              string   `query:"attributes" doc:"Comma-separated pull request filters, as on the activity list."`
 	HideDefaultBranch       bool     `query:"hide_default_branch"`
+	itemapi.ActivityItemFilterInput
 }
 
 type triggerSyncInput struct {
@@ -256,9 +267,25 @@ func (s *Handlers) ListRepos(ctx context.Context, _ *struct{}) (*listReposOutput
 		return nil, httpapi.Internal(err.Error())
 	}
 
-	out := make([]itemapi.RepoCatalogResponse, 0, len(repos))
+	openPRCounts, err := s.Db.OpenPullRequestCounts(ctx)
+	if err != nil {
+		return nil, httpapi.Internal("count open pull requests failed")
+	}
+
+	var archived map[platform.RepositoryIdentity]bool
+	if syncer := *s.Syncer; syncer != nil {
+		archived = syncer.ArchivedRepositories()
+	}
+	out := make([]itemapi.RepoListItemResponse, 0, len(repos))
 	for _, repo := range repos {
-		out = append(out, itemapi.RepoCatalog(repo))
+		identity := platform.RepositoryIdentity{
+			Provider: repo.Platform, PlatformHost: repo.PlatformHost, Key: repo.Key,
+		}.Canonical()
+		out = append(out, itemapi.RepoListItemResponse{
+			RepoCatalogResponse: itemapi.RepoCatalog(repo),
+			Archived:            !repo.Key.IsZero() && archived[identity],
+			OpenPRCount:         openPRCounts[repo.ID],
+		})
 	}
 
 	return &listReposOutput{Body: out}, nil
@@ -308,10 +335,20 @@ func (s *Handlers) listRepoSummariesRouteCore(
 	return &listRepoSummariesOutput{Body: out}, nil
 }
 
+type triggerSyncResponse struct {
+	InstanceID *uuid.UUID `json:"instance_id,omitempty"`
+	Generation *uint64    `json:"generation,omitempty"`
+}
+
+type triggerSyncOutput struct {
+	Status int
+	Body   triggerSyncResponse
+}
+
 func (s *Handlers) TriggerSync(
 	ctx context.Context,
 	input *triggerSyncInput,
-) (*itemapi.AcceptedOutput, error) {
+) (*triggerSyncOutput, error) {
 	if err := s.RequireSync(); err != nil {
 		return nil, err
 	}
@@ -323,12 +360,13 @@ func (s *Handlers) TriggerSync(
 		if !(*s.Syncer).TriggerRunForRepos(context.WithoutCancel(ctx), repos) {
 			return nil, httpapi.ServiceUnavailable("syncer is stopping")
 		}
-		return &itemapi.AcceptedOutput{Status: http.StatusAccepted}, nil
+		return &triggerSyncOutput{Status: http.StatusAccepted}, nil
 	}
-	if !(*s.Syncer).TriggerRunWithPriority(
+	receipt, accepted := (*s.Syncer).TriggerRunWithPriority(
 		context.WithoutCancel(ctx),
 		s.priorityReposFromFilter(input.PriorityRepos),
-	) {
+	)
+	if !accepted {
 		return nil, httpapi.ServiceUnavailable("syncer is stopping")
 	}
 	if s.NotificationsEnabled() {
@@ -338,7 +376,10 @@ func (s *Handlers) TriggerSync(
 			}
 		})
 	}
-	return &itemapi.AcceptedOutput{Status: http.StatusAccepted}, nil
+	return &triggerSyncOutput{Status: http.StatusAccepted, Body: triggerSyncResponse{
+		InstanceID: &receipt.InstanceID,
+		Generation: &receipt.Generation,
+	}}, nil
 }
 
 func (s *Handlers) RequireSync() error {
@@ -354,7 +395,7 @@ func (s *Handlers) RequireSync() error {
 func (s *Handlers) onlyReposFromFilter(filters []string) ([]ghclient.RepoRef, error) {
 	values := SplitRepoFilterValues(filters)
 	if len(values) == 0 {
-		return nil, fmt.Errorf("repository must match a configured provider|platform_host/repo_path")
+		return nil, errors.New("repository must match a configured provider|platform_host/repo_path")
 	}
 
 	tracked := (*s.Syncer).TrackedRepos()
@@ -557,10 +598,8 @@ func (s *Handlers) EnqueuePRSync(ctx context.Context, input *itemapi.RepoNumberI
 	}
 	kind := httpapi.ProviderKind(repo.Repo)
 	host := httpapi.ProviderHost(repo.Repo)
-	key := "pr:" + string(kind) + ":" + host + ":" + repo.RepoPath +
-		"#" + strconv.Itoa(input.Number)
 	s.EnqueueDetailSyncOrRerun(
-		key,
+		prDetailSyncKey(repo, input.Number),
 		[]any{
 			"type", "pr",
 			"provider", string(kind),
@@ -570,6 +609,7 @@ func (s *Handlers) EnqueuePRSync(ctx context.Context, input *itemapi.RepoNumberI
 			"name", repo.Name,
 			"number", input.Number,
 		},
+		repo.Repo, input.Number,
 		func(ctx context.Context) error {
 			removed, err := s.Db.IsArchiveItemRemovedUpstream(
 				ctx, repo.ID, db.ArchiveItemTypeMergeRequest, input.Number,
@@ -580,7 +620,7 @@ func (s *Handlers) EnqueuePRSync(ctx context.Context, input *itemapi.RepoNumberI
 			if removed {
 				return nil
 			}
-			return (*s.Syncer).SyncMROnProvider(
+			return (*s.Syncer).SyncMROnProviderIfChanged(
 				ctx, kind, host, repo.Owner, repo.Name, input.Number,
 			)
 		},
@@ -588,7 +628,7 @@ func (s *Handlers) EnqueuePRSync(ctx context.Context, input *itemapi.RepoNumberI
 	return &itemapi.AcceptedOutput{Status: http.StatusAccepted}, nil
 }
 
-func (s *Handlers) SyncIssue(ctx context.Context, input *itemapi.IssueRepoNumberInput) (*itemapi.SyncIssueOutput, error) {
+func (s *Handlers) SyncIssue(ctx context.Context, input *itemapi.SyncIssueInput) (*itemapi.SyncIssueOutput, error) {
 	repo, err := s.RepoResolver.LookupRoute(
 		ctx, input.Provider, input.PlatformHost, input.Owner, input.Name,
 	)
@@ -606,10 +646,13 @@ func (s *Handlers) SyncIssue(ctx context.Context, input *itemapi.IssueRepoNumber
 			httpapi.CodeIssueNotFound, "issue not found", nil,
 		)
 	}
-	err = (*s.Syncer).SyncIssueOnProvider(
-		ctx, httpapi.ProviderKind(repo.Repo), httpapi.ProviderHost(repo.Repo),
-		repo.Owner, repo.Name, input.Number,
-	)
+	if input.IfChanged {
+		if httpapi.ProviderKind(repo.Repo) == platform.KindGitHub {
+			err = (*s.Syncer).SyncIssueOnProvider(ghclient.WithSyncBudget(ctx), httpapi.ProviderKind(repo.Repo), httpapi.ProviderHost(repo.Repo), repo.Owner, repo.Name, input.Number, ghclient.IssueSyncOptions{PagePoll: true})
+		}
+	} else {
+		err = (*s.Syncer).SyncIssueOnProvider(ctx, httpapi.ProviderKind(repo.Repo), httpapi.ProviderHost(repo.Repo), repo.Owner, repo.Name, input.Number)
+	}
 	if err != nil {
 		if errors.Is(err, ghclient.ErrRepoNotTracked) {
 			return nil, httpapi.Forbidden(err.Error(), nil)
@@ -669,6 +712,7 @@ func (s *Handlers) EnqueueIssueSync(ctx context.Context, input *itemapi.IssueRep
 			"name", repo.Name,
 			"number", input.Number,
 		},
+		db.Repo{}, 0,
 		func(ctx context.Context) error {
 			removed, err := s.Db.IsArchiveItemRemovedUpstream(
 				ctx, repo.ID, db.ArchiveItemTypeIssue, input.Number,
@@ -699,26 +743,72 @@ func (s *Handlers) ListActivityService(
 	ctx context.Context, input *itemapi.ListActivityInput,
 ) (itemapi.ActivityResponse, error) {
 	if (*s.ProviderSource) != nil {
-		response, err := (*s.ProviderSource).ListActivity(ctx, input)
+		hubInput, workspaceAttributes := hubActivityInput(input)
+		if (*s.WorkspaceAPI) == nil {
+			response, err := (*s.ProviderSource).ListActivity(ctx, hubInput)
+			if err != nil {
+				return itemapi.ActivityResponse{}, err
+			}
+			response = providerActivityResponse(response)
+			keepLocalWorkspaceRows(&response, workspaceAttributes)
+			return response, nil
+		}
+		// The local overlay needs nothing from the hub response, so it is
+		// prepared while the hub call runs. The overlay can make its own hub
+		// calls, so a failed hub read cancels it instead of waiting on it.
+		overlayCtx, cancelOverlay := context.WithCancel(ctx)
+		defer cancelOverlay()
+		var local sync.WaitGroup
+		var overlay func(itemapi.ActivityResponse) itemapi.ActivityResponse
+		var overlayErr error
+		local.Go(func() {
+			overlay, overlayErr = s.prepareLocalActivityWorkspaces(overlayCtx, hubInput)
+		})
+		response, err := (*s.ProviderSource).ListActivity(ctx, hubInput)
+		if err != nil {
+			cancelOverlay()
+			local.Wait()
+			return itemapi.ActivityResponse{}, err
+		}
+		local.Wait()
+		if overlayErr != nil {
+			return itemapi.ActivityResponse{}, overlayErr
+		}
+		response = overlay(response)
+		keepLocalWorkspaceRows(&response, workspaceAttributes)
+		return response, nil
+	}
+	if _, federationRequest := federationauth.PrincipalFromContext(ctx); federationRequest || (*s.FleetAPI) == nil {
+		output, err := s.listActivityRouteCore(ctx, input)
 		if err != nil {
 			return itemapi.ActivityResponse{}, err
 		}
-		return s.overlayLocalActivityWorkspaces(ctx, input, response)
+		if federationRequest {
+			return providerActivityResponse(output.Body), nil
+		}
+		return output.Body, nil
 	}
+	// The fleet indicators take nothing from the activity read, so both run
+	// at once.
+	fleetCtx, cancelFleet := context.WithCancel(ctx)
+	defer cancelFleet()
+	var fleetRead sync.WaitGroup
+	var workspaces []fleet.WorkspaceSummary
+	var workspacesErr error
+	fleetRead.Go(func() {
+		workspaces, workspacesErr = (*s.FleetAPI).ActivityWorkspaces(fleetCtx)
+	})
 	output, err := s.listActivityRouteCore(ctx, input)
 	if err != nil {
+		cancelFleet()
+		fleetRead.Wait()
 		return itemapi.ActivityResponse{}, err
 	}
-	if _, federationRequest := federationauth.PrincipalFromContext(ctx); federationRequest {
-		return providerActivityResponse(output.Body), nil
-	}
-	if (*s.FleetAPI) != nil {
-		workspaces, err := (*s.FleetAPI).ActivityWorkspaces(ctx)
-		if err != nil {
-			slog.Warn("list fleet activity workspaces failed", "err", err)
-		} else {
-			itemapi.OverlayFleetActivityWorkspaces(&output.Body, workspaces)
-		}
+	fleetRead.Wait()
+	if workspacesErr != nil {
+		slog.Warn("list fleet activity workspaces failed", "err", workspacesErr)
+	} else {
+		itemapi.OverlayFleetActivityWorkspaces(&output.Body, workspaces)
 	}
 	return output.Body, nil
 }
@@ -736,17 +826,53 @@ func providerActivityResponse(response itemapi.ActivityResponse) itemapi.Activit
 	return response
 }
 
-func (s *Handlers) overlayLocalActivityWorkspaces(
-	ctx context.Context, input *itemapi.ListActivityInput, response itemapi.ActivityResponse,
-) (itemapi.ActivityResponse, error) {
-	if (*s.WorkspaceAPI) == nil {
-		return providerActivityResponse(response), nil
+// hubActivityInput is input without has_workspace and no_workspace: they name this server's
+// workspaces, which the hub cannot see, so they are returned for keepLocalWorkspaceRows.
+func hubActivityInput(input *itemapi.ListActivityInput) (*itemapi.ListActivityInput, []string) {
+	attributes, local := pullapi.SplitWorkspaceAttributes(input.Attributes)
+	if len(local) == 0 {
+		return input, nil
 	}
+	hubInput := *input
+	hubInput.Attributes = attributes
+	return &hubInput, local
+}
+
+// keepLocalWorkspaceRows applies has_workspace and no_workspace to pull request rows once this
+// server's workspaces are on them. The hub has already limited its rows, so on a spoke these two
+// filters run after the limit.
+func keepLocalWorkspaceRows(response *itemapi.ActivityResponse, attributes []string) {
+	if len(attributes) == 0 {
+		return
+	}
+	keep := func(itemType string, workspace *workspaceapi.WorkspaceRef) bool {
+		matches := "no_workspace"
+		if workspace != nil {
+			matches = "has_workspace"
+		}
+		return itemType != "pr" || slices.Contains(attributes, matches)
+	}
+	response.Items = slices.DeleteFunc(response.Items, func(item itemapi.ActivityItemResponse) bool {
+		return !keep(item.ItemType, item.Workspace)
+	})
+	response.ItemActivity = slices.DeleteFunc(response.ItemActivity, func(item itemapi.ActivitySubjectResponse) bool {
+		return !keep(item.ItemType, item.Workspace)
+	})
+	response.WorkspaceActivity = slices.DeleteFunc(response.WorkspaceActivity, func(item itemapi.WorkspaceActivitySubjectResponse) bool {
+		return !keep(item.ItemType, item.Workspace)
+	})
+}
+
+// prepareLocalActivityWorkspaces reads the local workspace snapshot and
+// returns the overlay that applies it to a hub activity response.
+func (s *Handlers) prepareLocalActivityWorkspaces(
+	ctx context.Context, input *itemapi.ListActivityInput,
+) (func(itemapi.ActivityResponse) itemapi.ActivityResponse, error) {
 	snapshot, err := (*s.WorkspaceAPI).WorkspaceSubjectSnapshot(ctx)
 	if err != nil {
-		return itemapi.ActivityResponse{}, httpapi.Internal("list workspace activity failed")
+		return nil, httpapi.Internal("list workspace activity failed")
 	}
-	return s.OverlayLocalActivityWorkspaceSnapshot(ctx, input, response, snapshot)
+	return s.prepareLocalActivityWorkspaceSnapshot(ctx, input, snapshot)
 }
 
 func (s *Handlers) OverlayLocalActivityWorkspaceSnapshot(
@@ -755,47 +881,116 @@ func (s *Handlers) OverlayLocalActivityWorkspaceSnapshot(
 	response itemapi.ActivityResponse,
 	snapshot workspaceapi.WorkspaceSubjectSnapshot,
 ) (itemapi.ActivityResponse, error) {
-	response = providerActivityResponse(response)
-	if input.Unassigned && !input.InvolvesMe {
-		if err := s.retainUnassignedWorkspaceSubjects(ctx, &snapshot); err != nil {
+	overlay, err := s.prepareLocalActivityWorkspaceSnapshot(ctx, input, snapshot)
+	if err != nil {
+		return itemapi.ActivityResponse{}, err
+	}
+	return overlay(response), nil
+}
+
+// prepareLocalActivityWorkspaceSnapshot does every read the local overlay
+// needs. None of them depends on the hub response, which the returned
+// function only merges into.
+func (s *Handlers) prepareLocalActivityWorkspaceSnapshot(
+	ctx context.Context,
+	input *itemapi.ListActivityInput,
+	snapshot workspaceapi.WorkspaceSubjectSnapshot,
+) (func(itemapi.ActivityResponse) itemapi.ActivityResponse, error) {
+	if input.Unassigned != input.Assigned {
+		if err := s.filterWorkspaceSubjectsByAssignment(ctx, &snapshot, input.Unassigned); err != nil {
 			slog.Error("list unassigned workspace subjects failed", "err", err)
-			return itemapi.ActivityResponse{}, httpapi.Internal("list workspace activity failed")
+			return nil, httpapi.Internal("list workspace activity failed")
 		}
 	}
 	repositories, err := s.WorkspaceActivityRepositoryIdentities(ctx, snapshot)
 	if err != nil {
-		return itemapi.ActivityResponse{}, httpapi.Internal("list workspace activity failed")
+		return nil, httpapi.Internal("list workspace activity failed")
 	}
 	overlays := activityWorkspaceOverlays(snapshot, repositories)
-	for i := range response.Items {
-		if workspace, ok := overlays[itemapi.ActivityItemIdentity(response.Items[i])]; ok {
-			workspaceCopy := workspace
-			response.Items[i].Workspace = &workspaceCopy
-		}
-	}
-	for i := range response.ItemActivity {
-		if workspace, ok := overlays[itemapi.ActivitySubjectIdentity(response.ItemActivity[i])]; ok {
-			workspaceCopy := workspace
-			response.ItemActivity[i].Workspace = &workspaceCopy
-		}
-	}
-	if input.Projection != "events" && (!input.InvolvesMe || input.Unassigned) {
-		// Hub-filtered rows already received their local workspace overlays above.
-		// Standalone local subjects can independently match the unassigned OR branch.
-		if input.InvolvesMe {
-			if err := s.retainUnassignedWorkspaceSubjects(ctx, &snapshot); err != nil {
-				return itemapi.ActivityResponse{}, httpapi.Internal("list workspace activity failed")
+	// Only the hub can tell whether a standalone local subject involves the viewer.
+	listWorkspaceActivity := input.Projection != "events" && input.InvolvesMe == input.NotInvolvesMe
+	var opts db.ListActivityOpts
+	var identitiesByKey map[db.WorkspaceSubjectKey]providerplane.ItemIdentity
+	if listWorkspaceActivity {
+		if (*s.ProviderSource) != nil {
+			identitiesByKey, _ = spokeapi.WorkspaceActivitySubjectIdentities(snapshot, repositories)
+			if err := (*s.ProviderSource).ApplyHubActivitySubjectState(ctx, &snapshot, identitiesByKey); err != nil {
+				slog.Error("apply hub state to workspace subjects failed", "err", err)
+				return nil, httpapi.Internal("list workspace activity failed")
 			}
 		}
-		opts, err := localWorkspaceActivityOptions(input, (*s.Now)())
+		opts, err = localWorkspaceActivityOptions(input, (*s.Now)())
 		if err != nil {
-			return itemapi.ActivityResponse{}, err
+			return nil, err
 		}
-		response.WorkspaceActivity = s.WorkspaceActivityResponse(
-			input, opts, snapshot, nil, response.UseWorkspaceActivityForRecency,
-		)
 	}
-	return response, nil
+	return func(response itemapi.ActivityResponse) itemapi.ActivityResponse {
+		response = providerActivityResponse(response)
+		for i := range response.Items {
+			if workspace, ok := overlays[itemapi.ActivityItemIdentity(response.Items[i])]; ok {
+				workspaceCopy := workspace
+				response.Items[i].Workspace = &workspaceCopy
+			}
+		}
+		for i := range response.ItemActivity {
+			if workspace, ok := overlays[itemapi.ActivitySubjectIdentity(response.ItemActivity[i])]; ok {
+				workspaceCopy := workspace
+				response.ItemActivity[i].Workspace = &workspaceCopy
+			}
+		}
+		if listWorkspaceActivity {
+			// The hub owns provider data: it classifies forks and matches pull request
+			// and issue filters, so its rows for the same items supply both. An item the
+			// hub's filtered response leaves out cannot be shown to match them. A pull
+			// request with only recent workspace output has no hub row, so its own
+			// workspace's head repository classification decides From fork.
+			hubItems := make(map[providerplane.ItemIdentity]pullapi.HeadRepoKind)
+			for _, item := range response.Items {
+				hubItems[itemapi.ActivityItemIdentity(item)] = item.HeadRepoKind
+			}
+			for _, subject := range response.ItemActivity {
+				hubItems[itemapi.ActivitySubjectIdentity(subject)] = subject.HeadRepoKind
+			}
+			items := input.ActivityItemFilterInput
+			parentFiltered := len(httpapi.LabelNames(items.Labels)) > 0 || len(httpapi.LabelNames(items.ExcludeLabels)) > 0 || items.Starred
+			pullsFiltered := input.Attributes != "" || parentFiltered
+			issuesFiltered := parentFiltered || items.HideBotAuthoredIssues || items.ReferencedByPR != items.NotReferencedByPR
+			listed := snapshot
+			headRepoKinds := make(map[db.WorkspaceSubjectKey]pullapi.HeadRepoKind)
+			if pullsFiltered || issuesFiltered {
+				listed.Subjects = make(map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity, len(snapshot.Subjects))
+			}
+			for key, activity := range snapshot.Subjects {
+				kind, onHub := hubItems[identitiesByKey[key]]
+				isPull := key.ItemType == db.WorkspaceItemTypePullRequest
+				if isPull {
+					if onHub && kind != "" {
+						headRepoKinds[key] = kind
+					} else if activity.HeadRepoKind != "" {
+						headRepoKinds[key] = pullapi.HeadRepoKind(activity.HeadRepoKind)
+					}
+				}
+				if (pullsFiltered || issuesFiltered) && (onHub || (isPull && !pullsFiltered) || (!isPull && !issuesFiltered)) {
+					listed.Subjects[key] = activity
+				}
+			}
+			// No labels: this server's label rows can be left over from before it
+			// joined. The browser takes each subject's labels from the hub's rows.
+			response.WorkspaceActivity = s.WorkspaceActivityResponse(
+				input, opts, listed, nil, nil, headRepoKinds, response.UseWorkspaceActivityForRecency, nil,
+			)
+		}
+		return response
+	}, nil
+}
+
+// deferredMergeItems lists the pull requests this server's worker holds for
+// a merge after CI, when a merge-queued filter needs them.
+func (s *Handlers) deferredMergeItems(needed bool) []db.RepoItemNumber {
+	if !needed || s.PullAPI == nil || *s.PullAPI == nil {
+		return nil
+	}
+	return (*s.PullAPI).DeferredMergeItems()
 }
 
 func localWorkspaceActivityOptions(input *itemapi.ListActivityInput, now time.Time) (db.ListActivityOpts, error) {
@@ -804,7 +999,11 @@ func localWorkspaceActivityOptions(input *itemapi.ListActivityInput, now time.Ti
 		ItemTypes:   input.ItemTypes,
 		Search:      strings.TrimSpace(input.Search),
 		Author:      strings.TrimSpace(input.Author),
-		Unassigned:  input.Unassigned,
+		Unassigned:  input.Unassigned && !input.Assigned,
+		Assigned:    input.Assigned && !input.Unassigned,
+	}
+	if err := itemapi.ApplyActivityFilters(&opts, input); err != nil {
+		return db.ListActivityOpts{}, err
 	}
 	if input.Since == "" {
 		defaultSince := now.UTC().AddDate(0, 0, -7)
@@ -877,6 +1076,27 @@ func activityWorkspaceOverlays(
 	return overlays
 }
 
+// workspaceSearchSubjects reads, in SQL, which workspace subjects the
+// search's included terms match, whatever page or event cap the feed read
+// stopped at.
+func (s *Handlers) workspaceSearchSubjects(
+	ctx context.Context, opts db.ListActivityOpts, snapshot workspaceapi.WorkspaceSubjectSnapshot,
+) ([]db.ActivitySubject, error) {
+	if len(db.ParseSearchQuery(opts.Search).Include) == 0 {
+		return nil, nil
+	}
+	keys := workspaceSnapshotSubjectKeys(snapshot)
+	for i := range keys {
+		keys[i].ItemType = itemapi.ActivityItemTypeFromWorkspace(keys[i].ItemType)
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	subjectOpts := db.ActivitySubjectsOpts(opts, nil, len(keys))
+	subjectOpts.Keys = keys
+	return s.Db.ListActivitySubjects(ctx, subjectOpts)
+}
+
 func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.ListActivityInput) (*listActivityOutput, error) {
 	if itemapi.HasInvalidRepoFilter(input.Repo) {
 		return nil, httpapi.Validation("query.repo", "repo filter must be provider|platform_host/repo_path")
@@ -889,14 +1109,17 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		ItemTypes:   input.ItemTypes,
 		Search:      strings.TrimSpace(input.Search),
 		Author:      strings.TrimSpace(input.Author),
-		Unassigned:  input.Unassigned,
+		Unassigned:  input.Unassigned && !input.Assigned,
+		Assigned:    input.Assigned && !input.Unassigned,
 		// Notifications are always on; this only drops notification rows in
 		// SQL when no config is loaded (the nil-config safety guard), so the
 		// safety-cap window is filled by real activity, not stale notifications.
 		ExcludeNotifications: !s.NotificationsEnabled(),
-		HideClosedMerged:     input.HideClosedMerged,
-		HideBots:             input.HideBots,
+		DeferredMergeItems:   s.deferredMergeItems(input.HideMergeQueued || input.MergeQueued),
 		HideDefaultBranch:    input.HideDefaultBranch,
+	}
+	if err := itemapi.ApplyActivityFilters(&opts, input); err != nil {
+		return nil, err
 	}
 
 	projection := input.Projection
@@ -904,19 +1127,20 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		projection = "full"
 	}
 	pageLimit := itemapi.ActivitySafetyCap
-	if projection == "events" || (projection == "collapsed" && input.Limit > 0) {
+	if projection == "events" || input.Limit > 0 {
 		pageLimit = input.Limit
 		if pageLimit == 0 {
 			pageLimit = 500
 		}
 	}
 	opts.Limit = pageLimit + 1
-	if input.InvolvesMe {
+	if input.InvolvesMe != input.NotInvolvesMe {
 		viewerLogins, err := s.ResolveAuthenticatedViewerLogins(ctx, opts.RepoFilters)
 		if err != nil {
 			return nil, err
 		}
 		opts.ViewerLogins = viewerLogins
+		opts.ViewerUninvolved = input.NotInvolvesMe
 	}
 
 	if input.Since != "" {
@@ -947,6 +1171,14 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		opts.BeforeTime = &t
 		opts.BeforeSource = source
 		opts.BeforeSourceID = sourceID
+	}
+	var subjectBefore *db.ActivitySubjectCursor
+	if input.SubjectBefore != "" {
+		cursor, err := db.DecodeActivitySubjectCursor(input.SubjectBefore)
+		if err != nil {
+			return nil, httpapi.Validation("query.subject_before", "invalid subject cursor: "+err.Error())
+		}
+		subjectBefore = &cursor
 	}
 	if input.AtOrBefore != "" {
 		t, source, sourceID, err := db.DecodeCursor(input.AtOrBefore)
@@ -983,6 +1215,21 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		}
 	}
 
+	workspaceSnapshot, err := (*s.WorkspaceAPI).WorkspaceSubjectSnapshot(ctx)
+	if err != nil {
+		slog.Error("list workspace activity failed", "err", err)
+		return nil, httpapi.Internal("list workspace activity failed")
+	}
+	if slices.Contains(opts.PullAttributes, "has_workspace") || slices.Contains(opts.PullAttributes, "no_workspace") {
+		opts.WorkspaceItems = workspaceSnapshot.PullRequestItems()
+	}
+
+	// Included terms can surface parents through events beyond the returned page.
+	searchHasIncludes := len(db.ParseSearchQuery(opts.Search).Include) > 0
+	hasFullWorkspaceEventItems := projection != "events" && searchHasIncludes
+	if projection == "full" && searchHasIncludes && opts.AfterTime == nil {
+		opts.Limit = itemapi.ActivitySafetyCap + 1
+	}
 	var items []db.ActivityItem
 	var itemActivity []db.ActivitySubject
 	eventCursor := input.After
@@ -990,7 +1237,7 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		collapsed, projectionErr := s.Db.ListCollapsedActivityProjection(ctx, db.ListActivityProjectionOpts{
 			ListActivityOpts: opts,
 			SubjectLimit:     pageLimit + 1,
-			SearchEventLimit: itemapi.ActivitySafetyCap + 1,
+			SubjectBefore:    subjectBefore,
 		})
 		if projectionErr != nil {
 			slog.Error("list collapsed activity failed", "err", projectionErr)
@@ -1010,12 +1257,7 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		}
 	}
 	workspaceEventItems := items
-	// Only included terms can surface a parent through its events; excluded
-	// terms filter parents by their own fields in ListActivitySubjects.
-	searchHasIncludes := len(db.ParseSearchQuery(opts.Search).Include) > 0
-	hasFullWorkspaceEventItems := projection != "events" &&
-		searchHasIncludes && (opts.AfterTime != nil || projection == "collapsed")
-	if hasFullWorkspaceEventItems {
+	if hasFullWorkspaceEventItems && (opts.AfterTime != nil || projection == "collapsed") {
 		workspaceOpts := opts
 		workspaceOpts.AfterTime = nil
 		workspaceOpts.AfterSource = ""
@@ -1027,52 +1269,15 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 			return nil, httpapi.Internal("list activity failed")
 		}
 	}
-	// Search-matched parents are derived from the bounded event read, so an
-	// event page that overflowed can hide parents whose only matches fell off
-	// it; report that as parent truncation rather than a complete snapshot.
-	searchMatchesTruncated := searchHasIncludes && len(workspaceEventItems) > itemapi.ActivitySafetyCap
-	var searchMatchedSubjectKeys []db.WorkspaceSubjectKey
-	if searchHasIncludes {
-		searchMatchedSubjectKeys = make([]db.WorkspaceSubjectKey, 0, len(workspaceEventItems))
-		for _, item := range workspaceEventItems {
-			if item.ItemType != "pr" && item.ItemType != "issue" {
-				continue
-			}
-			searchMatchedSubjectKeys = append(searchMatchedSubjectKeys, db.WorkspaceSubjectKey{
-				RepoID: item.RepoID, ItemType: item.ItemType, ItemNumber: item.ItemNumber,
-			})
-		}
-	}
 	if projection == "full" {
-		itemActivity, err = s.Db.ListActivitySubjects(ctx, db.ListActivitySubjectsOpts{
-			Repo:           opts.Repo,
-			RepoFilters:    opts.RepoFilters,
-			AllowedRepoIDs: opts.AllowedRepoIDs,
-			ItemTypes:      opts.ItemTypes,
-			ExcludeNotificationRecency: opts.ExcludeNotifications ||
-				(len(opts.Types) > 0 && !slices.Contains(opts.Types, "notification")),
-			Search:                   opts.Search,
-			SearchMatchedSubjectKeys: searchMatchedSubjectKeys,
-			Author:                   opts.Author,
-			Unassigned:               opts.Unassigned,
-			ViewerLogins:             opts.ViewerLogins,
-			HideClosedMerged:         opts.HideClosedMerged,
-			HideBots:                 opts.HideBots,
-			Limit:                    itemapi.ActivitySafetyCap + 1,
-			Since:                    opts.Since,
-		})
+		itemActivity, err = s.Db.ListActivitySubjects(ctx, db.ActivitySubjectsOpts(opts, subjectBefore, pageLimit+1))
 		if err != nil {
 			slog.Error("list activity subjects failed", "err", err)
 			return nil, httpapi.Internal("list activity failed")
 		}
 	}
-	workspaceSnapshot, err := (*s.WorkspaceAPI).WorkspaceSubjectSnapshot(ctx)
-	if err != nil {
-		slog.Error("list workspace activity failed", "err", err)
-		return nil, httpapi.Internal("list workspace activity failed")
-	}
-	if opts.Unassigned && opts.ViewerLogins == nil {
-		if err := s.retainUnassignedWorkspaceSubjects(ctx, &workspaceSnapshot); err != nil {
+	if opts.Unassigned || opts.Assigned {
+		if err := s.filterWorkspaceSubjectsByAssignment(ctx, &workspaceSnapshot, opts.Unassigned); err != nil {
 			slog.Error("list unassigned workspace subjects failed", "err", err)
 			return nil, httpapi.Internal("list workspace activity failed")
 		}
@@ -1086,35 +1291,45 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 			slog.Error("list involved workspace subjects failed", "err", err)
 			return nil, httpapi.Internal("list workspace activity failed")
 		}
-		if opts.Unassigned {
-			unassignedSnapshot := workspaceSnapshot
-			unassignedSnapshot.Subjects = maps.Clone(workspaceSnapshot.Subjects)
-			unassignedSnapshot.OwnReferences = maps.Clone(workspaceSnapshot.OwnReferences)
-			if err := s.retainUnassignedWorkspaceSubjects(ctx, &unassignedSnapshot); err != nil {
-				return nil, httpapi.Internal("list workspace activity failed")
-			}
-			for _, key := range workspaceSnapshotSubjectKeys(unassignedSnapshot) {
-				involvedSubjects[key] = struct{}{}
-			}
-		}
 		for key := range workspaceSnapshot.Subjects {
-			if _, ok := involvedSubjects[key]; !ok {
+			if _, ok := involvedSubjects[key]; ok == opts.ViewerUninvolved {
 				delete(workspaceSnapshot.Subjects, key)
 			}
 		}
 		for key := range workspaceSnapshot.OwnReferences {
-			if _, ok := involvedSubjects[key]; !ok {
+			if _, ok := involvedSubjects[key]; ok == opts.ViewerUninvolved {
 				delete(workspaceSnapshot.OwnReferences, key)
 			}
 		}
 	}
 
-	eventsCapped := len(items) > pageLimit
-	itemActivityLimit := itemapi.ActivitySafetyCap
-	if projection == "collapsed" {
-		itemActivityLimit = pageLimit
+	matching, err := s.Db.ListWorkspaceSubjectsMatchingFilters(ctx, workspaceSnapshotSubjectKeys(workspaceSnapshot), opts)
+	if err != nil {
+		slog.Error("list workspace subjects matching filters failed", "err", err)
+		return nil, httpapi.Internal("list workspace activity failed")
 	}
-	itemActivityCapped := len(itemActivity) > itemActivityLimit || searchMatchesTruncated
+	for key := range workspaceSnapshot.Subjects {
+		if _, ok := matching[key]; !ok {
+			delete(workspaceSnapshot.Subjects, key)
+		}
+	}
+	for key := range workspaceSnapshot.OwnReferences {
+		if _, ok := matching[key]; !ok {
+			delete(workspaceSnapshot.OwnReferences, key)
+		}
+	}
+	useWorkspaceActivityForRecency := s.useWorkspaceActivityForRecency()
+	var workspaceSubjects []db.ActivitySubject
+	if useWorkspaceActivityForRecency && projection != "events" {
+		workspaceSubjects, err = s.workspaceSearchSubjects(ctx, opts, workspaceSnapshot)
+		if err != nil {
+			slog.Error("list workspace search subjects failed", "err", err)
+			return nil, httpapi.Internal("list workspace activity failed")
+		}
+	}
+
+	eventsCapped := len(items) > pageLimit
+	itemActivityCapped := len(itemActivity) > pageLimit
 	if len(items) > pageLimit {
 		items = items[:pageLimit]
 	}
@@ -1123,8 +1338,10 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		last := items[len(items)-1]
 		nextCursor = db.EncodeCursor(last.CreatedAt, last.Source, last.SourceID)
 	}
-	if len(itemActivity) > itemActivityLimit {
-		itemActivity = itemActivity[:itemActivityLimit]
+	nextSubjectCursor := ""
+	if len(itemActivity) > pageLimit {
+		itemActivity = itemActivity[:pageLimit]
+		nextSubjectCursor = db.EncodeActivitySubjectCursor(itemActivity[len(itemActivity)-1])
 	}
 	if hasFullWorkspaceEventItems {
 		if len(workspaceEventItems) > itemapi.ActivitySafetyCap {
@@ -1134,17 +1351,44 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		workspaceEventItems = items
 	}
 
+	subjectKeys := activityLabelKeys(items, itemActivity, workspaceSnapshot)
+	labels, err := s.Db.ListLabelsForSubjects(ctx, subjectKeys)
+	if err != nil {
+		slog.Error("list activity labels failed", "err", err)
+		return nil, httpapi.Internal("list activity failed")
+	}
+	headRepoCloneURLs, err := s.Db.ListPullHeadRepoCloneURLs(ctx, subjectKeys)
+	if err != nil {
+		slog.Error("list activity head repositories failed", "err", err)
+		return nil, httpapi.Internal("list activity failed")
+	}
+	headRepoKinds := make(map[db.WorkspaceSubjectKey]pullapi.HeadRepoKind, len(headRepoCloneURLs))
+	headRepoKind := func(key db.WorkspaceSubjectKey, repo db.Repo) pullapi.HeadRepoKind {
+		if kind, ok := headRepoKinds[key]; ok {
+			return kind
+		}
+		cloneURL, ok := headRepoCloneURLs[key]
+		if !ok {
+			return ""
+		}
+		kind := pullapi.ClassifyHeadRepoKind(repo, cloneURL)
+		headRepoKinds[key] = kind
+		return kind
+	}
+
 	out := make([]itemapi.ActivityItemResponse, len(items))
 	for i, it := range items {
+		repo := db.Repo{
+			Platform: it.Platform, PlatformHost: it.PlatformHost,
+			Key: it.RepoKey, Owner: it.RepoOwner,
+			Name: it.RepoName, RepoPath: it.RepoPath,
+			Private: it.RepoPrivate,
+		}
 		item := itemapi.ActivityItemResponse{
 			ID:           it.Source + ":" + strconv.FormatInt(it.SourceID, 10),
 			Cursor:       db.EncodeCursor(it.CreatedAt, it.Source, it.SourceID),
 			ActivityType: it.ActivityType,
-			Repo: itemapi.ActivityRepoRef(s.RepoResolver.Ref(db.Repo{
-				Platform: it.Platform, PlatformHost: it.PlatformHost,
-				Key: it.RepoKey, Owner: it.RepoOwner,
-				Name: it.RepoName, RepoPath: it.RepoPath,
-			})),
+			Repo:         itemapi.ActivityRepoRef(s.RepoResolver.Ref(repo)),
 			PlatformHost: it.PlatformHost,
 			RepoOwner:    it.RepoOwner,
 			RepoName:     it.RepoName,
@@ -1153,7 +1397,9 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 			ItemTitle:    it.ItemTitle,
 			ItemURL:      it.ItemURL,
 			ItemState:    it.ItemState,
+			Labels:       labels[activityItemSubjectKey(it)],
 			Workspace:    itemapi.WorkspaceRefForActivityItem(workspaceSnapshot, it),
+			HeadRepoKind: headRepoKind(activityItemSubjectKey(it), repo),
 			Author:       it.Author,
 			ItemAuthor:   it.ItemAuthor,
 			CreatedAt:    itemapi.FormatUTCRFC3339(it.CreatedAt),
@@ -1167,6 +1413,7 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		item.BeforeSHA = it.BeforeSHA
 		item.AfterSHA = it.AfterSHA
 		item.AuthorName = it.AuthorName
+		item.CommitAuthor = it.CommitAuthor
 		item.AuthorEmail = it.AuthorEmail
 		item.CommitterName = it.CommitterName
 		item.CommitterEmail = it.CommitterEmail
@@ -1189,12 +1436,14 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		subject := activity.Subject
 		workspaceSubjectKey := subject.Key
 		workspaceSubjectKey.ItemType = itemapi.WorkspaceItemTypeFromActivity(subject.Key.ItemType)
+		repo := db.Repo{
+			Platform: subject.Platform, PlatformHost: subject.PlatformHost,
+			Key: subject.RepoKey, Owner: subject.RepoOwner,
+			Name: subject.RepoName, RepoPath: subject.RepoPath,
+			Private: subject.RepoPrivate,
+		}
 		itemActivityOut[i] = itemapi.ActivitySubjectResponse{
-			Repo: itemapi.ActivityRepoRef(s.RepoResolver.Ref(db.Repo{
-				Platform: subject.Platform, PlatformHost: subject.PlatformHost,
-				Key: subject.RepoKey, Owner: subject.RepoOwner,
-				Name: subject.RepoName, RepoPath: subject.RepoPath,
-			})),
+			Repo:                itemapi.ActivityRepoRef(s.RepoResolver.Ref(repo)),
 			PlatformHost:        subject.PlatformHost,
 			RepoOwner:           subject.RepoOwner,
 			RepoName:            subject.RepoName,
@@ -1204,7 +1453,9 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 			ItemURL:             subject.URL,
 			ItemState:           subject.State,
 			ItemAuthor:          subject.Author,
+			Labels:              labels[workspaceSubjectKey],
 			Workspace:           itemapi.WorkspaceRefForActivitySubjectKey(workspaceSnapshot, workspaceSubjectKey),
+			HeadRepoKind:        headRepoKind(workspaceSubjectKey, repo),
 			ActivityAt:          itemapi.FormatUTCRFC3339(activity.ActivityAt),
 			EventLedgerRevision: activity.EventLedgerRevision,
 		}
@@ -1213,10 +1464,16 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 		itemActivityOut = []itemapi.ActivitySubjectResponse{}
 	}
 
-	useWorkspaceActivityForRecency := s.useWorkspaceActivityForRecency()
+	for key, activity := range workspaceSnapshot.Subjects {
+		subject := activity.Subject
+		headRepoKind(key, db.Repo{
+			Platform: subject.Platform, PlatformHost: subject.PlatformHost,
+			Key: subject.RepoKey, Owner: subject.RepoOwner, Name: subject.RepoName, RepoPath: subject.RepoPath,
+		})
+	}
 	workspaceActivity := s.WorkspaceActivityResponse(
-		input, opts, workspaceSnapshot, workspaceEventItems,
-		useWorkspaceActivityForRecency,
+		input, opts, workspaceSnapshot, workspaceEventItems, labels, headRepoKinds,
+		useWorkspaceActivityForRecency, slices.Concat(itemActivity, workspaceSubjects),
 	)
 	if projection == "events" {
 		workspaceActivity = []itemapi.WorkspaceActivitySubjectResponse{}
@@ -1231,8 +1488,37 @@ func (s *Handlers) listActivityRouteCore(ctx context.Context, input *itemapi.Lis
 			ItemActivityCapped:             itemActivityCapped,
 			EventCursor:                    eventCursor,
 			NextCursor:                     nextCursor,
+			NextSubjectCursor:              nextSubjectCursor,
 		},
 	}, nil
+}
+
+func activityItemSubjectKey(item db.ActivityItem) db.WorkspaceSubjectKey {
+	return db.WorkspaceSubjectKey{
+		RepoID: item.RepoID, ItemType: itemapi.WorkspaceItemTypeFromActivity(item.ItemType), ItemNumber: item.ItemNumber,
+	}
+}
+
+// activityLabelKeys names every pull request and issue an Activity response
+// shows, so one read loads all their labels.
+func activityLabelKeys(
+	items []db.ActivityItem, itemActivity []db.ActivitySubject, snapshot workspaceapi.WorkspaceSubjectSnapshot,
+) []db.WorkspaceSubjectKey {
+	seen := make(map[db.WorkspaceSubjectKey]struct{}, len(items)+len(itemActivity)+len(snapshot.Subjects))
+	for _, item := range items {
+		if key := activityItemSubjectKey(item); key.ItemType != "" {
+			seen[key] = struct{}{}
+		}
+	}
+	for _, activity := range itemActivity {
+		key := activity.Subject.Key
+		key.ItemType = itemapi.WorkspaceItemTypeFromActivity(key.ItemType)
+		seen[key] = struct{}{}
+	}
+	for key := range snapshot.Subjects {
+		seen[key] = struct{}{}
+	}
+	return slices.Collect(maps.Keys(seen))
 }
 
 func workspaceSnapshotSubjectKeys(
@@ -1248,8 +1534,10 @@ func workspaceSnapshotSubjectKeys(
 	return keys
 }
 
-func (s *Handlers) retainUnassignedWorkspaceSubjects(
-	ctx context.Context, snapshot *workspaceapi.WorkspaceSubjectSnapshot,
+// filterWorkspaceSubjectsByAssignment keeps the subjects with no assignees when
+// unassigned is true, and every other subject when it is false.
+func (s *Handlers) filterWorkspaceSubjectsByAssignment(
+	ctx context.Context, snapshot *workspaceapi.WorkspaceSubjectSnapshot, unassigned bool,
 ) error {
 	if (*s.ProviderSource) != nil {
 		repositories, err := s.WorkspaceActivityRepositoryIdentities(ctx, *snapshot)
@@ -1257,11 +1545,11 @@ func (s *Handlers) retainUnassignedWorkspaceSubjects(
 			return err
 		}
 		identitiesByKey, candidates := spokeapi.WorkspaceActivitySubjectIdentities(*snapshot, repositories)
-		unassigned, err := (*s.ProviderSource).FilterUnassignedActivitySubjects(ctx, candidates)
+		unassignedSubjects, err := (*s.ProviderSource).FilterUnassignedActivitySubjects(ctx, candidates)
 		if err != nil {
 			return err
 		}
-		spokeapi.RetainActivitySubjectsByIdentity(snapshot, identitiesByKey, unassigned)
+		spokeapi.FilterActivitySubjectsByIdentity(snapshot, identitiesByKey, unassignedSubjects, unassigned)
 		return nil
 	}
 	unassignedSubjects, err := s.Db.ListUnassignedWorkspaceSubjectKeys(
@@ -1271,12 +1559,12 @@ func (s *Handlers) retainUnassignedWorkspaceSubjects(
 		return err
 	}
 	for key := range snapshot.Subjects {
-		if _, ok := unassignedSubjects[key]; !ok {
+		if _, ok := unassignedSubjects[key]; ok != unassigned {
 			delete(snapshot.Subjects, key)
 		}
 	}
 	for key := range snapshot.OwnReferences {
-		if _, ok := unassignedSubjects[key]; !ok {
+		if _, ok := unassignedSubjects[key]; ok != unassigned {
 			delete(snapshot.OwnReferences, key)
 		}
 	}
@@ -1318,22 +1606,29 @@ func (s *Handlers) ListActivityThreadEvents(
 		return nil, httpapi.Validation("query.item_number", "item number must be positive")
 	}
 	return s.ListActivity(ctx, &itemapi.ListActivityInput{
-		Types:              input.Types,
-		Search:             input.Search,
-		Unassigned:         input.Unassigned,
-		Since:              input.Since,
-		Before:             input.Before,
-		AtOrBefore:         input.AtOrBefore,
-		Projection:         "events",
-		Limit:              input.Limit,
-		HideClosedMerged:   input.HideClosedMerged,
-		HideBots:           input.HideBots,
-		HideDefaultBranch:  input.HideDefaultBranch,
-		ParentProvider:     input.Provider,
-		ParentPlatformHost: input.PlatformHost,
-		ParentRepoKey:      repoKey,
-		ParentItemType:     input.ItemType,
-		ParentItemNumber:   input.ItemNumber,
+		Types:                   input.Types,
+		Search:                  input.Search,
+		Unassigned:              input.Unassigned,
+		Since:                   input.Since,
+		Before:                  input.Before,
+		AtOrBefore:              input.AtOrBefore,
+		Projection:              "events",
+		Limit:                   input.Limit,
+		HideClosedMerged:        input.HideClosedMerged,
+		ClosedMerged:            input.ClosedMerged,
+		HideBots:                input.HideBots,
+		Bots:                    input.Bots,
+		HideDrafts:              input.HideDrafts,
+		HideMergeQueued:         input.HideMergeQueued,
+		MergeQueued:             input.MergeQueued,
+		Attributes:              input.Attributes,
+		HideDefaultBranch:       input.HideDefaultBranch,
+		ActivityItemFilterInput: input.ActivityItemFilterInput,
+		ParentProvider:          input.Provider,
+		ParentPlatformHost:      input.PlatformHost,
+		ParentRepoKey:           repoKey,
+		ParentItemType:          input.ItemType,
+		ParentItemNumber:        input.ItemNumber,
 	})
 }
 
@@ -1359,13 +1654,24 @@ func (s *Handlers) ListActivityAuthors(
 		opts.Since = &defaultSince
 	}
 	if (*s.ProviderSource) != nil {
+		// The local snapshot needs nothing from the hub response.
+		snapshotCtx, cancelSnapshot := context.WithCancel(ctx)
+		defer cancelSnapshot()
+		var local sync.WaitGroup
+		var workspaceSnapshot workspaceapi.WorkspaceSubjectSnapshot
+		var snapshotErr error
+		local.Go(func() {
+			workspaceSnapshot, snapshotErr = (*s.WorkspaceAPI).WorkspaceSubjectSnapshot(snapshotCtx)
+		})
 		response, err := (*s.ProviderSource).ListActivityAuthors(ctx, input)
 		if err != nil {
+			cancelSnapshot()
+			local.Wait()
 			return nil, err
 		}
-		workspaceSnapshot, err := (*s.WorkspaceAPI).WorkspaceSubjectSnapshot(ctx)
-		if err != nil {
-			slog.Error("list workspace activity authors failed", "err", err)
+		local.Wait()
+		if snapshotErr != nil {
+			slog.Error("list workspace activity authors failed", "err", snapshotErr)
 			return nil, httpapi.Internal("list activity authors failed")
 		}
 		response.Authors = s.ActivityAuthorsWithWorkspace(

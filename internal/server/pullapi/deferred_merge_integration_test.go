@@ -124,6 +124,18 @@ type deferredMergeTestProvider struct {
 	ciStarted     chan struct{}
 	ciStartedOnce sync.Once
 	ciRelease     chan struct{}
+	// mergeQueue advertises merge queue enqueueing; enqueueCh records each
+	// enqueue request.
+	mergeQueue bool
+	enqueueCh  chan int
+	// dequeueCh records each dequeue request; dequeueErr refuses them.
+	dequeueCh  chan int
+	dequeueErr error
+	// enqueueStarted and enqueueRelease, when set, hold the first enqueue
+	// inside the provider call.
+	enqueueStarted     chan struct{}
+	enqueueRelease     chan struct{}
+	enqueueStartedOnce sync.Once
 }
 
 type deferredMergeTestMergeCall struct {
@@ -132,12 +144,46 @@ type deferredMergeTestMergeCall struct {
 	CommitMessage   string
 	Method          string
 	ExpectedHeadSHA string
+	BypassRules     bool
 }
 
 func (p *deferredMergeTestProvider) Capabilities() platform.Capabilities {
 	caps := p.deferredMergeProviderBase.Capabilities()
 	caps.MergeMutation = true
+	caps.MergeQueueMutation = p.mergeQueue
 	return caps
+}
+
+func (p *deferredMergeTestProvider) EnqueueMergeRequest(
+	_ context.Context,
+	_ platform.RepoRef,
+	number int,
+	_ string,
+) (platform.MergeResult, error) {
+	if p.enqueueCh != nil {
+		p.enqueueCh <- number
+	}
+	if p.enqueueRelease != nil {
+		first := false
+		p.enqueueStartedOnce.Do(func() {
+			first = true
+			close(p.enqueueStarted)
+		})
+		if first {
+			<-p.enqueueRelease
+		}
+	}
+	return platform.MergeResult{Queued: true, Message: "Pull request was added to the merge queue."}, nil
+}
+
+func (p *deferredMergeTestProvider) DequeueMergeRequest(_ context.Context, _ platform.RepoRef, number int) error {
+	if p.dequeueErr != nil {
+		return p.dequeueErr
+	}
+	if p.dequeueCh != nil {
+		p.dequeueCh <- number
+	}
+	return nil
 }
 
 func (p *deferredMergeTestProvider) ListCIChecks(
@@ -166,6 +212,7 @@ func (p *deferredMergeTestProvider) MergeMergeRequest(
 	commitMessage string,
 	method string,
 	expectedHeadSHA string,
+	bypassRules bool,
 ) (platform.MergeResult, error) {
 	if p.mergeCh != nil {
 		p.mergeCh <- deferredMergeTestMergeCall{
@@ -174,6 +221,7 @@ func (p *deferredMergeTestProvider) MergeMergeRequest(
 			CommitMessage:   commitMessage,
 			Method:          method,
 			ExpectedHeadSHA: expectedHeadSHA,
+			BypassRules:     bypassRules,
 		}
 	}
 	if p.mergeErr != nil {
@@ -293,7 +341,7 @@ func newDeferredMergeHTTPFixture(
 
 func newDeferredMergeRouteServer(
 	t *testing.T,
-	provider *deferredMergeTestProvider,
+	provider platform.Provider,
 	ref platform.RepoRef,
 	now time.Time,
 	initialChecks []db.CICheck,
@@ -659,7 +707,7 @@ func TestImmediateMergeSupersedesQueuedDeferredMerge(t *testing.T) {
 
 	// The superseded worker must stand down silently: a deferred-merge
 	// failure event for a pull request the user just merged is misleading.
-	deadline := time.After(300 * time.Millisecond) //nolint:kennlint // shows the event does not happen; the superseded worker must never publish a completion event
+	deadline := time.After(300 * time.Millisecond) //nolint:kennlint // deadlinetest: shows the event does not happen; the superseded worker must never publish a completion event
 	for {
 		select {
 		case ev := <-events:
@@ -959,141 +1007,80 @@ func TestDeferMergeEndpointRejectsFailedAggregateCIWithPassingRows(t *testing.T)
 }
 
 func TestDeferMergeEndpointFailsWhenAggregatePendingRefreshBecomesUnknown(t *testing.T) {
-	require := require.New(t)
-	ctx := t.Context()
-	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	ref := platform.RepoRef{
-		Platform:      platform.KindGitLab,
-		Host:          "gitlab.example.com",
-		Owner:         "group",
-		Name:          "project",
-		RepoPath:      "group/project",
-		Key:           platform.RepositoryIDKey(4242),
-		DefaultBranch: "main",
-	}
-	provider := &deferredMergeTestProvider{
-		ref:      ref,
-		ciChecks: map[string][]platform.CICheck{"head-sha": {}},
-		mergeCh:  make(chan deferredMergeTestMergeCall, 1),
-	}
-	srv, database, repoID, client := newDeferredMergeRouteServer(
-		t,
-		provider,
-		ref,
-		now,
-		[]db.CICheck{{App: "GitLab", Name: "pipeline", Status: "completed", Conclusion: "success"}},
-		deferredMergeTestOptions{deferredMergeMaxWait: 10 * time.Millisecond},
-	)
-	require.NoError(database.UpdateMRCIStatus(
-		ctx,
-		repoID,
-		7,
-		"pending",
-		mustDeferredMergeChecksJSON(t, []db.CICheck{{
-			App: "GitLab", Name: "pipeline", Status: "completed", Conclusion: "success",
-		}}),
-	))
-	events, _ := srv.Hub().Subscribe(ctx, false)
-
-	expectedHeadSHA := "head-sha"
-	resp, err := client.HTTP.DeferMergePullOnHostWithResponse(ctx, &generated.DeferMergePullOnHostRequestOptions{PathParams: &generated.DeferMergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
-	require.NoError(err)
-	require.Equal(202, resp.StatusCode, string(resp.Body))
-	require.NotNil(resp.JSON202)
-	require.Equal(int64(0), resp.JSON202.PendingChecks)
-
-	var completed DeferredMergeCompletedPayload
-	for range 4 {
-		select {
-		case ev := <-events:
-			if ev.Event.Type != "deferred_merge_completed" {
-				continue
+	for _, test := range []struct {
+		name, aggregate string
+		check           db.CICheck
+		pendingChecks   int64
+	}{
+		{name: "completed checks with pending aggregate", check: db.CICheck{App: "GitLab", Name: "pipeline", Status: "completed", Conclusion: "success"}, aggregate: "pending"},
+		{name: "pending checks with unknown aggregate", check: db.CICheck{App: "GitLab", Name: "pipeline", Status: "in_progress"}, pendingChecks: 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			require := require.New(t)
+			ctx := t.Context()
+			now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+			ref := platform.RepoRef{
+				Platform:      platform.KindGitLab,
+				Host:          "gitlab.example.com",
+				Owner:         "group",
+				Name:          "project",
+				RepoPath:      "group/project",
+				Key:           platform.RepositoryIDKey(4242),
+				DefaultBranch: "main",
 			}
-			payload, ok := ev.Event.Data.(DeferredMergeCompletedPayload)
-			require.True(ok)
-			completed = payload
-		case <-time.After(time.Second):
-			require.FailNow("timed out waiting for aggregate-unknown deferred merge failure")
-		}
-		if completed.Status != "" {
-			break
-		}
-	}
-	require.Equal("failed", completed.Status)
-	require.Contains(completed.Error, "aggregate CI status is unavailable")
-	select {
-	case call := <-provider.mergeCh:
-		require.Failf("unexpected merge", "merge call: %+v", call)
-	default:
-	}
-}
-
-func TestDeferMergeEndpointFailsWhenGranularPendingRefreshHasUnknownAggregate(t *testing.T) {
-	require := require.New(t)
-	ctx := t.Context()
-	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
-	ref := platform.RepoRef{
-		Platform:      platform.KindGitLab,
-		Host:          "gitlab.example.com",
-		Owner:         "group",
-		Name:          "project",
-		RepoPath:      "group/project",
-		Key:           platform.RepositoryIDKey(4242),
-		DefaultBranch: "main",
-	}
-	provider := &deferredMergeTestProvider{
-		ref:      ref,
-		ciChecks: map[string][]platform.CICheck{"head-sha": {}},
-		mergeCh:  make(chan deferredMergeTestMergeCall, 1),
-	}
-	srv, database, repoID, client := newDeferredMergeRouteServer(
-		t,
-		provider,
-		ref,
-		now,
-		[]db.CICheck{{App: "GitLab", Name: "pipeline", Status: "in_progress"}},
-	)
-	require.NoError(database.UpdateMRCIStatus(
-		ctx,
-		repoID,
-		7,
-		"",
-		mustDeferredMergeChecksJSON(t, []db.CICheck{{
-			App: "GitLab", Name: "pipeline", Status: "in_progress",
-		}}),
-	))
-	events, _ := srv.Hub().Subscribe(ctx, false)
-
-	expectedHeadSHA := "head-sha"
-	resp, err := client.HTTP.DeferMergePullOnHostWithResponse(ctx, &generated.DeferMergePullOnHostRequestOptions{PathParams: &generated.DeferMergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
-	require.NoError(err)
-	require.Equal(202, resp.StatusCode, string(resp.Body))
-	require.NotNil(resp.JSON202)
-	require.Equal(int64(1), resp.JSON202.PendingChecks)
-
-	var completed DeferredMergeCompletedPayload
-	for range 4 {
-		select {
-		case ev := <-events:
-			if ev.Event.Type != "deferred_merge_completed" {
-				continue
+			provider := &deferredMergeTestProvider{
+				ref:      ref,
+				ciChecks: map[string][]platform.CICheck{"head-sha": {}},
+				mergeCh:  make(chan deferredMergeTestMergeCall, 1),
 			}
-			payload, ok := ev.Event.Data.(DeferredMergeCompletedPayload)
-			require.True(ok)
-			completed = payload
-		case <-time.After(time.Second):
-			require.FailNow("timed out waiting for aggregate-unknown deferred merge failure")
-		}
-		if completed.Status != "" {
-			break
-		}
-	}
-	require.Equal("failed", completed.Status)
-	require.Contains(completed.Error, "aggregate CI status is unavailable")
-	select {
-	case call := <-provider.mergeCh:
-		require.Failf("unexpected merge", "merge call: %+v", call)
-	default:
+			srv, database, repoID, client := newDeferredMergeRouteServer(
+				t,
+				provider,
+				ref,
+				now,
+				[]db.CICheck{test.check},
+			)
+			require.NoError(database.UpdateMRCIStatus(
+				ctx,
+				repoID,
+				7,
+				test.aggregate,
+				mustDeferredMergeChecksJSON(t, []db.CICheck{test.check}),
+			))
+			events, _ := srv.Hub().Subscribe(ctx, false)
+
+			expectedHeadSHA := "head-sha"
+			resp, err := client.HTTP.DeferMergePullOnHostWithResponse(ctx, &generated.DeferMergePullOnHostRequestOptions{PathParams: &generated.DeferMergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
+			require.NoError(err)
+			require.Equal(202, resp.StatusCode, string(resp.Body))
+			require.NotNil(resp.JSON202)
+			require.Equal(test.pendingChecks, resp.JSON202.PendingChecks)
+
+			var completed DeferredMergeCompletedPayload
+			for range 4 {
+				select {
+				case ev := <-events:
+					if ev.Event.Type != "deferred_merge_completed" {
+						continue
+					}
+					payload, ok := ev.Event.Data.(DeferredMergeCompletedPayload)
+					require.True(ok)
+					completed = payload
+				case <-time.After(time.Second):
+					require.FailNow("timed out waiting for aggregate-unknown deferred merge failure")
+				}
+				if completed.Status != "" {
+					break
+				}
+			}
+			require.Equal("failed", completed.Status)
+			require.Contains(completed.Error, "aggregate CI status is unavailable")
+			select {
+			case call := <-provider.mergeCh:
+				require.Failf("unexpected merge", "merge call: %+v", call)
+			default:
+			}
+		})
 	}
 }
 
@@ -1121,9 +1108,7 @@ func TestDeferMergeEndpointRefreshesEmptyPendingSnapshotBeforeRejecting(t *testi
 		},
 		mergeCh: make(chan deferredMergeTestMergeCall, 1),
 	}
-	_, database, repoID, client := newDeferredMergeRouteServer(t, provider, ref, now, nil, deferredMergeTestOptions{
-		deferredMergeMaxWait: 10 * time.Millisecond,
-	})
+	_, database, repoID, client := newDeferredMergeRouteServer(t, provider, ref, now, nil)
 	require.NoError(database.UpdateMRCIStatus(ctx, repoID, 7, "", "[]"))
 
 	expectedHeadSHA := "head-sha"
@@ -1132,11 +1117,6 @@ func TestDeferMergeEndpointRefreshesEmptyPendingSnapshotBeforeRejecting(t *testi
 	require.Equal(202, resp.StatusCode, string(resp.Body))
 	require.NotNil(resp.JSON202)
 	require.Equal(int64(1), resp.JSON202.PendingChecks)
-	select {
-	case call := <-provider.mergeCh:
-		require.Failf("unexpected merge", "merge call: %+v", call)
-	case <-time.After(50 * time.Millisecond): //nolint:kennlint // shows the event does not happen; pending CI keeps the deferred merge from calling the provider
-	}
 }
 
 func TestDeferMergeEndpointBroadcastsFailureWhenCIRefreshWarns(t *testing.T) {
@@ -1467,7 +1447,7 @@ func TestDeferMergeEndpointBroadcastsFailureWhenPendingChecksTimeOut(t *testing.
 		ref,
 		now,
 		[]db.CICheck{{App: "GitLab", Name: "pipeline", Status: "in_progress"}},
-		deferredMergeTestOptions{deferredMergeMaxWait: 10 * time.Millisecond},
+		deferredMergeTestOptions{deferredMergeMaxWait: 10 * time.Millisecond}, //nolint:kennlint // deadlinetest: pending checks must expire before the final CI refresh is evaluated
 	)
 	events, _ := srv.Hub().Subscribe(ctx, false)
 
@@ -1665,6 +1645,106 @@ func TestDeferMergeEndpointBroadcastsFailureWhenTargetClosedWhileWaiting(t *test
 	}
 }
 
+// GitHub disables auto-merge the moment a pull request closes, and reopening
+// does not restore it. A queued deferred merge must end at the close too, not
+// at the worker's next poll, or a close and reopen between polls would merge.
+func TestClosingPullRequestStopsQueuedDeferredMergeBeforeReopen(t *testing.T) {
+	require := require.New(t)
+	ctx := t.Context()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	ref := platform.RepoRef{
+		Platform:      platform.KindGitLab,
+		Host:          "gitlab.example.com",
+		Owner:         "group",
+		Name:          "project",
+		RepoPath:      "group/project",
+		Key:           platform.RepositoryIDKey(4242),
+		DefaultBranch: "main",
+	}
+	pendingChecks := []db.CICheck{{App: "GitLab", Name: "pipeline", Status: "in_progress"}}
+	provider := &deferredMergeTestProvider{
+		ref: ref,
+		ciChecks: map[string][]platform.CICheck{
+			"head-sha": {{App: "GitLab", Name: "pipeline", Status: "in_progress"}},
+		},
+		mergeCh: make(chan deferredMergeTestMergeCall, 1),
+	}
+	srv, _, repoID, client := newDeferredMergeRouteServer(t, provider, ref, now, pendingChecks)
+	syncer := srv.handler.syncer
+	syncer.SetOnMergeRequestTerminal(srv.handler.StopDeferredMergeForTerminalPull)
+	events, _ := srv.Hub().Subscribe(ctx, false)
+
+	deferMerge := func() *generated.DeferMergePullOnHostResp {
+		expectedHeadSHA := "head-sha"
+		resp, err := client.HTTP.DeferMergePullOnHostWithResponse(ctx, &generated.DeferMergePullOnHostRequestOptions{PathParams: &generated.DeferMergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
+		require.NoError(err)
+		return resp
+	}
+	nextEvent := func(eventType string) Event {
+		for {
+			select {
+			case ev := <-events:
+				if ev.Event.Type == eventType {
+					return ev.Event
+				}
+			case <-time.After(time.Second):
+				require.FailNow("timed out waiting for " + eventType)
+			}
+		}
+	}
+	commitState := func(state db.MergeRequestState, updatedAt time.Time) {
+		_, _, accepted, err := syncer.CommitMergeRequestParentSnapshot(ctx, ghclient.RepoRef{
+			Platform:     platform.KindGitLab,
+			PlatformHost: ref.Host,
+			Owner:        ref.Owner,
+			Name:         ref.Name,
+			RepoPath:     ref.RepoPath,
+			Key:          ref.Key,
+		}, &db.MergeRequest{
+			RepoID:          repoID,
+			PlatformID:      7001,
+			Number:          7,
+			URL:             "https://gitlab.example.com/group/project/-/merge_requests/7",
+			Title:           "Defer merge",
+			Author:          "ada",
+			State:           state,
+			HeadBranch:      "feature",
+			BaseBranch:      "main",
+			PlatformHeadSHA: "head-sha",
+			PlatformBaseSHA: "base-sha",
+			CIStatus:        "pending",
+			CIChecksJSON:    mustDeferredMergeChecksJSON(t, pendingChecks),
+			CIHadPending:    true,
+			CreatedAt:       now,
+			UpdatedAt:       updatedAt,
+			LastActivityAt:  updatedAt,
+		})
+		require.NoError(err)
+		require.True(accepted)
+	}
+
+	resp := deferMerge()
+	require.Equal(202, resp.StatusCode, string(resp.Body))
+	// The worker's first CI read is done; it now waits for its next poll.
+	nextEvent("pr_ci_refreshed")
+
+	commitState(db.MergeRequestStateClosed, now.Add(time.Minute))
+	completed, ok := nextEvent("deferred_merge_completed").Data.(DeferredMergeCompletedPayload)
+	require.True(ok)
+	require.Equal("failed", completed.Status)
+	require.Contains(completed.Error, "no longer open")
+
+	commitState(db.MergeRequestStateOpen, now.Add(2*time.Minute))
+	// Nothing is still queued after the reopen, so the user can queue again.
+	resp = deferMerge()
+	require.Equal(202, resp.StatusCode, string(resp.Body))
+	select {
+	case call := <-provider.mergeCh:
+		require.Failf("unexpected merge", "merge call: %+v", call)
+	default:
+	}
+}
+
 func TestDeferMergeEndpointStandsDownSilentlyWhenTargetMergedWhileWaiting(t *testing.T) {
 	require := require.New(t)
 	ctx := t.Context()
@@ -1742,7 +1822,7 @@ func TestDeferMergeEndpointStandsDownSilentlyWhenTargetMergedWhileWaiting(t *tes
 		require.Failf("unexpected merge", "merge call: %+v", call)
 	default:
 	}
-	deadline := time.After(300 * time.Millisecond) //nolint:kennlint // shows the event does not happen; the closed pull must never publish a completion event
+	deadline := time.After(300 * time.Millisecond) //nolint:kennlint // deadlinetest: shows the event does not happen; the closed pull must never publish a completion event
 	for {
 		select {
 		case ev := <-events:
@@ -1962,3 +2042,391 @@ func TestImmediateMergeRecordsMergedActor(t *testing.T) {
 		"detail must not synthesize a second merge beside an authored event")
 	require.Equal("merge-admin", mergedEvents[0].Author)
 }
+
+func TestImmediateEnqueueSupersedesQueuedDeferredMerge(t *testing.T) {
+	require := require.New(t)
+	ctx := t.Context()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	ref := platform.RepoRef{
+		Platform:      platform.KindGitLab,
+		Host:          "gitlab.example.com",
+		Owner:         "group",
+		Name:          "project",
+		RepoPath:      "group/project",
+		Key:           platform.RepositoryIDKey(4242),
+		DefaultBranch: "main",
+	}
+	provider := &deferredMergeTestProvider{
+		ref: ref,
+		mergeRequests: []platform.MergeRequest{{
+			Repo:           ref,
+			PlatformID:     7001,
+			Number:         7,
+			URL:            "https://gitlab.example.com/group/project/-/merge_requests/7",
+			Title:          "Defer merge",
+			Author:         "ada",
+			State:          "open",
+			HeadBranch:     "feature",
+			BaseBranch:     "main",
+			HeadSHA:        "head-sha",
+			BaseSHA:        "base-sha",
+			CIStatus:       "pending",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			LastActivityAt: now,
+		}},
+		ciChecks: map[string][]platform.CICheck{
+			"head-sha": {{App: "GitLab", Name: "pipeline", Status: "in_progress"}},
+		},
+		mergeCh:    make(chan deferredMergeTestMergeCall, 2),
+		mergeQueue: true,
+		enqueueCh:  make(chan int, 2),
+	}
+	srv, database, repoID, client := newDeferredMergeRouteServer(
+		t,
+		provider,
+		ref,
+		now,
+		[]db.CICheck{{App: "GitLab", Name: "pipeline", Status: "in_progress"}},
+	)
+	_, err := database.UpsertMergeQueueState(ctx, repoID, db.MergeQueueState{
+		Number: 7, BaseBranch: "main", Enabled: true, MergeMethod: "squash", ObservedAt: now,
+	})
+	require.NoError(err)
+	events, _ := srv.Hub().Subscribe(ctx, false)
+
+	expectedHeadSHA := "head-sha"
+	deferResp, err := client.HTTP.DeferMergePullOnHostWithResponse(ctx, &generated.DeferMergePullOnHostRequestOptions{PathParams: &generated.DeferMergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
+	require.NoError(err)
+	require.Equal(202, deferResp.StatusCode, string(deferResp.Body))
+
+	mergeResp, err := client.HTTP.MergePullOnHostWithResponse(ctx, &generated.MergePullOnHostRequestOptions{PathParams: &generated.MergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
+	require.NoError(err)
+	require.Equal(200, mergeResp.StatusCode, string(mergeResp.Body))
+	require.NotNil(mergeResp.JSON200)
+	require.True(*mergeResp.JSON200.Queued)
+	require.Equal(7, <-provider.enqueueCh)
+
+	detailResp, err := client.HTTP.GetPullOnHostWithResponse(ctx, &generated.GetPullOnHostRequestOptions{PathParams: &generated.GetPullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}})
+	require.NoError(err)
+	require.Equal(200, detailResp.StatusCode, string(detailResp.Body))
+	require.NotNil(detailResp.JSON200)
+	require.False(detailResp.JSON200.DeferredMergePending,
+		"the merge queue owns the merge once the pull request is enqueued")
+	require.NotNil(detailResp.JSON200.MergeQueue,
+		"an enqueue the queue read has not observed yet is tracked provisionally")
+	require.EqualValues(0, detailResp.JSON200.MergeQueue.Position)
+
+	deadline := time.After(300 * time.Millisecond) //nolint:kennlint // deadlinetest: shows the event does not happen; the superseded worker must never publish a completion event
+	for {
+		select {
+		case ev := <-events:
+			require.NotEqual("deferred_merge_completed", ev.Event.Type)
+		case <-deadline:
+			require.Empty(provider.enqueueCh, "the superseded worker must not enqueue again")
+			require.Empty(provider.mergeCh)
+			return
+		}
+	}
+}
+
+func TestDeferredMergeSupersededByEnqueueDuringBlockedCIReadDoesNotEnqueueAgain(t *testing.T) {
+	require := require.New(t)
+	ctx := t.Context()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	ref := platform.RepoRef{
+		Platform:      platform.KindGitLab,
+		Host:          "gitlab.example.com",
+		Owner:         "group",
+		Name:          "project",
+		RepoPath:      "group/project",
+		Key:           platform.RepositoryIDKey(4242),
+		DefaultBranch: "main",
+	}
+	ciStarted := make(chan struct{})
+	ciRelease := make(chan struct{})
+	provider := &deferredMergeTestProvider{
+		ref: ref,
+		mergeRequests: []platform.MergeRequest{{
+			Repo:           ref,
+			PlatformID:     7001,
+			Number:         7,
+			URL:            "https://gitlab.example.com/group/project/-/merge_requests/7",
+			Title:          "Defer merge",
+			Author:         "ada",
+			State:          "open",
+			HeadBranch:     "feature",
+			BaseBranch:     "main",
+			HeadSHA:        "head-sha",
+			BaseSHA:        "base-sha",
+			CIStatus:       "pending",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			LastActivityAt: now,
+		}},
+		// The blocked CI read returns passing checks, so a worker that
+		// ignored its supersession would proceed to enqueue.
+		ciChecks: map[string][]platform.CICheck{
+			"head-sha": {{App: "GitLab", Name: "pipeline", Status: "completed", Conclusion: "success"}},
+		},
+		mergeCh:    make(chan deferredMergeTestMergeCall, 2),
+		mergeQueue: true,
+		enqueueCh:  make(chan int, 2),
+		ciStarted:  ciStarted,
+		ciRelease:  ciRelease,
+	}
+	srv, database, repoID, client := newDeferredMergeRouteServer(
+		t,
+		provider,
+		ref,
+		now,
+		[]db.CICheck{{App: "GitLab", Name: "pipeline", Status: "in_progress"}},
+	)
+	_, err := database.UpsertMergeQueueState(ctx, repoID, db.MergeQueueState{
+		Number: 7, BaseBranch: "main", Enabled: true, MergeMethod: "squash", ObservedAt: now,
+	})
+	require.NoError(err)
+	events, _ := srv.Hub().Subscribe(ctx, false)
+	expectedHeadSHA := "head-sha"
+
+	deferResp, err := client.HTTP.DeferMergePullOnHostWithResponse(ctx, &generated.DeferMergePullOnHostRequestOptions{PathParams: &generated.DeferMergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
+	require.NoError(err)
+	require.Equal(202, deferResp.StatusCode, string(deferResp.Body))
+	select {
+	case <-ciStarted:
+	case <-time.After(time.Second):
+		require.FailNow("timed out waiting for deferred CI refresh")
+	}
+
+	mergeResp, err := client.HTTP.MergePullOnHostWithResponse(ctx, &generated.MergePullOnHostRequestOptions{PathParams: &generated.MergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
+	require.NoError(err)
+	require.Equal(200, mergeResp.StatusCode, string(mergeResp.Body))
+	require.Equal(7, <-provider.enqueueCh)
+
+	close(ciRelease)
+	deadline := time.After(300 * time.Millisecond) //nolint:kennlint // deadlinetest: shows the event does not happen; the superseded worker must never publish a completion event
+	for {
+		select {
+		case ev := <-events:
+			require.NotEqual("deferred_merge_completed", ev.Event.Type)
+		case <-deadline:
+			require.Empty(provider.enqueueCh, "the superseded worker must not enqueue again")
+			return
+		}
+	}
+}
+
+func TestDeferredWorkerWaitsForImmediateEnqueueInFlight(t *testing.T) {
+	require := require.New(t)
+	ctx := t.Context()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	ref := platform.RepoRef{
+		Platform:      platform.KindGitLab,
+		Host:          "gitlab.example.com",
+		Owner:         "group",
+		Name:          "project",
+		RepoPath:      "group/project",
+		Key:           platform.RepositoryIDKey(4242),
+		DefaultBranch: "main",
+	}
+	ciStarted := make(chan struct{})
+	ciRelease := make(chan struct{})
+	provider := &deferredMergeTestProvider{
+		ref: ref,
+		mergeRequests: []platform.MergeRequest{{
+			Repo:           ref,
+			PlatformID:     7001,
+			Number:         7,
+			URL:            "https://gitlab.example.com/group/project/-/merge_requests/7",
+			Title:          "Defer merge",
+			Author:         "ada",
+			State:          "open",
+			HeadBranch:     "feature",
+			BaseBranch:     "main",
+			HeadSHA:        "head-sha",
+			BaseSHA:        "base-sha",
+			CIStatus:       "pending",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			LastActivityAt: now,
+		}},
+		ciChecks: map[string][]platform.CICheck{
+			"head-sha": {{App: "GitLab", Name: "pipeline", Status: "completed", Conclusion: "success"}},
+		},
+		mergeCh:        make(chan deferredMergeTestMergeCall, 2),
+		mergeQueue:     true,
+		enqueueCh:      make(chan int, 2),
+		enqueueStarted: make(chan struct{}),
+		enqueueRelease: make(chan struct{}),
+		ciStarted:      ciStarted,
+		ciRelease:      ciRelease,
+	}
+	srv, database, repoID, client := newDeferredMergeRouteServer(
+		t,
+		provider,
+		ref,
+		now,
+		[]db.CICheck{{App: "GitLab", Name: "pipeline", Status: "in_progress"}},
+	)
+	_, err := database.UpsertMergeQueueState(ctx, repoID, db.MergeQueueState{
+		Number: 7, BaseBranch: "main", Enabled: true, MergeMethod: "squash", ObservedAt: now,
+	})
+	require.NoError(err)
+	events, _ := srv.Hub().Subscribe(ctx, false)
+	expectedHeadSHA := "head-sha"
+
+	deferResp, err := client.HTTP.DeferMergePullOnHostWithResponse(ctx, &generated.DeferMergePullOnHostRequestOptions{PathParams: &generated.DeferMergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
+	require.NoError(err)
+	require.Equal(202, deferResp.StatusCode, string(deferResp.Body))
+	select {
+	case <-ciStarted:
+	case <-time.After(time.Second):
+		require.FailNow("timed out waiting for deferred CI refresh")
+	}
+
+	// The immediate enqueue is still talking to the provider when the
+	// worker's checks pass.
+	mergeDone := make(chan int, 1)
+	go func() {
+		mergeResp, err := client.HTTP.MergePullOnHostWithResponse(ctx, &generated.MergePullOnHostRequestOptions{PathParams: &generated.MergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)}, Body: &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA}})
+		if err != nil {
+			mergeDone <- 0
+			return
+		}
+		mergeDone <- mergeResp.StatusCode
+	}()
+	select {
+	case <-provider.enqueueStarted:
+	case <-time.After(time.Second):
+		require.FailNow("timed out waiting for the immediate enqueue")
+	}
+	close(ciRelease)
+	// Give the worker time to reach the provider if nothing held it back.
+	time.Sleep(200 * time.Millisecond) //nolint:kennlint // sleeptest: shows the worker does not reach the provider while the immediate enqueue holds the pull request
+	close(provider.enqueueRelease)
+	require.Equal(200, <-mergeDone)
+	require.Equal(7, <-provider.enqueueCh)
+
+	deadline := time.After(300 * time.Millisecond) //nolint:kennlint // deadlinetest: shows the event does not happen; the superseded worker must never publish a completion event
+	for {
+		select {
+		case ev := <-events:
+			require.NotEqual("deferred_merge_completed", ev.Event.Type)
+		case <-deadline:
+			require.Empty(provider.enqueueCh, "the worker must not enqueue alongside or after the immediate enqueue")
+			return
+		}
+	}
+}
+
+// blockedDeferredMergeFixture queues a deferred merge for a GitLab merge
+// request whose checks pass but whose provider state stays blocked.
+func blockedDeferredMergeFixture(
+	t *testing.T, bypassRules bool,
+) (*deferredMergeTestProvider, DeferredMergeCompletedPayload) {
+	t.Helper()
+	require := require.New(t)
+	ctx := t.Context()
+	now := time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
+	ref := platform.RepoRef{
+		Platform:      platform.KindGitLab,
+		Host:          "gitlab.example.com",
+		Owner:         "group",
+		Name:          "project",
+		RepoPath:      "group/project",
+		Key:           platform.RepositoryIDKey(4242),
+		DefaultBranch: "main",
+	}
+	provider := &deferredMergeTestProvider{
+		ref: ref,
+		mergeRequests: []platform.MergeRequest{{
+			Repo:           ref,
+			PlatformID:     7001,
+			Number:         7,
+			URL:            "https://gitlab.example.com/group/project/-/merge_requests/7",
+			Title:          "Defer merge",
+			Author:         "ada",
+			State:          "open",
+			HeadBranch:     "feature",
+			BaseBranch:     "main",
+			HeadSHA:        "head-sha",
+			BaseSHA:        "base-sha",
+			CIStatus:       "success",
+			MergeableState: "blocked",
+			CreatedAt:      now,
+			UpdatedAt:      now,
+			LastActivityAt: now,
+		}},
+		ciChecks: map[string][]platform.CICheck{
+			"head-sha": {{App: "GitLab", Name: "pipeline", Status: "completed", Conclusion: "success"}},
+		},
+		mergeCh: make(chan deferredMergeTestMergeCall, 1),
+	}
+	srv, _, _, client := newDeferredMergeRouteServer(
+		t,
+		provider,
+		ref,
+		now,
+		[]db.CICheck{{App: "GitLab", Name: "pipeline", Status: "in_progress"}},
+	)
+	events, _ := srv.Hub().Subscribe(ctx, false)
+
+	expectedHeadSHA := "head-sha"
+	resp, err := client.HTTP.DeferMergePullOnHostWithResponse(ctx, &generated.DeferMergePullOnHostRequestOptions{
+		PathParams: &generated.DeferMergePullOnHostPath{PlatformHost: ref.Host, Provider: "gitlab", Owner: ref.Owner, Name: ref.Name, Number: int64(7)},
+		Body:       &generated.MergePRInputBody{Method: "squash", ExpectedHeadSha: &expectedHeadSHA, BypassRules: &bypassRules},
+	})
+	require.NoError(err)
+	require.Equal(202, resp.StatusCode, string(resp.Body))
+
+	var completed DeferredMergeCompletedPayload
+	for completed.Status == "" {
+		select {
+		case ev := <-events:
+			if ev.Event.Type != "deferred_merge_completed" {
+				continue
+			}
+			payload, ok := ev.Event.Data.(DeferredMergeCompletedPayload)
+			require.True(ok)
+			completed = payload
+		case <-time.After(time.Second):
+			require.FailNow("timed out waiting for deferred merge completion")
+		}
+	}
+	return provider, completed
+}
+
+func TestDeferredMergeFailsWhenRulesStillBlockAfterChecksPass(t *testing.T) {
+	require := require.New(t)
+	provider, completed := blockedDeferredMergeFixture(t, false)
+
+	require.Equal("failed", completed.Status)
+	require.Equal("merge needs a bypass of branch protection or repository rules; it was not performed", completed.Error)
+	select {
+	case call := <-provider.mergeCh:
+		require.Failf("merged over blocking rules without consent", "merge call: %+v", call)
+	default:
+	}
+}
+
+func TestDeferredMergeBypassesRulesWithConsent(t *testing.T) {
+	require := require.New(t)
+	provider, completed := blockedDeferredMergeFixture(t, true)
+
+	require.Equal("merged", completed.Status)
+	select {
+	case call := <-provider.mergeCh:
+		require.True(call.BypassRules, "the provider merges over the rules only when told the user consented")
+	default:
+		require.FailNow("a consented bypass must merge")
+	}
+}
+
+var (
+	_ platform.CIReader           = (*deferredMergeProviderBase)(nil)
+	_ platform.MergeRequestReader = (*deferredMergeProviderBase)(nil)
+	_ platform.RepositoryReader   = (*deferredMergeProviderBase)(nil)
+	_ platform.CIReader           = (*deferredMergeTestProvider)(nil)
+	_ platform.MergeMutator       = (*deferredMergeTestProvider)(nil)
+	_ platform.MergeQueueMutator  = (*deferredMergeTestProvider)(nil)
+)

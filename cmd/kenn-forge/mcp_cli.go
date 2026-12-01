@@ -22,7 +22,7 @@ import (
 	"go.kenn.io/forge/internal/runtimelock"
 )
 
-const mcpTokenEnvironment = "KENN_FORGE_API_TOKEN"
+const mcpTokenEnvironment = runtimelock.AuthTokenEnv
 
 type mcpQuickstartLoader func(context.Context, string, time.Duration) (mcpQuickstartInfo, error)
 
@@ -78,12 +78,16 @@ func newMCPCommand(stdout io.Writer, load mcpQuickstartLoader) *cobra.Command {
 	quickstart := &cobra.Command{
 		Use:   "quickstart",
 		Short: "Print MCP connectivity and client configuration",
-		Args:  cobra.NoArgs,
+		Long: `Print MCP connectivity and client configuration.
+
+Use "kenn-forge quickstart" for HTTP API request examples and output formats.`,
+		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			info, err := load(cmd.Context(), configPath, timeout)
 			if err != nil {
 				return err
 			}
+			info.NextSteps = append(info.NextSteps, "Run `"+setupCommand(configPath)+"` to connect Claude Code and Codex.")
 			if asJSON {
 				encoder := jsontext.NewEncoder(stdout, jsontext.WithIndentPrefix(""), jsontext.WithIndent("  "))
 				return json.MarshalEncode(encoder, info)
@@ -96,7 +100,7 @@ func newMCPCommand(stdout io.Writer, load mcpQuickstartLoader) *cobra.Command {
 	)
 	quickstart.Flags().BoolVar(&asJSON, "json", false, "render output as JSON")
 	quickstart.Flags().DurationVar(&timeout, "timeout", 5*time.Second, "daemon request timeout")
-	cmd.AddCommand(quickstart, newMCPStatusCommand(stdout, load))
+	cmd.AddCommand(quickstart, newMCPStatusCommand(stdout, load), newMCPServeCommand(load))
 	return cmd
 }
 
@@ -106,12 +110,15 @@ func loadMCPQuickstart(
 	timeout time.Duration,
 ) (mcpQuickstartInfo, error) {
 	cfg, err := config.Load(configPath)
+	if errors.Is(err, fs.ErrNotExist) && configPath == config.DefaultConfigPath() {
+		return stoppedMCPQuickstart(true, configPath), nil
+	}
 	if err != nil {
 		return mcpQuickstartInfo{}, fmt.Errorf("mcp quickstart: load config: %w", err)
 	}
 	if _, err := os.Stat(runtimelock.LockPath(cfg.DataDir)); err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
-			return stoppedMCPQuickstart(cfg.MCP.Enabled, configPath), nil
+			return stoppedMCPQuickstart(cfg.MCPEnabled(), configPath), nil
 		}
 		return mcpQuickstartInfo{}, fmt.Errorf("mcp quickstart: inspect daemon lock: %w", err)
 	}
@@ -120,7 +127,7 @@ func loadMCPQuickstart(
 		return mcpQuickstartInfo{}, fmt.Errorf("mcp quickstart: read daemon status: %w", err)
 	}
 	if !status.Running {
-		return stoppedMCPQuickstart(cfg.MCP.Enabled, configPath), nil
+		return stoppedMCPQuickstart(cfg.MCPEnabled(), configPath), nil
 	}
 	if status.Metadata == nil {
 		return mcpQuickstartInfo{}, fmt.Errorf(
@@ -236,8 +243,10 @@ func daemonMCPQuickstart(
 }
 
 func writeMCPQuickstart(stdout io.Writer, info mcpQuickstartInfo) error {
-	if _, err := fmt.Fprintln(stdout, "OK mcp quickstart"); err != nil {
-		return err
+	if info.Active {
+		if _, err := fmt.Fprintln(stdout, "OK mcp quickstart"); err != nil {
+			return err
+		}
 	}
 	status := "inactive"
 	if info.Active {

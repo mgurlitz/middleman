@@ -3,9 +3,9 @@ package mcpserver
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -14,34 +14,23 @@ import (
 )
 
 type findCandidatesInput struct {
-	Since                 string          `json:"since,omitempty"`
-	Repo                  repoFilterInput `json:"repo,omitzero"`
-	ItemTypes             []string        `json:"item_types,omitempty"`
-	WorkflowStates        []string        `json:"workflow_states,omitempty"`
-	ExcludeWorkflowStates []string        `json:"exclude_workflow_states,omitempty"`
-	IncludeDrafts         bool            `json:"include_drafts,omitempty"`
-	IncludeClosed         bool            `json:"include_closed,omitempty"`
-	Limit                 int             `json:"limit,omitempty"`
-	ActivityTypes         []string        `json:"activity_types,omitempty"`
+	Since         string          `json:"since,omitempty"`
+	Repo          repoFilterInput `json:"repo,omitzero"`
+	ItemTypes     []string        `json:"item_types,omitempty"`
+	IncludeDrafts bool            `json:"include_drafts,omitempty"`
+	IncludeClosed bool            `json:"include_closed,omitempty"`
+	Limit         int             `json:"limit,omitempty"`
+	ActivityTypes []string        `json:"activity_types,omitempty"`
 }
 
 type candidate struct {
 	Item      itemRef            `json:"item"`
-	Workflow  candidateWorkflow  `json:"workflow"`
 	Activity  candidateActivity  `json:"activity"`
 	Workspace candidateWorkspace `json:"workspace"`
 	Stack     candidateStack     `json:"stack"`
 	Cache     candidateCache     `json:"cache"`
 	// key identifies and orders the item; it is not part of the tool output.
 	key candidateKey
-}
-
-type candidateWorkflow struct {
-	Status        string `json:"status"`
-	UpdatedAt     string `json:"updated_at,omitempty"`
-	UpdatedSource string `json:"updated_source,omitempty"`
-	UpdatedActor  string `json:"updated_actor,omitempty"`
-	UpdatedReason string `json:"updated_reason,omitempty"`
 }
 
 type candidateActivity struct {
@@ -70,8 +59,14 @@ type candidateCache struct {
 }
 
 type findCandidatesOutput struct {
-	Candidates []candidate `json:"candidates"`
-	Capped     bool        `json:"capped"`
+	Hints      []resultHint `json:"hints,omitempty"`
+	Candidates []candidate  `json:"candidates"`
+	Capped     bool         `json:"capped"`
+}
+
+type candidateExclusions struct {
+	draft  bool
+	closed bool
 }
 
 type candidateKey struct {
@@ -103,28 +98,19 @@ type candidateGroup struct {
 }
 
 func (s *Server) registerCandidateTools() {
-	mcp.AddTool(s.mcp, &mcp.Tool{
-		Name: "kenn_forge_find_review_candidates",
-		Description: "Find recently active cached PRs and issues that look worth reviewing, " +
-			"with local workflow, workspace, stack, and cache context.",
+	addTool(s.mcp, &mcp.Tool{
+		Name:        "kenn_forge_find_review_candidates",
+		Description: "Find recently active PRs and issues worth reviewing, with workspace and stack state.",
 	}, wrapTool(s.findReviewCandidates))
 }
 
 func (s *Server) findReviewCandidates(ctx context.Context, in findCandidatesInput) (findCandidatesOutput, error) {
-	limit := clampLimit(in.Limit, 25, 100)
-	repo, err := in.Repo.repositoryIdentity()
+	limit, hints := clampLimitHint("limit", in.Limit, 25, 100)
+	repo, err := s.repositoryFilter(ctx, in.Repo, "repo.")
 	if err != nil {
 		return findCandidatesOutput{}, err
 	}
 	includePR, includeIssue, err := itemTypeSelection(in.ItemTypes)
-	if err != nil {
-		return findCandidatesOutput{}, err
-	}
-	includeWorkflow, err := workflowStateSet(in.WorkflowStates)
-	if err != nil {
-		return findCandidatesOutput{}, err
-	}
-	excludeWorkflow, err := workflowStateSet(in.ExcludeWorkflowStates)
 	if err != nil {
 		return findCandidatesOutput{}, err
 	}
@@ -180,23 +166,21 @@ func (s *Server) findReviewCandidates(ctx context.Context, in findCandidatesInpu
 	if err != nil {
 		return findCandidatesOutput{}, err
 	}
-	workflows, err := s.workflowStatesForKeys(ctx, candidateKeys(groups))
-	if err != nil {
-		return findCandidatesOutput{}, err
-	}
 
 	candidates := make([]candidate, 0, len(groups))
 	capped := resp.Capped
+	drafts, closed := 0, 0
+	closedDraft := false
 	for _, group := range sortedCandidateGroups(groups) {
-		cand, ok := s.buildCandidate(ctx, group, pulls, issues, workflows, in.IncludeClosed, in.IncludeDrafts)
+		cand, ok, excluded := s.buildCandidate(group, pulls, issues, in.IncludeClosed, in.IncludeDrafts)
+		if excluded.draft {
+			drafts++
+		}
+		if excluded.closed {
+			closed++
+		}
+		closedDraft = closedDraft || excluded.draft && excluded.closed
 		if !ok {
-			continue
-		}
-		status := cand.Workflow.Status
-		if len(includeWorkflow) > 0 && !includeWorkflow[status] {
-			continue
-		}
-		if excludeWorkflow[status] {
 			continue
 		}
 		candidates = append(candidates, cand)
@@ -214,7 +198,39 @@ func (s *Server) findReviewCandidates(ctx context.Context, in findCandidatesInpu
 			return findCandidatesOutput{}, err
 		}
 	}
-	return findCandidatesOutput{Candidates: candidates, Capped: capped}, nil
+	out := findCandidatesOutput{Candidates: candidates, Capped: capped}
+	if len(candidates) == 0 {
+		qualifier := ""
+		if resp.Capped {
+			qualifier = "At least "
+		}
+		if drafts > 0 {
+			retry := map[string]any{"include_drafts": true}
+			message := fmt.Sprintf("%d draft PRs were left out", drafts)
+			if drafts == 1 {
+				message = "1 draft PR was left out"
+			}
+			if closedDraft {
+				retry["include_closed"] = true
+				message += ". This count includes closed drafts. Retry includes both drafts and closed items."
+			}
+			out.Hints = append(out.Hints, resultHint{Code: "excluded_drafts", Message: qualifier + message, RetryWith: retry})
+		}
+		if closed > 0 {
+			retry := map[string]any{"include_closed": true}
+			message := fmt.Sprintf("%d closed or merged items were left out", closed)
+			if closed == 1 {
+				message = "1 closed or merged item was left out"
+			}
+			if closedDraft {
+				retry["include_drafts"] = true
+				message += ". This count includes draft PRs. Retry includes both drafts and closed items."
+			}
+			out.Hints = append(out.Hints, resultHint{Code: "excluded_closed", Message: qualifier + message, RetryWith: retry})
+		}
+	}
+	out.Hints = append(out.Hints, hints...)
+	return out, nil
 }
 
 func (g *candidateGroup) addActivity(row ActivityItem) {
@@ -264,13 +280,13 @@ func (s *Server) fetchCandidateItems(
 func (s *Server) fetchCandidatePullPages(
 	ctx context.Context,
 	filter RepositoryIdentity,
-	needed map[candidateKey]bool,
+	numbers []int64,
 	out map[candidateKey]Pull,
 ) error {
 	const pageSize = 200
-	for offset := 0; ; offset += pageSize {
+	for chunk := range slices.Chunk(numbers, pageSize) {
 		rows, err := s.backend.ListPulls(ctx, ItemListQuery{
-			Repository: filter, State: "all", Limit: pageSize, Offset: offset,
+			Repository: filter, State: "all", Limit: pageSize, Numbers: chunk,
 		})
 		if err != nil {
 			return err
@@ -278,24 +294,21 @@ func (s *Server) fetchCandidatePullPages(
 		for _, row := range rows {
 			key := row.itemKey()
 			out[key] = row
-			delete(needed, key)
-		}
-		if len(needed) == 0 || len(rows) < pageSize {
-			return nil
 		}
 	}
+	return nil
 }
 
 func (s *Server) fetchCandidateIssuePages(
 	ctx context.Context,
 	filter RepositoryIdentity,
-	needed map[candidateKey]bool,
+	numbers []int64,
 	out map[candidateKey]Issue,
 ) error {
 	const pageSize = 200
-	for offset := 0; ; offset += pageSize {
+	for chunk := range slices.Chunk(numbers, pageSize) {
 		issueRows, err := s.backend.ListIssues(ctx, ItemListQuery{
-			Repository: filter, State: "all", Limit: pageSize, Offset: offset,
+			Repository: filter, State: "all", Limit: pageSize, Numbers: chunk,
 		})
 		if err != nil {
 			return err
@@ -303,12 +316,9 @@ func (s *Server) fetchCandidateIssuePages(
 		for _, row := range issueRows {
 			key := row.itemKey()
 			out[key] = row
-			delete(needed, key)
-		}
-		if len(needed) == 0 || len(issueRows) < pageSize {
-			return nil
 		}
 	}
+	return nil
 }
 
 func candidateKeys(groups map[candidateKey]*candidateGroup) map[candidateKey]bool {
@@ -322,9 +332,8 @@ func candidateKeys(groups map[candidateKey]*candidateGroup) map[candidateKey]boo
 func neededForRepo(
 	needed map[candidateKey]bool,
 	repo candidateRepoKey,
-) (map[candidateKey]bool, map[candidateKey]bool) {
-	pulls := map[candidateKey]bool{}
-	issues := map[candidateKey]bool{}
+) ([]int64, []int64) {
+	var pulls, issues []int64
 	for key := range needed {
 		if key.provider != repo.provider ||
 			key.platformHost != repo.platformHost ||
@@ -336,59 +345,53 @@ func neededForRepo(
 		}
 		switch key.itemType {
 		case "pr":
-			pulls[key] = true
+			pulls = append(pulls, int64(key.number))
 		case "issue":
-			issues[key] = true
+			issues = append(issues, int64(key.number))
 		}
 	}
 	return pulls, issues
 }
 
 func (s *Server) buildCandidate(
-	ctx context.Context,
 	group *candidateGroup,
 	pulls map[candidateKey]Pull,
 	issues map[candidateKey]Issue,
-	workflows map[candidateKey]candidateWorkflow,
 	includeClosed bool,
 	includeDrafts bool,
-) (candidate, bool) {
+) (candidate, bool, candidateExclusions) {
 	switch group.key.itemType {
 	case "pr":
 		row, ok := pulls[group.key]
 		if !ok {
-			return candidate{}, false
+			return candidate{}, false, candidateExclusions{}
 		}
-		if !includeClosed && row.State != "open" {
-			return candidate{}, false
-		}
-		if !includeDrafts && row.IsDraft {
-			return candidate{}, false
+		excluded := candidateExclusions{draft: !includeDrafts && row.IsDraft, closed: !includeClosed && row.State != "open"}
+		if excluded.draft || excluded.closed {
+			return candidate{}, false, excluded
 		}
 		workspace := workspaceFromRef(row.Workspace)
 		return candidate{
 			Item:      row.itemRef(),
 			key:       group.key,
-			Workflow:  workflowForCandidate(group.key, workflows, row.WorkflowStatus),
 			Activity:  group.activity,
 			Workspace: workspace,
 			Cache: candidateCache{
 				DetailLoaded:    row.DetailLoaded,
 				DetailFetchedAt: row.DetailFetchedAt,
 			},
-		}, true
+		}, true, candidateExclusions{}
 	case "issue":
 		row, ok := issues[group.key]
 		if !ok {
-			return candidate{}, false
+			return candidate{}, false, candidateExclusions{}
 		}
 		if !includeClosed && row.State == "closed" {
-			return candidate{}, false
+			return candidate{}, false, candidateExclusions{closed: true}
 		}
 		return candidate{
 			Item:      row.itemRef(),
 			key:       group.key,
-			Workflow:  workflowForCandidate(group.key, workflows, row.WorkflowStatus),
 			Activity:  group.activity,
 			Workspace: workspaceFromRef(row.Workspace),
 			Stack:     candidateStack{},
@@ -396,9 +399,9 @@ func (s *Server) buildCandidate(
 				DetailLoaded:    row.DetailLoaded,
 				DetailFetchedAt: row.DetailFetchedAt,
 			},
-		}, true
+		}, true, candidateExclusions{}
 	default:
-		return candidate{}, false
+		return candidate{}, false, candidateExclusions{}
 	}
 }
 
@@ -436,23 +439,6 @@ func (k candidateRepoKey) repositoryIdentity() RepositoryIdentity {
 		Key: k.repoKey, RepoPath: k.repoPath,
 		Owner: k.owner, Name: k.name,
 	}
-}
-
-func workflowStateSet(values []string) (map[string]bool, error) {
-	out := map[string]bool{}
-	for _, value := range values {
-		value = strings.TrimSpace(value)
-		if value == "" {
-			continue
-		}
-		switch value {
-		case "new", "reviewing", "waiting", "awaiting_merge":
-			out[value] = true
-		default:
-			return nil, errors.New("workflow states must contain only new, reviewing, waiting, or awaiting_merge")
-		}
-	}
-	return out, nil
 }
 
 func workspaceFromRef(ref *WorkspaceRef) candidateWorkspace {

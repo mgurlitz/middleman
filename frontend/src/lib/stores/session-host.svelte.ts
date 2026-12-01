@@ -54,6 +54,7 @@ export interface MountedSession {
   websocketPath: string;
   status: string;
   cursorWheelInput?: boolean;
+  reconnectOnExit?: boolean;
   disabled?: boolean;
 }
 
@@ -63,12 +64,18 @@ const slotVisible = $state<Record<SessionHostKey, boolean>>({});
 let mounted = $state<readonly MountedSession[]>([]);
 const claimed = $state<Record<SessionHostKey, boolean>>({});
 const connected = new Map<SessionHostKey, boolean>();
+// Chats holding prompts the host has not accepted, or edited prompts whose
+// removal it has not confirmed. Their text exists only in the component, so a
+// released one stays mounted, and keeps reconnecting to settle them, until
+// none are left.
+const holding = new Set<SessionHostKey>();
 interface SessionInputSender {
   send: (data: string) => boolean;
   sendPasted: (data: string, suffix?: string) => boolean;
   sendKey: (key: TerminalKey) => boolean;
 }
 const inputSenders = new Map<SessionHostKey, SessionInputSender>();
+const promptSenders = new Map<SessionHostKey, (prompt: string) => boolean>();
 let releasedKeys: SessionHostKey[] = [];
 let retainedSessionLimit = DEFAULT_TERMINAL_SETTINGS.retained_sessions;
 
@@ -191,6 +198,7 @@ export function noteSessionMounted(session: MountedSession): void {
       existing.status === session.status &&
       existing.kind === session.kind &&
       existing.label === session.label &&
+      (existing.reconnectOnExit ?? false) === (session.reconnectOnExit ?? false) &&
       (existing.cursorWheelInput ?? false) === (session.cursorWheelInput ?? false) &&
       (existing.disabled ?? false) === (session.disabled ?? false)
     ) {
@@ -210,7 +218,9 @@ export function noteSessionDiscarded(key: SessionHostKey): void {
   clearSessionFocusForKey(key);
   delete claimed[key];
   connected.delete(key);
+  holding.delete(key);
   inputSenders.delete(key);
+  promptSenders.delete(key);
   removeReleasedKey(key);
   mounted = mounted.filter((session) => session.hostKey !== key);
   registerSessionSlot(key, null);
@@ -242,9 +252,25 @@ export function sendSessionKey(key: SessionHostKey, terminalKey: TerminalKey): b
   return inputSenders.get(key)?.sendKey(terminalKey) ?? false;
 }
 
+/** Publish a pooled chat's way to send a whole prompt as a message. */
+export function registerSessionPrompt(key: SessionHostKey, send: (prompt: string) => boolean): () => void {
+  promptSenders.set(key, send);
+  return () => {
+    if (promptSenders.get(key) === send) promptSenders.delete(key);
+  };
+}
+
+/** Send a prompt to a pooled chat; false when it cannot take one now. */
+export function sendSessionPrompt(key: SessionHostKey, prompt: string): boolean {
+  return promptSenders.get(key)?.(prompt) ?? false;
+}
+
 function trimReleasedSessions(protectedPrefix?: string): void {
-  while (releasedKeys.length > retainedSessionLimit) {
-    const oldest = releasedKeys.find((key) => protectedPrefix === undefined || !key.startsWith(protectedPrefix));
+  // A chat holding unsent prompts neither counts toward the limit nor is evicted.
+  while (releasedKeys.filter((key) => !holding.has(key)).length > retainedSessionLimit) {
+    const oldest = releasedKeys.find(
+      (key) => !holding.has(key) && (protectedPrefix === undefined || !key.startsWith(protectedPrefix)),
+    );
     if (oldest === undefined) return;
     noteSessionDiscarded(oldest);
   }
@@ -265,7 +291,7 @@ export function noteSessionReleased(key: SessionHostKey, protectedPrefix?: strin
   removeReleasedKey(key);
   // A released component can stop its reconnect loop only by leaving the keyed
   // pool. Check current state as well as future disconnect notifications.
-  if (connected.get(key) !== true) {
+  if (connected.get(key) !== true && !holding.has(key)) {
     noteSessionDiscarded(key);
     return;
   }
@@ -279,7 +305,24 @@ export function noteSessionConnection(key: SessionHostKey, isConnected: boolean)
     return;
   }
   connected.set(key, isConnected);
-  if (!isConnected && !isSessionClaimed(key)) noteSessionDiscarded(key);
+  if (!isConnected && !isSessionClaimed(key) && !holding.has(key)) noteSessionDiscarded(key);
+}
+
+export function noteSessionHolding(key: SessionHostKey, isHolding: boolean): void {
+  if (!isSessionMounted(key)) {
+    holding.delete(key);
+    return;
+  }
+  if (isHolding) {
+    holding.add(key);
+    return;
+  }
+  if (!holding.delete(key) || isSessionClaimed(key)) return;
+  if (connected.get(key) !== true) {
+    noteSessionDiscarded(key);
+    return;
+  }
+  trimReleasedSessions();
 }
 
 export function setRetainedSessionLimit(limit: number): void {
@@ -312,7 +355,16 @@ export function noteSessionExited(key: SessionHostKey, code: number): void {
   // Final disposal is app-level authority: a released session can exit while
   // no workspace view exists to hear the event. Remove it before notifying any
   // current view so listeners never observe a dead cache entry.
+  // A slot still on screen keeps its place: a chat whose agent died mounts
+  // again into it once the runtime parks it, and a closed session's view
+  // removes the slot itself.
+  const slot = slotEls[key] ?? null;
+  const visible = slotVisible[key] === true;
   noteSessionDiscarded(key);
+  if (slot?.isConnected) {
+    slotEls[key] = slot;
+    slotVisible[key] = visible;
+  }
   const listeners = Array.from(exitListeners);
   for (const listener of listeners) listener(key, code);
 }
@@ -336,6 +388,25 @@ let pendingFocusSoft = false;
 export function requestSessionFocus(key: SessionHostKey, opts?: { soft?: boolean }): void {
   pendingFocusKey = key;
   pendingFocusSoft = opts?.soft === true;
+}
+
+// True while the pool focuses a terminal nobody explicitly asked for: a soft
+// request, or focus a reparent took being handed back. Focus events fire inside
+// focus(), so their handlers can tell this from the user moving the keyboard.
+let restoringFocus = false;
+
+export function restoreSessionFocus(focus: () => void): void {
+  restoringFocus = true;
+  try {
+    focus();
+  } finally {
+    restoringFocus = false;
+  }
+}
+
+/** Whether the focus now being delivered came from navigation or a reparent, not the user. */
+export function isRestoringSessionFocus(): boolean {
+  return restoringFocus;
 }
 
 /** Drop an outstanding request, for when focus moves somewhere else entirely. */
@@ -368,11 +439,14 @@ export function resetSessionHostForTest(): void {
   for (const key of Object.keys(slotVisible)) delete slotVisible[key];
   for (const key of Object.keys(claimed)) delete claimed[key];
   connected.clear();
+  holding.clear();
   inputSenders.clear();
+  promptSenders.clear();
   releasedKeys = [];
   retainedSessionLimit = DEFAULT_TERMINAL_SETTINGS.retained_sessions;
   mounted = [];
   pendingFocusKey = null;
   pendingFocusSoft = false;
+  restoringFocus = false;
   exitListeners.clear();
 }

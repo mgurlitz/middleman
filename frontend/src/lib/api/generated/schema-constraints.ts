@@ -7,8 +7,17 @@ export const schemaConstraints = {
   ACP: {
     font_size: { minimum: 8, maximum: 32 },
   },
+  ACPQueuedPrompt: {
+    generation: { minimum: 0 },
+  },
   ACPSettingsUpdate: {
     font_size: { minimum: 8, maximum: 32 },
+  },
+  ACPSupervision: {
+    generation: { minimum: 0 },
+  },
+  ACPTurnRecord: {
+    generation: { minimum: 0 },
   },
   Assignment: {
     uid: { minimum: 0 },
@@ -34,6 +43,13 @@ export const schemaConstraints = {
   FederationDiffDescriptorRequest: {
     pull_number: { minimum: 1 },
   },
+  FullSyncStatus: {
+    settled_generation: { minimum: 0 },
+    successful_generation: { minimum: 0 },
+  },
+  ItemIdentity: {
+    number: { minimum: 1 },
+  },
   NeutralHost: {
     generation: { minimum: 0 },
   },
@@ -55,13 +71,40 @@ export const schemaConstraints = {
   Terminal: {
     retained_sessions: { minimum: 0, maximum: 100 },
   },
+  TriggerSyncResponse: {
+    generation: { minimum: 0 },
+  },
+  VisiblePullRef: {
+    number: { minimum: 1 },
+  },
   WorkerIdentity: {
     uid: { minimum: 0 },
+  },
+  WorkerWorkspaceTargetRequest: {
+    number: { minimum: 1 },
+  },
+  WorklistItemRef: {
+    number: { minimum: 1 },
+  },
+  WorklistItemResponse: {
+    score: { minimum: 1, maximum: 10 },
+  },
+  WorkspaceChat: {
+    messageCursor: { minimum: 0 },
+  },
+  WorkspaceChatCommand: {
+    generation: { minimum: 0 },
+  },
+  WorkspaceChatMessage: {
+    version: { minimum: 0 },
   },
   WorkspaceLaunchPull: {
     snapshot_revision: { minimum: 1 },
   },
   WorkspaceLaunchSpec: {
-    item_number: { minimum: 1 },
+    item_number: { minimum: 0 },
+  },
+  WorkspaceTargetSelection: {
+    number: { minimum: 1 },
   },
 } as const;

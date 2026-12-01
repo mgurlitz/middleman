@@ -37,9 +37,10 @@ func TestHandlerRegistersPullRoutes(t *testing.T) {
 	pull := "/pulls/{provider}/{owner}/{name}/{number}"
 	hostPull := "/host/{platform_host}" + pull
 	want := map[string]routeContract{
-		"query-gh":    {http.MethodPost, "/gh/query", http.StatusOK},
-		"list-pulls":  {http.MethodGet, "/pulls", http.StatusOK},
-		"list-stacks": {http.MethodGet, "/stacks", http.StatusOK},
+		"query-gh":             {http.MethodPost, "/gh/query", http.StatusOK},
+		"federation-get-pulls": {method: http.MethodPost, path: "/federation/provider/pulls/query", status: http.StatusOK},
+		"list-pulls":           {http.MethodGet, "/pulls", http.StatusOK},
+		"list-stacks":          {http.MethodGet, "/stacks", http.StatusOK},
 	}
 	addPair := func(id, method, suffix string, status int) {
 		want[id] = routeContract{method, pull + suffix, status}
@@ -52,7 +53,6 @@ func TestHandlerRegistersPullRoutes(t *testing.T) {
 	addPair("get-pull-files", http.MethodGet, "/files", http.StatusOK)
 	addPair("get-pull-file-preview", http.MethodGet, "/file-preview", http.StatusOK)
 	addPair("get-pull-stack", http.MethodGet, "/stack", http.StatusOK)
-	addPair("set-kanban-state", http.MethodPut, "/state", http.StatusOK)
 	addPair("edit-pr-content", http.MethodPatch, "", http.StatusOK)
 	addPair("post-pr-comment", http.MethodPost, "/comments", http.StatusCreated)
 	addPair("edit-pr-comment", http.MethodPatch, "/comments/{comment_id}", http.StatusOK)
@@ -61,14 +61,19 @@ func TestHandlerRegistersPullRoutes(t *testing.T) {
 	addPair("resolve-discussion", http.MethodPost, "/discussions/{discussion_id}/resolve", http.StatusOK)
 	addPair("set-pr-labels", http.MethodPut, "/labels", http.StatusOK)
 	addPair("set-pr-assignees", http.MethodPut, "/assignees", http.StatusOK)
+	addPair("update-pr-labels", http.MethodPatch, "/labels", http.StatusOK)
+	addPair("update-pr-assignees", http.MethodPatch, "/assignees", http.StatusOK)
 	addPair("get-pr-reviewer-accounts", http.MethodGet, "/reviewer-accounts", http.StatusOK)
 	addPair("set-pr-reviewers", http.MethodPut, "/reviewers", http.StatusOK)
 	addPair("approve-pull", http.MethodPost, "/approve", http.StatusOK)
 	addPair("request-pull-changes", http.MethodPost, "/request-changes", http.StatusOK)
 	addPair("approve-pull-workflows", http.MethodPost, "/approve-workflows", http.StatusOK)
+	addPair("update-pull-branch", http.MethodPost, "/update-branch", http.StatusAccepted)
 	addPair("mark-pull-ready-for-review", http.MethodPost, "/ready-for-review", http.StatusOK)
 	addPair("merge-pull", http.MethodPost, "/merge", http.StatusOK)
 	addPair("defer-merge-pull", http.MethodPost, "/merge/deferred", http.StatusAccepted)
+	addPair("cancel-deferred-merge-pull", http.MethodDelete, "/merge/deferred", http.StatusOK)
+	addPair("dequeue-pull", http.MethodDelete, "/merge/queue", http.StatusOK)
 	addPair("set-pr-github-state", http.MethodPost, "/github-state", http.StatusOK)
 	addPair("get-pr-review-draft", http.MethodGet, "/review-draft", http.StatusOK)
 	addPair("create-pr-review-draft-comment", http.MethodPost, "/review-draft/comments", http.StatusCreated)
@@ -176,14 +181,14 @@ func TestListPullsReportsStackPlacementForMultiMemberStacks(t *testing.T) {
 	insert(4, "solo", "main")
 	loneID := insert(5, "lone", "main")
 
-	stackID, err := database.UpsertStack(ctx, repoID, 1, "feature")
+	stackID, err := database.UpsertStack(ctx, repoID, 1, "feature", false)
 	require.NoError(err)
 	require.NoError(database.ReplaceStackMembers(ctx, stackID, []db.StackMember{
 		{StackID: stackID, MergeRequestID: firstID, Position: 1},
 		{StackID: stackID, MergeRequestID: secondID, Position: 2},
 		{StackID: stackID, MergeRequestID: thirdID, Position: 3},
 	}))
-	loneStackID, err := database.UpsertStack(ctx, repoID, 5, "lone")
+	loneStackID, err := database.UpsertStack(ctx, repoID, 5, "lone", false)
 	require.NoError(err)
 	require.NoError(database.ReplaceStackMembers(ctx, loneStackID, []db.StackMember{
 		{StackID: loneStackID, MergeRequestID: loneID, Position: 1},
@@ -209,6 +214,96 @@ func TestListPullsReportsStackPlacementForMultiMemberStacks(t *testing.T) {
 	assert.Nil(byNumber[5].Stack, "single-member stacks are not shown as stacked")
 }
 
+func TestListPullsMergeQueuedMatchesQueueAutoMergeAndWorker(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	database := dbtest.Open(t)
+	ctx := t.Context()
+	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
+	identity := db.GitHubRepoIdentity("github.com", "acme", "widget")
+	identity.Key = platform.RepositoryIDKey(1001)
+	repoID, err := reposeed.Seed(ctx, database, identity)
+	require.NoError(err)
+	// 1 is in the merge queue, 2 has provider auto-merge, 3 waits on this
+	// server's worker, and 4 has none of them.
+	for number := 1; number <= 4; number++ {
+		_, err := database.UpsertMergeRequest(ctx, &db.MergeRequest{
+			RepoID: repoID, PlatformID: int64(number), Number: number, Title: "PR",
+			Author: "alice", State: db.MergeRequestStateOpen, AutoMergeEnabled: number == 2,
+			CreatedAt: now, UpdatedAt: now, LastActivityAt: now.Add(time.Duration(number) * time.Minute),
+		})
+		require.NoError(err)
+	}
+	_, err = database.UpsertMergeQueueState(ctx, repoID, db.MergeQueueState{Number: 1, Queued: true, ObservedAt: now})
+	require.NoError(err)
+	repo, err := database.GetRepoByID(ctx, repoID)
+	require.NoError(err)
+	handler := New(Deps{
+		DB:       database,
+		Resolver: httpapi.NewRepositoryResolver(httpapi.RepositoryResolverDeps{DB: database}),
+	})
+	handle, marked := handler.markDeferredMergeInFlight(deferredMergeKey(*repo, 3), db.RepoItemNumber{RepoID: repoID, Number: 3})
+	require.True(marked)
+
+	list := func(attributes string) []int {
+		result, err := handler.listPulls(ctx, &listPullsInput{State: "open", Attributes: attributes})
+		require.NoError(err)
+		numbers := []int{}
+		for _, row := range result.Body {
+			numbers = append(numbers, row.Number)
+			assert.Equal(row.Number == 2 || row.Number == 3, row.DeferredMergePending, "PR %d", row.Number)
+		}
+		return numbers
+	}
+	assert.Equal([]int{3, 2, 1}, list("merge_queued"))
+	assert.Equal([]int{4}, list("not_merge_queued"))
+
+	handler.clearDeferredMergeInFlight(deferredMergeKey(*repo, 3), handle)
+	assert.Equal([]int{2, 1}, list("merge_queued"), "a finished worker no longer holds the pull request")
+}
+
+func TestListPullsReportsWorkflowApprovalForCurrentHead(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	database := dbtest.Open(t)
+	ctx := t.Context()
+	now := time.Date(2026, 8, 9, 12, 0, 0, 0, time.UTC)
+	identity := db.GitHubRepoIdentity("github.com", "acme", "widget")
+	identity.Key = platform.RepositoryIDKey(1001)
+	repoID, err := reposeed.Seed(ctx, database, identity)
+	require.NoError(err)
+	insert := func(number int, head, approvalHead string) {
+		_, err := database.UpsertMergeRequest(ctx, &db.MergeRequest{
+			RepoID: repoID, PlatformID: int64(number), Number: number, Title: "PR",
+			Author: "outside", State: db.MergeRequestStateOpen, PlatformHeadSHA: head,
+			CreatedAt: now, UpdatedAt: now, LastActivityAt: now,
+		})
+		require.NoError(err)
+		if approvalHead != "" {
+			require.NoError(database.UpdateMRWorkflowApproval(ctx, repoID, number, now, approvalHead, true, 3))
+		}
+	}
+	insert(1, "head-1", "head-1")
+	insert(2, "head-2b", "head-2a")
+	insert(3, "head-3", "")
+
+	handler := New(Deps{
+		DB:       database,
+		Resolver: httpapi.NewRepositoryResolver(httpapi.RepositoryResolverDeps{DB: database}),
+	})
+	result, err := handler.listPulls(ctx, &listPullsInput{State: "open"})
+	require.NoError(err)
+
+	byNumber := map[int]MergeRequestResponse{}
+	for _, row := range result.Body {
+		byNumber[row.Number] = row
+	}
+	require.Len(byNumber, 3)
+	assert.Equal(workflowApprovalResponse{Checked: true, Required: true, Count: 3}, byNumber[1].WorkflowApproval)
+	assert.Equal(workflowApprovalResponse{}, byNumber[2].WorkflowApproval, "a snapshot of an older head is unchecked")
+	assert.Equal(workflowApprovalResponse{}, byNumber[3].WorkflowApproval, "a never-checked pull request is unchecked")
+}
+
 type stubPullProviderSource struct {
 	rows   []MergeRequestResponse
 	detail MergeRequestDetailResponse
@@ -224,6 +319,10 @@ func (s stubPullProviderSource) GetPull(
 	context.Context, ItemIdentity,
 ) (MergeRequestDetailResponse, error) {
 	return s.detail, nil
+}
+
+func (s stubPullProviderSource) GetPulls(context.Context, []ItemIdentity) ([]MergeRequestDetailResponse, error) {
+	return []MergeRequestDetailResponse{s.detail}, nil
 }
 
 func (stubPullProviderSource) GetDiffDescriptor(
@@ -318,6 +417,14 @@ func TestProviderFetchReplacesHubPullDetailWorkspaceWithLocalWorkspace(t *testin
 	require.NoError(t, err)
 	require.NotNil(t, detail.Workspace)
 	assert.Equal(t, "ws-local", detail.Workspace.ID)
+
+	details, err := handler.GetServices(t.Context(), []ItemIdentity{{
+		Provider: "github", PlatformHost: "github.com", Owner: "acme", Name: "widget", Number: 42,
+	}})
+	require.NoError(t, err)
+	require.Len(t, details, 1)
+	require.NotNil(t, details[0].Workspace)
+	assert.Equal(t, "ws-local", details[0].Workspace.ID)
 }
 
 func TestLocalPullOverlayNeverJoinsByNumericRepoID(t *testing.T) {
@@ -455,7 +562,7 @@ func TestHandlerStopClosesAdmissionAndShutdownWaitsForWorkers(t *testing.T) {
 	}
 	require.False(handler.runBackground(func(context.Context) {}), "Stop must close admission")
 
-	shortCtx, shortCancel := context.WithTimeout(t.Context(), 20*time.Millisecond) //nolint:kennlint // the deadline is the expected result; the worker blocked on release keeps Shutdown waiting until it fires
+	shortCtx, shortCancel := context.WithTimeout(t.Context(), 20*time.Millisecond) //nolint:kennlint // deadlinetest: the deadline is the expected result; the worker blocked on release keeps Shutdown waiting until it fires
 	defer shortCancel()
 	require.ErrorIs(handler.Shutdown(shortCtx), context.DeadlineExceeded)
 

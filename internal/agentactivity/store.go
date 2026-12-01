@@ -29,13 +29,23 @@ const (
 
 const RuntimeSessionKeyEnv = "KENN_FORGE_RUNTIME_SESSION_KEY"
 
+var (
+	errInvalidReport = errors.New("invalid report")
+	errEmptyReport   = errors.New("empty report")
+)
+
 type Report struct {
-	Agent             string    `json:"agent"`
-	SessionID         string    `json:"session_id"`
-	RuntimeSessionKey string    `json:"runtime_session_key"`
-	CWD               string    `json:"cwd"`
-	State             State     `json:"state"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	Agent             string `json:"agent"`
+	SessionID         string `json:"session_id"`
+	RuntimeSessionKey string `json:"runtime_session_key"`
+	CWD               string `json:"cwd"`
+	State             State  `json:"state"`
+	// Continued marks an idle session that resumed or forked an earlier
+	// conversation, rather than one that started fresh. A compaction is not one:
+	// it can fire mid-turn.
+	Continued   bool      `json:"continued,omitempty"`
+	PendingWork bool      `json:"pending_work,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 type Snapshot struct {
@@ -49,20 +59,34 @@ type storedReport struct {
 }
 
 // HookEvent is the agent-neutral lifecycle payload shared by hook integrations.
-// Agent-specific payload fields are ignored unless they affect activity state.
+// Agent-specific payload fields are ignored unless they affect activity or idle stop.
 type HookEvent struct {
-	SessionID        string   `json:"session_id"`
-	CWD              string   `json:"cwd"`
-	HookEventName    string   `json:"hook_event_name"`
-	ToolName         string   `json:"tool_name,omitempty"`
-	NotificationType string   `json:"notification_type,omitempty"`
-	AgentID          string   `json:"agent_id,omitempty"`
-	_                struct{} `json:"-" additionalProperties:"true"`
+	SessionID        string `json:"session_id"`
+	CWD              string `json:"cwd"`
+	TranscriptPath   string `json:"transcript_path,omitempty"`
+	HookEventName    string `json:"hook_event_name"`
+	ToolName         string `json:"tool_name,omitempty"`
+	NotificationType string `json:"notification_type,omitempty"`
+	AgentID          string `json:"agent_id,omitempty"`
+	// Source is how a SessionStart session began: startup, resume, clear, compact or fork.
+	Source string `json:"source,omitempty"`
+	// Reason is why a SessionEnd session ended, as the agent names it. Claude
+	// and the agents that share its reasons report "other" for a termination
+	// signal.
+	Reason          string   `json:"reason,omitempty"`
+	BackgroundTasks any      `json:"background_tasks,omitempty"`
+	SessionCrons    any      `json:"session_crons,omitempty"`
+	_               struct{} `json:"-" additionalProperties:"true"`
 }
 
 type Store struct {
 	root string
 	now  func() time.Time
+
+	// reportLock is a one-token lock serializing each report's read, merge
+	// and write, so one event's merge can't overwrite another's concurrent
+	// update.
+	reportLock chan struct{}
 
 	cacheMu      sync.Mutex
 	cacheFiles   map[string]os.FileInfo
@@ -70,7 +94,12 @@ type Store struct {
 }
 
 func NewStore(root string) *Store {
-	return &Store{root: root, now: time.Now}
+	return NewStoreWithClock(root, time.Now)
+}
+
+// NewStoreWithClock timestamps reports using now.
+func NewStoreWithClock(root string, now func() time.Time) *Store {
+	return &Store{root: root, now: now, reportLock: make(chan struct{}, 1)}
 }
 
 func (s *Store) HandleHook(agent string, input io.Reader, runtimeSessionKey string) error {
@@ -104,36 +133,44 @@ func (s *Store) HandleEvent(agent string, hook HookEvent, runtimeSessionKey stri
 	if !ok {
 		return nil
 	}
+	s.reportLock <- struct{}{}
+	defer func() { <-s.reportLock }()
 	if remove {
-		return s.Remove(agent, hook.SessionID, runtimeSessionKey)
+		return s.remove(agent, hook.SessionID, runtimeSessionKey)
 	}
 
 	cwd, err := canonicalWorkspacePath(hook.CWD)
 	if err == nil {
+		backgroundTasks, _ := hook.BackgroundTasks.([]any)
+		sessionCrons, _ := hook.SessionCrons.([]any)
 		report := Report{
 			Agent:             agent,
 			SessionID:         hook.SessionID,
 			RuntimeSessionKey: runtimeSessionKey,
 			CWD:               cwd,
 			State:             state,
-			UpdatedAt:         s.now().UTC(),
+			Continued:         state == StateIdle && (hook.Source == "resume" || hook.Source == "fork"),
+			PendingWork:       hook.HookEventName == "Stop" && (len(backgroundTasks) > 0 || len(sessionCrons) > 0),
 		}
-		if state == StateDone {
-			previous, ok := s.previousReport(agent, hook.SessionID, runtimeSessionKey)
-			if ok {
-				switch {
-				case isIdlePrompt(hook) && (previous.State == StateInput ||
-					previous.State == StateApproval):
-					// Claude Code raises idle_prompt after a minute of waiting for
-					// input whatever it is waiting for; an unanswered question or
-					// permission prompt is still pending, not finished.
-					return nil
-				case previous.State == StateDone:
-					// A completion that is already recorded keeps its original
-					// timestamp: idle_prompt follows Stop, and a fresh timestamp
-					// would make an acknowledged "done" reappear as new.
-					report.UpdatedAt = previous.UpdatedAt
-				}
+		previous, ok := s.previousReport(agent, hook.SessionID, runtimeSessionKey)
+		if IsIdlePrompt(hook) && (!ok || previous.State != StateWorking && previous.State != StateDone) {
+			// Claude Code raises idle_prompt after a minute of waiting for
+			// input whatever it is waiting for. Only a recorded turn makes
+			// it a completion: an unanswered question or permission prompt
+			// is still pending, and a session never prompted has no
+			// conversation to finish or resume.
+			return nil
+		}
+		report.UpdatedAt = s.now().UTC()
+		if ok {
+			if hook.HookEventName != "Stop" {
+				report.PendingWork = previous.PendingWork
+			}
+			if state == StateDone && previous.State == StateDone {
+				// A completion that is already recorded keeps its original
+				// timestamp: idle_prompt follows Stop, and a fresh timestamp
+				// would make an acknowledged "done" reappear as new.
+				report.UpdatedAt = previous.UpdatedAt
 			}
 		}
 		return s.writeReport(report)
@@ -161,6 +198,8 @@ func (s *Store) Record(agent, sessionID, runtimeSessionKey, cwd string, state St
 	if err != nil {
 		return err
 	}
+	s.reportLock <- struct{}{}
+	defer func() { <-s.reportLock }()
 	report := Report{
 		Agent: agent, SessionID: sessionID, RuntimeSessionKey: runtimeSessionKey,
 		CWD: canonicalCWD, State: state, UpdatedAt: s.now().UTC(),
@@ -184,18 +223,43 @@ func (s *Store) Remove(agent, sessionID, runtimeSessionKey string) error {
 	if agent == "" || sessionID == "" {
 		return nil
 	}
+	s.reportLock <- struct{}{}
+	defer func() { <-s.reportLock }()
+	return s.remove(agent, sessionID, runtimeSessionKey)
+}
+
+func (s *Store) remove(agent, sessionID, runtimeSessionKey string) error {
 	legacy := s.legacyReportPath(agent, sessionID)
 	paths := []string{s.reportPath(agent, sessionID, runtimeSessionKey)}
-	if report, ok := s.readReport(legacy); ok && report.RuntimeSessionKey == runtimeSessionKey {
-		paths = append(paths, legacy)
-	}
 	var errs []error
+	legacyReport, legacyErr := s.readReport(legacy)
+	ownsLegacy := legacyErr == nil && legacyReport.RuntimeSessionKey == runtimeSessionKey
+	// An empty legacy report holds no activity, so any session may finish deleting it.
+	if ownsLegacy || errors.Is(legacyErr, errEmptyReport) {
+		paths = append(paths, legacy)
+	} else if legacyErr != nil && !errors.Is(legacyErr, os.ErrNotExist) &&
+		!errors.Is(legacyErr, errInvalidReport) {
+		errs = append(errs, legacyErr)
+	}
 	removed := false
 	for _, path := range paths {
 		err := os.Remove(path)
 		switch {
 		case err == nil:
 			removed = true
+		case isReportLockError(err):
+			// Zero-length reports stay hidden until a scan can delete them.
+			writeErr := os.Truncate(path, 0)
+			if writeErr != nil {
+				if info, statErr := os.Stat(path); statErr == nil && info.Size() == 0 {
+					writeErr = nil
+				}
+			}
+			if writeErr != nil {
+				errs = append(errs, errors.Join(err, writeErr))
+			} else {
+				removed = true
+			}
 		case !errors.Is(err, os.ErrNotExist):
 			errs = append(errs, err)
 		}
@@ -206,7 +270,16 @@ func (s *Store) Remove(agent, sessionID, runtimeSessionKey string) error {
 	return errors.Join(errs...)
 }
 
-func isIdlePrompt(hook HookEvent) bool {
+// AwaitsPerson reports whether a hook leaves the agent waiting on a person: an
+// approval or an answer.
+func AwaitsPerson(hook HookEvent) bool {
+	state, _, ok := stateForHook(hook)
+	return ok && (state == StateApproval || state == StateInput)
+}
+
+// IsIdlePrompt reports Claude Code's idle notice, which follows any minute of
+// waiting and so says nothing about what the agent waits for.
+func IsIdlePrompt(hook HookEvent) bool {
 	return hook.HookEventName == "Notification" && hook.NotificationType == "idle_prompt"
 }
 
@@ -281,6 +354,14 @@ func (s *Store) LiveReportsForWorkspace(cwd string, liveSessionKeys []string) []
 		return strings.Compare(a.RuntimeSessionKey, b.RuntimeSessionKey)
 	})
 	return reports
+}
+
+// SameWorkspace reports whether two paths name the same workspace directory
+// once made absolute and resolved through symlinks.
+func SameWorkspace(a, b string) bool {
+	canonicalA, errA := canonicalWorkspacePath(a)
+	canonicalB, errB := canonicalWorkspacePath(b)
+	return errA == nil && errB == nil && canonicalA == canonicalB
 }
 
 func canonicalWorkspacePath(path string) (string, error) {
@@ -360,6 +441,7 @@ func (s *Store) reports() []storedReport {
 		return nil
 	}
 	files := make(map[string]os.FileInfo)
+	emptyFiles := make(map[string]bool)
 	metadataComplete := true
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
@@ -368,6 +450,12 @@ func (s *Store) reports() []storedReport {
 		info, infoErr := entry.Info()
 		if infoErr != nil {
 			metadataComplete = false
+			continue
+		}
+		if info.Size() == 0 {
+			emptyFiles[entry.Name()] = true
+			// Empty reports have no activity; retry cleanup before reusing the remaining reports' cache.
+			_ = os.Remove(filepath.Join(s.root, entry.Name()))
 			continue
 		}
 		files[entry.Name()] = info
@@ -379,12 +467,12 @@ func (s *Store) reports() []storedReport {
 	reports := make([]storedReport, 0, len(entries))
 	cleanupPending := false
 	for _, entry := range entries {
-		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" || emptyFiles[entry.Name()] {
 			continue
 		}
 		path := filepath.Join(s.root, entry.Name())
-		report, ok := s.readReport(path)
-		if !ok {
+		report, err := s.readReport(path)
+		if err != nil {
 			continue
 		}
 		report.Agent = strings.ToLower(strings.TrimSpace(report.Agent))
@@ -515,37 +603,53 @@ func (s *Store) writeReport(report Report) error {
 	return nil
 }
 
-func (s *Store) readReport(path string) (Report, bool) {
-	file, err := os.Open(path)
+func (s *Store) readReport(path string) (Report, error) {
+	// Windows opens through os.Root with delete sharing, so this read does not block report cleanup.
+	file, err := os.OpenInRoot(s.root, filepath.Base(path))
 	if err != nil {
-		return Report{}, false
+		return Report{}, fmt.Errorf("read report %s: %w", path, err)
 	}
 	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, 64<<10))
+	if err != nil {
+		return Report{}, fmt.Errorf("read report %s: %w", path, err)
+	}
+	if len(data) == 0 {
+		return Report{}, fmt.Errorf("%w %s", errEmptyReport, path)
+	}
 	var report Report
-	if err := json.UnmarshalRead(io.LimitReader(file, 64<<10), &report); err != nil {
-		return Report{}, false
+	if err := json.Unmarshal(data, &report); err != nil {
+		return Report{}, fmt.Errorf("%w %s: %w", errInvalidReport, path, err)
 	}
 	if statePriority(report.State) == 0 || report.RuntimeSessionKey == "" ||
 		report.CWD == "" || report.UpdatedAt.IsZero() {
-		return Report{}, false
+		return Report{}, fmt.Errorf("%w %s", errInvalidReport, path)
 	}
 	cwd, err := canonicalWorkspacePath(report.CWD)
 	if err != nil {
-		return Report{}, false
+		return Report{}, fmt.Errorf("%w %s workspace: %w", errInvalidReport, path, err)
 	}
 	report.CWD = cwd
-	return report, true
+	return report, nil
+}
+
+// ReportUpdatedAt returns when one terminal last reported a conversation, and
+// whether it still has a report. SessionEnd removes the report, so one that
+// remains means the conversation had not ended when it last reported.
+func (s *Store) ReportUpdatedAt(agent, sessionID, runtimeSessionKey string) (time.Time, bool) {
+	report, ok := s.previousReport(agent, sessionID, runtimeSessionKey)
+	return report.UpdatedAt, ok
 }
 
 // previousReport returns the newest report for one terminal, including one saved under its name from before terminals had their own.
 func (s *Store) previousReport(agent, sessionID, runtimeSessionKey string) (Report, bool) {
-	report, ok := s.readReport(s.reportPath(agent, sessionID, runtimeSessionKey))
-	legacy, legacyOK := s.readReport(s.legacyReportPath(agent, sessionID))
-	if legacyOK && legacy.RuntimeSessionKey == runtimeSessionKey &&
-		(!ok || legacy.UpdatedAt.After(report.UpdatedAt)) {
+	report, err := s.readReport(s.reportPath(agent, sessionID, runtimeSessionKey))
+	legacy, legacyErr := s.readReport(s.legacyReportPath(agent, sessionID))
+	if legacyErr == nil && legacy.RuntimeSessionKey == runtimeSessionKey &&
+		(err != nil || legacy.UpdatedAt.After(report.UpdatedAt)) {
 		return legacy, true
 	}
-	return report, ok
+	return report, err == nil
 }
 
 func (s *Store) legacyReportPath(agent, sessionID string) string {

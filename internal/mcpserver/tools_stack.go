@@ -14,13 +14,12 @@ type getStackContextInput struct {
 }
 
 type stackMemberOut struct {
-	Number         int    `json:"number"`
-	Title          string `json:"title"`
-	State          string `json:"state"`
-	IsDraft        bool   `json:"is_draft"`
-	WorkflowStatus string `json:"workflow_status"`
-	IsRequested    bool   `json:"is_requested"`
-	Position       int    `json:"position"`
+	Number      int    `json:"number"`
+	Title       string `json:"title"`
+	State       string `json:"state"`
+	IsDraft     bool   `json:"is_draft"`
+	IsRequested bool   `json:"is_requested"`
+	Position    int    `json:"position"`
 }
 
 type getStackContextOutput struct {
@@ -30,9 +29,9 @@ type getStackContextOutput struct {
 }
 
 func (s *Server) registerStackTools() {
-	mcp.AddTool(s.mcp, &mcp.Tool{
+	addTool(s.mcp, &mcp.Tool{
 		Name:        "kenn_forge_get_stack_context",
-		Description: "Return ordered stack context for a PR, including local workflow status for each member.",
+		Description: "Ordered stack for a PR." + itemIdentityHint,
 	}, wrapTool(s.getStackContext))
 }
 
@@ -40,7 +39,7 @@ func (s *Server) getStackContext(
 	ctx context.Context,
 	in getStackContextInput,
 ) (getStackContextOutput, error) {
-	item, err := in.Item.itemIdentity()
+	item, err := s.itemIdentity(ctx, in.Item, "item.")
 	if err != nil {
 		return getStackContextOutput{}, err
 	}
@@ -65,14 +64,6 @@ func (s *Server) getStackContext(
 		}
 		return stack.Members[i].Number < stack.Members[j].Number
 	})
-	wanted := make(map[int]bool, len(stack.Members))
-	for _, member := range stack.Members {
-		wanted[member.Number] = true
-	}
-	statuses, err := s.stackWorkflowStatuses(ctx, item, wanted)
-	if err != nil {
-		return getStackContextOutput{}, err
-	}
 
 	out := getStackContextOutput{
 		Present: true,
@@ -81,13 +72,12 @@ func (s *Server) getStackContext(
 	}
 	for _, member := range stack.Members {
 		out.Members = append(out.Members, stackMemberOut{
-			Number:         member.Number,
-			Title:          member.Title,
-			State:          member.State,
-			IsDraft:        member.IsDraft,
-			WorkflowStatus: workflowStatusOrNew(statuses[member.Number]),
-			IsRequested:    member.Number == item.Number,
-			Position:       member.Position,
+			Number:      member.Number,
+			Title:       member.Title,
+			State:       member.State,
+			IsDraft:     member.IsDraft,
+			IsRequested: member.Number == item.Number,
+			Position:    member.Position,
 		})
 	}
 	return out, nil
@@ -102,36 +92,4 @@ func isStackAbsentError(err *Error) bool {
 	}
 	message := strings.ToLower(err.Message)
 	return strings.Contains(message, "not part of a stack") || strings.Contains(message, "not stacked")
-}
-
-func (s *Server) stackWorkflowStatuses(
-	ctx context.Context,
-	item ItemIdentity,
-	wanted map[int]bool,
-) (map[int]string, error) {
-	filter, err := keyedRepositoryIdentity(
-		strings.TrimSpace(item.Provider), strings.TrimSpace(item.PlatformHost), item.RepoKey, "",
-		strings.Trim(strings.TrimSpace(item.Owner), "/"), strings.Trim(strings.TrimSpace(item.Name), "/"),
-	)
-	if err != nil {
-		return nil, err
-	}
-	query := WorkflowQuery{
-		Repository: filter, ItemTypes: []string{"pr"}, IncludeClosed: true, Limit: 200,
-	}
-	statuses := map[int]string{}
-	for {
-		resp, err := s.backend.ListWorkflowStates(ctx, query)
-		if err != nil {
-			return nil, err
-		}
-		for _, item := range resp.Items {
-			statuses[item.Identity.Number] = workflowStatusOrNew(item.Workflow.Status)
-			delete(wanted, item.Identity.Number)
-		}
-		if len(wanted) == 0 || resp.NextCursor == "" {
-			return statuses, nil
-		}
-		query.Cursor = resp.NextCursor
-	}
 }

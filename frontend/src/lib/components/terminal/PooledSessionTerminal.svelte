@@ -3,6 +3,7 @@
   import { tick, untrack } from "svelte";
   import { getAppRuntime } from "../../app/runtime-context.js";
   import { nextAnimationFrame } from "../../browser/animation-frame.js";
+  import { documentVisible } from "../../browser/document-visible.svelte.js";
   import ACPWorkspace from "../acp/ACPWorkspace.svelte";
   import TerminalPane from "./TerminalPane.svelte";
   import { focusIsSacred } from "./terminal-focus.ts";
@@ -11,6 +12,8 @@
     consumeSessionFocus,
     pendingSessionFocus,
     registerSessionInput,
+    registerSessionPrompt,
+    restoreSessionFocus,
     type MountedSession,
   } from "../../stores/session-host.svelte.ts";
 
@@ -22,13 +25,15 @@
     retained: boolean;
     onExit: (code: number) => void;
     onConnectionChange: (connected: boolean) => void;
+    onHoldingChange: (holding: boolean) => void;
   }
 
-  let { session, parking, slotEl, active, retained, onExit, onConnectionChange }: Props = $props();
+  let { session, parking, slotEl, active, retained, onExit, onConnectionChange, onHoldingChange }: Props = $props();
   const appRuntime = getAppRuntime();
 
   let wrapper = $state<HTMLElement | null>(null);
   let terminalPane = $state<TerminalPane | null>(null);
+  let chat = $state<ACPWorkspace | null>(null);
   // True only once the wrapper actually sits in its destination and the browser
   // has laid it out. Activating a terminal earlier makes the fit addon measure
   // the parking node and resize the real tmux pane to one row.
@@ -165,14 +170,19 @@
               if (queuedRequest !== false && requested === false) return;
               if (
                 requested !== "explicit" &&
-                document.activeElement !== focusAtDecision &&
                 (focusIsSacred(document.activeElement) ||
-                  (document.activeElement !== null && document.activeElement !== document.body))
+                  (document.activeElement !== focusAtDecision &&
+                    document.activeElement !== null &&
+                    document.activeElement !== document.body))
               ) {
                 return;
               }
-              terminalPane?.focus();
-              if (!node.contains(document.activeElement)) node.focus();
+              const focusTerminal = () => {
+                terminalPane?.focus({ soft: requested !== "explicit" });
+                if (!node.contains(document.activeElement)) node.focus();
+              };
+              if (requested === "explicit") focusTerminal();
+              else restoreSessionFocus(focusTerminal);
             }),
           ),
         ),
@@ -186,6 +196,13 @@
     return execution.interrupt;
   });
 
+  // A shell idle stop stopped starts when its pane shows: the socket the pane
+  // then opens starts it, so a page view or a hidden pane never does. It has a
+  // terminal only while shown, created fresh when it stops, so a reveal
+  // connects at once instead of waiting out a hidden reconnect's backoff.
+  const stoppedShell = $derived(session.kind === "plain_shell" && session.status === "parked");
+  const showTerminal = $derived(!stoppedShell || (active && attached && documentVisible()));
+
   $effect(() => {
     const pane = terminalPane;
     if (!pane) return;
@@ -194,6 +211,12 @@
       sendPasted: (data, suffix) => pane.sendPastedInput(data, suffix),
       sendKey: (key) => pane.sendKey(key),
     });
+  });
+
+  $effect(() => {
+    const chatPane = chat;
+    if (!chatPane) return;
+    return registerSessionPrompt(session.hostKey, (prompt) => chatPane.sendPrompt(prompt));
   });
 
   // The wrapper is reparented out of this component's own fragment, so Svelte
@@ -215,22 +238,24 @@
   inert={!active || !attached}
 >
   {#if session.kind === "acp"}
-    <ACPWorkspace websocketPath={session.websocketPath} label={session.label ?? "Agent"} status={session.status} active={active && attached} disabled={session.disabled ?? false} {onConnectionChange} {onExit} />
-  {:else}
+    <ACPWorkspace bind:this={chat} websocketPath={session.websocketPath} sessionKey={session.hostKey} label={session.label ?? "Agent"} status={session.status} active={active && attached} disabled={session.disabled ?? false} {onConnectionChange} {onHoldingChange} {onExit} />
+  {:else if showTerminal}
+  {#key stoppedShell}
   <TerminalPane
     bind:this={terminalPane}
     websocketPath={session.websocketPath}
     fleetHostKey={session.fleetHostKey}
-    reconnectOnExit={false}
+    reconnectOnExit={session.reconnectOnExit ?? false}
     disabled={session.disabled ?? false}
     active={active && attached}
     renderingEnabled={!retained}
     autoFocus={false}
     cursorWheelInput={session.cursorWheelInput ?? false}
-    initialStatus={session.status}
-    onExit={(code) => onExit(code)}
+    initialStatus={stoppedShell ? undefined : session.status}
+    onExit={session.reconnectOnExit ? undefined : onExit}
     onConnectionChange={(connected) => onConnectionChange(connected)}
   />
+  {/key}
   {/if}
 </div>
 

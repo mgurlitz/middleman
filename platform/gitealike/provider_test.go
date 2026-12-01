@@ -56,24 +56,6 @@ func TestProviderCapabilitiesEnableProvenMutations(t *testing.T) {
 	}, provider.Capabilities())
 }
 
-func TestProviderCapabilitiesDoNotAdvertiseInlineReviewDraftSupportByDefault(t *testing.T) {
-	assert := assert.New(t)
-	provider := NewProvider(
-		platform.KindForgejo,
-		"codeberg.org",
-		&fakeTransport{},
-		WithReadActions(),
-		WithMutations(),
-	)
-
-	caps := provider.Capabilities()
-
-	assert.False(caps.ReviewDraftMutation)
-	assert.False(caps.ReviewThreadResolution)
-	assert.False(caps.ReadReviewThreads)
-	assert.False(caps.NativeMultilineRanges)
-}
-
 func TestProviderMutationsNormalizeTransportResponses(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -104,7 +86,7 @@ func TestProviderMutationsNormalizeTransportResponses(t *testing.T) {
 	require.NoError(err)
 	closedIssue, err := provider.SetIssueState(t.Context(), ref, 8, "closed")
 	require.NoError(err)
-	merged, err := provider.MergeMergeRequest(t.Context(), ref, 7, "title", "body", "squash", "")
+	merged, err := provider.MergeMergeRequest(t.Context(), ref, 7, "title", "body", "squash", "", false)
 	require.NoError(err)
 	prTitle := "new title"
 	prBody := "new body"
@@ -378,7 +360,6 @@ type fakeTransport struct {
 	userRepos   [][]RepositoryDTO
 	userRepoErr error
 	orgRepos    [][]RepositoryDTO
-	orgRepoErr  error
 	pulls       [][]PullRequestDTO
 	issues      [][]IssueDTO
 	releases    [][]ReleaseDTO
@@ -389,8 +370,6 @@ type fakeTransport struct {
 	mergeErr    error
 	comment     CommentDTO
 	pr          PullRequestDTO
-	prSequence  []PullRequestDTO
-	prErrSeq    []error
 	issue       IssueDTO
 	merge       MergeResultDTO
 	review      ReviewDTO
@@ -433,9 +412,6 @@ func (t *fakeTransport) ListOrgRepositories(
 	opts PageOptions,
 ) ([]RepositoryDTO, Page, error) {
 	t.orgRepoPages = append(t.orgRepoPages, opts.Page)
-	if t.orgRepoErr != nil {
-		return nil, Page{}, t.orgRepoErr
-	}
 	return pageFor(t.orgRepos, opts.Page)
 }
 
@@ -449,18 +425,6 @@ func (t *fakeTransport) ListOpenPullRequests(
 }
 
 func (t *fakeTransport) GetPullRequest(context.Context, platform.RepoRef, int) (PullRequestDTO, error) {
-	if len(t.prErrSeq) > 0 {
-		err := t.prErrSeq[0]
-		t.prErrSeq = t.prErrSeq[1:]
-		if err != nil {
-			return PullRequestDTO{}, err
-		}
-	}
-	if len(t.prSequence) > 0 {
-		pr := t.prSequence[0]
-		t.prSequence = t.prSequence[1:]
-		return pr, nil
-	}
 	return t.pr, nil
 }
 
@@ -582,7 +546,7 @@ func TestProviderMergePinsExpectedHeadAndClassifiesConflict(t *testing.T) {
 	transport := &fakeTransport{merge: MergeResultDTO{Merged: true}}
 	provider := NewProvider(platform.KindGitea, "gitea.example.com", transport, WithMutations())
 
-	_, err := provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head")
+	_, err := provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head", false)
 	require.NoError(err)
 	assert.Equal("reviewed-head", transport.mergeOpts.ExpectedHeadSHA,
 		"merge must send the reviewed head as head_commit_id")
@@ -591,7 +555,7 @@ func TestProviderMergePinsExpectedHeadAndClassifiesConflict(t *testing.T) {
 	// releases said "head target does not match". Both must classify.
 	for _, message := range []string{"head out of date", "Head target does not match. Please try again."} {
 		transport.mergeErr = &HTTPError{StatusCode: 409, Message: message}
-		_, err = provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head")
+		_, err = provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head", false)
 		var platformErr *platform.Error
 		require.ErrorAs(err, &platformErr)
 		assert.Equal(platform.ErrCodeStaleState, platformErr.Code, message)
@@ -601,18 +565,18 @@ func TestProviderMergePinsExpectedHeadAndClassifiesConflict(t *testing.T) {
 	// Confirm the current head before classifying that ambiguous response.
 	transport.mergeErr = &HTTPError{StatusCode: 405, Message: "Please try again later"}
 	transport.pr.Head.SHA = "current-head"
-	_, err = provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head")
+	_, err = provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head", false)
 	require.ErrorIs(err, platform.ErrStaleState)
 
 	transport.pr.Head.SHA = "reviewed-head"
-	_, err = provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head")
+	_, err = provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head", false)
 	require.NotErrorIs(err, platform.ErrStaleState)
 
 	// The merge endpoint answers 409 for ordinary merge conflicts too;
 	// those must stay generic so the UI shows the provider message
 	// instead of a stale-head re-review flow.
 	transport.mergeErr = &HTTPError{StatusCode: 409, Message: "merge conflict detected"}
-	_, err = provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head")
+	_, err = provider.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "squash", "reviewed-head", false)
 	require.NotErrorIs(err, platform.ErrStaleState,
 		"a non-head-mismatch 409 must not classify as stale_state")
 	var conflictErr *HTTPError

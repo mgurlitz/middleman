@@ -74,7 +74,7 @@ func newArchiveMutationCommand(action string, stdout io.Writer) *cobra.Command {
 		Short: action + " repository archiving",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runArchiveMutation(action, flags, all, repositories, stdout)
+			return runArchiveMutation(cmd.Context(), action, flags, all, repositories, stdout)
 		},
 	}
 	addArchiveDaemonFlags(cmd, &flags)
@@ -83,7 +83,7 @@ func newArchiveMutationCommand(action string, stdout io.Writer) *cobra.Command {
 	return cmd
 }
 
-func runArchiveMutation(command string, daemonFlags archiveDaemonFlags, all bool, repositories []string, stdout io.Writer) error {
+func runArchiveMutation(ctx context.Context, command string, daemonFlags archiveDaemonFlags, all bool, repositories []string, stdout io.Writer) error {
 	if all && len(repositories) > 0 {
 		return errors.New("--all and --repo are mutually exclusive")
 	}
@@ -102,7 +102,7 @@ func runArchiveMutation(command string, daemonFlags archiveDaemonFlags, all bool
 	if len(refs) > 0 {
 		body.Repositories = refs
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), daemonFlags.timeout)
+	ctx, cancel := context.WithTimeout(ctx, daemonFlags.timeout)
 	defer cancel()
 	var statuses []generated.ArchiveStatusResponse
 	if command == "start" {
@@ -135,7 +135,7 @@ func newArchiveStatusCommand(stdout io.Writer) *cobra.Command {
 		Short: "Show repository archive status",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runArchiveStatus(flags, repositories, stdout)
+			return runArchiveStatus(cmd.Context(), flags, repositories, stdout)
 		},
 	}
 	addArchiveDaemonFlags(cmd, &flags)
@@ -144,7 +144,7 @@ func newArchiveStatusCommand(stdout io.Writer) *cobra.Command {
 	return cmd
 }
 
-func runArchiveStatus(daemonFlags archiveDaemonFlags, repositories []string, stdout io.Writer) error {
+func runArchiveStatus(ctx context.Context, daemonFlags archiveDaemonFlags, repositories []string, stdout io.Writer) error {
 	refs, err := parseArchiveRepositoryRefs(repositories)
 	if err != nil {
 		return err
@@ -158,7 +158,7 @@ func runArchiveStatus(daemonFlags archiveDaemonFlags, repositories []string, std
 		values := archiveRepositoryFilters(refs)
 		params.Repo = values
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), daemonFlags.timeout)
+	ctx, cancel := context.WithTimeout(ctx, daemonFlags.timeout)
 	defer cancel()
 	response, err := client.HTTP.ListArchiveStatusWithResponse(ctx, &generated.ListArchiveStatusRequestOptions{Query: params})
 	if err != nil && (response == nil || response.Error == nil) {
@@ -183,12 +183,19 @@ type archiveReportOptions struct {
 
 func newArchiveReportCommand(stdout io.Writer, now func() time.Time) *cobra.Command {
 	opts := archiveReportOptions{}
+	var asJSON bool
 	cmd := &cobra.Command{
 		Use:   "report",
 		Short: "Render repository archive activity",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runArchiveReport(opts, cmd.Flags().Changed("days"), stdout, now)
+			if asJSON {
+				if cmd.Flags().Changed("format") && opts.format != "json" {
+					return errors.New("--json and --format must select the same format")
+				}
+				opts.format = "json"
+			}
+			return runArchiveReport(cmd.Context(), opts, cmd.Flags().Changed("days"), stdout, now)
 		},
 	}
 	addArchiveDaemonFlags(cmd, &opts.daemonFlags)
@@ -196,13 +203,14 @@ func newArchiveReportCommand(stdout io.Writer, now func() time.Time) *cobra.Comm
 	cmd.Flags().StringVar(&opts.startValue, "start", "", "inclusive UTC date or RFC3339 boundary")
 	cmd.Flags().StringVar(&opts.endValue, "end", "", "inclusive UTC date or exclusive RFC3339 boundary")
 	cmd.Flags().StringVar(&opts.format, "format", "markdown", "output format: markdown or json")
+	cmd.Flags().BoolVar(&asJSON, "json", false, "shorthand for --format json")
 	cmd.Flags().BoolVar(&opts.verbose, "verbose", false, "include bounded activity details")
 	cmd.Flags().StringVar(&opts.output, "output", "", "write output atomically to this file")
 	cmd.Flags().Var(&opts.repositories, "repo", "provider|host/repo_path; repeat for multiple repositories")
 	return cmd
 }
 
-func runArchiveReport(opts archiveReportOptions, daysSet bool, stdout io.Writer, now func() time.Time) error {
+func runArchiveReport(ctx context.Context, opts archiveReportOptions, daysSet bool, stdout io.Writer, now func() time.Time) error {
 	if daysSet && opts.days <= 0 {
 		return errors.New("--days must be positive")
 	}
@@ -231,7 +239,7 @@ func runArchiveReport(opts archiveReportOptions, daysSet bool, stdout io.Writer,
 	if opts.verbose {
 		params.Verbose = &opts.verbose
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), opts.daemonFlags.timeout)
+	ctx, cancel := context.WithTimeout(ctx, opts.daemonFlags.timeout)
 	defer cancel()
 	response, err := client.HTTP.GetArchiveReportWithResponse(ctx, &generated.GetArchiveReportRequestOptions{Query: params})
 	if err != nil && (response == nil || response.Error == nil) {

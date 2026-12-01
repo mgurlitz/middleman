@@ -1,11 +1,16 @@
+import { showFlash as kitShowFlash } from "@kenn-io/kit-ui";
+import { dismissFlash } from "../../stores/flash.svelte.js";
+import { startTestTelemetry } from "../../testing/telemetry.js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { Effect } from "effect";
-import { flushSync } from "svelte";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { flushSync, tick } from "svelte";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import type { QuickAction, RuntimeSession } from "../../api/types.js";
 import { makeAppRuntime, type OwnedAppRuntime } from "../../app/runtime.js";
 import { createDiffStore } from "../../stores/diff.svelte.js";
+import { createWorkspaceItemSearchStore } from "../../stores/workspace-item-search.svelte.js";
 import { clearActiveTabbedPanelDrag, startTabbedPanelTabDrag } from "../shared/tabbed-panel-drag.js";
+import type { TabbedPanelNode } from "../shared/tabbed-panel-layout.js";
 import { pushModalFrame } from "../../stores/keyboard/modal-stack.svelte.js";
 import {
   getPaneLayoutStore,
@@ -21,14 +26,26 @@ import {
   pendingWorkspaceLaunch,
   promoteWorkspaceCreateLaunch,
   queueWorkspaceLaunch,
+  recordDiscoveredWorkspace,
+  recordWorkspaceCreated,
   resetWorkspaceCreatePendingForTest,
+  resolveControllerlessWorkspaceRef,
 } from "../../stores/workspace-create-pending.svelte.js";
 import type { WorkspaceItemIdentity } from "../../workspace-inline.js";
-import { runWorkspaceQuickAction, quickActionWorkspaces } from "../../stores/workspace-quick-actions.js";
+import {
+  runWorkspaceQuickAction,
+  quickActionWorkspaces,
+  quickActionLaunches,
+} from "../../stores/workspace-quick-actions.js";
 import { STORES_KEY } from "../../context.js";
+import { fixtureState } from "../acp/chat-test-fixtures.js";
+
+const coreActions = vi.hoisted(() => vi.fn(async (_body: unknown, _options?: unknown) => ({ status: "queued" })));
 
 const mocks = vi.hoisted(() => ({
   getWorkspaceRuntime: vi.fn(),
+  listWorkspaceTargets: vi.fn(),
+  workspaceRuntimeParams: vi.fn(),
   launchWorkspaceSession: vi.fn(),
   mockDispose: vi.fn(),
   mockFit: vi.fn(),
@@ -36,6 +53,7 @@ const mocks = vi.hoisted(() => ({
   mockOnData: vi.fn(),
   mockOpen: vi.fn(),
   mockSetTerminalSettings: vi.fn(),
+  mockSetACPSettings: vi.fn(),
   quickActions: [] as QuickAction[],
   mockTerminalInstances: [] as Array<{
     buffer: { active: { baseY: number; type: "normal" | "alternate" } };
@@ -48,6 +66,7 @@ const mocks = vi.hoisted(() => ({
     options: Record<string, unknown>;
   }>,
   mockUpdateSettings: vi.fn(),
+  navigateToURL: vi.fn(),
   renameWorkspaceSession: vi.fn(),
   runtime: undefined as unknown as OwnedAppRuntime,
   selectWorkspace: vi.fn(),
@@ -56,10 +75,16 @@ const mocks = vi.hoisted(() => ({
   subscribeWorkspaceEvents: vi.fn(),
   terminalWrite: vi.fn(),
   diffStore: null as unknown as ReturnType<typeof createDiffStore>,
+  workspaceItemSearch: null as unknown as ReturnType<typeof createWorkspaceItemSearchStore>,
   workspaceSidebarPreference: "diff" as "diff" | "item",
+  detailSessionPlacement: "bottom" as "bottom" | "right" | "left" | "top" | "tab",
 }));
 
 let sockets: MockWebSocket[] = [];
+
+function runtimeSockets(): MockWebSocket[] {
+  return sockets.filter((socket) => socket.url.includes("/runtime/sessions/"));
+}
 
 class MockWebSocket extends EventTarget {
   static OPEN = 1;
@@ -147,6 +172,8 @@ vi.mock("../../context.js", async (importOriginal) => {
   return {
     ...actual,
     getStores: () => ({
+      detail: { getDetail: () => null, endDetailVisit: vi.fn() },
+      issues: { endIssueVisit: vi.fn() },
       settings: {
         getTerminalSettings: () => ({
           font_family: "",
@@ -163,6 +190,9 @@ vi.mock("../../context.js", async (importOriginal) => {
         }),
         setTerminalSettings: mocks.mockSetTerminalSettings,
         getQuickActions: () => mocks.quickActions,
+        getACPSettings: () => ({ font_family: "", font_size: 13 }),
+        setACPSettings: mocks.mockSetACPSettings,
+        getConfiguredRepos: () => [],
         getModeVisibility: () => ({
           activity: true,
           repos: true,
@@ -183,9 +213,11 @@ vi.mock("../../context.js", async (importOriginal) => {
         getWorkspaceSettings: () => ({
           auto_assign_on_create: false,
           default_sidebar_view: mocks.workspaceSidebarPreference,
+          detail_session_placement: mocks.detailSessionPlacement,
         }),
       },
       diff: mocks.diffStore,
+      workspaceItemSearch: mocks.workspaceItemSearch,
       events: {
         selectWorkspace: mocks.selectWorkspace,
         subscribeWorkspaceEvents: mocks.subscribeWorkspaceEvents,
@@ -209,8 +241,11 @@ vi.mock("../../api/generated-api.js", async (importOriginal) => {
   };
   const client = makeGeneratedClient({
     WorkspacesService: {
-      listWorkspaceTargets: async () => ({ targets: [], kata_available: false }),
-      getWorkspaceRuntime: ({ id }: { id: string }) => getRuntime(id),
+      listWorkspaceTargets: mocks.listWorkspaceTargets,
+      getWorkspaceRuntime: ({ id }: { id: string }, params?: { viewing?: boolean }) => {
+        mocks.workspaceRuntimeParams(params);
+        return getRuntime(id);
+      },
       launchWorkspaceRuntimeSession: (
         { id }: { id: string },
         body: { target_key: string; display_region?: "workflow" | "terminal" },
@@ -250,15 +285,22 @@ vi.mock("../../api/generated-api.js", async (importOriginal) => {
   };
 });
 
-vi.mock("../../api/workspace-runtime.js", () => ({
+vi.mock("../../api/workspace-runtime.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../api/workspace-runtime.js")>()),
   workspaceSessionWebSocketPath: (workspaceId: string, sessionKey: string) =>
     `/ws/v1/workspaces/${workspaceId}/runtime/sessions/${sessionKey}/terminal`,
   workspaceTmuxWebSocketPath: (workspaceId: string) => `/ws/v1/workspaces/${workspaceId}/terminal`,
 }));
 
-vi.mock("../../stores/flash.svelte.js", () => ({
-  showFlash: mocks.showFlash,
-}));
+vi.mock("../../stores/flash.svelte.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../stores/flash.svelte.js")>();
+  return { ...actual, showFlash: mocks.showFlash.mockImplementation(actual.showFlash) };
+});
+
+vi.mock("../../utils/pageNavigation.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../utils/pageNavigation.js")>();
+  return { ...actual, navigateToURL: mocks.navigateToURL };
+});
 
 vi.mock("../detail/PullDetail.svelte", async () => ({
   default: (await import("../../views/PRListViewTestPullDetail.svelte")).default,
@@ -282,12 +324,14 @@ import {
   mountedSessions,
   resetSessionHostForTest,
   sessionHostPrefix,
+  sessionHostKey,
 } from "../../stores/session-host.svelte.ts";
 import {
   activeHostedSession,
   getInlineWorkspaceController,
   hostedWorkspaceLauncher,
   hostedWorkspaceControls,
+  notifyWorkspaceDeleted,
   workspaceControlsBusy,
   resetWorkspaceHostForTest,
 } from "../../stores/workspace-host.svelte.ts";
@@ -624,6 +668,15 @@ function promoteSession(surface: "prs" | "issues" | "activity", sessionKey: stri
   return paneKey;
 }
 
+function splitHoldingLeaf(
+  node: TabbedPanelNode | null,
+  leafID: string,
+): Extract<TabbedPanelNode, { type: "split" }> | null {
+  if (node === null || node.type === "leaf") return null;
+  if (node.first.id === leafID || node.second.id === leafID) return node;
+  return splitHoldingLeaf(node.first, leafID) ?? splitHoldingLeaf(node.second, leafID);
+}
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((r) => {
@@ -707,17 +760,20 @@ function fakeDataTransfer(): DataTransfer {
 }
 
 describe("WorkspaceTerminalView", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    coreActions.mockClear();
     mocks.mockOpen.mockImplementation((container: HTMLElement) => {
       const screen = document.createElement("div");
       screen.className = "xterm-screen";
       container.appendChild(screen);
     });
     quickActionWorkspaces.clear();
+    quickActionLaunches.clear();
     mocks.quickActions = [];
     mocks.runtime = makeAppRuntime();
     delete window.__BASE_PATH__;
     localStorage.clear();
+    await startTestTelemetry(mocks.runtime, coreActions).ready;
     resetSessionHostForTest();
     resetPaneLayoutStoresForTest();
     resetWorkspaceHostForTest();
@@ -725,14 +781,19 @@ describe("WorkspaceTerminalView", () => {
     sockets = [];
     resetWorkspaceCreatePendingForTest();
     mocks.diffStore = createDiffStore({ runtime: mocks.runtime });
+    mocks.workspaceItemSearch = createWorkspaceItemSearchStore(mocks.runtime);
     mocks.workspaceSidebarPreference = "diff";
+    mocks.detailSessionPlacement = "bottom";
     mocks.getWorkspaceRuntime.mockReset();
+    mocks.workspaceRuntimeParams.mockReset();
     mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithStaleSession());
+    mocks.listWorkspaceTargets.mockReset();
+    mocks.listWorkspaceTargets.mockResolvedValue({ targets: [], kata_available: false });
     mocks.launchWorkspaceSession.mockReset();
     mocks.renameWorkspaceSession.mockReset();
     mocks.selectWorkspace.mockReset();
     mocks.selectWorkspace.mockReturnValue(() => undefined);
-    mocks.showFlash.mockReset();
+    mocks.showFlash.mockReset().mockImplementation(kitShowFlash);
     mocks.renameWorkspaceSession.mockImplementation(
       async (_workspaceId: string, sessionKey: string, label: string) => ({
         ...(sessionKey === duplicateAgentSession.key ? duplicateAgentSession : runningSession),
@@ -746,9 +807,11 @@ describe("WorkspaceTerminalView", () => {
     mocks.terminalWrite.mockReset();
     mocks.mockTerminalInstances.length = 0;
     mocks.mockSetTerminalSettings.mockReset();
+    mocks.mockSetACPSettings.mockReset();
     mocks.mockUpdateSettings.mockReset();
-    mocks.mockUpdateSettings.mockImplementation(async ({ terminal }) => ({
+    mocks.mockUpdateSettings.mockImplementation(async ({ terminal, acp }) => ({
       terminal,
+      acp: acp ? { font_family: "", font_size: 13, ...acp } : undefined,
     }));
 
     vi.stubGlobal(
@@ -801,10 +864,731 @@ describe("WorkspaceTerminalView", () => {
 
   afterEach(async () => {
     cleanup();
+    dismissFlash();
     await Effect.runPromise(mocks.runtime.disposeEffect);
     vi.useRealTimers();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  });
+
+  it("does not start a base terminal while an unused embedded workspace is parked", async () => {
+    mocks.getWorkspaceRuntime.mockResolvedValue({ launch_targets: [], sessions: [] });
+    claimForPrs();
+    noteWorkspacePaneRendered("prs");
+    const view = render(WorkspaceTerminalView, {
+      props: { workspaceId: "ws-1", paneSurface: "prs", hostVisible: true },
+    });
+    await waitFor(() => expect(mocks.getWorkspaceRuntime).toHaveBeenCalled());
+    await waitFor(() => expect(hostedWorkspaceControls()?.workspaceKey).toContain("ws-1"));
+    expect(sockets).toHaveLength(0);
+
+    await view.rerender({ workspaceId: "ws-1", paneSurface: undefined, hostVisible: false });
+    await screen.findByRole("tab", { name: "Workspace", exact: true });
+    await tick();
+    expect(sockets).toHaveLength(0);
+    expect(mountedSessions()).toHaveLength(0);
+
+    await view.rerender({ workspaceId: "ws-1", hostVisible: true });
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    const base = sockets[0]!;
+    expect(new URL(base.url).pathname).toBe("/ws/v1/workspaces/ws-1/terminal");
+    base.onopen();
+    await view.rerender({ workspaceId: "ws-1", hostVisible: false });
+    await view.rerender({ workspaceId: "ws-1", hostVisible: true });
+    expect(sockets).toHaveLength(1);
+    expect(base.close).not.toHaveBeenCalled();
+    await view.rerender({ workspaceId: "ws-1", paneSurface: "prs", hostVisible: true });
+    await waitFor(() => expect(mountedSessions()).toHaveLength(0));
+    await view.rerender({ workspaceId: "ws-1", paneSurface: undefined, hostVisible: false });
+    await tick();
+    expect(mountedSessions()).toHaveLength(0);
+    expect(sockets).toHaveLength(1);
+    expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps workflow slots renderable through repeated workspace switches", async () => {
+    serveAnyWorkspace();
+    claimForPrs();
+    noteWorkspacePaneRendered("prs");
+    mocks.getWorkspaceRuntime.mockImplementation(async (id: string) => ({
+      launch_targets: [],
+      sessions: [runningSession, reviewerSession].map((session) => ({
+        ...session,
+        key: `${id}:${session.target_key}`,
+        workspace_id: id,
+      })),
+    }));
+    const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" } });
+    const expectSession = async (id: string) => {
+      await waitFor(() =>
+        expect(screen.getByRole("tab", { name: "Helper" }).getAttribute("aria-selected")).toBe("true"),
+      );
+      await waitFor(() =>
+        expect(document.querySelector(`[data-pane-key="session:${id}:helper"] [data-session-host]`)).not.toBeNull(),
+      );
+    };
+    await expectSession("ws-1");
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
+    await view.rerender({ workspaceId: "ws-1", paneSurface: undefined, hostVisible: false });
+    await view.rerender({ workspaceId: "ws-2", paneSurface: "prs", hostVisible: true });
+    await expectSession("ws-2");
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(2));
+    await view.rerender({ workspaceId: "ws-2", paneSurface: undefined, hostVisible: false });
+    await view.rerender({ workspaceId: "ws-1", paneSurface: "prs", hostVisible: true });
+    await expectSession("ws-1");
+    expect(runtimeSockets()).toHaveLength(2);
+    expect(runtimeSockets().every((socket) => socket.close.mock.calls.length === 0)).toBe(true);
+  });
+
+  it("uses terminal zoom after focusing Workspace beside a docked chat", async () => {
+    const chat = { ...reviewerSession, kind: "acp", display_region: "terminal" };
+    mocks.getWorkspaceRuntime.mockResolvedValue({ launch_targets: [], sessions: [chat] });
+    localStorage.setItem("kenn-forge-workspace-active-tab:ws-1", "home");
+    localStorage.setItem(
+      "kenn-forge-workspace-terminal-layout:ws-1",
+      JSON.stringify({
+        ...JSON.parse(persistedTerminalLayout("tabs")),
+        open: true,
+      }),
+    );
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+    await screen.findByRole("tab", { name: "Workspace", exact: true });
+    const dock = await screen.findByRole("group", { name: "Reviewer split drop targets" });
+    await fireEvent.focusIn(dock);
+    expect(screen.getByRole("button", { name: "Increase ACP font size" })).toBeTruthy();
+    const basePane = document.querySelector<HTMLElement>('[data-pane-key="home"]')!;
+    expect(basePane).not.toBeNull();
+    await fireEvent.focusIn(basePane);
+    const increase = screen.getByRole("button", { name: "Increase terminal font size" });
+    await fireEvent.focusOut(basePane, { relatedTarget: increase });
+    increase.focus();
+    await fireEvent.click(increase);
+    await waitFor(() =>
+      expect(mocks.mockUpdateSettings).toHaveBeenCalledWith({
+        terminal: expect.objectContaining({ font_size: 15 }),
+      }),
+    );
+    expect(mocks.mockSetACPSettings).not.toHaveBeenCalled();
+  });
+
+  it("restores Workspace split when runtime arrives before workspace details", async () => {
+    const detail = deferred<Response>();
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", (input: Request | URL | string, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      return new URL(url, "http://localhost").pathname === "/api/v1/workspaces/ws-1"
+        ? detail.promise
+        : originalFetch(input, init);
+    });
+    localStorage.setItem("kenn-forge-workspace-active-tab:ws-1", "home");
+    localStorage.setItem("kenn-forge-workspace-terminal-layout:ws-1", persistedSplitWorkflowLayout(runningSession.key));
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+    await waitFor(() => expect(mocks.getWorkspaceRuntime).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(localStorage.getItem("kenn-forge-workspace-terminal-layout:ws-1")).toContain("session:ws-1:helper"),
+    );
+    // Release details after the independently fetched runtime has settled.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    detail.resolve(Response.json(workspaceResponse));
+    await screen.findByRole("tab", { name: "Workspace", exact: true });
+    await screen.findByRole("tab", { name: "Helper" });
+    await waitFor(() =>
+      expect(JSON.parse(localStorage.getItem("kenn-forge-workspace-terminal-layout:ws-1")!).workflowTree).toMatchObject(
+        { type: "split" },
+      ),
+    );
+    await waitFor(() => expect(sockets).toHaveLength(2));
+    const base = sockets.find((socket) => new URL(socket.url).pathname === "/ws/v1/workspaces/ws-1/terminal")!;
+    expect(base).toBeDefined();
+    expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+  });
+
+  it("preserves the Workspace split through a changed runtime in an embedded detail", async () => {
+    const storageKey = "kenn-forge-workspace-terminal-layout:ws-1";
+    const saved = JSON.parse(persistedSplitWorkflowLayout(runningSession.key));
+    saved.workflowTree.ratio = 0.37;
+    localStorage.setItem(storageKey, JSON.stringify(saved));
+    localStorage.setItem("kenn-forge-workspace-active-tab:ws-1", "home");
+    const eventSources = installEventSourceRecorder();
+    const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+    await screen.findByRole("tab", { name: "Workspace", exact: true });
+    await screen.findByRole("tab", { name: "Helper" });
+    const storedTree = () => JSON.parse(localStorage.getItem(storageKey)!).workflowTree;
+    const expectedPlacement = {
+      type: "split",
+      id: "wf-split",
+      direction: "horizontal",
+      ratio: 0.37,
+      first: { type: "leaf", id: "wf-home", tabs: expect.arrayContaining(["home"]) },
+      second: { type: "leaf", id: "wf-session", tabs: expect.arrayContaining([`session:${runningSession.key}`]) },
+    };
+    await waitFor(() => expect(storedTree()).toMatchObject(expectedPlacement));
+
+    claimForPrs();
+    noteWorkspacePaneRendered("prs");
+    await view.rerender({ workspaceId: "ws-1", paneSurface: "prs" });
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "Workspace", exact: true })).toBeNull());
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithTwoWorkflowSessions());
+    const priorReads = mocks.getWorkspaceRuntime.mock.calls.length;
+    await waitFor(() => expect(latestWorkspaceEventListeners(eventSources)["reconnect.stale"]).toBeTypeOf("function"));
+    latestWorkspaceEventListeners(eventSources)["reconnect.stale"]?.();
+    await waitFor(() => expect(mocks.getWorkspaceRuntime.mock.calls.length).toBeGreaterThan(priorReads));
+    // Prove the changed snapshot was applied, while allowing the new session's normal insertion.
+    await waitFor(() => expect(localStorage.getItem(storageKey)).toContain(`session:${reviewerSession.key}`));
+    expect(screen.queryByRole("tab", { name: "Workspace", exact: true })).toBeNull();
+    expect(storedTree()).toMatchObject(expectedPlacement);
+
+    await view.rerender({ workspaceId: "ws-1", paneSurface: undefined });
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Workspace", exact: true }).getAttribute("aria-selected")).toBe("true"),
+    );
+    expect(screen.getByRole("tab", { name: "Helper" }).getAttribute("aria-selected")).toBe("true");
+    expect(screen.getAllByRole("tablist", { name: "Workflow group tabs" })).toHaveLength(2);
+    expect(storedTree()).toMatchObject(expectedPlacement);
+    expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+  });
+
+  it.each(["pending", "failed"] as const)(
+    "keeps the shared Workspace base terminal available when discovery is %s",
+    async (discovery) => {
+      if (discovery === "pending") {
+        mocks.getWorkspaceRuntime.mockReturnValue(new Promise(() => undefined));
+      } else {
+        mocks.getWorkspaceRuntime.mockImplementation(async () =>
+          Response.json(
+            {
+              status: 503,
+              code: "serviceUnavailable",
+              detail: "Runtime discovery unavailable",
+            },
+            { status: 503 },
+          ),
+        );
+      }
+      localStorage.setItem("kenn-forge-workspace-active-tab:ws-1", "home");
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", hideWorkspaceList: true } });
+
+      const tab = await screen.findByRole("tab", { name: "Workspace", exact: true });
+      expect(tab.getAttribute("aria-selected")).toBe("true");
+      await waitFor(() =>
+        expect(mountedSessions()).toContainEqual(
+          expect.objectContaining({
+            hostKey: sessionHostKey("ws-1", undefined, "ws-1:@workspace", workspaceResponse.created_at),
+            websocketPath: "/ws/v1/workspaces/ws-1/terminal",
+            label: "Workspace",
+            reconnectOnExit: true,
+          }),
+        ),
+      );
+      expect(screen.queryByRole("button", { name: "Rename Workspace" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Close Workspace" })).toBeNull();
+      await waitFor(() =>
+        expect(sockets.some((socket) => new URL(socket.url).pathname.endsWith("/workspaces/ws-1/terminal"))).toBe(true),
+      );
+      if (discovery === "failed") {
+        await waitFor(() =>
+          expect(document.querySelector(".runtime-error")?.textContent).toContain("Runtime discovery unavailable"),
+        );
+      } else {
+        await waitFor(() => expect(sockets[0]?.runListenersAttached).toBe(true));
+        sockets[0]!.onopen();
+        sockets[0]!.onmessage(new MessageEvent("message", { data: JSON.stringify({ type: "exited", code: 0 }) }));
+        await waitFor(() => expect(sockets).toHaveLength(2), { timeout: 4_000 });
+        expect(mountedSessions()).toHaveLength(1);
+        expect(tab.getAttribute("aria-selected")).toBe("true");
+      }
+      expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+    },
+  );
+
+  it("keeps launched sessions first and reuses Workspace across switching, polling, and reopening", async () => {
+    localStorage.removeItem("kenn-forge-workspace-active-tab:ws-1");
+    const intervalCallbacks: Array<{ callback: () => void; delay: number | undefined }> = [];
+    capturePollingIntervals(intervalCallbacks);
+    const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+    await waitFor(() => expect(screen.getByRole("tab", { name: "Helper" }).getAttribute("aria-selected")).toBe("true"));
+    await fireEvent.click(screen.getByRole("tab", { name: "Workspace", exact: true }));
+    await waitFor(() =>
+      expect(
+        sockets.filter((socket) => new URL(socket.url).pathname.endsWith("/workspaces/ws-1/terminal")),
+      ).toHaveLength(1),
+    );
+    const base = sockets.find((socket) => new URL(socket.url).pathname.endsWith("/workspaces/ws-1/terminal"))!;
+    base.onopen();
+    await fireEvent.click(screen.getByRole("tab", { name: "Helper" }));
+    await fireEvent.click(screen.getByRole("tab", { name: "Workspace", exact: true }));
+    await fireEvent.keyDown(window, { key: "Escape" });
+    intervalCallbacks[0]!.callback();
+    await waitFor(() => expect(mocks.getWorkspaceRuntime).toHaveBeenCalledTimes(2));
+    await view.rerender({ workspaceId: "" });
+    await waitFor(() => expect(screen.queryByRole("tab", { name: "Workspace", exact: true })).toBeNull());
+    await view.rerender({ workspaceId: "ws-1" });
+    await waitFor(() =>
+      expect(screen.getByRole("tab", { name: "Workspace", exact: true }).getAttribute("aria-selected")).toBe("true"),
+    );
+    expect(base.close).not.toHaveBeenCalled();
+    expect(sockets.filter((socket) => new URL(socket.url).pathname.endsWith("/workspaces/ws-1/terminal"))).toHaveLength(
+      1,
+    );
+    expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+  });
+
+  it.each(["member", "devbox:remote"])("does not offer a local Workspace terminal on %s", async (host) => {
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: Request | URL | string, init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (new URL(url, "http://localhost").pathname.endsWith("/workspaces/ws-1/runtime")) {
+        return Response.json(runtimeWithStaleSession());
+      }
+      return originalFetch(input, init);
+    });
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", workspaceHostKey: host } });
+    await screen.findByRole("tab", { name: "Helper" });
+    expect(screen.queryByRole("tab", { name: "Workspace", exact: true })).toBeNull();
+    expect(mountedSessions().some((session) => session.hostKey.includes("@workspace"))).toBe(false);
+  });
+
+  it.each([
+    {
+      itemType: "pr",
+      ownerType: "pull_request",
+      ownerNumber: 7,
+      associatedNumber: null,
+      targetNumber: 7,
+      label: "Use linked PR",
+    },
+    {
+      itemType: "pr",
+      ownerType: "adhoc",
+      ownerNumber: 0,
+      associatedNumber: 42,
+      targetNumber: 42,
+      label: "Use linked PR",
+    },
+    {
+      itemType: "issue",
+      ownerType: "issue",
+      ownerNumber: 9,
+      associatedNumber: null,
+      targetNumber: 9,
+      label: "Use linked issue",
+    },
+    {
+      itemType: "pr",
+      ownerType: "adhoc",
+      ownerNumber: 0,
+      associatedNumber: null,
+      targetNumber: null,
+      label: "Clear PR selection",
+    },
+  ])(
+    "$label restores only an existing linked target for $ownerType #$ownerNumber",
+    async ({ itemType, ownerType, ownerNumber, associatedNumber, targetNumber, label }) => {
+      mocks.workspaceSidebarPreference = "item";
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+      const repo = { ...workspaceResponse.repo, platform_repo_id: 101 };
+      const workspace = {
+        ...workspaceResponse,
+        repo,
+        item_type: ownerType,
+        item_number: ownerNumber,
+        associated_pr_number: associatedNumber,
+      };
+      const storageKey = 'kenn-forge-workspace-viewed-items:["self","ws-1"]';
+      localStorage.setItem(
+        storageKey,
+        JSON.stringify({
+          pr: null,
+          issue: null,
+          [itemType]: {
+            provider: "github",
+            platformHost: "github.com",
+            platformRepoId: 202,
+            owner: "acme",
+            name: "other",
+            repoPath: "acme/other",
+            number: 55,
+          },
+        }),
+      );
+      let hidden = true;
+      const writes: unknown[] = [];
+      mocks.listWorkspaceTargets.mockImplementation(async () => ({
+        kata_available: false,
+        targets: hidden
+          ? []
+          : [
+              {
+                id: 0,
+                type: itemType,
+                number: targetNumber,
+                repo,
+                title: "Restored linked target",
+                state: "open",
+                source: "owner",
+                unavailable: false,
+                url: "",
+              },
+            ],
+      }));
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: Request | URL | string, init?: RequestInit) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        const path = new URL(request.url).pathname;
+        if (path === "/api/v1/workspaces/ws-1") return Response.json(workspace);
+        if (path === "/api/v1/pulls" || path === "/api/v1/issues") return Response.json([]);
+        if (path === "/api/v1/workspaces/ws-1/targets" && request.method === "PUT") {
+          const body = await request.json();
+          writes.push(body);
+          hidden = body.hidden;
+          return new Response(null, { status: 204 });
+        }
+        return originalFetch(input, init);
+      });
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", hideWorkspaceList: true } });
+      await fireEvent.click(await screen.findByRole("button", { name: "Search PRs and issues" }));
+      await fireEvent.click(await screen.findByRole("option", { name: label }));
+      expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual({ pr: null, issue: null });
+      if (targetNumber === null) {
+        expect(writes).toEqual([]);
+        return;
+      }
+      await waitFor(() =>
+        expect(writes).toEqual([
+          {
+            repository: { provider: "github", platform_host: "github.com", platform_repo_id: 101 },
+            type: itemType,
+            number: targetNumber,
+            hidden: false,
+          },
+        ]),
+      );
+      await fireEvent.click(await screen.findByRole("button", { name: /^Targets/ }));
+      expect(await screen.findByText("Restored linked target")).toBeTruthy();
+    },
+  );
+
+  it("keeps a later target removal after an earlier clicked reference finishes resolving", async () => {
+    const previousPath = window.location.pathname + window.location.search + window.location.hash;
+    onTestFinished(() => navigate(previousPath));
+    navigate("/terminal/ws-1");
+    mocks.workspaceSidebarPreference = "item";
+    localStorage.setItem("kenn-forge-workspace-sidebar-open", "true");
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+    const repo = { ...workspaceResponse.repo, platform_repo_id: 101 };
+    const target = {
+      id: 1,
+      type: "issue",
+      number: 7,
+      repo,
+      title: "Linked issue",
+      state: "open",
+      source: "tracked",
+      unavailable: false,
+      url: "",
+    };
+    let hidden = false;
+    const writes: boolean[] = [];
+    const resolveStarted = Promise.withResolvers<void>();
+    const releaseResolution = Promise.withResolvers<void>();
+    mocks.listWorkspaceTargets.mockImplementation(async () => ({
+      targets: hidden ? [] : [target],
+      kata_available: false,
+    }));
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: Request | URL | string, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const path = new URL(request.url).pathname;
+      if (path === "/api/v1/workspaces/ws-1") return Response.json({ ...workspaceResponse, repo });
+      if (path === "/api/v1/repos")
+        return Response.json([
+          { Platform: "github", PlatformHost: "github.com", PlatformRepoID: 101, Owner: "acme", Name: "widget" },
+        ]);
+      if (path === "/api/v1/repo/github/acme/widget") return Response.json({ PlatformRepoID: 101 });
+      if (path === "/api/v1/repo/github/acme/widget/resolve/7") {
+        resolveStarted.resolve();
+        await releaseResolution.promise;
+        return Response.json({ item_type: "issue", repo_tracked: true, number: 7 });
+      }
+      if (path === "/api/v1/workspaces/ws-1/targets" && request.method === "PUT") {
+        const body = await request.json();
+        expect(body.repository.platform_repo_id).toBe(101);
+        hidden = body.hidden;
+        writes.push(hidden);
+        return new Response(null, { status: 204 });
+      }
+      return originalFetch(input, init);
+    });
+    const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", hideWorkspaceList: true } });
+    await fireEvent.click(await screen.findByRole("button", { name: /^Targets/ }));
+    const link = document.createElement("a");
+    link.className = "item-ref";
+    link.textContent = "Related issue";
+    Object.assign(link.dataset, {
+      provider: "github",
+      platformHost: "github.com",
+      owner: "acme",
+      name: "widget",
+      repoPath: "acme/widget",
+      number: "7",
+    });
+    view.container.querySelector(".terminal-view")!.append(link);
+    await fireEvent.click(link);
+    await resolveStarted.promise;
+    await fireEvent.click(await screen.findByRole("button", { name: "Remove Issue #7 from targets" }));
+    releaseResolution.resolve();
+    await waitFor(() => expect(writes).toHaveLength(2));
+    expect(writes).toEqual([false, true]);
+    expect(hidden).toBe(true);
+  });
+
+  it.each(["newer search selection", "newer missing link", "unmount", "no superseding action"] as const)(
+    "presents a queued reference only while its selection remains current: %s",
+    async (laterAction) => {
+      const previousPath = window.location.pathname + window.location.search + window.location.hash;
+      onTestFinished(() => navigate(previousPath));
+      navigate("/terminal/ws-1");
+      mocks.workspaceSidebarPreference = "item";
+      localStorage.setItem("kenn-forge-workspace-sidebar-open", "true");
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+      const storageKey = 'kenn-forge-workspace-viewed-items:["self","ws-1"]';
+      localStorage.setItem(storageKey, JSON.stringify({ pr: null, issue: null }));
+      const repo = { ...workspaceResponse.repo, platform_repo_id: 101 };
+      const resolveStarted = Promise.withResolvers<void>();
+      const releaseResolution = Promise.withResolvers<void>();
+      onTestFinished(() => releaseResolution.resolve());
+      const writes: number[] = [];
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: Request | URL | string, init?: RequestInit) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        const path = new URL(request.url).pathname;
+        if (path === "/api/v1/workspaces/ws-1")
+          return Response.json({ ...workspaceResponse, repo, item_type: "issue", item_number: 6 });
+        if (path === "/api/v1/repos")
+          return Response.json([
+            { Platform: "github", PlatformHost: "github.com", PlatformRepoID: 101, Owner: "acme", Name: "widget" },
+          ]);
+        if (path === "/api/v1/pulls") return Response.json([]);
+        if (path === "/api/v1/issues")
+          return Response.json([{ repo, Number: 8, Title: "Newer issue", State: "open", Author: "maintainer" }]);
+        if (path === "/api/v1/repo/github/acme/widget") return Response.json({ PlatformRepoID: 101 });
+        if (path === "/api/v1/repo/github/acme/widget/resolve/7") {
+          resolveStarted.resolve();
+          await releaseResolution.promise;
+          return Response.json({ item_type: "issue", repo_tracked: true, number: 7 });
+        }
+        if (path === "/api/v1/repo/github/acme/widget/resolve/9")
+          return Response.json(
+            { code: "notFound", title: "Not Found", status: 404, detail: "Item not found" },
+            { status: 404 },
+          );
+        if (path === "/api/v1/workspaces/ws-1/targets" && request.method === "PUT") {
+          writes.push((await request.json()).number);
+          return new Response(null, { status: 204 });
+        }
+        return originalFetch(input, init);
+      });
+      const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", hideWorkspaceList: true } });
+      await screen.findByText("Issue acme/widget#6");
+      const link = document.createElement("a");
+      link.className = "item-ref";
+      link.textContent = "Related issue";
+      Object.assign(link.dataset, {
+        provider: "github",
+        platformHost: "github.com",
+        owner: "acme",
+        name: "widget",
+        repoPath: "acme/widget",
+        number: "7",
+      });
+      view.container.querySelector(".terminal-view")!.append(link);
+      await fireEvent.click(link);
+      await resolveStarted.promise;
+      if (laterAction === "newer search selection") {
+        await fireEvent.click(screen.getByRole("button", { name: "Search PRs and issues" }));
+        await fireEvent.click(await screen.findByRole("option", { name: /#8.*Newer issue/ }));
+        expect(screen.getByText("Issue acme/widget#8")).toBeTruthy();
+      } else if (laterAction === "newer missing link") {
+        link.dataset.number = "9";
+        await fireEvent.click(link);
+      } else if (laterAction === "unmount") {
+        view.unmount();
+      }
+      releaseResolution.resolve();
+      if (laterAction === "newer search selection") {
+        await waitFor(() => expect(writes).toEqual([7, 8]));
+        expect(screen.getByText("Issue acme/widget#8")).toBeTruthy();
+        expect(JSON.parse(localStorage.getItem(storageKey)!)).toMatchObject({ issue: { number: 8 } });
+      } else {
+        await waitFor(() => expect(writes).toEqual([7]));
+        if (laterAction === "no superseding action") {
+          expect(screen.getByText("Issue acme/widget#7")).toBeTruthy();
+          expect(JSON.parse(localStorage.getItem(storageKey)!)).toMatchObject({ issue: { number: 7 } });
+        } else {
+          if (laterAction === "newer missing link") {
+            await waitFor(() =>
+              expect(mocks.showFlash).toHaveBeenCalledWith("Item acme/widget#9 not found.", { tone: "danger" }),
+            );
+            expect(screen.getByText("Issue acme/widget#6")).toBeTruthy();
+          }
+          expect(JSON.parse(localStorage.getItem(storageKey)!)).toEqual({ pr: null, issue: null });
+        }
+      }
+    },
+  );
+
+  it.each([
+    ...(["workspace switch", "route change", "route round trip", "unmount", "no superseding action"] as const).flatMap(
+      (laterAction) => (["provider page", "not found"] as const).map((outcome) => [laterAction, outcome] as const),
+    ),
+    ["workspace switch", "network failure"] as const,
+    ["no superseding action", "network failure"] as const,
+  ])("presents a late lookup result only while its workspace remains current: %s, %s", async (laterAction, outcome) => {
+    const externalUrl = outcome === "provider page" ? "https://github.com/acme/widget/issues/7" : undefined;
+    const previousPath = window.location.pathname + window.location.search + window.location.hash;
+    onTestFinished(() => navigate(previousPath));
+    navigate("/terminal/ws-1");
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+    mocks.navigateToURL.mockReset();
+    const repo = { ...workspaceResponse.repo, platform_repo_id: 101 };
+    const resolveStarted = Promise.withResolvers<void>();
+    const releaseResolution = Promise.withResolvers<void>();
+    onTestFinished(() => releaseResolution.resolve());
+    let resolveSettled = false;
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: Request | URL | string, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const path = new URL(request.url).pathname;
+      if (path === "/api/v1/workspaces/ws-1" || path === "/api/v1/workspaces/ws-2")
+        return Response.json({ ...workspaceResponse, id: path.split("/").at(-1), repo });
+      if (path === "/api/v1/repos")
+        return Response.json([
+          { Platform: "github", PlatformHost: "github.com", PlatformRepoID: 101, Owner: "acme", Name: "widget" },
+        ]);
+      if (path === "/api/v1/repo/github/acme/widget/resolve/7") {
+        resolveStarted.resolve();
+        await releaseResolution.promise;
+        resolveSettled = true;
+        if (outcome === "network failure") throw new TypeError("Failed to fetch");
+        return Response.json(
+          { code: "notFound", title: "Not Found", status: 404, detail: "Item not found" },
+          { status: 404 },
+        );
+      }
+      return originalFetch(input, init);
+    });
+    const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", hideWorkspaceList: true } });
+    await screen.findByRole("button", { name: "Search PRs and issues" });
+    const link = document.createElement("a");
+    link.className = "item-ref";
+    link.textContent = "Related issue";
+    Object.assign(link.dataset, {
+      provider: "github",
+      platformHost: "github.com",
+      owner: "acme",
+      name: "widget",
+      repoPath: "acme/widget",
+      number: "7",
+      ...(externalUrl ? { externalUrl } : {}),
+    });
+    view.container.querySelector(".terminal-view")!.append(link);
+    await fireEvent.click(link);
+    await resolveStarted.promise;
+    if (laterAction === "workspace switch") {
+      await view.rerender({ workspaceId: "ws-2", hideWorkspaceList: true });
+    } else if (laterAction === "route change") {
+      navigate("/settings");
+    } else if (laterAction === "route round trip") {
+      navigate("/settings");
+      navigate("/terminal/ws-1");
+    } else if (laterAction === "unmount") {
+      view.unmount();
+    }
+    releaseResolution.resolve();
+    await waitFor(() => expect(resolveSettled).toBe(true));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const current = laterAction === "no superseding action";
+    const message = {
+      "provider page": undefined,
+      "not found": "Item acme/widget#7 not found.",
+      "network failure": "Could not reach Forge to open acme/widget#7. Try again.",
+    }[outcome];
+    if (current && externalUrl) await waitFor(() => expect(mocks.navigateToURL).toHaveBeenCalledWith(externalUrl));
+    else expect(mocks.navigateToURL).not.toHaveBeenCalled();
+    if (current && message)
+      await waitFor(() => expect(mocks.showFlash).toHaveBeenCalledWith(message, { tone: "danger" }));
+    expect(mocks.showFlash.mock.calls.map(([text]) => text)).toEqual(current && message ? [message] : []);
+  });
+
+  it.each(["another link", "unmount"])("reports an accepted target save failure after %s", async (laterAction) => {
+    const previousPath = window.location.pathname + window.location.search + window.location.hash;
+    onTestFinished(() => navigate(previousPath));
+    navigate("/terminal/ws-1");
+    mocks.workspaceSidebarPreference = "item";
+    localStorage.setItem("kenn-forge-workspace-sidebar-open", "true");
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    onTestFinished(() => release.resolve());
+    const writes: number[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: Request | URL | string, init?: RequestInit) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      const path = new URL(request.url).pathname;
+      const repo = {
+        Platform: "github",
+        PlatformHost: "github.com",
+        PlatformRepoID: 101,
+        Owner: "acme",
+        Name: "widget",
+      };
+      if (path === "/api/v1/repos") return Response.json([repo]);
+      if (path === "/api/v1/repo/github/acme/widget") return Response.json(repo);
+      if (path === "/api/v1/repo/github/acme/widget/resolve/7" || path === "/api/v1/repo/github/acme/widget/resolve/8")
+        return Response.json({ item_type: "issue", repo_tracked: true, number: Number(path.split("/").at(-1)) });
+      if (path === "/api/v1/workspaces/ws-1/targets" && request.method === "PUT") {
+        const { number } = await request.json();
+        writes.push(number);
+        if (number === 7) {
+          started.resolve();
+          await release.promise;
+          return Response.json(
+            { code: "serviceUnavailable", title: "Service Unavailable", status: 503, detail: "Worker unavailable" },
+            { status: 503 },
+          );
+        }
+        return new Response(null, { status: 204 });
+      }
+      return originalFetch(input, init);
+    });
+    const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", hideWorkspaceList: true } });
+    await screen.findByRole("button", { name: "Search PRs and issues" });
+    const link = document.createElement("a");
+    link.className = "item-ref";
+    Object.assign(link.dataset, {
+      provider: "github",
+      platformHost: "github.com",
+      owner: "acme",
+      name: "widget",
+      repoPath: "acme/widget",
+      number: "7",
+    });
+    view.container.querySelector(".terminal-view")!.append(link);
+    await fireEvent.click(link);
+    await started.promise;
+    if (laterAction === "another link") {
+      link.dataset.number = "8";
+      await fireEvent.click(link);
+    } else {
+      view.unmount();
+    }
+    release.resolve();
+    await waitFor(() =>
+      expect(mocks.showFlash).toHaveBeenCalledWith("Could not save target. Open it again to retry.", {
+        tone: "danger",
+      }),
+    );
+    await waitFor(() => expect(writes).toEqual(laterAction === "another link" ? [7, 8] : [7]));
   });
 
   it("explains workspace creation in the main pane when no workspaces exist", async () => {
@@ -891,6 +1675,69 @@ describe("WorkspaceTerminalView", () => {
     expect((screen.getByRole("button", { name: /Configured Agent/i }) as HTMLButtonElement).disabled).toBe(true);
     expect((screen.getByRole("button", { name: /Shell/i }) as HTMLButtonElement).disabled).toBe(true);
   });
+
+  it("does not count an embedded workspace that is only displayed or touched", async () => {
+    claimForPrs();
+    noteWorkspacePaneRendered("prs");
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" } });
+    const region = await screen.findByRole("region", { name: "Workflow panes" });
+    await waitFor(() => expect(screen.queryByText("Loading workspace runtime...")).toBeNull());
+    await fireEvent.pointerDown(region);
+    await fireEvent.keyDown(region, { key: "a" });
+    await fireEvent.wheel(region);
+    getInlineWorkspaceController("prs").focusTerminal();
+    await tick();
+    expect(coreActions).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["ready", false],
+    ["error", false],
+    ["creating", false],
+    ["deleting", true],
+    ["ready", true],
+  ] as const)(
+    "counts a visible standalone workspace with status %s and deletion pending %s",
+    async (status, blocked) => {
+      const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      if (blocked) beginWorkspaceDeletion("ws-1", undefined);
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: Request | URL | string, init?: RequestInit) =>
+          fetchPath(input) === "/api/v1/workspaces/ws-1"
+            ? Promise.resolve(Response.json({ ...workspaceResponse, status, error_message: "Setup command failed" }))
+            : originalFetch(input, init),
+        ),
+      );
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+      const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", hostVisible: false } });
+      if (status === "ready") await screen.findByRole("tab", { name: runningSession.label });
+      else if (status === "error") await screen.findByText("Setup command failed");
+      else if (status === "deleting") await screen.findByText("Deleting workspace...");
+      else await screen.findByText("Setting up workspace...");
+      expect(coreActions).not.toHaveBeenCalled();
+      await view.rerender({ workspaceId: "ws-1", hostVisible: true });
+      expect(coreActions).not.toHaveBeenCalled();
+      visibility.mockReturnValue("visible");
+      document.dispatchEvent(new Event("visibilitychange"));
+      if (blocked) {
+        await tick();
+        expect(coreActions).not.toHaveBeenCalled();
+        return;
+      }
+      await waitFor(() =>
+        expect(coreActions).toHaveBeenCalledWith(
+          { event: "workspace_opened", properties: { item_type: "pull_request", surface: "web" } },
+          {},
+        ),
+      );
+      expect(
+        coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "workspace_opened"),
+      ).toHaveLength(1);
+    },
+  );
 
   it("uses the launch target harness icon for a workflow session tab", async () => {
     const codexSession = {
@@ -1039,6 +1886,89 @@ describe("WorkspaceTerminalView", () => {
     expect(mocks.mockSetTerminalSettings).toHaveBeenCalledWith(expect.objectContaining({ font_size: 15 }));
   });
 
+  describe.each(["workflow", "dock", "promoted"] as const)("font zoom selection in the %s pane", (region) => {
+    it.each(["acp", "plain_shell"] as const)(
+      "retains the selected %s session when the toolbar receives focus",
+      async (kind) => {
+        const workflowSession = { ...runningSession, kind: kind === "acp" ? "agent" : "acp" };
+        const selectedSession = {
+          ...reviewerSession,
+          kind,
+          display_region: region === "workflow" ? "workflow" : "terminal",
+        };
+        mocks.getWorkspaceRuntime.mockResolvedValue({
+          launch_targets: [],
+          sessions: [workflowSession, selectedSession],
+        });
+        localStorage.setItem(
+          "kenn-forge-workspace-terminal-layout:ws-1",
+          region === "workflow"
+            ? persistedTwoSessionWorkflowLayout(workflowSession.key, selectedSession.key)
+            : JSON.stringify({ ...JSON.parse(persistedTerminalLayout("tabs")), open: true }),
+        );
+        if (region === "promoted") claimForPrs();
+        render(WorkspaceTerminalView, {
+          props: { workspaceId: "ws-1", paneSurface: region === "promoted" ? "prs" : undefined },
+        });
+        if (region === "promoted") render(WorkspacePaneControls);
+        await screen.findByRole("tab", { name: /Helper/ });
+        const workflowPane = document.querySelector<HTMLElement>('[data-pane-key="session:ws-1:helper"]')!;
+        await fireEvent.focusIn(workflowPane);
+
+        let selectedPane: HTMLElement | undefined;
+        if (region === "promoted") {
+          const layout = getPaneLayoutStore("prs");
+          noteWorkspacePaneRendered("prs");
+          const paneKey = sessionPaneKey("ws-1", undefined, selectedSession.key);
+          expect(promoteSessionBesideWorkspace(layout, paneKey)).toBe(true);
+          layout.notePaneRender({
+            activeInputTabKey: paneKey,
+            editableTabs: ["workspace", paneKey],
+            onScreenTabs: ["workspace", paneKey],
+            flattened: false,
+            soloChromeTabs: [],
+          });
+          flushSync();
+          // The surface releases input ownership when focus moves to its toolbar.
+          layout.notePaneRender({ ...layout.paneRender()!, activeInputTabKey: null });
+          flushSync();
+          const controls = screen.getByRole("button", { name: "Workspace controls" });
+          controls.focus();
+          await fireEvent.click(controls);
+        } else {
+          selectedPane =
+            region === "workflow"
+              ? document.querySelector<HTMLElement>('[data-pane-key="session:ws-1:reviewer"]')!
+              : await screen.findByRole("group", { name: "Reviewer split drop targets" });
+          await fireEvent.focusIn(selectedPane);
+        }
+
+        const target = kind === "acp" ? "ACP" : "terminal";
+        const increase = screen.getByRole("button", { name: `Increase ${target} font size` });
+        if (selectedPane) await fireEvent.focusOut(selectedPane, { relatedTarget: increase });
+        increase.focus();
+        await fireEvent.click(increase);
+        await waitFor(() =>
+          expect(mocks.mockUpdateSettings).toHaveBeenCalledWith(
+            kind === "acp" ? { acp: { font_size: 14 } } : { terminal: expect.objectContaining({ font_size: 15 }) },
+          ),
+        );
+        await waitFor(() =>
+          expect(kind === "acp" ? mocks.mockSetACPSettings : mocks.mockSetTerminalSettings).toHaveBeenCalledWith(
+            expect.objectContaining({ font_size: kind === "acp" ? 14 : 15 }),
+          ),
+        );
+        expect(kind === "acp" ? mocks.mockSetTerminalSettings : mocks.mockSetACPSettings).not.toHaveBeenCalled();
+
+        // Returning to the workflow must replace the retained dock/pane selection.
+        await fireEvent.focusIn(workflowPane);
+        expect(
+          screen.getByRole("group", { name: kind === "acp" ? "Terminal font size" : "ACP font size" }),
+        ).toBeTruthy();
+      },
+    );
+  });
+
   it.each([
     ["Meta+=", { key: "=", metaKey: true }],
     ["Ctrl+-", { key: "-", ctrlKey: true }],
@@ -1085,27 +2015,36 @@ describe("WorkspaceTerminalView", () => {
     expect(screen.getByLabelText(label).classList.contains(className)).toBe(true);
   });
 
-  it("keeps the remaining agent visible when the selected terminal exits", async () => {
-    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithTwoWorkflowSessions());
-    render(WorkspaceTerminalView, {
-      props: {
-        workspaceId: "ws-1",
-      },
-    });
-
-    await screen.findByRole("region", { name: "Workflow panes" });
-    await waitFor(() => expect(sockets).toHaveLength(1));
-
-    sockets[0]!.onmessage?.(
-      new MessageEvent("message", {
-        data: JSON.stringify({ type: "exited", code: 0 }),
-      }),
-    );
-
-    await waitFor(() => expect(screen.queryByRole("tab", { name: /Helper/ })).toBeNull());
-    expect(screen.getByRole("tab", { name: /Reviewer/ }).getAttribute("aria-selected")).toBe("true");
-    expect(localStorage.getItem("kenn-forge-workspace-active-tab:ws-1")).toBe("session:ws-1:reviewer");
-  });
+  it.each([0, 1])(
+    "selects the fallback with %s remaining agents when the selected terminal exits",
+    async (remaining) => {
+      mocks.getWorkspaceRuntime.mockResolvedValue(
+        remaining ? runtimeWithTwoWorkflowSessions() : runtimeWithStaleSession(),
+      );
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await screen.findByRole("region", { name: "Workflow panes" });
+      await screen.findByRole("tab", { name: "Helper" });
+      await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
+      if (remaining === 0) mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+      runtimeSockets()[0]!.onmessage(
+        new MessageEvent("message", {
+          data: JSON.stringify({ type: "exited", code: 0 }),
+        }),
+      );
+      await waitFor(() => expect(screen.queryByRole("tab", { name: /Helper/ })).toBeNull());
+      await waitFor(() =>
+        expect(
+          screen
+            .getByRole("tab", { name: remaining ? "Reviewer" : "Workspace", exact: true })
+            .getAttribute("aria-selected"),
+        ).toBe("true"),
+      );
+      expect(localStorage.getItem("kenn-forge-workspace-active-tab:ws-1")).toBe(
+        remaining ? "session:ws-1:reviewer" : "home",
+      );
+      expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+    },
+  );
 
   it("hides pane workspace info until the selected workspace loads", async () => {
     serveAnyWorkspace();
@@ -1284,6 +2223,11 @@ describe("WorkspaceTerminalView", () => {
 
     await waitFor(() => expect(screen.getByRole("tab", { name: /Helper/ })).toBeTruthy());
     expect(mocks.getWorkspaceRuntime).toHaveBeenCalledTimes(2);
+    // The showing view's open read and polls tell the host someone is viewing.
+    expect(mocks.workspaceRuntimeParams.mock.calls.map(([params]) => params)).toEqual([
+      { viewing: true },
+      { viewing: true },
+    ]);
     setIntervalSpy.mockRestore();
   });
 
@@ -1825,6 +2769,31 @@ describe("WorkspaceTerminalView", () => {
     },
   );
 
+  it.each([
+    [true, false],
+    [true, true],
+    [false, false],
+  ])("counts runtime failures for embedded=%s, launch=%s", async (embedded, launch) => {
+    if (embedded) {
+      claimForPrs();
+      noteWorkspacePaneRendered("prs");
+    }
+    if (launch) queueWorkspaceLaunch("ws-1", "codex", undefined);
+    mocks.getWorkspaceRuntime.mockRejectedValue(new Error("runtime unavailable"));
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: embedded ? "prs" : undefined } });
+    await screen.findByText("runtime unavailable");
+    const errors = () =>
+      coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown");
+    if (!embedded || launch)
+      await waitFor(() =>
+        expect(errors()).toEqual([
+          [{ event: "error_shown", properties: { surface: "web", kind: "workspace_opened" } }, {}],
+        ]),
+      );
+    else expect(errors()).toEqual([]);
+    expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+  });
+
   it("renders matching workspace details when runtime loading fails", async () => {
     window.__BASE_PATH__ = window.location.origin;
     localStorage.setItem("kenn-forge-workspace-sidebar-open", "true");
@@ -2092,24 +3061,30 @@ describe("WorkspaceTerminalView", () => {
     );
     const { rerender } = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
     await screen.findByRole("tab", { name: /Helper/ });
-    await waitFor(() => expect(sockets).toHaveLength(1));
-    sockets[0]!.onopen();
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
+    runtimeSockets()[0]!.onopen();
     await rerender({ workspaceId: "ws-2" });
     await screen.findByRole("button", { name: "Workspace info" });
-    sockets[0]!.onclose(new CloseEvent("close"));
-    await waitFor(() => expect(mountedSessions()).toHaveLength(0));
+    runtimeSockets()[0]!.onclose(new CloseEvent("close"));
+    await waitFor(() =>
+      expect(mountedSessions().filter((session) => session.websocketPath.includes("/runtime/sessions/"))).toHaveLength(
+        0,
+      ),
+    );
 
     const refreshedRuntime = deferred<ReturnType<typeof runtimeWithStaleSession>>();
     mocks.getWorkspaceRuntime.mockReturnValue(refreshedRuntime.promise);
     await rerender({ workspaceId: "ws-1" });
     await screen.findByRole("tab", { name: /Helper/ });
-    expect(mountedSessions()).toHaveLength(0);
-    expect(sockets).toHaveLength(1);
+    expect(mountedSessions().filter((session) => session.websocketPath.includes("/runtime/sessions/"))).toHaveLength(0);
+    expect(runtimeSockets()).toHaveLength(1);
 
     refreshedRuntime.resolve(runtimeWithSession("2026-04-29T00:05:00Z"));
-    await waitFor(() => expect(sockets).toHaveLength(2));
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(2));
     expect(screen.getByRole("tab", { name: /Helper/ }).getAttribute("aria-selected")).toBe("true");
-    expect(mountedSessions()[0]?.hostKey).toContain("00%3A05%3A00Z");
+    expect(
+      mountedSessions().filter((session) => session.websocketPath.includes("/runtime/sessions/"))[0]?.hostKey,
+    ).toContain("00%3A05%3A00Z");
   });
 
   it("forgets a restored workspace when the refresh reports it deleted", async () => {
@@ -2134,6 +3109,9 @@ describe("WorkspaceTerminalView", () => {
     );
     await rerender({ workspaceId: "ws-1" });
     await screen.findByText("Workspace removed");
+    expect(
+      coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown"),
+    ).toHaveLength(0);
     expect(screen.queryByRole("tab", { name: /Helper/ })).toBeNull();
 
     await rerender({ workspaceId: "ws-2" });
@@ -2177,9 +3155,9 @@ describe("WorkspaceTerminalView", () => {
     await screen.findByRole("button", { name: "Refresh workspace details" });
     initialRuntime.resolve(runtimeWithStaleSession());
     await screen.findByRole("tab", { name: /Helper/ });
-    await waitFor(() => expect(sockets).toHaveLength(1));
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
 
-    sockets[0]!.onmessage?.(
+    runtimeSockets()[0]!.onmessage?.(
       new MessageEvent("message", {
         data: JSON.stringify({ type: "exited", code: 0 }),
       }),
@@ -2509,6 +3487,9 @@ describe("WorkspaceTerminalView", () => {
   it("keeps the agent visible across PR visits when the saved tab is unavailable", async () => {
     const sessionHost = await import("../../stores/session-host.svelte.ts");
     const requestFocus = vi.spyOn(sessionHost, "requestSessionFocus");
+    // Saving is decided when the request is built, before it reaches the server.
+    const viewState = await import("./workspace-view-state.ts");
+    const saveTab = vi.spyOn(viewState, "saveWorkspaceViewState");
     const savedTabs: string[] = [];
     const fallback = vi.mocked(fetch).getMockImplementation()!;
     vi.mocked(fetch).mockImplementation(async (input, init) => {
@@ -2523,11 +3504,11 @@ describe("WorkspaceTerminalView", () => {
 
     await waitFor(() => expect(requestFocus).toHaveBeenCalled());
     await waitFor(() => expect(document.activeElement?.closest(".sole-embedded-session")).not.toBeNull());
-    expect(savedTabs).toEqual([]);
+    expect(saveTab).not.toHaveBeenCalled();
 
     await view.rerender({ workspaceId: "ws-1", paneSurface: undefined });
     await waitFor(() => expect(screen.getByRole("tab", { name: /Helper/ }).getAttribute("aria-selected")).toBe("true"));
-    expect(savedTabs).toEqual([]);
+    expect(saveTab).not.toHaveBeenCalled();
 
     await view.rerender({ workspaceId: "ws-1", paneSurface: "prs" });
     await waitFor(() => expect(document.activeElement?.closest(".sole-embedded-session")).not.toBeNull());
@@ -2539,6 +3520,33 @@ describe("WorkspaceTerminalView", () => {
 
     await view.rerender({ workspaceId: "ws-1", paneSurface: undefined });
     await waitFor(() => expect(screen.getByRole("tab", { name: /Helper/ }).getAttribute("aria-selected")).toBe("true"));
+  });
+
+  it("saves a top-docked terminal when the user focuses it, not when the pool restores focus", async () => {
+    localStorage.setItem(
+      "kenn-forge-workspace-terminal-layout:ws-1",
+      JSON.stringify({ ...JSON.parse(persistedTerminalLayout("tabs")), dock: "top", open: true }),
+    );
+    mocks.getWorkspaceRuntime.mockResolvedValue({
+      launch_targets: [],
+      sessions: [runningSession, runningShellSession],
+    });
+    const sessionHost = await import("../../stores/session-host.svelte.ts");
+    const viewState = await import("./workspace-view-state.ts");
+    const saveTab = vi.spyOn(viewState, "saveWorkspaceViewState");
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+    const dropTargets = await screen.findByRole("group", { name: "Shell split drop targets" });
+    await waitFor(() => expect(dropTargets.querySelector(".session-host-wrapper")).not.toBeNull());
+    const terminal = dropTargets.querySelector<HTMLElement>(".session-host-wrapper")!;
+    saveTab.mockClear();
+
+    sessionHost.restoreSessionFocus(() => terminal.focus());
+    expect(document.activeElement).toBe(terminal);
+    expect(saveTab).not.toHaveBeenCalled();
+
+    terminal.blur();
+    terminal.focus();
+    expect(saveTab).toHaveBeenCalledWith("ws-1", undefined, "terminal");
   });
 
   it("drops a restored legacy Shell tab after runtime tabs are normalized", async () => {
@@ -2572,10 +3580,10 @@ describe("WorkspaceTerminalView", () => {
       name: "Open terminal panel",
     });
     await fireEvent.click(terminalButton);
-    await waitFor(() => expect(sockets).toHaveLength(1));
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
     expect(screen.queryByLabelText("Terminal selector")).toBeNull();
 
-    sockets[0]!.onmessage?.(
+    runtimeSockets()[0]!.onmessage?.(
       new MessageEvent("message", {
         data: JSON.stringify({ type: "exited", code: 0 }),
       }),
@@ -2604,7 +3612,7 @@ describe("WorkspaceTerminalView", () => {
         name: "Open terminal panel",
       }),
     );
-    await waitFor(() => expect(sockets).toHaveLength(1));
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
 
     await fireEvent.click(screen.getByRole("button", { name: "Close Shell" }));
 
@@ -2633,7 +3641,7 @@ describe("WorkspaceTerminalView", () => {
     });
 
     await fireEvent.click(await screen.findByRole("button", { name: "Open terminal panel" }));
-    await waitFor(() => expect(sockets).toHaveLength(1));
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
     await fireEvent.click(screen.getByRole("button", { name: "Close Shell" }));
     const confirm = await screen.findByRole("dialog", { name: "Stop Shell?" });
     const stalledRefresh = deferred<ReturnType<typeof runtimeWithTwoTerminalSessions>>();
@@ -2745,14 +3753,131 @@ describe("WorkspaceTerminalView", () => {
       name: "Open terminal panel",
     });
     await fireEvent.click(terminalButton);
-    await waitFor(() => expect(sockets).toHaveLength(1));
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
 
-    sockets[0]!.onmessage?.(
+    runtimeSockets()[0]!.onmessage?.(
       new MessageEvent("message", {
         data: JSON.stringify({ type: "exited", code: 0 }),
       }),
     );
     await screen.findByRole("button", { name: "Open terminal panel" });
+    expect(runtimeSockets()).toHaveLength(1);
+  });
+
+  // A chat whose agent dies is parked under the same session, and its next
+  // message starts the agent again; the open view must not lose it.
+  describe("a chat whose agent dies", () => {
+    const chat = { ...runningSession, kind: "acp", target_key: "codex", label: "Codex" } satisfies RuntimeSession;
+    const transcript = [{ role: "assistant", text: "Working on it" }];
+    const sendChatState = (state: Record<string, unknown>) =>
+      sockets.at(-1)!.onmessage(
+        new MessageEvent("message", {
+          data: JSON.stringify(
+            fixtureState({
+              configOptions: [],
+              configuring: false,
+              permissions: [],
+              busy: false,
+              error: "",
+              messageOffset: 0,
+              messageCount: transcript.length,
+              messages: transcript,
+              ...state,
+            }),
+          ),
+        }),
+      );
+    const openChat = async (state: Record<string, unknown>) => {
+      const count = sockets.length;
+      await waitFor(() => expect(sockets).toHaveLength(count + 1));
+      sockets.at(-1)!.onopen();
+      sendChatState(state);
+      expect(await screen.findAllByText("Working on it")).not.toHaveLength(0);
+    };
+    // Role queries skip the hidden parking node, so this finds only a chat on screen.
+    const expectChatShown = async () => {
+      const composer = await screen.findByRole("textbox", { name: "Message agent" });
+      expect(within(composer.closest("section.acp-workspace")!).getAllByText("Working on it")).not.toHaveLength(0);
+      expect(screen.queryByRole("dialog", { name: "Launch a session" })).toBeNull();
+    };
+
+    it("opens again from its saved session once the runtime parks it", async () => {
+      mocks.getWorkspaceRuntime.mockResolvedValue({ ...runtimeWithStaleSession(), sessions: [chat] });
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await openChat({ connected: true });
+
+      mocks.getWorkspaceRuntime.mockResolvedValue({
+        ...runtimeWithStaleSession(),
+        sessions: [{ ...chat, status: "parked" }],
+      });
+      sendChatState({ connected: false, dormant: false, error: "Internal error" });
+
+      await openChat({ connected: false, dormant: true });
+      await expectChatShown();
+    });
+
+    it("opens again when the runtime still reports the parked chat it showed", async () => {
+      mocks.getWorkspaceRuntime.mockResolvedValue({
+        ...runtimeWithStaleSession(),
+        sessions: [{ ...chat, status: "parked" }],
+      });
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await openChat({ connected: false, dormant: true });
+      // The next message started the agent, which died before a runtime poll.
+      sendChatState({ connected: true });
+      sendChatState({ connected: false, dormant: false, error: "Internal error" });
+
+      await openChat({ connected: false, dormant: true });
+      await expectChatShown();
+    });
+
+    it("opens again in the pane that embeds it alone", async () => {
+      mocks.getWorkspaceRuntime.mockResolvedValue({ ...runtimeWithStaleSession(), sessions: [chat] });
+      claimForPrs();
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+      await openChat({ connected: true });
+
+      mocks.getWorkspaceRuntime.mockResolvedValue({
+        ...runtimeWithStaleSession(),
+        sessions: [{ ...chat, status: "parked" }],
+      });
+      sendChatState({ connected: false, dormant: false, error: "Internal error" });
+
+      await openChat({ connected: false, dormant: true });
+      await expectChatShown();
+    });
+  });
+
+  it("closes a chat whose agent exited once the runtime no longer lists it", async () => {
+    const chat = { ...runningSession, kind: "acp", target_key: "codex", label: "Codex" } satisfies RuntimeSession;
+    mocks.getWorkspaceRuntime.mockResolvedValue({ ...runtimeWithStaleSession(), sessions: [chat] });
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+    await waitFor(() => expect(sockets).toHaveLength(1));
+    sockets[0]!.onopen();
+    const state = {
+      configOptions: [],
+      configuring: false,
+      permissions: [],
+      busy: false,
+      error: "",
+      messageOffset: 0,
+      messageCount: 0,
+      messages: [],
+    };
+    sockets[0]!.onmessage(
+      new MessageEvent("message", { data: JSON.stringify(fixtureState({ ...state, connected: true })) }),
+    );
+    expect(await screen.findByRole("textbox", { name: "Message agent" })).toBeTruthy();
+
+    mocks.getWorkspaceRuntime.mockResolvedValue({ ...runtimeWithStaleSession(), sessions: [] });
+    sockets[0]!.onmessage(
+      new MessageEvent("message", {
+        data: JSON.stringify(fixtureState({ ...state, connected: false, dormant: false })),
+      }),
+    );
+
+    await waitFor(() => expect(screen.queryByRole("textbox", { name: "Message agent" })).toBeNull());
+    expect(screen.queryByRole("tab", { name: /Codex/ })).toBeNull();
     expect(sockets).toHaveLength(1);
   });
 
@@ -2796,6 +3921,25 @@ describe("WorkspaceTerminalView", () => {
     await waitFor(() => expect(sockets.some((socket) => socket.url.includes("ws-1_shell_a"))).toBe(true));
     expect((screen.getByRole("button", { name: "New terminal" }) as HTMLButtonElement).disabled).toBe(false);
     runtimeRefresh.resolve(runtimeWithTerminalSession());
+  });
+
+  it("does not launch another shell when the dock is opened before the runtime read returns", async () => {
+    localStorage.setItem("kenn-forge-workspace-active-tab:ws-1", "home");
+    const runtimeRead = deferred<ReturnType<typeof runtimeWithTwoTerminalSessions>>();
+    mocks.getWorkspaceRuntime.mockReturnValue(runtimeRead.promise);
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+
+    // Until the read returns, the view cannot tell an empty dock from one it has
+    // not loaded, and an empty dock auto-launches a shell when opened.
+    const open = await screen.findByRole("button", { name: "Open terminal panel" });
+    expect((open as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(open);
+    runtimeRead.resolve(runtimeWithTwoTerminalSessions());
+    await waitFor(() => expect((open as HTMLButtonElement).disabled).toBe(false));
+    await fireEvent.click(open);
+
+    await waitFor(() => expect(sockets.some((socket) => socket.url.includes("ws-1_shell_a"))).toBe(true));
+    expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
   });
 
   it("renders a split terminal immediately after launching its session", async () => {
@@ -2928,9 +4072,9 @@ describe("WorkspaceTerminalView", () => {
       name: "Open terminal panel",
     });
     await fireEvent.click(terminalButton);
-    await waitFor(() => expect(sockets).toHaveLength(1));
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
 
-    sockets[0]!.onmessage?.(
+    runtimeSockets()[0]!.onmessage?.(
       new MessageEvent("message", {
         data: JSON.stringify({ type: "exited", code: 0 }),
       }),
@@ -2939,13 +4083,13 @@ describe("WorkspaceTerminalView", () => {
 
     await fireEvent.click(screen.getAllByRole("button", { name: "New terminal" })[0]!);
     freshRefresh.resolve(runtimeWithTerminalSession(relaunchedShellSession));
-    await waitFor(() => expect(sockets.some((socket) => socket.url.includes("ws-1_shell_b"))).toBe(true));
+    await waitFor(() => expect(runtimeSockets().some((socket) => socket.url.includes("ws-1_shell_b"))).toBe(true));
 
     staleRefresh.resolve(runtimeWithTerminalSession());
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(sockets.filter((socket) => socket.url.includes("ws-1_shell_a"))).toHaveLength(1);
-    expect(sockets.filter((socket) => socket.url.includes("ws-1_shell_b"))).toHaveLength(1);
+    expect(runtimeSockets().filter((socket) => socket.url.includes("ws-1_shell_a"))).toHaveLength(1);
+    expect(runtimeSockets().filter((socket) => socket.url.includes("ws-1_shell_b"))).toHaveLength(1);
   });
 
   it("moves a workflow shell back into the terminal panel", async () => {
@@ -2963,7 +4107,7 @@ describe("WorkspaceTerminalView", () => {
         name: "Open terminal panel",
       }),
     );
-    await waitFor(() => expect(sockets).toHaveLength(1));
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
     expect(screen.getByRole("button", { name: "Focus Shell" }).getAttribute("draggable")).toBe("true");
     await fireEvent.click(screen.getByRole("button", { name: "Move Shell to workflow" }));
 
@@ -2989,8 +4133,8 @@ describe("WorkspaceTerminalView", () => {
         name: "Open terminal panel",
       }),
     );
-    await waitFor(() => expect(sockets).toHaveLength(1));
-    const socket = sockets[0]!;
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
+    const socket = runtimeSockets()[0]!;
     expect(socket.url).toContain("ws-1_shell_a");
 
     await fireEvent.click(screen.getByRole("button", { name: "Move Shell to workflow" }));
@@ -3001,7 +4145,7 @@ describe("WorkspaceTerminalView", () => {
     // One tmux attachment from start to finish. Both regions render the same
     // pooled terminal, so moving between them reparents it instead of tearing
     // the shell down and reattaching to a scrollback-less new one.
-    expect(sockets.filter((candidate) => candidate.url.includes("ws-1_shell_a"))).toHaveLength(1);
+    expect(runtimeSockets().filter((candidate) => candidate.url.includes("ws-1_shell_a"))).toHaveLength(1);
     expect(socket.close).not.toHaveBeenCalled();
   });
 
@@ -3020,15 +4164,20 @@ describe("WorkspaceTerminalView", () => {
         name: "Open terminal panel",
       }),
     );
-    await waitFor(() => expect(sockets).toHaveLength(1));
-    sockets[0]!.onopen();
-    const hostKey = mountedSessions()[0]!.hostKey;
+    await waitFor(() => expect(runtimeSockets()).toHaveLength(1));
+    runtimeSockets()[0]!.onopen();
+    const hostKey = mountedSessions().filter((session) => session.websocketPath.includes("/runtime/sessions/"))[0]!
+      .hostKey;
 
     await fireEvent.click(screen.getAllByRole("button", { name: "Close terminal panel" })[0]!);
 
     await waitFor(() => expect(isSessionClaimed(hostKey)).toBe(false));
-    expect(mountedSessions().some((session) => session.hostKey === hostKey)).toBe(true);
-    expect(sockets[0]!.close).not.toHaveBeenCalled();
+    expect(
+      mountedSessions()
+        .filter((session) => session.websocketPath.includes("/runtime/sessions/"))
+        .some((session) => session.hostKey === hostKey),
+    ).toBe(true);
+    expect(runtimeSockets()[0]!.close).not.toHaveBeenCalled();
   });
 
   it("shows a workspace sidebar collapse button", async () => {
@@ -3443,6 +4592,89 @@ describe("WorkspaceTerminalView", () => {
     });
     await waitFor(() => expect(onWorkspaceDeleted).toHaveBeenCalledWith("ws-1", "member", workspaceItemIdentity));
   });
+
+  it.each([
+    ["discovered", "deleting", "Deleting workspace..."],
+    ["discovered", "error", "Workspace setup failed"],
+    ["created", "error", "Workspace setup failed"],
+    ["discovered", "deletion_failed", "Workspace deletion failed."],
+  ])("clears a %s remote workspace confirmed missing while %s", async (source, status, message) => {
+    const polls: Array<{ callback: () => void; delay: number | undefined }> = [];
+    capturePollingIntervals(polls);
+    const ref = { id: "ws-1", hostKey: "member", status };
+    if (source === "created") recordWorkspaceCreated(workspaceItemIdentity, ref);
+    else recordDiscoveredWorkspace(workspaceItemIdentity, ref);
+    const details = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ ...workspaceResponse, status }))
+      .mockResolvedValueOnce(
+        Response.json({ code: "notFound", status: 404, detail: "fleet host not found" }, { status: 404 }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ code: "workspaceNotFound", status: 404, detail: "workspace not found" }, { status: 404 }),
+      );
+    const fetchMock = vi.mocked(fetch);
+    const fallback = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input, init) =>
+      fetchPath(input) === "/api/v1/fleet/hosts/member/workspaces/ws-1" ? details() : fallback(input, init),
+    );
+    const onWorkspaceDeleted = vi.fn(notifyWorkspaceDeleted);
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", workspaceHostKey: "member", onWorkspaceDeleted } });
+
+    expect(await screen.findByText(message, { exact: true })).toBeTruthy();
+    await waitFor(() => expect(polls).toHaveLength(1));
+    const firstPoll = polls[0]!.callback;
+    firstPoll();
+    await waitFor(() => expect(polls[0]!.callback).not.toBe(firstPoll));
+    expect(onWorkspaceDeleted).not.toHaveBeenCalled();
+    expect(screen.getByText(message, { exact: true })).toBeTruthy();
+    if (status === "error")
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Retry" }).disabled).toBe(false);
+    if (status === "deletion_failed")
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Force delete workspace" }).disabled).toBe(false);
+    expect(resolveControllerlessWorkspaceRef(workspaceItemIdentity, null)).toEqual(ref);
+
+    polls[0]!.callback();
+    await waitFor(() => expect(onWorkspaceDeleted).toHaveBeenCalledWith("ws-1", "member", workspaceItemIdentity));
+    expect(resolveControllerlessWorkspaceRef(workspaceItemIdentity, null)).toBeNull();
+  });
+
+  it.each([
+    ["is gone", 404, 1],
+    ["still exists", 200, 0],
+  ])(
+    "confirms a remote workspace the runtime read reports missing, and reports it deleted only when it %s",
+    async (_case, workspaceStatus, deletions) => {
+      let workspaceReads = 0;
+      const notFound = { code: "workspaceNotFound", title: "Not Found", detail: "workspace not found", status: 404 };
+      mocks.getWorkspaceRuntime.mockResolvedValue(Response.json(notFound, { status: 404 }));
+      const fetchMock = vi.fn().mockImplementation((input: Request | URL | string, init?: RequestInit) => {
+        const request = input instanceof Request ? input : new Request(input, init);
+        const { pathname } = new URL(request.url);
+        if (request.method === "GET" && pathname === "/api/v1/fleet/hosts/member/workspaces/ws-1") {
+          workspaceReads++;
+          return Promise.resolve(
+            workspaceReads === 1 || workspaceStatus === 200
+              ? Response.json(workspaceResponse)
+              : Response.json(notFound, { status: 404 }),
+          );
+        }
+        return Promise.resolve(Response.json({}));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const onWorkspaceDeleted = vi.fn();
+
+      render(WorkspaceTerminalView, {
+        props: { workspaceId: "ws-1", workspaceHostKey: "member", onWorkspaceDeleted },
+      });
+
+      await waitFor(() => expect(workspaceReads).toBeGreaterThanOrEqual(2));
+      await waitFor(() => expect(onWorkspaceDeleted).toHaveBeenCalledTimes(deletions));
+      if (deletions > 0) {
+        expect(onWorkspaceDeleted).toHaveBeenCalledWith("ws-1", "member", workspaceItemIdentity);
+      }
+    },
+  );
 
   it.each([
     ["workspaceSetupInProgress", "creating", "Setting up workspace..."],
@@ -3933,12 +5165,14 @@ describe("WorkspaceTerminalView", () => {
     ).toBeNull();
   });
 
-  it("uses local ready events to launch before a held detail refresh, with one fresh admission read", async () => {
+  it("shows ACP launch progress and opens chat before a held detail or runtime refresh", async () => {
     const events = installEventSourceRecorder();
     const setupPolling: Array<{ callback: () => void; delay: number | undefined }> = [];
     capturePollingIntervals(setupPolling);
     const detailRefresh = deferred<Response>();
     const admission = deferred<ReturnType<typeof runtimeWithCodexTarget>>();
+    const acpSession = { ...runningSession, kind: "acp", target_key: "codex", label: "Codex" } satisfies RuntimeSession;
+    const launchRequest = deferred<typeof acpSession>();
     let details = 0;
     vi.stubGlobal(
       "fetch",
@@ -3953,18 +5187,91 @@ describe("WorkspaceTerminalView", () => {
     );
     queueWorkspaceLaunch("ws-1", "codex", undefined);
     mocks.getWorkspaceRuntime.mockReturnValueOnce(admission.promise).mockReturnValue(new Promise(() => {}));
-    mocks.launchWorkspaceSession.mockReturnValue(new Promise(() => {}));
+    mocks.launchWorkspaceSession.mockReturnValue(launchRequest.promise);
     render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
     await waitFor(() => expect(setupPolling.some((timer) => timer.delay === 3000)).toBe(true));
     await waitFor(() => expect(latestWorkspaceEventListeners(events).workspace_status).toBeTypeOf("function"));
     expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+    expect(screen.getByText("Preparing worktree...")).toBeTruthy();
     latestWorkspaceEventListeners(events).workspace_status?.(
       new MessageEvent("workspace_status", { data: JSON.stringify({ id: "ws-1", status: "ready" }) }),
     );
     await waitFor(() => expect(mocks.getWorkspaceRuntime).toHaveBeenCalledTimes(1));
-    admission.resolve(runtimeWithCodexTarget());
+    const acpRuntime = runtimeWithCodexTarget();
+    admission.resolve({
+      ...acpRuntime,
+      launch_targets: acpRuntime.launch_targets.map((target) => ({ ...target, kind: "acp" })),
+    });
     await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(1));
     expect(mocks.getWorkspaceRuntime).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("status", { name: "Launching Codex..." })).toBeTruthy();
+    launchRequest.resolve(acpSession);
+    expect(await screen.findByRole("textbox", { name: "Message agent" })).toBeTruthy();
+    expect(screen.queryByText("Launching Codex...")).toBeNull();
+  });
+
+  it("reads a workspace that failed setup again once a quick action launch in it ends, until setup finishes", async () => {
+    const polls: Array<{ callback: () => void; delay: number | undefined }> = [];
+    capturePollingIntervals(polls);
+    const statuses = ["error", "creating", "ready"];
+    let details = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: Request | URL | string) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const path = new URL(url, "http://localhost").pathname;
+        if (path.endsWith("/workspaces/ws-1")) {
+          details += 1;
+          return Response.json({ ...workspaceResponse, status: statuses[details - 1] ?? "ready" });
+        }
+        return Response.json({ workspaces: [] });
+      }),
+    );
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+    await screen.findByRole("button", { name: "Retry" });
+    expect(details).toBe(1);
+
+    // The launch's agent started but its prompt was not delivered, so the
+    // launch ends without a session.
+    quickActionLaunches.set("ws-1", { targetKey: "helper" });
+    await tick();
+    expect(details).toBe(1);
+    quickActionLaunches.delete("ws-1");
+    await waitFor(() => expect(details).toBe(2));
+    expect(await screen.findByText("Setting up workspace...")).toBeTruthy();
+    await waitFor(() => expect(polls).toHaveLength(1));
+    polls[0]?.callback();
+    await waitFor(() => expect(details).toBe(3));
+    await waitFor(() => expect(screen.queryByText("Setting up workspace...")).toBeNull());
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("reads the workspace again after its first read when a quick action launch ended before that read", async () => {
+    capturePollingIntervals([]);
+    const firstRead = deferred<Response>();
+    let details = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: Request | URL | string) => {
+        const url = input instanceof Request ? input.url : String(input);
+        const path = new URL(url, "http://localhost").pathname;
+        if (path.endsWith("/workspaces/ws-1")) {
+          details += 1;
+          return details === 1 ? firstRead.promise : Response.json({ ...workspaceResponse, status: "ready" });
+        }
+        return Response.json({ workspaces: [] });
+      }),
+    );
+    quickActionLaunches.set("ws-1", { targetKey: "helper" });
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+    await waitFor(() => expect(details).toBe(1));
+    quickActionLaunches.delete("ws-1");
+    await tick();
+    expect(details).toBe(1);
+
+    firstRead.resolve(Response.json({ ...workspaceResponse, status: "error" }));
+    await waitFor(() => expect(details).toBe(2));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Retry" })).toBeNull());
   });
 
   it.each(["creating", "deleting"])("handles delayed %s details after retry reaches ready", async (status) => {
@@ -4112,6 +5419,218 @@ describe("WorkspaceTerminalView", () => {
     await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(1));
     expect(screen.queryByRole("dialog", { name: "Launch a session" })).toBeNull();
     expect(screen.getByRole("status", { name: "Launching Codex..." })).toBeTruthy();
+  });
+
+  it("launches an agent picked in the detail header while the workspace loads, beside its running sessions", async () => {
+    const metadata = deferred<Response>();
+    const fallback = vi.mocked(fetch).getMockImplementation()!;
+    vi.mocked(fetch).mockImplementation((input, init) => {
+      const request = input instanceof Request ? input : new Request(input, init);
+      if (new URL(request.url).pathname.endsWith("/workspaces/ws-1")) return metadata.promise;
+      return fallback(input, init);
+    });
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+    mocks.launchWorkspaceSession.mockResolvedValue({
+      ...runningSession,
+      key: "ws-1:codex",
+      target_key: "codex",
+      label: "Codex",
+    });
+    claimForPrs();
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+
+    getInlineWorkspaceController("prs").launchSession("codex");
+    expect(pendingWorkspaceLaunch("ws-1", undefined)).toMatchObject({ phase: "queued", targetKey: "codex" });
+    metadata.resolve(Response.json(workspaceResponse));
+
+    await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledWith("ws-1", "codex", expect.anything()));
+  });
+
+  it.each([
+    ["right", "horizontal", "after"],
+    ["left", "horizontal", "before"],
+    ["top", "vertical", "before"],
+  ] as const)(
+    "opens a session launched from the detail header %s of the detail when placement asks for it",
+    async (placement, direction, side) => {
+      mocks.detailSessionPlacement = placement;
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+      mocks.launchWorkspaceSession.mockResolvedValue({
+        ...runningSession,
+        key: "ws-1:codex",
+        target_key: "codex",
+        label: "Codex",
+      });
+      claimForPrs();
+      noteWorkspacePaneRendered("prs");
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+      await waitFor(() => expect(hostedWorkspaceControls()).not.toBeNull());
+
+      getInlineWorkspaceController("prs").launchSession("codex");
+
+      const layout = getPaneLayoutStore("prs");
+      const newPane = sessionPaneKey("ws-1", undefined, "ws-1:codex");
+      await waitFor(() => expect(layout.hasTab(newPane)).toBe(true));
+      const tree = layout.renderTree(["conversation", "files", "kata", "workspace", newPane]);
+      const parent = splitHoldingLeaf(tree, layout.leafIDForTab(newPane)!);
+      expect(parent?.direction).toBe(direction);
+      const [newSide, detailSide] =
+        side === "after" ? [parent?.second, parent?.first] : [parent?.first, parent?.second];
+      expect(newSide).toMatchObject({ type: "leaf", tabs: [newPane] });
+      expect(detailSide).toMatchObject({ type: "leaf", tabs: expect.arrayContaining(["conversation"]) });
+    },
+  );
+
+  it("opens a session launched from the detail header as a tab beside the detail when placement asks for the same pane", async () => {
+    mocks.detailSessionPlacement = "tab";
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+    mocks.launchWorkspaceSession.mockResolvedValue({
+      ...runningSession,
+      key: "ws-1:codex",
+      target_key: "codex",
+      label: "Codex",
+    });
+    claimForPrs();
+    noteWorkspacePaneRendered("prs");
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+    await waitFor(() => expect(hostedWorkspaceControls()).not.toBeNull());
+
+    getInlineWorkspaceController("prs").launchSession("codex");
+
+    const layout = getPaneLayoutStore("prs");
+    const newPane = sessionPaneKey("ws-1", undefined, "ws-1:codex");
+    await waitFor(() => expect(layout.leafIDForTab(newPane)).toBe(layout.leafIDForTab("conversation")));
+    expect(layout.isTabActive(newPane)).toBe(true);
+  });
+
+  it("keeps a header launch in the workspace pane when its detail destination leaves the screen mid-launch", async () => {
+    mocks.detailSessionPlacement = "right";
+    const launchRequest = deferred<typeof runningSession>();
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+    mocks.launchWorkspaceSession.mockReturnValue(launchRequest.promise);
+    claimForPrs();
+    noteWorkspacePaneRendered("prs");
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+    await waitFor(() => expect(hostedWorkspaceControls()).not.toBeNull());
+    const controller = getInlineWorkspaceController("prs");
+
+    controller.launchSession("codex");
+    await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(1));
+    // The window narrowed to the single-strip layout while the agent started.
+    getPaneLayoutStore("prs").notePaneRender({
+      activeInputTabKey: "workspace",
+      editableTabs: ["conversation", "workspace"],
+      onScreenTabs: ["workspace"],
+      flattened: true,
+      soloChromeTabs: [],
+    });
+    launchRequest.resolve({ ...runningSession, key: "ws-1:codex", target_key: "codex", label: "Codex" });
+
+    await waitFor(() => expect(controller.sessionLaunching()).toBe(false));
+    expect(getPaneLayoutStore("prs").hasTab(sessionPaneKey("ws-1", undefined, "ws-1:codex"))).toBe(false);
+  });
+
+  it("shows the workspace pane when a pane maximized mid-launch covers a header launch's destination", async () => {
+    mocks.detailSessionPlacement = "right";
+    const launchRequest = deferred<typeof runningSession>();
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+    mocks.launchWorkspaceSession.mockReturnValue(launchRequest.promise);
+    claimForPrs();
+    const layout = getPaneLayoutStore("prs");
+    layout.splitTab("files", layout.leafIDForTab("conversation")!, "horizontal", "before");
+    layout.notePaneRender({
+      activeInputTabKey: "conversation",
+      editableTabs: ["files", "conversation", "workspace"],
+      onScreenTabs: ["files", "conversation", "workspace"],
+      flattened: false,
+      soloChromeTabs: [],
+    });
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+    await waitFor(() => expect(hostedWorkspaceControls()).not.toBeNull());
+    const controller = getInlineWorkspaceController("prs");
+
+    controller.launchSession("codex");
+    await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(1));
+    const filesLeaf = layout.leafIDForTab("files")!;
+    layout.toggleZoom(filesLeaf);
+    layout.notePaneRender({
+      activeInputTabKey: "files",
+      editableTabs: ["files"],
+      onScreenTabs: ["files"],
+      flattened: false,
+      soloChromeTabs: [],
+    });
+    launchRequest.resolve({ ...runningSession, key: "ws-1:codex", target_key: "codex", label: "Codex" });
+
+    await waitFor(() => expect(controller.sessionLaunching()).toBe(false));
+    expect(layout.hasTab(sessionPaneKey("ws-1", undefined, "ws-1:codex"))).toBe(false);
+    expect(layout.zoomedLeafID()).toBeNull();
+    expect(layout.isTabActive("workspace")).toBe(true);
+  });
+
+  it("keeps a session launched from the detail header in the workspace pane when placement is bottom", async () => {
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+    mocks.launchWorkspaceSession.mockResolvedValue({
+      ...runningSession,
+      key: "ws-1:codex",
+      target_key: "codex",
+      label: "Codex",
+    });
+    claimForPrs();
+    noteWorkspacePaneRendered("prs");
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+    await waitFor(() => expect(hostedWorkspaceControls()).not.toBeNull());
+    const controller = getInlineWorkspaceController("prs");
+
+    controller.launchSession("codex");
+
+    await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(controller.sessionLaunching()).toBe(false));
+    expect(getPaneLayoutStore("prs").hasTab(sessionPaneKey("ws-1", undefined, "ws-1:codex"))).toBe(false);
+  });
+
+  it("keeps a queued launch waiting while another launch starts during its admission read", async () => {
+    const ready = runtimeWithCodexTarget(true, [runningSession]);
+    mocks.getWorkspaceRuntime.mockResolvedValue(ready);
+    const competing = deferred<typeof runningSession>();
+    const launched = { ...runningSession, key: "ws-1:codex", target_key: "codex", label: "Codex" };
+    mocks.launchWorkspaceSession.mockReturnValueOnce(competing.promise).mockResolvedValue(launched);
+    claimForPrs();
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+    await waitFor(() => expect(document.querySelector(".sole-embedded-session")).not.toBeNull());
+
+    const admission = deferred<typeof ready>();
+    mocks.getWorkspaceRuntime.mockReturnValueOnce(admission.promise);
+    const reads = mocks.getWorkspaceRuntime.mock.calls.length;
+    queueWorkspaceLaunch("ws-1", "codex", undefined, "existing");
+    await waitFor(() => expect(mocks.getWorkspaceRuntime.mock.calls.length).toBeGreaterThan(reads));
+    getInlineWorkspaceController("prs").launchSession("codex");
+    await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(1));
+
+    admission.resolve(ready);
+    await waitFor(() => expect(mocks.getWorkspaceRuntime.mock.calls.length).toBeGreaterThan(reads + 1));
+    expect(pendingWorkspaceLaunch("ws-1", undefined)?.phase).toBe("queued");
+
+    competing.resolve(launched);
+    await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(2));
+  });
+
+  it("tells the detail header a session is starting until its launch settles", async () => {
+    const launchRequest = deferred<typeof runningSession>();
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(true, [runningSession]));
+    mocks.launchWorkspaceSession.mockReturnValue(launchRequest.promise);
+    claimForPrs();
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+    await waitFor(() => expect(hostedWorkspaceControls()).not.toBeNull());
+    const controller = getInlineWorkspaceController("prs");
+    expect(controller.sessionLaunching()).toBe(false);
+
+    controller.launchSession("codex");
+    await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(1));
+    expect(controller.sessionLaunching()).toBe(true);
+
+    launchRequest.resolve({ ...runningSession, key: "ws-1:codex", target_key: "codex", label: "Codex" });
+    await waitFor(() => expect(controller.sessionLaunching()).toBe(false));
   });
 
   it("keeps an accepted create-and-launch intent across an empty refresh and remount", async () => {
@@ -4292,6 +5811,7 @@ describe("WorkspaceTerminalView", () => {
         runWorkspaceQuickAction(
           mocks.runtime,
           "ws-1",
+          "pull_request",
           { label: "Review", agent: "helper", prompt: "Review this change" },
           "devbox:box-1",
         );
@@ -4543,10 +6063,10 @@ describe("WorkspaceTerminalView", () => {
     await waitFor(() => expect(hostedWorkspaceControls()).not.toBeNull());
     const controls = render(WorkspacePaneControls, {
       props: {
-        showStripActions: false,
         leaf: { type: "leaf", id: leafID, tabs: [anchor, existingPane], activeTabKey: existingPane },
       },
     });
+    expect(coreActions).not.toHaveBeenCalled();
     await fireEvent.click(await within(controls.container).findByRole("button", { name: "Launch session" }));
     await fireEvent.click(
       within(screen.getByRole("dialog", { name: "Launch a session" })).getByRole("button", {
@@ -4554,6 +6074,11 @@ describe("WorkspaceTerminalView", () => {
       }),
     );
 
+    await waitFor(() => expect(coreActions).toHaveBeenCalledTimes(1));
+    expect(coreActions.mock.calls[0]?.[0]).toMatchObject({
+      event: "workspace_opened",
+      properties: { item_type: "pull_request" },
+    });
     const newPane = sessionPaneKey("ws-1", undefined, "ws-1:codex");
     await waitFor(() => expect(layout.leafIDForTab(newPane)).toBe(leafID));
     expect(layout.isTabActive(newPane)).toBe(true);
@@ -4589,6 +6114,75 @@ describe("WorkspaceTerminalView", () => {
     });
   });
 
+  it.each([false, true])("counts setup failures again after retry, embedded=%s", async (embedded) => {
+    if (embedded) {
+      claimForPrs();
+      noteWorkspacePaneRendered("prs");
+      queueWorkspaceLaunch("ws-1", "codex", undefined);
+    }
+    const events = installEventSourceRecorder();
+    capturePollingIntervals([]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: Request | URL | string) => {
+        const path = new URL(input instanceof Request ? input.url : String(input), "http://localhost").pathname;
+        if (path.endsWith("/workspaces/ws-1/retry")) return Response.json({ ...workspaceResponse, status: "creating" });
+        if (path.endsWith("/workspaces/ws-1")) return Response.json({ ...workspaceResponse, status: "error" });
+        return Response.json({ workspaces: [] });
+      }),
+    );
+    render(WorkspaceTerminalView, {
+      props: { workspaceId: "ws-1", ...(embedded ? { paneSurface: "prs" as const } : {}) },
+    });
+    await waitFor(() =>
+      expect(
+        coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown"),
+      ).toHaveLength(1),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Retry", exact: true }));
+    await screen.findByText("Setting up workspace...");
+    latestWorkspaceEventListeners(events).workspace_status?.(
+      new MessageEvent("workspace_status", {
+        data: JSON.stringify({ id: "ws-1", status: "error" }),
+      }),
+    );
+    await waitFor(() =>
+      expect(
+        coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown"),
+      ).toHaveLength(2),
+    );
+  });
+
+  it.each([false, true])("counts failed workspace reads again on retry, embedded=%s", async (embedded) => {
+    if (embedded) {
+      claimForPrs();
+      noteWorkspacePaneRendered("prs");
+      queueWorkspaceLaunch("ws-1", "codex", undefined);
+    }
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: Request | URL | string) => {
+        const url = input instanceof Request ? input.url : String(input);
+        return new URL(url, "http://localhost").pathname.endsWith("/workspaces/ws-1")
+          ? Response.json({ code: "forbidden", title: "Read denied", status: 403 }, { status: 403 })
+          : Response.json({ workspaces: [] });
+      }),
+    );
+    render(WorkspaceTerminalView, {
+      props: { workspaceId: "ws-1", ...(embedded ? { paneSurface: "prs" as const } : {}) },
+    });
+    await screen.findByText("Read denied");
+    await waitFor(() =>
+      expect(coreActions).toHaveBeenCalledExactlyOnceWith(
+        { event: "error_shown", properties: { surface: "web", kind: "workspace_opened" } },
+        {},
+      ),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Retry", exact: true }));
+    await screen.findByText("Read denied");
+    await waitFor(() => expect(coreActions).toHaveBeenCalledTimes(2));
+  });
+
   it("consumes unavailable explicit intent and flashes its reason", async () => {
     queueWorkspaceLaunch("ws-1", "codex", undefined);
     mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithCodexTarget(false));
@@ -4598,6 +6192,12 @@ describe("WorkspaceTerminalView", () => {
     expect(mocks.showFlash).toHaveBeenCalledWith(expect.stringContaining("Codex is not configured"), {
       tone: "danger",
     });
+    await waitFor(() =>
+      expect(coreActions).toHaveBeenCalledWith(
+        { event: "error_shown", properties: { surface: "web", kind: "workspace_opened" } },
+        {},
+      ),
+    );
     expect(discardWorkspaceLaunch("ws-1", undefined)).toBeNull();
   });
 
@@ -4843,6 +6443,62 @@ describe("WorkspaceTerminalView", () => {
     await fireEvent.click(toggle);
     expect(panel?.classList.contains("open")).toBe(true);
     expect(panel?.classList.contains("input-active")).toBe(true);
+  });
+
+  it("moves keyboard focus into the terminal when the panel header opens it", async () => {
+    localStorage.setItem("kenn-forge-workspace-active-tab:ws-1", "home");
+    mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithTerminalSession());
+
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+
+    const toggle = await screen.findByRole("button", { name: "Open terminal panel" });
+    toggle.focus();
+    expect(document.activeElement).toBe(toggle);
+
+    await fireEvent.click(toggle);
+
+    // The click is the user asking to type in the terminal: focus must leave
+    // the header button and land inside the pooled terminal, on every open.
+    await waitFor(() =>
+      expect(document.activeElement?.closest(".terminal-panel .session-host-wrapper")).not.toBeNull(),
+    );
+    await waitFor(() =>
+      expect(mocks.mockTerminalInstances.some((terminal) => terminal.focus.mock.calls.length > 0)).toBe(true),
+    );
+
+    const close = screen.getAllByRole("button", { name: "Close terminal panel" })[0]!;
+    close.focus();
+    await fireEvent.click(close);
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Open terminal panel" })).not.toBeNull());
+
+    const reopen = screen.getByRole("button", { name: "Open terminal panel" });
+    reopen.focus();
+    await fireEvent.click(reopen);
+
+    await waitFor(() =>
+      expect(document.activeElement?.closest(".terminal-panel .session-host-wrapper")).not.toBeNull(),
+    );
+  });
+
+  it("moves keyboard focus into a terminal auto-launched by opening the panel", async () => {
+    localStorage.setItem("kenn-forge-workspace-active-tab:ws-1", "home");
+    let runtimePayload: unknown = runtimeWithLaunchTargetsOnly();
+    mocks.getWorkspaceRuntime.mockImplementation(async () => structuredClone(runtimePayload));
+    mocks.launchWorkspaceSession.mockImplementation(async () => {
+      runtimePayload = runtimeWithTerminalSession();
+      return runningShellSession;
+    });
+
+    render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+
+    const toggle = await screen.findByRole("button", { name: "Open terminal panel" });
+    toggle.focus();
+    await fireEvent.click(toggle);
+
+    await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalled());
+    await waitFor(() =>
+      expect(document.activeElement?.closest(".terminal-panel .session-host-wrapper")).not.toBeNull(),
+    );
   });
 
   it("uses the renderer-validated outer owner for nested workflow chrome", async () => {
@@ -5388,6 +7044,145 @@ describe("WorkspaceTerminalView", () => {
       expect(screen.queryByRole("dialog", { name: "Quick actions" })).toBeNull();
     });
 
+    it("has the server deliver a quick action's prompt to the terminal agent open in the pane", async () => {
+      const handoffBodies: unknown[] = [];
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: Request | URL | string, init?: RequestInit) => {
+          const request = input instanceof Request ? input : new Request(String(input), init);
+          if (!request.url.includes("/workspaces/ws-1/runtime/agent-handoffs")) return originalFetch(input, init);
+          handoffBodies.push(await request.json());
+          return Response.json({
+            session: runningSession,
+            initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+          });
+        }),
+      );
+      // The action names an agent that is not configured; the open session takes it anyway.
+      mocks.quickActions = [{ label: "Review", agent: "missing", prompt: "Review this change" }];
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await screen.findByRole("tab", { name: /Helper/ });
+      await waitFor(() => expect(sockets).toHaveLength(1));
+      const strip = screen.getAllByRole("tablist", { name: "Workflow group tabs" })[0]!;
+      await fireEvent.click(within(strip).getByRole("button", { name: "Quick actions" }));
+      await fireEvent.click(
+        within(screen.getByRole("dialog", { name: "Quick actions" })).getByRole("button", {
+          name: "Send Review to Helper",
+        }),
+      );
+      await waitFor(() =>
+        expect(handoffBodies).toEqual([{ session_key: runningSession.key, message: "Review this change" }]),
+      );
+      expect(screen.queryByRole("dialog", { name: "Quick actions" })).toBeNull();
+      expect(mocks.showFlash).not.toHaveBeenCalled();
+      // The browser types nothing itself, and the send is not a launch.
+      expect(
+        sockets[0]!.send.mock.calls
+          .map(([data]) => (typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array)))
+          .join(""),
+      ).not.toContain("Review this change");
+      expect(
+        within(strip)
+          .getAllByRole("tab")
+          .map((tab) => tab.textContent?.trim())
+          .sort(),
+      ).toEqual(["Helper", "Workspace"]);
+      expect(
+        within(strip)
+          .getByRole("tab", { name: /Helper/ })
+          .getAttribute("aria-selected"),
+      ).toBe("true");
+      expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+    });
+
+    it("focuses the terminal once the prompt is delivered, unless the user is typing elsewhere", async () => {
+      let handoff = deferred<Response>();
+      const delivered = () =>
+        Response.json({
+          session: runningSession,
+          initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+        });
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(async (input: Request | URL | string, init?: RequestInit) => {
+          const request = input instanceof Request ? input : new Request(String(input), init);
+          if (!request.url.includes("/workspaces/ws-1/runtime/agent-handoffs")) return originalFetch(input, init);
+          return handoff.promise;
+        }),
+      );
+      mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await screen.findByRole("tab", { name: /Helper/ });
+      await waitFor(() => expect(sockets).toHaveLength(1));
+      const strip = screen.getAllByRole("tablist", { name: "Workflow group tabs" })[0]!;
+      const terminalFocus = mocks.mockTerminalInstances[0]!.focus;
+      const send = async () => {
+        // Cleared first, so a focus made by the click itself stays visible.
+        terminalFocus.mockClear();
+        await fireEvent.click(within(strip).getByRole("button", { name: "Quick actions" }));
+        await fireEvent.click(
+          within(screen.getByRole("dialog", { name: "Quick actions" })).getByRole("button", {
+            name: "Send Review to Helper",
+          }),
+        );
+      };
+
+      // Keys typed before the server writes the prompt would be submitted with it.
+      await send();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(terminalFocus).not.toHaveBeenCalled();
+      handoff.resolve(delivered());
+      await waitFor(() => expect(terminalFocus).toHaveBeenCalled());
+
+      handoff = deferred<Response>();
+      await send();
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      elsewhere.focus();
+      handoff.resolve(delivered());
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(terminalFocus).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
+    });
+
+    it.each(["plain_shell", "shell"])(
+      "offers no send to a %s session, where a prompt would run as commands",
+      async (kind) => {
+        mocks.getWorkspaceRuntime.mockResolvedValue({
+          ...runtimeWithStaleSession(),
+          sessions: [{ ...runningShellSession, kind, display_region: "workflow" }],
+        });
+        mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+        render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+        await screen.findByRole("tab", { name: /Shell/ });
+        const strip = screen.getAllByRole("tablist", { name: "Workflow group tabs" })[0]!;
+        await fireEvent.click(within(strip).getByRole("button", { name: "Quick actions" }));
+        const menu = screen.getByRole("dialog", { name: "Quick actions" });
+        expect(within(menu).getByRole("button", { name: "Review" })).toBeTruthy();
+        expect(within(menu).queryByRole("button", { name: /^Send Review to/ })).toBeNull();
+      },
+    );
+
+    it.each([
+      { kind: "acp", status: "parked", offered: true },
+      { kind: "agent", status: "parked", offered: false },
+    ])("offers the send for a parked $kind session: $offered", async ({ kind, status, offered }) => {
+      mocks.getWorkspaceRuntime.mockResolvedValue({
+        ...runtimeWithStaleSession(),
+        sessions: [{ ...runningSession, kind, status }],
+      });
+      mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await screen.findByRole("tab", { name: /Helper/ });
+      const strip = screen.getAllByRole("tablist", { name: "Workflow group tabs" })[0]!;
+      await fireEvent.click(within(strip).getByRole("button", { name: "Quick actions" }));
+      const menu = screen.getByRole("dialog", { name: "Quick actions" });
+      expect(within(menu).queryAllByRole("button", { name: "Send Review to Helper" })).toHaveLength(offered ? 1 : 0);
+    });
+
     it("keeps an explicitly opened launcher dismissed when its workspace becomes visible", async () => {
       mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
       claimForPrs();
@@ -5403,6 +7198,474 @@ describe("WorkspaceTerminalView", () => {
       await fireEvent.keyDown(window, { key: "Escape" });
 
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "Launch a session" })).toBeNull());
+    });
+
+    it("preserves an acknowledged handoff after the launching view unmounts", async () => {
+      const handoff = deferred<Response>();
+      const runCommand = vi.spyOn(mocks.runtime, "runCommand");
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: Request | URL | string, init?: RequestInit) => {
+          if (String(input instanceof Request ? input.url : input).includes("agent-handoff")) return handoff.promise;
+          return originalFetch(input, init);
+        }),
+      );
+      mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+      claimForPrs();
+      const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+      const dialog = await screen.findByRole("dialog", { name: "Launch a session" });
+      await fireEvent.click(within(dialog).getByRole("button", { name: "Review" }));
+      const execution = runCommand.mock.results.at(-1)!.value;
+      view.unmount();
+      mocks.getWorkspaceRuntime.mockReturnValue(new Promise(() => {}));
+      const session = { ...runningSession, kind: "acp" } satisfies RuntimeSession;
+      handoff.resolve(
+        Response.json({ session, initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 } }),
+      );
+      await execution.exit;
+      flushSync();
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+      expect(await screen.findByRole("textbox", { name: "Message agent" })).toBeTruthy();
+    });
+
+    it("activates a quick-action session discovered before its acknowledgement without moving it", async () => {
+      localStorage.setItem(
+        "kenn-forge-workspace-terminal-layout:ws-1",
+        persistedTwoSessionWorkflowLayout(runningSession.key, reviewerSession.key),
+      );
+      const polls: Array<{ callback: () => void; delay: number | undefined }> = [];
+      capturePollingIntervals(polls);
+      const handoff = deferred<Response>();
+      const runCommand = vi.spyOn(mocks.runtime, "runCommand");
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: Request | URL | string, init?: RequestInit) => {
+          if (String(input instanceof Request ? input.url : input).includes("agent-handoff")) return handoff.promise;
+          return originalFetch(input, init);
+        }),
+      );
+      mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+      mocks.getWorkspaceRuntime.mockResolvedValue({
+        ...runtimeWithStaleSession(),
+        sessions: [runningSession, reviewerSession],
+      });
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      const helper = await screen.findByRole("tab", { name: /Helper/ });
+      const strip = helper.closest<HTMLElement>('[role="tablist"]')!;
+      await fireEvent.click(within(strip).getByRole("button", { name: "Quick actions" }));
+      const review = within(screen.getByRole("dialog", { name: "Quick actions" })).getByRole("button", {
+        name: "Review",
+      });
+      expect(review.hasAttribute("disabled")).toBe(false);
+      await fireEvent.click(review);
+      const execution = runCommand.mock.results.at(-1)!.value;
+      mocks.getWorkspaceRuntime.mockResolvedValue({
+        ...runtimeWithStaleSession(),
+        sessions: [runningSession, reviewerSession, duplicateAgentSession],
+      });
+      await waitFor(() => expect(polls.some((poll) => poll.delay === 3000)).toBe(true));
+      polls.find((poll) => poll.delay === 3000)!.callback();
+      const discovered = await within(strip).findByRole("tab", { name: /Helper 2/ });
+      expect(helper.getAttribute("aria-selected")).toBe("true");
+      expect(discovered.getAttribute("aria-selected")).toBe("false");
+
+      handoff.resolve(
+        Response.json({
+          session: duplicateAgentSession,
+          initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+        }),
+      );
+      await execution.exit;
+      await waitFor(() => expect(discovered.getAttribute("aria-selected")).toBe("true"));
+      expect(within(strip).getByRole("tab", { name: /Helper 2/ })).toBe(discovered);
+      await waitFor(() => expect(sockets.some((socket) => socket.url.includes(duplicateAgentSession.key))).toBe(true));
+    });
+
+    it.each(["mounted", "remounted"])(
+      "keeps a session promoted before acknowledgement with a %s view",
+      async (mountState) => {
+        localStorage.setItem(
+          "kenn-forge-workspace-terminal-layout:ws-1",
+          persistedTwoSessionWorkflowLayout(runningSession.key, reviewerSession.key),
+        );
+        const polls: Array<{ callback: () => void; delay: number | undefined }> = [];
+        capturePollingIntervals(polls);
+        const handoff = deferred<Response>();
+        const runCommand = vi.spyOn(mocks.runtime, "runCommand");
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal(
+          "fetch",
+          vi.fn((input: Request | URL | string, init?: RequestInit) => {
+            if (String(input instanceof Request ? input.url : input).includes("agent-handoff")) return handoff.promise;
+            return originalFetch(input, init);
+          }),
+        );
+        mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+        const initial = { ...runtimeWithStaleSession(), sessions: [runningSession, reviewerSession] };
+        mocks.getWorkspaceRuntime.mockResolvedValue(initial);
+        claimForPrs();
+        const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+        const reviewer = await screen.findByRole("tab", { name: /Reviewer/ });
+        await fireEvent.click(
+          within(reviewer.closest<HTMLElement>('[role="tablist"]')!).getByRole("button", { name: "Quick actions" }),
+        );
+        const dialog = screen.getByRole("dialog", { name: "Quick actions" });
+        await fireEvent.click(within(dialog).getByRole("button", { name: "Review" }));
+        const execution = runCommand.mock.results.at(-1)!.value;
+        const discovered = { ...initial, sessions: [runningSession, reviewerSession, duplicateAgentSession] };
+        mocks.getWorkspaceRuntime.mockResolvedValue(discovered);
+        await waitFor(() => expect(polls.some((poll) => poll.delay === 3000)).toBe(true));
+        polls.find((poll) => poll.delay === 3000)!.callback();
+        await screen.findByRole("tab", { name: /Helper 2/ });
+        const paneKey = promoteSession("prs", duplicateAgentSession.key);
+        flushSync();
+        expect(getPaneLayoutStore("prs").storedTabKeys()).toContain(paneKey);
+        const promotedLeaf = getPaneLayoutStore("prs").leafIDForTab(paneKey);
+        getPaneLayoutStore("prs").activateTab("conversation");
+        expect(getPaneLayoutStore("prs").isTabActive(paneKey)).toBe(false);
+        if (mountState === "remounted") {
+          view.unmount();
+          mocks.getWorkspaceRuntime.mockReturnValue(new Promise(() => {}));
+        }
+        handoff.resolve(
+          Response.json({
+            session: duplicateAgentSession,
+            initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+          }),
+        );
+        await execution.exit;
+        if (mountState === "remounted") {
+          render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+        }
+        await waitFor(() => expect(quickActionLaunches.has("ws-1")).toBe(false));
+        flushSync();
+        expect(getPaneLayoutStore("prs").storedTabKeys()).toContain(paneKey);
+        expect(getPaneLayoutStore("prs").leafIDForTab(paneKey)).toBe(promotedLeaf);
+        expect(getPaneLayoutStore("prs").isTabActive(paneKey)).toBe(true);
+      },
+    );
+
+    it("retains a requested split leaf after switching during a quick action", async () => {
+      const storageKey = "kenn-forge-workspace-terminal-layout:ws-1";
+      localStorage.setItem(storageKey, persistedTwoSessionWorkflowLayout(runningSession.key, reviewerSession.key));
+      const handoff = deferred<Response>();
+      const runCommand = vi.spyOn(mocks.runtime, "runCommand");
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: Request | URL | string, init?: RequestInit) => {
+          const url = String(input instanceof Request ? input.url : input);
+          if (url.includes("agent-handoff")) return handoff.promise;
+          if (url.endsWith("/workspaces/ws-2"))
+            return Promise.resolve(Response.json({ ...workspaceResponse, id: "ws-2", git_head_ref: "feature/switch" }));
+          return originalFetch(input, init);
+        }),
+      );
+      mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+      mocks.getWorkspaceRuntime.mockResolvedValue({
+        ...runtimeWithStaleSession(),
+        sessions: [runningSession, reviewerSession],
+      });
+      const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await screen.findByRole("tab", { name: /Helper/ });
+      const strips = screen.getAllByRole("tablist", { name: "Workflow group tabs" });
+      await fireEvent.click(within(strips[1]!).getByRole("button", { name: "Quick actions" }));
+      const review = within(screen.getByRole("dialog", { name: "Quick actions" })).getByRole("button", {
+        name: "Review",
+      });
+      expect(review.hasAttribute("disabled")).toBe(false);
+      await fireEvent.click(review);
+      const execution = runCommand.mock.results.at(-1)!.value;
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+      await view.rerender({ workspaceId: "ws-2" });
+      await screen.findAllByText("feature/switch");
+      handoff.resolve(
+        Response.json({
+          session: duplicateAgentSession,
+          initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+        }),
+      );
+      await execution.exit;
+      mocks.getWorkspaceRuntime.mockResolvedValue({
+        ...runtimeWithStaleSession(),
+        sessions: [runningSession, reviewerSession, duplicateAgentSession],
+      });
+      await view.rerender({ workspaceId: "ws-1" });
+      await screen.findByRole("tab", { name: /Helper 2/ });
+      const reviewer = screen.getByRole("tab", { name: /Reviewer/ });
+      const targetStrip = reviewer.closest<HTMLElement>('[role="tablist"]')!;
+      expect(
+        within(targetStrip)
+          .getByRole("tab", { name: /Helper 2/ })
+          .getAttribute("aria-selected"),
+      ).toBe("true");
+    });
+
+    it.each(["workflow", "detail", "detail menu"] as const)(
+      "honors a requested %s pane after runtime discovers a quick-action session",
+      async (surface) => {
+        localStorage.setItem(
+          "kenn-forge-workspace-terminal-layout:ws-1",
+          persistedTwoSessionWorkflowLayout(runningSession.key, reviewerSession.key),
+        );
+        const polls: Array<{ callback: () => void; delay: number | undefined }> = [];
+        capturePollingIntervals(polls);
+        const handoff = deferred<Response>();
+        const runCommand = vi.spyOn(mocks.runtime, "runCommand");
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal(
+          "fetch",
+          vi.fn((input: Request | URL | string, init?: RequestInit) => {
+            if (String(input instanceof Request ? input.url : input).includes("agent-handoff")) return handoff.promise;
+            return originalFetch(input, init);
+          }),
+        );
+        mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+        const initial = { ...runtimeWithStaleSession(), sessions: [runningSession, reviewerSession] };
+        mocks.getWorkspaceRuntime.mockResolvedValue(initial);
+        claimForPrs();
+        noteWorkspacePaneRendered("prs");
+        const layout = getPaneLayoutStore("prs");
+        const detailLeaf = layout.leafIDForTab("conversation")!;
+        // The detail pane's strip shows these controls only once it holds a session
+        // of the workspace, so promote one there first.
+        const promotedPane = sessionPaneKey("ws-1", undefined, runningSession.key);
+        if (surface !== "workflow") layout.promoteTab(promotedPane, { kind: "tab", leafID: detailLeaf });
+        render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" } });
+        const reviewer = await screen.findByRole("tab", { name: /Reviewer/ });
+        if (surface === "workflow") {
+          await fireEvent.click(
+            within(reviewer.closest<HTMLElement>('[role="tablist"]')!).getByRole("button", { name: "Quick actions" }),
+          );
+        } else {
+          const controls = render(WorkspacePaneControls, {
+            props: {
+              leaf: { type: "leaf", id: detailLeaf, tabs: ["conversation", promotedPane], activeTabKey: promotedPane },
+            },
+          });
+          await fireEvent.click(
+            await within(controls.container).findByRole("button", {
+              name: surface === "detail menu" ? "Quick actions" : "Launch session",
+            }),
+          );
+        }
+        const dialog = screen.getByRole("dialog", {
+          name: surface === "detail" ? "Launch a session" : "Quick actions",
+        });
+        const review = within(dialog).getByRole("button", { name: "Review" });
+        expect(review.hasAttribute("disabled")).toBe(false);
+        await fireEvent.click(review);
+        const handoffCommandIndex = runCommand.mock.calls.findIndex(
+          ([, options]) => options.operation === "run workspace quick action",
+        );
+        const execution = runCommand.mock.results[handoffCommandIndex]!.value;
+        mocks.getWorkspaceRuntime.mockResolvedValue({
+          ...initial,
+          sessions: [runningSession, reviewerSession, duplicateAgentSession],
+        });
+        await waitFor(() => expect(polls.some((poll) => poll.delay === 3000)).toBe(true));
+        polls.find((poll) => poll.delay === 3000)!.callback();
+        await screen.findByRole("tab", { name: /Helper 2/ });
+        handoff.resolve(
+          Response.json({
+            session: duplicateAgentSession,
+            initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+          }),
+        );
+        await execution.exit;
+        if (surface === "workflow") {
+          const targetStrip = reviewer.closest<HTMLElement>('[role="tablist"]')!;
+          await waitFor(() =>
+            expect(
+              within(targetStrip)
+                .getByRole("tab", { name: /Helper 2/ })
+                .getAttribute("aria-selected"),
+            ).toBe("true"),
+          );
+        } else {
+          const paneKey = sessionPaneKey("ws-1", undefined, duplicateAgentSession.key);
+          await waitFor(() => expect(layout.leafIDForTab(paneKey)).toBe(detailLeaf));
+          expect(layout.isTabActive(paneKey)).toBe(true);
+        }
+      },
+    );
+
+    it.each(["switch", "unmount"] as const)(
+      "keeps a user's dock move across a %s before quick-action acknowledgement",
+      async (navigation) => {
+        const storageKey = "kenn-forge-workspace-terminal-layout:ws-1";
+        localStorage.setItem(storageKey, persistedTwoSessionWorkflowLayout(runningSession.key, reviewerSession.key));
+        const polls: Array<{ callback: () => void; delay: number | undefined }> = [];
+        capturePollingIntervals(polls);
+        const handoff = deferred<Response>();
+        const runCommand = vi.spyOn(mocks.runtime, "runCommand");
+        const originalFetch = globalThis.fetch;
+        vi.stubGlobal(
+          "fetch",
+          vi.fn((input: Request | URL | string, init?: RequestInit) => {
+            const url = String(input instanceof Request ? input.url : input);
+            if (url.includes("agent-handoff")) return handoff.promise;
+            if (url.endsWith("/workspaces/ws-2"))
+              return Promise.resolve(
+                Response.json({ ...workspaceResponse, id: "ws-2", git_head_ref: "feature/switch" }),
+              );
+            return originalFetch(input, init);
+          }),
+        );
+        mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+        const initial = { ...runtimeWithStaleSession(), sessions: [runningSession, reviewerSession] };
+        const discovered = { ...initial, sessions: [runningSession, reviewerSession, duplicateAgentSession] };
+        mocks.getWorkspaceRuntime.mockResolvedValue(initial);
+        const view = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+        const reviewer = await screen.findByRole("tab", { name: /Reviewer/ });
+        await fireEvent.click(
+          within(reviewer.closest<HTMLElement>('[role="tablist"]')!).getByRole("button", { name: "Quick actions" }),
+        );
+        const review = within(screen.getByRole("dialog", { name: "Quick actions" })).getByRole("button", {
+          name: "Review",
+        });
+        expect(review.hasAttribute("disabled")).toBe(false);
+        await fireEvent.click(review);
+        const execution = runCommand.mock.results.at(-1)!.value;
+        mocks.getWorkspaceRuntime.mockResolvedValue(discovered);
+        await waitFor(() => expect(polls.some((poll) => poll.delay === 3000)).toBe(true));
+        polls.find((poll) => poll.delay === 3000)!.callback();
+        await fireEvent.click(await screen.findByRole("tab", { name: /Helper 2/ }));
+        await fireEvent.click(screen.getByRole("button", { name: "Move Helper 2 to terminal" }));
+        await waitFor(() => expect(screen.queryByRole("tab", { name: /Helper 2/ })).toBeNull());
+        const moved = JSON.parse(localStorage.getItem(storageKey)!);
+        if (navigation === "switch") {
+          mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+          await view.rerender({ workspaceId: "ws-2" });
+          await screen.findAllByText("feature/switch");
+        } else {
+          view.unmount();
+        }
+        const runtimeRefresh = deferred<typeof discovered>();
+        mocks.getWorkspaceRuntime.mockReturnValue(runtimeRefresh.promise);
+        handoff.resolve(
+          Response.json({
+            session: duplicateAgentSession,
+            initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+          }),
+        );
+        await execution.exit;
+        if (navigation === "switch") await view.rerender({ workspaceId: "ws-1" });
+        else render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+        await waitFor(() => expect(quickActionLaunches.has("ws-1")).toBe(false));
+        const presented = JSON.parse(localStorage.getItem(storageKey)!);
+        expect(presented.sessionRegions[duplicateAgentSession.key]).toBe("terminal");
+        expect(presented.terminalGroups).toEqual(moved.terminalGroups);
+        runtimeRefresh.resolve(discovered);
+        await screen.findByRole("tab", { name: /Reviewer/ });
+        expect(JSON.parse(localStorage.getItem(storageKey)!).sessionRegions[duplicateAgentSession.key]).toBe(
+          "terminal",
+        );
+      },
+    );
+
+    it("preserves saved dock grouping across an unmount while a quick action waits", async () => {
+      const storageKey = "kenn-forge-workspace-terminal-layout:ws-1";
+      const saved = JSON.parse(persistedSplitWorkflowLayout(runningSession.key, "terminal"));
+      saved.workflowMode = "grid";
+      saved.tree = {
+        type: "split",
+        id: "saved-dock-split",
+        direction: "horizontal",
+        ratio: 0.5,
+        first: { type: "leaf", id: "saved-helper", sessionKey: runningSession.key },
+        second: { type: "leaf", id: "saved-shell", sessionKey: runningShellSession.key },
+      };
+      saved.terminalGroups = [
+        {
+          id: "saved-dock-group",
+          activeSessionKey: runningSession.key,
+          tree: saved.tree,
+        },
+      ];
+      saved.activeTerminalGroupID = "saved-dock-group";
+      saved.activeSessionKey = runningSession.key;
+      saved.sessionRegions[runningShellSession.key] = "terminal";
+      saved.sessionRegions[reviewerSession.key] = "workflow";
+      saved.customSessionLabels[reviewerSession.key] = "My reviewer";
+      localStorage.setItem(storageKey, JSON.stringify(saved));
+      localStorage.setItem("kenn-forge-workspace-active-tab:ws-1", "home");
+      const handoff = deferred<Response>();
+      const runCommand = vi.spyOn(mocks.runtime, "runCommand");
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: Request | URL | string, init?: RequestInit) => {
+          if (String(input instanceof Request ? input.url : input).includes("agent-handoff")) return handoff.promise;
+          return originalFetch(input, init);
+        }),
+      );
+      const authoritativeRuntime = {
+        ...runtimeWithStaleSession(),
+        sessions: [runningSession, runningShellSession, reviewerSession],
+      };
+      mocks.getWorkspaceRuntime.mockReturnValue(new Promise(() => {}));
+      runWorkspaceQuickAction(mocks.runtime, "ws-1", "pull_request", {
+        label: "Review",
+        agent: "helper",
+        prompt: "Review this change",
+      });
+      const execution = runCommand.mock.results.at(-1)!.value;
+      const firstView = render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await screen.findByText("Launching helper...");
+      const placed = JSON.parse(localStorage.getItem(storageKey)!);
+      expect(placed.workflowMode).toBe("grid");
+      firstView.unmount();
+
+      const runtimeRefresh = deferred<typeof authoritativeRuntime>();
+      mocks.getWorkspaceRuntime.mockReturnValue(runtimeRefresh.promise);
+      handoff.resolve(
+        Response.json({
+          session: runningSession,
+          initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+        }),
+      );
+      await execution.exit;
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1" } });
+      await waitFor(() => expect(quickActionLaunches.has("ws-1")).toBe(false));
+      const presented = JSON.parse(localStorage.getItem(storageKey)!);
+      expect(presented.sessionRegions).toEqual(placed.sessionRegions);
+      expect(presented.terminalGroups).toEqual(placed.terminalGroups);
+      expect(presented.workflowMode).toBe("grid");
+      expect(presented.customSessionLabels).toEqual(placed.customSessionLabels);
+
+      runtimeRefresh.resolve(authoritativeRuntime);
+      await screen.findByRole("tab", { name: /Reviewer/ });
+      expect(JSON.parse(localStorage.getItem(storageKey)!).terminalGroups).toEqual(placed.terminalGroups);
+    });
+
+    it("retains saved session layout before handoff runtime hydration", async () => {
+      const storageKey = "kenn-forge-workspace-terminal-layout:ws-1";
+      const saved = JSON.parse(persistedSplitWorkflowLayout(runningSession.key));
+      saved.customSessionLabels = { [runningSession.key]: "My agent" };
+      localStorage.setItem(storageKey, JSON.stringify(saved));
+      const runtimeRefresh = deferred<ReturnType<typeof runtimeWithLaunchTargetsOnly>>();
+      mocks.getWorkspaceRuntime.mockReturnValue(runtimeRefresh.promise);
+      const session = { ...duplicateAgentSession, kind: "acp" } satisfies RuntimeSession;
+      claimForPrs();
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+      await screen.findByText("Loading workspace runtime...");
+      expect(JSON.parse(localStorage.getItem(storageKey)!).customSessionLabels[runningSession.key]).toBe("My agent");
+      quickActionLaunches.set("ws-1", { targetKey: "helper", session });
+      await screen.findByRole("textbox", { name: "Message agent" });
+      const layout = JSON.parse(localStorage.getItem(storageKey)!);
+      expect(layout.customSessionLabels[runningSession.key]).toBe("My agent");
+      expect(layout.sessionRegions[runningSession.key]).toBe("workflow");
+
+      runtimeRefresh.resolve({ ...runtimeWithLaunchTargetsOnly(), sessions: [session] });
+      await waitFor(() => {
+        const authoritativeLayout = JSON.parse(localStorage.getItem(storageKey)!);
+        expect(authoritativeLayout.customSessionLabels[runningSession.key]).toBeUndefined();
+        expect(authoritativeLayout.sessionRegions[runningSession.key]).toBeUndefined();
+      });
     });
 
     it("runs a configured quick action from the launcher and closes it", async () => {
@@ -5449,7 +7712,11 @@ describe("WorkspaceTerminalView", () => {
         }),
       );
       mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
-      runWorkspaceQuickAction(mocks.runtime, "ws-1", { label: "Review", agent: "codex", prompt: "Review this change" });
+      runWorkspaceQuickAction(mocks.runtime, "ws-1", "pull_request", {
+        label: "Review",
+        agent: "codex",
+        prompt: "Review this change",
+      });
       const execution = runCommand.mock.results.at(-1)!.value;
       claimForPrs();
       render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
@@ -5469,9 +7736,47 @@ describe("WorkspaceTerminalView", () => {
       await screen.findByRole("dialog", { name: "Launch a session" });
     });
 
+    it("consumes a completed quick-action handoff when reopened after its session exits", async () => {
+      const runCommand = vi.spyOn(mocks.runtime, "runCommand");
+      const originalFetch = globalThis.fetch;
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: Request | URL | string, init?: RequestInit) => {
+          if (String(input instanceof Request ? input.url : input).includes("agent-handoff")) {
+            return Promise.resolve(
+              Response.json({
+                session: runningSession,
+                initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+              }),
+            );
+          }
+          return originalFetch(input, init);
+        }),
+      );
+      runWorkspaceQuickAction(mocks.runtime, "ws-1", "pull_request", {
+        label: "Review",
+        agent: "helper",
+        prompt: "Review this change",
+      });
+      await runCommand.mock.results.at(-1)!.value.exit;
+      expect(quickActionLaunches.get("ws-1")?.session).toEqual(runningSession);
+
+      // The session has exited while the workspace was not mounted.
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+      claimForPrs();
+      render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
+
+      await waitFor(() => expect(mocks.getWorkspaceRuntime).toHaveBeenCalled());
+      await waitFor(() => expect(quickActionLaunches.has("ws-1")).toBe(false));
+      await waitFor(() => expect(screen.queryByText(/Launching Helper/)).toBeNull());
+      expect(screen.queryByRole("dialog", { name: "Launch a session" })).toBeNull();
+      expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
+    });
+
     it("keeps the launcher closed after a quick action succeeds and its session exits", async () => {
       const eventSources = installEventSourceRecorder();
       const handoff = deferred<Response>();
+      const acpSession = { ...runningSession, kind: "acp", target_key: "helper" } satisfies RuntimeSession;
       const runCommand = vi.spyOn(mocks.runtime, "runCommand");
       const originalFetch = globalThis.fetch;
       vi.stubGlobal(
@@ -5483,8 +7788,13 @@ describe("WorkspaceTerminalView", () => {
           return originalFetch(input, init);
         }),
       );
+      mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
       mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
-      runWorkspaceQuickAction(mocks.runtime, "ws-1", { label: "Review", agent: "codex", prompt: "Review this change" });
+      runWorkspaceQuickAction(mocks.runtime, "ws-1", "pull_request", {
+        label: "Review",
+        agent: "helper",
+        prompt: "Review this change",
+      });
       const execution = runCommand.mock.results.at(-1)!.value;
       claimForPrs();
       render(WorkspaceTerminalView, { props: { workspaceId: "ws-1", paneSurface: "prs" as const } });
@@ -5496,18 +7806,36 @@ describe("WorkspaceTerminalView", () => {
       expect(screen.queryByRole("dialog", { name: "Launch a session" })).toBeNull();
       expect(mocks.launchWorkspaceSession).not.toHaveBeenCalled();
 
+      expect(screen.getByRole("status", { name: "Launching Helper..." })).toBeTruthy();
+      hostedWorkspaceLauncher("prs")!();
+      const pendingLauncher = await screen.findByRole("dialog", { name: "Launch a session" });
+      expect(within(pendingLauncher).getByRole("button", { name: "Review" }).hasAttribute("disabled")).toBe(true);
+      expect(within(pendingLauncher).getByRole("button", { name: "Helper" }).hasAttribute("disabled")).toBe(false);
+      expect(within(pendingLauncher).getByRole("status").textContent?.trim()).toBe("Launching Helper...");
+      expect(screen.queryByRole("status", { name: "Launching Helper..." })).toBeNull();
+      await fireEvent.click(within(pendingLauncher).getByRole("button", { name: "Close", exact: true }));
+      const runtimeRefresh = deferred<ReturnType<typeof runtimeWithLaunchTargetsOnly>>();
+      mocks.getWorkspaceRuntime.mockReturnValue(runtimeRefresh.promise);
       handoff.resolve(
         Response.json({
-          session: runningSession,
-          initial_message: { state: "delivered", target_key: "codex", message_bytes: 18 },
+          session: acpSession,
+          initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
         }),
       );
       // The handoff response can precede the next three-second runtime poll.
       await execution.exit;
       flushSync();
+      expect(await screen.findByRole("textbox", { name: "Message agent" })).toBeTruthy();
+      expect(screen.queryByText("Launching Helper...")).toBeNull();
       expect(screen.queryByRole("dialog", { name: "Launch a session" })).toBeNull();
 
-      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithStaleSession());
+      hostedWorkspaceLauncher("prs")!();
+      const readyLauncher = await screen.findByRole("dialog", { name: "Launch a session" });
+      expect(within(readyLauncher).getByRole("button", { name: "Review" }).hasAttribute("disabled")).toBe(false);
+      await fireEvent.click(within(readyLauncher).getByRole("button", { name: "Close", exact: true }));
+
+      runtimeRefresh.resolve({ ...runtimeWithLaunchTargetsOnly(), sessions: [acpSession] });
+      mocks.getWorkspaceRuntime.mockResolvedValue({ ...runtimeWithStaleSession(), sessions: [acpSession] });
       await waitFor(() =>
         expect(latestWorkspaceEventListeners(eventSources)["reconnect.stale"]).toBeTypeOf("function"),
       );
@@ -5545,6 +7873,7 @@ describe("WorkspaceTerminalView", () => {
             .contains(screen.getByRole("dialog", { name: "Launch a session" })),
         ).toBe(true);
         expect(screen.queryByRole("tab", { name: "Home" })).toBeNull();
+        if (paneSurface === "prs") expect(coreActions).not.toHaveBeenCalled();
       },
     );
 
@@ -5764,6 +8093,55 @@ describe("WorkspaceTerminalView", () => {
 
       await waitFor(() => expect(screen.queryByRole("dialog", { name: /Launch a session/ })).toBeNull());
       await waitFor(() => expect(document.querySelector(".sole-embedded-session")).not.toBeNull());
+    });
+
+    it("shows a launch on its card while the launcher is open and in the frame once it closes", async () => {
+      const launchRequest = deferred<typeof runningSession>();
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+      mocks.launchWorkspaceSession.mockReturnValue(launchRequest.promise);
+      claimForPrs();
+
+      render(WorkspaceTerminalView, {
+        props: {
+          workspaceId: "ws-1",
+          paneSurface: "prs" as const,
+        },
+      });
+
+      const dialog = await screen.findByRole("dialog", { name: /Launch a session/ });
+      await fireEvent.click(within(dialog).getByRole("button", { name: /Helper/ }));
+      await waitFor(() => expect(mocks.launchWorkspaceSession).toHaveBeenCalledTimes(1));
+
+      expect(within(dialog).getByRole("status").textContent?.trim()).toBe("Launching Helper...");
+      expect(screen.queryByRole("status", { name: "Launching Helper..." })).toBeNull();
+
+      await fireEvent.click(within(dialog).getByRole("button", { name: "Close", exact: true }));
+
+      expect(screen.queryByRole("dialog", { name: /Launch a session/ })).toBeNull();
+      expect(screen.getByRole("status", { name: "Launching Helper..." })).toBeTruthy();
+
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithStaleSession());
+      launchRequest.resolve(runningSession);
+      await waitFor(() => expect(screen.queryByRole("status", { name: "Launching Helper..." })).toBeNull());
+    });
+
+    it("keeps the frame status when the open launcher has no card for the launching target", async () => {
+      mocks.getWorkspaceRuntime.mockResolvedValue(runtimeWithLaunchTargetsOnly());
+      claimForPrs();
+
+      render(WorkspaceTerminalView, {
+        props: { workspaceId: "ws-1", paneSurface: "prs" as const },
+      });
+
+      await screen.findByRole("dialog", { name: /Launch a session/ });
+      beginWorkspaceCreate(workspaceItemIdentity, "retired-agent");
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: /Launch a session/ })).toBeNull());
+
+      hostedWorkspaceLauncher("prs")!();
+
+      const dialog = await screen.findByRole("dialog", { name: /Launch a session/ });
+      expect(within(dialog).getByRole("status").textContent?.trim()).toBe("");
+      expect(screen.getByRole("status", { name: "Launching retired-agent..." })).toBeTruthy();
     });
 
     it("takes back an auto-opened launcher once a session shows up", async () => {
@@ -6323,6 +8701,49 @@ describe("WorkspaceTerminalView", () => {
       expect(focusTarget.isConnected).toBe(true);
     });
 
+    it.each(["New terminal", "Split terminal right", "Split terminal down"])(
+      "counts a %s launch from the external dock",
+      async (action) => {
+        localStorage.setItem(
+          "kenn-forge-workspace-terminal-layout:ws-1",
+          JSON.stringify({
+            version: 1,
+            open: true,
+            dock: "bottom",
+            height: 300,
+            activeSessionKey: "ws-1_shell_a",
+            tree: { type: "leaf", id: "dock-leaf", sessionKey: "ws-1_shell_a" },
+            sessionRegions: { "ws-1:helper": "workflow", "ws-1_shell_a": "terminal" },
+          }),
+        );
+        mocks.getWorkspaceRuntime.mockResolvedValue({
+          launch_targets: [],
+          sessions: [runningSession, runningShellSession],
+        });
+        mocks.launchWorkspaceSession.mockResolvedValue(relaunchedShellSession);
+        claimForPrs();
+        noteWorkspacePaneRendered("prs");
+        promoteSession("prs", "ws-1:helper");
+        render(WorkspaceTerminalView, {
+          props: { workspaceId: "ws-1", paneSurface: "prs", hostVisible: false },
+        });
+        const dock = await screen.findByRole("region", { name: "Terminal panel" });
+        expect(dock.closest(".terminal-view")).toBeNull();
+        expect(coreActions).not.toHaveBeenCalled();
+
+        await fireEvent.click(within(dock).getByRole("button", { name: action }));
+        await waitFor(() =>
+          expect(mocks.launchWorkspaceSession).toHaveBeenCalledWith("ws-1", "plain_shell", { region: "terminal" }),
+        );
+        await waitFor(() =>
+          expect(coreActions).toHaveBeenCalledExactlyOnceWith(
+            { event: "workspace_opened", properties: { item_type: "pull_request", surface: "web" } },
+            expect.anything(),
+          ),
+        );
+      },
+    );
+
     it("gives a parked row-only dock the sole workspace actions and live dialogs", async () => {
       localStorage.setItem(
         "kenn-forge-workspace-terminal-layout:ws-1",
@@ -6386,8 +8807,10 @@ describe("WorkspaceTerminalView", () => {
       expect(layout.externalInputActive()).toBe(false);
       expect(externalDock.classList.contains("input-active")).toBe(false);
 
-      render(WorkspacePaneControls, { props: { showStripActions: false } });
-      expect(screen.getAllByRole("button", { name: /^Delete workspace / })).toHaveLength(1);
+      // Delete sits in every pane of the workspace, so a second pane's controls
+      // offer it too.
+      render(WorkspacePaneControls);
+      expect(screen.getAllByRole("button", { name: /^Delete workspace / })).toHaveLength(2);
       expect(screen.getAllByRole("button", { name: "Workspace controls" })).toHaveLength(2);
 
       await fireEvent.click(within(externalDock).getByRole("button", { name: /^Delete workspace / }));

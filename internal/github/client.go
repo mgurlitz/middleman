@@ -9,8 +9,9 @@ import (
 	"strings"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"go.kenn.io/forge/internal/tokenauth"
+	"go.kenn.io/forge/internal/tracing"
 	"go.kenn.io/forge/platform"
 	platformgithub "go.kenn.io/forge/platform/github"
 )
@@ -47,6 +48,8 @@ type Client interface {
 	GetCombinedStatus(ctx context.Context, owner, repo, ref string) (*gh.CombinedStatus, error)
 	ListCheckRunsForRef(ctx context.Context, owner, repo, ref string) ([]*gh.CheckRun, error)
 	ListWorkflowRunsForHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]*gh.WorkflowRun, error)
+	ListAllWorkflowRunsForHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]*gh.WorkflowRun, error)
+	GetRequiredChecks(ctx context.Context, owner, repo, branch string) (platformgithub.RequiredChecks, error)
 	ApproveWorkflowRun(ctx context.Context, owner, repo string, runID int64) error
 	CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*gh.IssueComment, error)
 	EditIssueComment(ctx context.Context, owner, repo string, commentID int64, body string) (*gh.IssueComment, error)
@@ -76,7 +79,8 @@ type Client interface {
 	DismissReview(ctx context.Context, owner, repo string, number int, reviewID int64, message string) (*gh.PullRequestReview, error)
 	MarkPullRequestReadyForReview(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, error)
 	ConvertPullRequestToDraft(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, error)
-	MergePullRequest(ctx context.Context, owner, repo string, number int, commitTitle, commitMessage, method, expectedHeadSHA string) (*gh.PullRequestMergeResult, error)
+	MergePullRequest(ctx context.Context, owner, repo string, number int, commitTitle, commitMessage, method, expectedHeadSHA string, bypassRules bool) (*gh.PullRequestMergeResult, error)
+	MergePullRequestSync(ctx context.Context, owner, repo string, number int, commitTitle, commitMessage, method, expectedHeadSHA string) (*gh.PullRequestMergeResult, error)
 	EditPullRequest(ctx context.Context, owner, repo string, number int, opts platformgithub.EditPullRequestOpts) (*gh.PullRequest, error)
 	EditIssue(ctx context.Context, owner, repo string, number int, state string) (*gh.Issue, error)
 	EditIssueContent(ctx context.Context, owner, repo string, number int, title *string, body *string) (*gh.Issue, error)
@@ -112,6 +116,14 @@ type markdownImageClient interface {
 	GetMarkdownImage(
 		ctx context.Context, owner, repo, sourceURL string,
 	) (platform.MarkdownImage, error)
+}
+
+// markdownMediaClient streams video attachments with the credential that owns
+// the repository, for the same reason as markdownImageClient.
+type markdownMediaClient interface {
+	OpenMarkdownMedia(
+		ctx context.Context, owner, repo, sourceURL, byteRange string,
+	) (platform.MarkdownMedia, error)
 }
 
 type conditionalPullRequestGetter interface {
@@ -252,7 +264,7 @@ func NewClient(
 		}
 	}
 	readBase := wrapQuota(
-		WrapSyncBudgetTransport(http.DefaultTransport, budget),
+		WrapSyncBudgetTransport(tracing.HTTPTransport(nil), budget),
 		options.readIdentity,
 	)
 	authRT := platform.AuthTransport{
@@ -263,7 +275,7 @@ func NewClient(
 		AllowedOrigin:       allowedOrigin,
 		TokenContext:        githubCredentialContext,
 	}
-	et := &etagTransport{base: authRT}
+	et := &etagTransport{base: newRevalidatingTransport(authRT)}
 	httpClient := &http.Client{Transport: wrapPublicGitHubAPIGuard(et)}
 	writeBudget := budget
 	if options.notificationBudget != nil {
@@ -275,7 +287,7 @@ func NewClient(
 	// budget. The budget transport is context-gated: foreground mutations
 	// stay uncharged.
 	mutationAuthRT.Base = wrapQuota(
-		WrapSyncBudgetTransport(http.DefaultTransport, writeBudget),
+		WrapSyncBudgetTransport(tracing.HTTPTransport(nil), writeBudget),
 		options.writeIdentity,
 	)
 	var mutationBase http.RoundTripper = mutationAuthTransport{base: mutationAuthRT}
@@ -294,7 +306,7 @@ func NewClient(
 	)}
 	notificationAuthRT := authRT
 	notificationAuthRT.Base = wrapQuota(
-		WrapSyncBudgetTransport(http.DefaultTransport, writeBudget),
+		WrapSyncBudgetTransport(tracing.HTTPTransport(nil), writeBudget),
 		options.writeIdentity,
 	)
 	var notificationRoundTripper http.RoundTripper = mutationAuthTransport{
@@ -316,7 +328,7 @@ func NewClient(
 	return platformgithub.NewClient(platformgithub.ClientConfig{
 		Host: platformHost, Read: httpClient, Write: writeHTTPClient,
 		Notifications:  notificationHTTPClient,
-		MarkdownImages: &http.Client{Transport: wrapPublicGitHubAPIGuard(http.DefaultTransport)},
+		MarkdownImages: &http.Client{Transport: wrapPublicGitHubAPIGuard(tracing.HTTPTransport(nil))},
 		Clock:          time.Now, APIBase: apiBase, UploadBase: uploadBase, GraphQLEndpoint: graphQL,
 		ReadRate: githubRateObserver(rateTracker), NotificationRate: githubRateObserver(options.notificationRateTracker),
 		ViewerCacheTTL:  authenticatedViewerLoginTTL,
@@ -325,6 +337,7 @@ func NewClient(
 		OwnerContext:    tokenauth.WithGitHubOwner,
 		GraphQLContext:  func(ctx context.Context) context.Context { return withQuotaResource(ctx, QuotaResourceGraphQL) },
 		InvalidateETags: et.invalidateRepo,
+		ListETags:       et,
 		Warning:         slog.Warn,
 		Progress: func(owner, repo, kind string) platformgithub.Progress {
 			ref := RepoRef{Owner: owner, Name: repo, PlatformHost: platformHost}

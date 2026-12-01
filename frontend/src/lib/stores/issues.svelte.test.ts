@@ -1,7 +1,11 @@
+import { GeneratedProblemResponse } from "../api/runtime.js";
+import { makeGeneratedClient } from "../testing/generated-client.js";
+import { makeGeneratedClientFromRouteMocks } from "../testing/test/route-mock-client.js";
+import { startTestTelemetry } from "../testing/telemetry.js";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { OwnedAppRuntime } from "../app/runtime.js";
-import type { Issue, IssueDetail } from "../api/types.js";
+import type { Issue, IssueDetail, IssuesParams } from "../api/types.js";
 import type { GeneratedClient } from "../api/generated-api.js";
 import * as appClient from "../api/generated/index.js";
 import { mockSettings } from "../../test/mockApiFetch.js";
@@ -20,6 +24,11 @@ function createIssuesStore(options: TestIssuesStoreOptions) {
   const { client, ...storeOptions } = options;
   runtime = makeTestAppRuntime(client);
   return createRuntimeIssuesStore({ ...storeOptions, runtime });
+}
+
+async function loadIssues(store: ReturnType<typeof createIssuesStore>): Promise<void> {
+  store.loadIssues();
+  await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
 }
 
 async function loadIssueDetail(
@@ -82,6 +91,117 @@ function issue(id: number, author: string, provider = "github"): Issue {
     },
   } as Issue;
 }
+
+describe("issues store paging", () => {
+  it.each(["closed", "open"])("bounds the %s list unless it is open", async (state) => {
+    const get = vi.fn(async () => []);
+    const store = createIssuesStore({ client: makeGeneratedClient({ IssuesService: { listIssues: get } }) });
+    store.setIssueFilterState(state);
+    await loadIssues(store);
+    expect(get).toHaveBeenLastCalledWith(
+      state === "open" ? { state: "open" } : { state, limit: 200 },
+      expect.anything(),
+    );
+  });
+
+  it("uses the grown issue page for list reads and reconciliation", async () => {
+    const rows = Array.from({ length: 400 }, (_, index) => issue(index + 1, "alice"));
+    const get = vi.fn(async (query?: IssuesParams) => rows.slice(0, query?.limit));
+    const store = createIssuesStore({ client: makeGeneratedClient({ IssuesService: { listIssues: get } }) });
+    store.setIssueFilterState("closed");
+    await loadIssues(store);
+
+    store.loadMoreIssues();
+    expect(store.isIssueListLoadingMore()).toBe(true);
+    await vi.waitFor(() => expect(store.getIssues()).toHaveLength(400));
+    expect(store.isIssueListLoadingMore()).toBe(false);
+    expect(get).toHaveBeenLastCalledWith({ state: "closed", limit: 400 }, expect.anything());
+
+    await runtime!.runCommand(store.reconcileIssuesEffect(), {
+      operation: "reconcile paged issues",
+      safeContext: {},
+      onFailure: () => {},
+    }).exit;
+    expect(get).toHaveBeenLastCalledWith({ state: "closed", limit: 400 }, expect.anything());
+  });
+
+  it.each(["starred", "repo", "involves me", "unassigned", "referenced by PR"])(
+    "resets the grown page after changing %s",
+    async (filter) => {
+      const get = vi.fn(async (query?: IssuesParams) =>
+        Array.from({ length: query?.limit ?? 0 }, (_, index) => issue(index + 1, "alice")),
+      );
+      let repo: string | undefined;
+      const store = createIssuesStore({
+        client: makeGeneratedClient({ IssuesService: { listIssues: get } }),
+        getGlobalRepo: () => repo,
+        supportsIssuePRReferences: () => true,
+      });
+      store.setIssueFilterState("closed");
+      await loadIssues(store);
+      store.loadMoreIssues();
+      await vi.waitFor(() => expect(store.getIssues()).toHaveLength(400));
+
+      if (filter === "starred") store.setIssueFilterStarred(true);
+      if (filter === "repo") repo = "acme/widgets";
+      if (filter === "involves me") store.setInvolvesMe("require");
+      if (filter === "unassigned") store.setUnassigned("require");
+      if (filter === "referenced by PR") store.setReferencedByPR("require");
+      await loadIssues(store);
+      expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 200 }), expect.anything());
+      expect(store.getIssues()).toHaveLength(200);
+    },
+  );
+
+  it("reloads from the first page with Hide bots applied on the server", async () => {
+    const rows = Array.from({ length: 400 }, (_, index) => issue(index + 1, "alice"));
+    const get = vi.fn(async (query?: IssuesParams) => rows.slice(0, query?.limit));
+    const store = createIssuesStore({ client: makeGeneratedClient({ IssuesService: { listIssues: get } }) });
+    store.setIssueFilterState("closed");
+    await loadIssues(store);
+    store.loadMoreIssues();
+    await vi.waitFor(() => expect(store.getIssues()).toHaveLength(400));
+    get.mockClear();
+    // A saved Hide bots that arrives after the first page reloads it; a new filter starts from the first page.
+    store.hydrateDefaults({ hide_bots: true });
+    await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
+    expect(get).toHaveBeenLastCalledWith({ state: "closed", limit: 200, hide_bots: true }, expect.anything());
+  });
+
+  it("retains issues and offers retry after a failed load more", async () => {
+    const rows = Array.from({ length: 400 }, (_, index) => issue(index + 1, "alice"));
+    const get = vi.fn(async (query?: IssuesParams) => rows.slice(0, query?.limit));
+    const store = createIssuesStore({ client: makeGeneratedClient({ IssuesService: { listIssues: get } }) });
+    store.setIssueFilterState("closed");
+    await loadIssues(store);
+    get.mockRejectedValueOnce(
+      new GeneratedProblemResponse(
+        { code: "badRequest", status: 400, title: "Bad request" },
+        Response.json({}, { status: 400 }),
+      ),
+    );
+    store.loadMoreIssues();
+    await vi.waitFor(() => expect(store.isIssueListLoadingMore()).toBe(false));
+    expect(store.getMoreRows().problem).toMatchObject({ retryable: true });
+    expect(getFlash()).toBeNull();
+    expect(store.getIssues()).toHaveLength(200);
+  });
+
+  it("sends required and excluded labels to the server and reloads on each change", async () => {
+    const get = vi.fn(async () => [issue(1, "alice")]);
+    const store = createIssuesStore({ client: makeGeneratedClient({ IssuesService: { listIssues: get } }) });
+    await loadIssues(store);
+    const lastQuery = () => (get.mock.calls.at(-1) as unknown as [Record<string, unknown>])[0];
+
+    store.cycleLabelFilter("Bug");
+    await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
+    expect(lastQuery()).toMatchObject({ labels: ["Bug"] });
+    store.cycleLabelFilter("Bug");
+    await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
+    expect(lastQuery()).toMatchObject({ exclude_labels: ["Bug"] });
+    expect(lastQuery()).not.toHaveProperty("labels");
+  });
+});
 
 describe("issues store bot visibility", () => {
   it("hydrates the persisted preference and hides bot-authored issues", async () => {
@@ -204,7 +324,7 @@ function issueDetail(): IssueDetail {
 }
 
 function mockClient(overrides: Partial<GeneratedClient> = {}): GeneratedClient {
-  return {
+  const client = {
     GET: vi.fn(),
     POST: vi.fn(),
     PUT: vi.fn(),
@@ -214,10 +334,56 @@ function mockClient(overrides: Partial<GeneratedClient> = {}): GeneratedClient {
     HEAD: vi.fn(),
     TRACE: vi.fn(),
     ...overrides,
-  } as unknown as GeneratedClient;
+  };
+  const generated = makeGeneratedClientFromRouteMocks(client);
+  return {
+    ...generated,
+    RepositoriesService: { ...generated.RepositoriesService, recordUntrackedRepoOpen: vi.fn(async () => undefined) },
+  };
 }
 
 describe("createIssuesStore", () => {
+  it("records the initial detail selection once across refreshes", async () => {
+    const record = vi.fn(async () => undefined);
+    const get = vi.fn(async () => issueDetail());
+    const store = createIssuesStore({
+      client: makeGeneratedClient({
+        IssuesService: { getIssue: get },
+        RepositoriesService: { recordUntrackedRepoOpen: record },
+      }),
+    });
+    const ref = { provider: "github", platformHost: "github.com", repoPath: "acme/widget", sync: false } as const;
+    await loadIssueDetail(store, "acme", "widget", 7, ref);
+    await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(1));
+    await loadIssueDetail(store, "acme", "widget", 7, ref);
+    expect(record).toHaveBeenCalledTimes(1);
+    await loadIssueDetail(store, "acme", "widget", 7, { ...ref, repositoryKey: { kind: "id", id: 1002 } });
+    expect(record).toHaveBeenCalledTimes(1);
+    store.endIssueVisit();
+    await loadIssueDetail(store, "acme", "widget", 7, ref);
+    await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(2));
+    expect(record).toHaveBeenCalledWith(
+      { provider: "github", host: "github.com", owner: "acme", name: "widget", item_type: "issue", number: 7 },
+      expect.anything(),
+    );
+  });
+
+  it("records a visit even when the detail read fails", async () => {
+    const record = vi.fn(async () => undefined);
+    const problem = { code: "repoNotFound", status: 404, title: "Not found" };
+    const get = vi
+      .fn()
+      .mockRejectedValue(new GeneratedProblemResponse(problem, Response.json(problem, { status: 404 })));
+    const store = createIssuesStore({
+      client: makeGeneratedClient({
+        IssuesService: { getIssue: get },
+        RepositoriesService: { recordUntrackedRepoOpen: record },
+      }),
+    });
+    await loadIssueDetail(store, "acme", "widget", 7, { provider: "github", repoPath: "acme/widget", sync: false });
+    await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(1));
+  });
+
   it("does not install a response from a different repository", async () => {
     const store = createIssuesStore({
       client: mockClient({ GET: vi.fn().mockResolvedValue({ data: issueDetail() }) }),
@@ -371,7 +537,7 @@ describe("createIssuesStore", () => {
     expect(store.getIssueDetail()?.issue.Number).toBe(8);
   });
 
-  it("reports when a bounded list filled the requested chunk", async () => {
+  it("reports a capped closed list and keeps its explicit limit during reconciliation", async () => {
     const get = vi.fn(async () => ({
       data: Array.from({ length: 30 }, (_, index) => issue(index + 1, "alice")),
       error: undefined,
@@ -380,6 +546,7 @@ describe("createIssuesStore", () => {
       client: mockClient({ GET: get }),
     });
 
+    store.setIssueFilterState("closed");
     store.loadIssues({ limit: 30 });
     await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
 
@@ -465,7 +632,7 @@ describe("createIssuesStore", () => {
     const get = vi.fn(async () => ({ data: [], error: undefined }));
     const store = createIssuesStore({ client: { GET: get } as unknown as GeneratedClient });
 
-    store.setInvolvesMe(true);
+    store.setInvolvesMe("require");
     store.loadIssues();
     await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
 
@@ -482,7 +649,7 @@ describe("createIssuesStore", () => {
     const get = vi.fn(async () => ({ data: [], error: undefined }));
     const store = createIssuesStore({ client: { GET: get } as unknown as GeneratedClient });
 
-    store.setUnassigned(true);
+    store.setUnassigned("require");
     store.loadIssues();
     await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
 
@@ -502,7 +669,7 @@ describe("createIssuesStore", () => {
       supportsIssuePRReferences: () => true,
     });
 
-    store.setReferencedByPR(true);
+    store.setReferencedByPR("require");
     store.loadIssues();
     await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
 
@@ -513,6 +680,33 @@ describe("createIssuesStore", () => {
         params: { query: expect.objectContaining({ referenced_by_pr: true }) },
       }),
     );
+  });
+
+  it("persists and sends the opposite of each issue filter", async () => {
+    const get = vi.fn(async () => ({ data: [], error: undefined }));
+    const options = { client: { GET: get } as unknown as GeneratedClient, supportsIssuePRReferences: () => true };
+    const store = createIssuesStore(options);
+
+    store.setInvolvesMe("exclude");
+    store.setUnassigned("exclude");
+    store.setReferencedByPR("exclude");
+    store.loadIssues();
+    await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
+
+    expect(localStorage.getItem(involvesMeFilterStorageKey("issues"))).toBe("0");
+    expect(localStorage.getItem(unassignedFilterStorageKey("issues"))).toBe("0");
+    expect(localStorage.getItem(issuePRReferenceFilterStorageKey())).toBe("0");
+    const query = (get.mock.calls.at(-1) as unknown as [string, { params: { query: Record<string, unknown> } }])[1]
+      .params.query;
+    expect(query).toMatchObject({ not_involves_me: true, assigned: true, not_referenced_by_pr: true });
+    expect(query).not.toHaveProperty("involves_me");
+    expect(query).not.toHaveProperty("unassigned");
+    expect(query).not.toHaveProperty("referenced_by_pr");
+
+    const reloaded = createIssuesStore(options);
+    expect(reloaded.getInvolvesMe()).toBe("exclude");
+    expect(reloaded.getUnassigned()).toBe("exclude");
+    expect(reloaded.getReferencedByPR()).toBe("exclude");
   });
 
   it("keeps the preference dormant in an unsupported provider scope", async () => {
@@ -526,7 +720,7 @@ describe("createIssuesStore", () => {
     store.loadIssues();
     await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
 
-    expect(store.getReferencedByPR()).toBe(true);
+    expect(store.getReferencedByPR()).toBe("require");
     expect(store.canFilterReferencedByPR()).toBe(false);
     expect(get).toHaveBeenCalledWith(
       "/issues",
@@ -742,6 +936,200 @@ describe("createIssuesStore", () => {
     expect(onSettled).toHaveBeenCalledOnce();
   });
 
+  it("keeps reading the cache while a provider poll is pending and re-reads it when the poll lands", async () => {
+    vi.useFakeTimers();
+    const comment = (id: number, body: string): IssueDetail["events"][number] => ({
+      ID: id,
+      IssueID: 7,
+      EventType: "issue_comment",
+      Author: "alice",
+      Body: body,
+      CreatedAt: "2026-01-01T00:00:00Z",
+      DedupeKey: `comment:${id}`,
+      DirectURL: "",
+      MetadataJSON: "",
+      PlatformExternalID: String(id),
+      PlatformID: 1,
+      Summary: "",
+      ThreadID: null,
+    });
+    const first = issueDetail();
+    first.events = [comment(1, "Older comment in the provider response")];
+    const third = issueDetail();
+    third.events = [comment(5, "Comment only in the provider response")];
+    const firstResponse = Promise.withResolvers<{ data: IssueDetail; error: undefined }>();
+    const thirdResponse = Promise.withResolvers<{ data: IssueDetail; error: undefined }>();
+    let cached = issueDetail();
+    const get = vi.fn(async (path: string) =>
+      path === "/issues" ? { data: [], error: undefined } : { data: cached, error: undefined },
+    );
+    const onDetailSynchronized = vi.fn();
+    const post = vi
+      .fn()
+      .mockReturnValueOnce(firstResponse.promise)
+      .mockRejectedValueOnce(new Error("provider unavailable"))
+      .mockReturnValueOnce(thirdResponse.promise);
+    const store = createIssuesStore({
+      client: mockClient({ GET: get, POST: post }),
+      getPage: () => "issues",
+      onDetailSynchronized,
+    });
+    await loadIssueDetail(store, "acme", "widget", 7, {
+      provider: "github",
+      platformHost: "github.com",
+      repoPath: "acme/widget",
+      sync: false,
+    });
+    store.startIssueDetailPolling("acme", "widget", 7, {
+      provider: "github",
+      platformHost: "github.com",
+      repoPath: "acme/widget",
+    });
+    const bodies = () => store.getIssueDetail()?.events.map((event) => event.Body);
+    const detailReads = () => get.mock.calls.filter(([path]) => path !== "/issues").length;
+    const listReads = () => get.mock.calls.filter(([path]) => path === "/issues").length;
+    get.mockClear();
+    onDetailSynchronized.mockClear();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledOnce();
+    expect(post).toHaveBeenLastCalledWith(
+      "/issues/{provider}/{owner}/{name}/{number}/sync",
+      expect.objectContaining({ params: expect.objectContaining({ query: { if_changed: true } }) }),
+    );
+    expect(detailReads()).toBe(1);
+    expect(listReads()).toBe(0);
+    expect(onDetailSynchronized).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledOnce();
+    expect(detailReads()).toBe(2);
+    expect(bodies()).toEqual([]);
+
+    cached = issueDetail();
+    cached.events = [comment(2, "Newer comment from a background sync")];
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledOnce();
+    expect(bodies()).toEqual(["Newer comment from a background sync"]);
+
+    cached = issueDetail();
+    cached.events = [comment(2, "Newer comment from a background sync"), comment(3, "Comment committed by the poll")];
+    firstResponse.resolve({ data: first, error: undefined });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detailReads()).toBe(4);
+    expect(bodies()).toEqual(["Newer comment from a background sync", "Comment committed by the poll"]);
+    expect(onDetailSynchronized).toHaveBeenCalledOnce();
+    expect(listReads()).toBe(1);
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(detailReads()).toBe(5);
+    expect(onDetailSynchronized).toHaveBeenCalledOnce();
+    expect(listReads()).toBe(1);
+
+    const shown = ["Newer comment from a background sync", "Comment committed by the poll"];
+    get.mockRejectedValueOnce(new Error("cache unavailable"));
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledTimes(3);
+    expect(bodies()).toEqual(shown);
+    get.mockRejectedValueOnce(new Error("cache unavailable"));
+    thirdResponse.resolve({ data: third, error: undefined });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(detailReads()).toBe(7);
+    expect(bodies()).toEqual(shown);
+    expect(onDetailSynchronized).toHaveBeenCalledOnce();
+    expect(listReads()).toBe(1);
+    store.stopIssueDetailPolling();
+  });
+
+  it("refreshes lists only when a provider poll brings in a change", async () => {
+    vi.useFakeTimers();
+    let cached = issueDetail();
+    cached.issue.UpdatedAt = "2026-01-01T00:00:00Z";
+    const onDetailSynchronized = vi.fn();
+    const post = vi.fn(async () => ({ data: cached, error: undefined }));
+    const store = createIssuesStore({
+      client: mockClient({ GET: vi.fn(async () => ({ data: cached, error: undefined })), POST: post }),
+      onDetailSynchronized,
+    });
+    const ref = { provider: "github", platformHost: "github.com", repoPath: "acme/widget" };
+    await loadIssueDetail(store, "acme", "widget", 7, { ...ref, sync: false });
+    store.startIssueDetailPolling("acme", "widget", 7, ref);
+    onDetailSynchronized.mockClear();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledOnce();
+    expect(onDetailSynchronized).not.toHaveBeenCalled();
+
+    cached = issueDetail();
+    cached.issue.UpdatedAt = "2026-01-01T00:01:00Z";
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledTimes(2);
+    expect(onDetailSynchronized).toHaveBeenCalledOnce();
+    store.stopIssueDetailPolling();
+  });
+
+  it("does not send provider polls for issues outside GitHub", async () => {
+    vi.useFakeTimers();
+    const cached = issueDetail();
+    cached.repo.provider = "gitlab";
+    cached.repo.platform_host = "gitlab.com";
+    const get = vi.fn(async () => ({ data: cached, error: undefined }));
+    const post = vi.fn();
+    const store = createIssuesStore({ client: mockClient({ GET: get, POST: post }) });
+    const ref = { provider: "gitlab", platformHost: "gitlab.com", repoPath: "acme/widget" };
+    await loadIssueDetail(store, "acme", "widget", 7, { ...ref, sync: false });
+    store.startIssueDetailPolling("acme", "widget", 7, ref);
+    get.mockClear();
+
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(get).toHaveBeenCalledOnce();
+    expect(post).not.toHaveBeenCalled();
+    store.stopIssueDetailPolling();
+  });
+
+  it("keeps the comment deletion sync when a provider poll lands during it", async () => {
+    vi.useFakeTimers();
+    const cached = issueDetail();
+    cached.issue.Title = "Cached issue detail";
+    cached.events = [
+      { ID: 42, PlatformID: 42, EventType: "issue_comment", Body: "to delete" },
+    ] as IssueDetail["events"];
+    const fresh = issueDetail();
+    fresh.issue.Title = "Fresh issue detail";
+    const pollResponse = Promise.withResolvers<{ data: IssueDetail; error: undefined }>();
+    const syncResponse = Promise.withResolvers<{ data: IssueDetail; error: undefined }>();
+    const post = vi.fn((_path: string, options: { params: { query?: { if_changed?: boolean } } }) =>
+      options.params.query?.if_changed ? pollResponse.promise : syncResponse.promise,
+    );
+    const store = createIssuesStore({
+      client: mockClient({
+        GET: vi.fn(async () => ({ data: cached, error: undefined })),
+        POST: post,
+        DELETE: vi.fn(async () => ({ data: undefined, error: undefined })),
+      }),
+    });
+    const ref = { provider: "github", platformHost: "github.com", repoPath: "acme/widget" };
+    await loadIssueDetail(store, "acme", "widget", 7, { ...ref, sync: false });
+    store.startIssueDetailPolling("acme", "widget", 7, ref);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(post).toHaveBeenCalledOnce();
+
+    const settled = Promise.withResolvers<void>();
+    store.deleteIssueComment("acme", "widget", 7, 42, { onSettled: settled.resolve });
+    await vi.waitFor(() => expect(post).toHaveBeenCalledTimes(2));
+    pollResponse.resolve({ data: cached, error: undefined });
+    await vi.advanceTimersByTimeAsync(0);
+    syncResponse.resolve({ data: fresh, error: undefined });
+    await settled.promise;
+    await vi.waitFor(() => expect(store.isIssueDetailSyncing()).toBe(false));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(store.getIssueDetail()?.issue.Title).toBe("Fresh issue detail");
+    expect(getFlash()).toBeNull();
+    store.stopIssueDetailPolling();
+  });
+
   it.each(["scheduled poll", "provider event"])(
     "skips a %s while an on-demand issue sync is pending",
     async (source) => {
@@ -754,7 +1142,13 @@ describe("createIssuesStore", () => {
       let cachedResponse = cached;
       const get = vi.fn(async () => ({ data: cachedResponse, error: undefined }));
       const store = createIssuesStore({
-        client: mockClient({ GET: get, POST: vi.fn(() => syncResponse.promise) }),
+        client: mockClient({
+          GET: get,
+          POST: vi
+            .fn()
+            .mockReturnValueOnce(syncResponse.promise)
+            .mockReturnValue(new Promise(() => {})),
+        }),
       });
       await loadIssueDetail(store, "acme", "widget", 7, {
         provider: "github",
@@ -1072,6 +1466,42 @@ describe("createIssuesStore", () => {
     await vi.waitFor(() => expect(settled).toHaveBeenCalledTimes(1));
   });
 
+  it("finishes the issue list reload when the detail refresh after a state change fails", async () => {
+    const list = Promise.withResolvers<{ data: Issue[]; error: undefined }>();
+    let detailReads = 0;
+    const get = vi.fn((path: string) => {
+      if (!path.endsWith("{number}")) return list.promise;
+      detailReads += 1;
+      return Promise.resolve(
+        detailReads === 1
+          ? { data: issueDetail(), error: undefined }
+          : { error: { detail: "detail refresh failed" }, response: new Response(null, { status: 400 }) },
+      );
+    });
+    const store = createIssuesStore({
+      client: mockClient({ GET: get, POST: vi.fn().mockResolvedValue({ data: undefined, error: undefined }) }),
+    });
+    const ref = {
+      provider: "github",
+      platformHost: "github.com",
+      owner: "acme",
+      name: "widget",
+      repoPath: "acme/widget",
+    };
+    await loadIssueDetail(store, "acme", "widget", 7, { ...ref, sync: false });
+    const settled = Promise.withResolvers<void>();
+
+    store.setIssueState(ref, 7, "closed", { onSettled: settled.resolve });
+
+    await vi.waitFor(() => expect(detailReads).toBe(2));
+    expect(store.isIssuesLoading()).toBe(true);
+    list.resolve({ data: [issue(7, "author")], error: undefined });
+    await settled.promise;
+
+    expect(store.isIssuesLoading()).toBe(false);
+    expect(store.getIssues().map((row) => row.Number)).toEqual([7]);
+  });
+
   it("installs authoritative issue detail when a state mutation needs review", async () => {
     const authoritative = issueDetail();
     authoritative.issue.State = "open";
@@ -1109,4 +1539,25 @@ describe("createIssuesStore", () => {
     expect(store.getIssueDetail()?.issue.State).toBe("open");
     expect(onFailure).toHaveBeenCalledWith(expect.stringContaining("review"));
   });
+});
+
+it("counts submitted empty issue searches while excluding previews and hidden bots", async () => {
+  const get = vi.fn().mockResolvedValue([]);
+  const store = createIssuesStore({ client: makeGeneratedClient({ IssuesService: { listIssues: get } }) });
+  const sent = vi.fn();
+  await startTestTelemetry(runtime!, sent).ready;
+  const search = async (query: string, submitted = true) => {
+    store.setIssueSearchQuery(query);
+    store.loadIssues(undefined, { submitted });
+    await vi.waitFor(() => expect(store.isIssuesLoading()).toBe(false));
+  };
+  await search("preview", false);
+  expect(sent).not.toHaveBeenCalled();
+  await search("missing");
+  expect(sent).toHaveBeenCalledExactlyOnceWith({ event: "search_empty", properties: { surface: "web" } }, {});
+  store.hydrateDefaults({ hide_bots: true });
+  get.mockResolvedValueOnce([issue(2, "automation[bot]")]);
+  await search("only bots");
+  expect(store.getIssues()).toEqual([]);
+  expect(sent).toHaveBeenCalledTimes(1);
 });

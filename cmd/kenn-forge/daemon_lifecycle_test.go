@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -56,6 +58,92 @@ func TestDaemonStartDirectsVersionMismatchToRestart(t *testing.T) {
 
 	require.Error(t, err)
 	assert.ErrorContains(t, err, "kenn-forge daemon restart")
+}
+
+type failFirstWrite struct {
+	io.Writer
+	failed bool
+}
+
+func (w *failFirstWrite) Write(p []byte) (int, error) {
+	if !w.failed {
+		w.failed = true
+		return 0, io.ErrClosedPipe
+	}
+	return w.Writer.Write(p)
+}
+
+func TestDaemonProgress(t *testing.T) {
+	const setup = "Setting up the database (first run)…\n"
+	const waiting = "Still waiting for daemon startup…\n"
+	const running = "kenn-forge running at http://127.0.0.1:8091 (pid 42)\n"
+	startupErr := errors.New("startup failed")
+	for _, tt := range []struct {
+		name         string
+		delay        time.Duration
+		progress     string
+		err          error
+		restart      bool
+		writeFailure bool
+	}{
+		{name: "immediate"},
+		{name: "fast", delay: time.Second},
+		{name: "slow", delay: 3 * time.Second, progress: setup},
+		{name: "repeated", delay: 23 * time.Second, progress: setup + waiting + waiting, restart: true},
+		{name: "failure", delay: 3 * time.Second, progress: setup, err: startupErr},
+		{name: "progress write failure", delay: 23 * time.Second, writeFailure: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				assert := assert.New(t)
+				deps, _ := daemonLifecycleTestDeps(t)
+				ctx := t.Context()
+				ready := make(chan struct{})
+				deps.ensureBackground = func(_ context.Context, _ string, _ *config.Config) (daemon.RuntimeRecord, error) {
+					if tt.delay > 0 {
+						<-ready
+					}
+					if tt.err != nil {
+						return daemon.RuntimeRecord{}, tt.err
+					}
+					return daemonTestRuntime(42), nil
+				}
+				var out bytes.Buffer
+				var writer io.Writer = &out
+				if tt.writeFailure {
+					writer = &failFirstWrite{Writer: &out}
+				}
+				result := make(chan error, 1)
+				run := newDaemonLifecycle(deps).Start
+				if tt.restart {
+					run = newDaemonLifecycle(deps).Restart
+				}
+				go func() { result <- run(ctx, "/config.toml", writer) }()
+				synctest.Wait()
+				time.Sleep(tt.delay)
+				synctest.Wait()
+				if tt.delay > 0 {
+					assert.Equal(tt.progress, out.String())
+				}
+				close(ready)
+				err := <-result
+				want := tt.progress
+				if tt.err == nil {
+					require.NoError(t, err)
+					if tt.restart {
+						want += "kenn-forge daemon was not running before start\n"
+					}
+					want += running
+				} else {
+					require.ErrorIs(t, err, tt.err)
+				}
+				assert.Equal(want, out.String())
+				time.Sleep(30 * time.Second)
+				synctest.Wait()
+				assert.Equal(want, out.String())
+			})
+		})
+	}
 }
 
 func TestDaemonStartRetriesWhenConfigDataDirectoryChangesUnderLock(t *testing.T) {
@@ -208,7 +296,7 @@ func TestDaemonStartSerializesConfigAcrossDataDirectoryChanges(t *testing.T) {
 	select {
 	case <-secondEntered:
 		enteredConcurrently = true
-	case <-time.After(250 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the first start holds the lifecycle lock until releaseFirst
+	case <-time.After(250 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the first start holds the lifecycle lock until releaseFirst
 	}
 	close(releaseFirst)
 	require.Error(<-firstResult)
@@ -227,17 +315,15 @@ func TestDaemonStopReportsNotRunning(t *testing.T) {
 }
 
 func TestDaemonStopRefusesUnauthenticatedRunningProcess(t *testing.T) {
-	deps, _ := daemonLifecycleTestDeps(t)
+	deps, events := daemonLifecycleTestDeps(t)
 	deps.readStatus = func(string) (runtimelock.Status, error) {
 		return runtimelock.Status{Running: true}, nil
 	}
-	signals := 0
-	deps.signal = func(int) error { signals++; return nil }
 
 	err := newDaemonLifecycle(deps).Stop(t.Context(), "/config.toml", io.Discard)
 
 	require.ErrorContains(t, err, "could not be authenticated")
-	assert.Zero(t, signals)
+	assert.NotContains(t, *events, "stop")
 }
 
 func TestDaemonStopRemovesOnlyVerifiedRuntimeRecordAfterExit(t *testing.T) {
@@ -259,54 +345,116 @@ func TestDaemonStopRemovesOnlyVerifiedRuntimeRecordAfterExit(t *testing.T) {
 }
 
 func TestDaemonStopDoesNotEscalateAfterGracefulTimeout(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	deps, _ := daemonLifecycleTestDeps(t)
-	deps.findVerified = func(context.Context, daemon.RuntimeStore, string) (daemon.RuntimeRecord, daemon.PingInfo, bool, error) {
-		return daemon.RuntimeRecord{PID: 41, SourcePath: "/runtime/daemon.41.json"}, daemon.PingInfo{PID: 41}, true, nil
+	record := daemon.RuntimeRecord{
+		PID: 41, SourcePath: "/runtime/daemon.41.json",
+		Network: daemon.NetworkTCP, Address: "127.0.0.1:8090",
 	}
-	signals := 0
-	deps.signal = func(int) error { signals++; return nil }
-	var waitTimeout time.Duration
-	deps.waitForExit = func(_ context.Context, _ int, timeout time.Duration) bool {
-		waitTimeout = timeout
-		return false
+	for _, tt := range []struct {
+		name       string
+		err        error
+		checkError func(*testing.T, error)
+	}{
+		{
+			name: "exit timeout",
+			err:  fmt.Errorf("wait for daemon exit: %w", context.DeadlineExceeded),
+			checkError: func(t *testing.T, err error) {
+				t.Helper()
+
+				require.ErrorContains(t, err, "will not force-kill")
+				require.ErrorContains(t, err, "terminate it manually")
+			},
+		},
+		{
+			name: "proof timeout",
+			err:  &daemon.UnreachableError{Record: record, Endpoint: record.Endpoint(), Err: context.DeadlineExceeded},
+			checkError: func(t *testing.T, err error) {
+				t.Helper()
+
+				require.ErrorContains(t, err, "stop process 41:")
+				require.ErrorIs(t, err, daemon.ErrDaemonUnreachable)
+				assert.NotContains(t, err.Error(), "will not force-kill")
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			deps, _ := daemonLifecycleTestDeps(t)
+			deps.findVerified = func(context.Context, daemon.RuntimeStore, string) (daemon.RuntimeRecord, daemon.PingInfo, bool, error) {
+				return record, daemon.PingInfo{PID: 41}, true, nil
+			}
+			stops := 0
+			var waitTimeout time.Duration
+			deps.stop = func(_ context.Context, record daemon.RuntimeRecord, dataDir string, timeout time.Duration) error {
+				stops++
+				assert.Equal(41, record.PID)
+				assert.NotEmpty(dataDir)
+				waitTimeout = timeout
+				return tt.err
+			}
+			removes := 0
+			deps.remove = func(string) error { removes++; return nil }
+
+			err := newDaemonLifecycle(deps).Stop(t.Context(), "/config.toml", io.Discard)
+
+			require.Error(err)
+			tt.checkError(t, err)
+			assert.Equal(1, stops)
+			assert.GreaterOrEqual(waitTimeout, 50*time.Second)
+			assert.Zero(removes)
+		})
 	}
-	removes := 0
-	deps.remove = func(string) error { removes++; return nil }
-
-	err := newDaemonLifecycle(deps).Stop(t.Context(), "/config.toml", io.Discard)
-
-	require.Error(err)
-	require.ErrorContains(err, "will not force-kill")
-	require.ErrorContains(err, "terminate it manually")
-	assert.Equal(1, signals)
-	assert.GreaterOrEqual(waitTimeout, 50*time.Second)
-	assert.Zero(removes)
 }
 
 func TestDaemonRestartValidatesBeforeSignaling(t *testing.T) {
-	deps, events := daemonLifecycleTestDeps(t)
-	deps.loadConfig = func(string) (*config.Config, error) {
-		return &config.Config{Host: "192.0.2.1", DataDir: t.TempDir()}, nil
+	for _, tt := range []struct {
+		name        string
+		host        string
+		nodeIDErr   error
+		wantError   string
+		checkEvents func(*testing.T, []string)
+	}{
+		{
+			name:      "loopback listener",
+			host:      "192.0.2.1",
+			wantError: "loopback TCP listener",
+			checkEvents: func(t *testing.T, events []string) {
+				t.Helper()
+
+				assert.Empty(t, events)
+			},
+		},
+		{
+			name:      "node ID",
+			host:      "127.0.0.1",
+			nodeIDErr: errors.New("invalid node ID"),
+			wantError: "invalid node ID",
+			checkEvents: func(t *testing.T, events []string) {
+				t.Helper()
+
+				assert.NotContains(t, events, "stop")
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			deps, events := daemonLifecycleTestDeps(t)
+			dataDir := t.TempDir()
+			deps.loadConfig = func(string) (*config.Config, error) {
+				return &config.Config{Host: tt.host, DataDir: dataDir}, nil
+			}
+			deps.ensureNodeID = func(string) (string, error) {
+				return "0123456789abcdef0123456789abcdef", tt.nodeIDErr
+			}
+			deps.findVerified = func(context.Context, daemon.RuntimeStore, string) (daemon.RuntimeRecord, daemon.PingInfo, bool, error) {
+				return daemon.RuntimeRecord{PID: 41, SourcePath: "/runtime/daemon.41.json"}, daemon.PingInfo{PID: 41}, true, nil
+			}
+
+			err := newDaemonLifecycle(deps).Restart(t.Context(), "/config.toml", io.Discard)
+
+			require.ErrorContains(t, err, tt.wantError)
+			tt.checkEvents(t, *events)
+		})
 	}
-
-	err := newDaemonLifecycle(deps).Restart(t.Context(), "/config.toml", io.Discard)
-
-	require.ErrorContains(t, err, "loopback TCP listener")
-	assert.Empty(t, *events)
-}
-
-func TestDaemonRestartValidatesNodeIDBeforeSignaling(t *testing.T) {
-	deps, events := daemonLifecycleTestDeps(t)
-	deps.ensureNodeID = func(string) (string, error) {
-		return "", errors.New("invalid node ID")
-	}
-
-	err := newDaemonLifecycle(deps).Restart(t.Context(), "/config.toml", io.Discard)
-
-	require.ErrorContains(t, err, "invalid node ID")
-	assert.NotContains(t, *events, "signal")
 }
 
 func TestDaemonRestartStartsWhenNotRunning(t *testing.T) {
@@ -330,10 +478,9 @@ func TestDaemonRestartHoldsOneLockAcrossStopAndStart(t *testing.T) {
 			PID: 41, SourcePath: "/runtime/daemon.41.json",
 		}, daemon.PingInfo{PID: 41}, true, nil
 	}
-	deps.signal = func(int) error { *events = append(*events, "signal"); return nil }
-	deps.waitForExit = func(context.Context, int, time.Duration) bool {
-		*events = append(*events, "wait")
-		return true
+	deps.stop = func(context.Context, daemon.RuntimeRecord, string, time.Duration) error {
+		*events = append(*events, "stop")
+		return nil
 	}
 	deps.ensureBackground = func(context.Context, string, *config.Config) (daemon.RuntimeRecord, error) {
 		*events = append(*events, "start")
@@ -344,7 +491,7 @@ func TestDaemonRestartHoldsOneLockAcrossStopAndStart(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, []string{
-		"lock", "find", "signal", "wait", "remove", "start", "unlock",
+		"lock", "find", "stop", "remove", "start", "unlock",
 	}, *events)
 }
 
@@ -458,13 +605,9 @@ func daemonLifecycleTestDeps(t *testing.T) (daemonLifecycleDeps, *[]string) {
 			*events = append(*events, "start")
 			return daemonTestRuntime(42), nil
 		},
-		signal: func(int) error {
-			*events = append(*events, "signal")
+		stop: func(context.Context, daemon.RuntimeRecord, string, time.Duration) error {
+			*events = append(*events, "stop")
 			return nil
-		},
-		waitForExit: func(context.Context, int, time.Duration) bool {
-			*events = append(*events, "wait")
-			return true
 		},
 		remove: func(string) error {
 			*events = append(*events, "remove")

@@ -1,9 +1,13 @@
 <script lang="ts">
+  import RepoPrivateIcon from "../shared/RepoPrivateIcon.svelte";
   import {
     Button,
     Chip,
     FilterDropdown,
+    overlayScrollbars,
+    PageHeader,
     ScrollBox,
+    showListTop,
     SearchInput,
     SplitResizeHandle,
     type SplitResizeEvent,
@@ -72,6 +76,12 @@
   const snapshot = $derived(selectedRef ? workflowActions.getSnapshot(selectedRef) : null);
   const catalog = $derived(snapshot?.catalog ?? null);
   const selectedWorkflow = $derived(snapshot?.selectedWorkflow ?? null);
+  let runsViewport = $state<HTMLDivElement>();
+  $effect(() => {
+    void selectedRef;
+    void selectedWorkflow?.id;
+    if (runsViewport) showListTop(runsViewport);
+  });
   const showRepositoryRail = $derived(capableSummaries.length > 1 || unsupportedSummaries.length > 0);
 
   type RailSort = "name" | "activity";
@@ -290,7 +300,7 @@
     title={repoKey(summary)}
     onclick={() => selectRepository(summary)}
   >
-    <span class="rail-row__name">{summary.name}</span>
+    <span class="rail-row__name">{summary.name}<RepoPrivateIcon isPrivate={summary.repo.private} /></span>
     {#if !groupByOwner}<small class="rail-row__owner">{ownerLabel(summary)}</small>{/if}
     {#if latest}
       <span class="rail-row__status" data-tone={latest.tone} title={`Latest run: ${latest.label}`}>
@@ -315,17 +325,20 @@
 
 <section
   class="actions-page"
-  aria-labelledby="actions-title"
+  aria-label="Actions"
   {@attach loadSelectedCatalog(selectedRef)}
 >
-  <header class="actions-page__header">
-    <h1 id="actions-title">Actions</h1>
-    {#if selectedSummary}
-      <span class="actions-page__selection" title={selectedSummary.repo.repo_path}>
-        {repoKey(selectedSummary)}
-      </span>
-    {/if}
-  </header>
+  <div class="actions-page__bar">
+    <PageHeader title="Actions" size="small">
+      {#snippet actions()}
+        {#if selectedSummary}
+          <span class="actions-page__selection" title={selectedSummary.repo.repo_path}>
+            {repoKey(selectedSummary)}<RepoPrivateIcon isPrivate={selectedSummary.repo.private} />
+          </span>
+        {/if}
+      {/snippet}
+    </PageHeader>
+  </div>
 
   {#if summariesLoading}
     <div class="actions-page__state" role="status">Loading workflow repositories…</div>
@@ -349,6 +362,7 @@
   {:else}
     <div
       class="actions-layout"
+      {@attach overlayScrollbars({ axis: "both" })}
       class:actions-layout--with-rail={showRepositoryRail}
       bind:clientWidth={layoutWidth}
       style:--actions-rail-width={`${paneWidths.rail}px`}
@@ -418,7 +432,7 @@
                       title={`${repoKey(summary)} does not support workflow Actions`}
                       role="note"
                     >
-                      <span class="rail-row__name">{summary.name}</span>
+                      <span class="rail-row__name">{summary.name}<RepoPrivateIcon isPrivate={summary.repo.private} /></span>
                       <small class="rail-row__owner">{ownerLabel(summary)}</small>
                     </div>
                   {/each}
@@ -505,7 +519,7 @@
             <h2 id="runs-title">Recent runs</h2>
             {#if snapshot}<Chip size="xs" tone="muted" uppercase={false}>{snapshot.runs.length}</Chip>{/if}
           </header>
-          <ScrollBox label="Recent workflow runs">
+          <ScrollBox label="Recent workflow runs" bind:viewport={runsViewport}>
             {#if snapshot?.error}
               <div class="workflow-data-error" role="alert">
                 <strong>Workflow data may be stale.</strong>
@@ -523,19 +537,12 @@
                 jobErrors={snapshot.jobErrors}
                 loadingJobs={snapshot.loading.jobs}
                 onexpand={expandRun}
+                onsort={() => { if (runsViewport) showListTop(runsViewport); }}
+                rows={{ loading: snapshot.runsPage.loadingMore, problem: snapshot.runsPage.problem, retry: (more) => more() }}
+                more={!!snapshot.runsPage.nextCursor && !snapshot.runsPage.exhausted}
+                idle={!snapshot.loading.runs}
+                onmore={() => workflowActions.loadMoreRuns(selectedRef)}
               />
-              {#if snapshot.runsPage.nextCursor && !snapshot.runsPage.exhausted}
-                <div class="runs-pagination">
-                  <Button
-                    size="sm"
-                    surface="soft"
-                    disabled={snapshot.runsPage.loadingMore}
-                    onclick={() => workflowActions.loadMoreRuns(selectedRef)}
-                  >
-                    {snapshot.runsPage.loadingMore ? "Loading more runs…" : "Load more runs"}
-                  </Button>
-                </div>
-              {/if}
             {/if}
           </ScrollBox>
         </section>
@@ -554,28 +561,19 @@
     background: var(--bg-primary);
   }
 
-  .actions-page__header {
+  .actions-page__bar {
     min-height: 36px;
     flex: 0 0 auto;
-    display: flex;
+    display: grid;
     align-items: center;
-    justify-content: space-between;
-    gap: var(--space-5);
     padding: 0 var(--space-5);
     border-block-end: 1px solid var(--border-default);
     background: var(--bg-surface);
   }
 
-  h1,
   h2,
   p {
     margin: 0;
-  }
-
-  h1 {
-    font-size: var(--font-size-md);
-    font-weight: 650;
-    line-height: 1.25;
   }
 
   .actions-page__selection {
@@ -806,12 +804,6 @@
     gap: var(--space-3);
   }
 
-  .runs-pagination {
-    display: flex;
-    justify-content: center;
-    padding: var(--space-4);
-  }
-
   .workflow-data-error {
     display: grid;
     gap: var(--space-1);
@@ -866,7 +858,7 @@
   }
 
   @media (max-width: 640px) {
-    .actions-page__header {
+    .actions-page__bar {
       padding: 0 var(--space-4);
     }
 

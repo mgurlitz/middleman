@@ -6,14 +6,6 @@ import (
 	"go.kenn.io/forge/internal/server/workspaceapi"
 )
 
-type WorkflowStateMetaResponse struct {
-	Status        db.KanbanStatus `json:"status" enum:"new,reviewing,waiting,awaiting_merge"`
-	UpdatedAt     string          `json:"updated_at,omitempty" format:"date-time"`
-	UpdatedSource string          `json:"updated_source,omitempty"`
-	UpdatedActor  string          `json:"updated_actor,omitempty"`
-	UpdatedReason string          `json:"updated_reason,omitempty"`
-}
-
 type IssueResponse struct {
 	db.Issue
 	Repo                    httpapi.RepoRefResponse    `json:"repo"`
@@ -24,6 +16,7 @@ type IssueResponse struct {
 	LastWorkspaceActivityAt string                     `json:"last_workspace_activity_at,omitempty" format:"date-time"`
 	DetailLoaded            bool                       `json:"detail_loaded"`
 	DetailFetchedAt         string                     `json:"detail_fetched_at,omitempty"`
+	SearchScore             *float32                   `json:"search_score,omitempty" doc:"Similarity to q when semantic is set; compare only within one response."`
 }
 
 type IssueDetailResponse struct {
@@ -36,20 +29,28 @@ type IssueDetailResponse struct {
 	DetailLoaded    bool                       `json:"detail_loaded"`
 	DetailFetchedAt string                     `json:"detail_fetched_at,omitempty"`
 	Workspace       *workspaceapi.WorkspaceRef `json:"workspace,omitempty"`
-	Workflow        *WorkflowStateMetaResponse `json:"workflow,omitempty"`
 }
 
 type listIssuesInput struct {
-	Repo           string `query:"repo" doc:"Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories."`
-	State          string `query:"state"`
-	Starred        bool   `query:"starred"`
-	InvolvesMe     bool   `query:"involves_me" doc:"Only include issues involving the authenticated viewer."`
-	Unassigned     bool   `query:"unassigned" doc:"Only include issues with no assignees."`
-	ReferencedByPR bool   `query:"referenced_by_pr" doc:"Only include issues referenced by a pull request."`
-	Q              string `query:"q"`
-	Assignee       string `query:"assignee"`
-	Limit          int    `query:"limit"`
-	Offset         int    `query:"offset"`
+	Numbers        []int64 `query:"numbers" doc:"Item numbers in every repo unless repo is set; before pagination."`
+	Repo           string  `query:"repo" doc:"Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories."`
+	State          string  `query:"state"`
+	Starred        bool    `query:"starred"`
+	InvolvesMe     bool    `query:"involves_me" doc:"Only include issues involving the authenticated viewer."`
+	Unassigned     bool    `query:"unassigned" doc:"Only include issues with no assignees."`
+	ReferencedByPR bool    `query:"referenced_by_pr" doc:"Only include issues referenced by a pull request."`
+	Q              string  `query:"q"`
+	Semantic       bool    `query:"semantic" doc:"Rank titles, descriptions, and comments by meaning. Requires q and semantic search on the Forge that syncs providers."`
+	Assignee       string  `query:"assignee"`
+	Limit          int     `query:"limit"`
+	Offset         int     `query:"offset"`
+	// The opposites of involves_me, unassigned, and referenced_by_pr.
+	NotInvolvesMe     bool     `query:"not_involves_me" doc:"Only include issues that do not involve the authenticated viewer. With involves_me, neither filter applies."`
+	Assigned          bool     `query:"assigned" doc:"Drop issues with no assignees. With unassigned, neither filter applies."`
+	NotReferencedByPR bool     `query:"not_referenced_by_pr" doc:"Only include issues no pull request references. With referenced_by_pr, neither filter applies."`
+	Labels            []string `query:"labels,explode" doc:"Only include issues carrying every named label. Names match without case across repositories; applied before pagination."`
+	ExcludeLabels     []string `query:"exclude_labels,explode" doc:"Drop issues carrying any named label. Names match without case across repositories; applied before pagination."`
+	HideBots          bool     `query:"hide_bots" doc:"Drop issues a bot account opened: a -bot login suffix on any provider, [bot] on GitHub, and project or group access token users on GitLab."`
 }
 
 type listIssuesOutput = httpapi.BodyOutput[[]IssueResponse]

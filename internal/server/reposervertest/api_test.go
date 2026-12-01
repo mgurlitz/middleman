@@ -11,11 +11,12 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/shurcooL/githubv4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -59,6 +60,8 @@ func setupTestServerWithMock(t *testing.T, mock *serverfake.MockGH) (*server.Ser
 func setupTestServerWithRepos(
 	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef,
 ) (*server.Server, *db.DB, *ghclient.Syncer) {
+	t.Helper()
+
 	return setupTestServerWithReposAndOptions(t, mock, repos, server.ServerOptions{})
 }
 
@@ -224,19 +227,26 @@ func TestAPIListRepoSummaries(t *testing.T) {
 		{Platform: "github", Owner: "acme", Name: "widgets", PlatformHost: "github.com"},
 		{Platform: "github", Owner: "acme", Name: "tools", PlatformHost: "github.com"},
 		{Platform: "github", Owner: "acme", Name: "archived", PlatformHost: "github.com"},
+		{Platform: "gitea", Owner: "team", Name: "service", PlatformHost: "git.example.test:3000"},
 	}
 	srv, database, _ := setupTestServerWithRepos(t, &serverfake.MockGH{}, repos)
 	client := servertest.SetupTestClient(t, srv)
 
-	_, err := testutil.SeedFixtures(context.Background(), database)
+	_, err := testutil.SeedFixtures(t.Context(), database)
 	require.NoError(err)
-	widgetsRepo, err := database.GetRepoByIdentity(context.Background(), serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widgets"))
+	widgetsRepo, err := database.GetRepoByIdentity(t.Context(), serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widgets"))
 	require.NoError(err)
 	require.NotNil(widgetsRepo)
+	httpRepo, err := database.GetRepoByIdentity(t.Context(), db.RepoIdentity{Platform: "gitea", PlatformHost: "git.example.test:3000", RepoPath: "team/service"})
+	require.NoError(err)
+	require.NotNil(httpRepo)
+	require.NoError(database.UpdateRepoProviderObservation(t.Context(), httpRepo.ID, db.RepoProviderMetadata{
+		WebURL: "http://git.example.test:3000/prefix/team/service",
+	}, nil, nil))
 	publishedAt := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	previousPublishedAt := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
 	commitsSince := 42
-	err = database.UpsertRepoOverview(context.Background(), widgetsRepo.ID, db.RepoOverview{
+	err = database.UpsertRepoOverview(t.Context(), widgetsRepo.ID, db.RepoOverview{
 		LatestRelease: &db.RepoRelease{
 			TagName:         "v2.8.1",
 			Name:            "Version 2.8.1",
@@ -272,20 +282,26 @@ func TestAPIListRepoSummaries(t *testing.T) {
 	})
 	require.NoError(err)
 
-	resp, err := client.HTTP.ListRepoSummariesWithResponse(context.Background())
+	resp, err := client.HTTP.ListRepoSummariesWithResponse(t.Context())
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode)
 	require.NotNil(resp.JSON200)
-	require.Len(*resp.JSON200, 3)
+	require.Len(*resp.JSON200, 4)
 
 	var widgets *generated.RepoSummaryResponse
+	var httpSummary *generated.RepoSummaryResponse
 	for i := range *resp.JSON200 {
 		summary := &(*resp.JSON200)[i]
+		if summary.Name == "service" {
+			httpSummary = summary
+		}
 		if summary.Name == "widgets" {
 			widgets = summary
-			break
 		}
 	}
+	require.NotNil(httpSummary)
+	require.NotNil(httpSummary.WebURL)
+	assert.Equal("http://git.example.test:3000/prefix/team/service", *httpSummary.WebURL)
 	require.NotNil(widgets)
 	require.NotNil(widgets.ActiveAuthors)
 	require.NotNil(widgets.RecentIssues)
@@ -519,7 +535,7 @@ func TestE2EGraphQLBulkSyncPersistsWorkflowApproval(t *testing.T) {
 
 	syncer.RunOnce(ctx)
 
-	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(int64(prNumber))}})
+	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(prNumber)}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode)
 	require.NotNil(resp.JSON200)
@@ -640,11 +656,33 @@ func TestAPIRateLimitsSeparatesCredentialPoolsFromLocalCeilings(t *testing.T) {
 		userIdentity, ghclient.QuotaResourceREST,
 		ghclient.Rate{Limit: 5000, Remaining: 4900, Reset: reset},
 	)
+	// One response spent three points, which archive reserves per attempt.
+	registry.ObserveHeaders(appIdentity, ghclient.QuotaResourceREST, http.Header{
+		"X-Ratelimit-Limit":     []string{"15000"},
+		"X-Ratelimit-Remaining": []string{"14897"},
+		"X-Ratelimit-Reset":     []string{strconv.FormatInt(reset.Unix(), 10)},
+	})
 	budget := ghclient.NewSyncBudgetWithEssentialReserve(3001)
-	_, ok := budget.TrySpend(2701)
-	require.True(ok)
-	_, ok = budget.TrySpend(1)
-	require.False(ok, "optional work must stop at the background boundary")
+	transport := ghclient.WrapSyncBudgetTransport(serverfake.RoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: req}, nil
+	}), budget)
+	syncCtx := ghclient.WithSyncBudget(t.Context())
+	for _, work := range []struct {
+		ctx   context.Context
+		count int
+	}{
+		{ghclient.WithSyncSpendKind(syncCtx, ghclient.SyncSpendDiscovery), 1},
+		{ghclient.WithSyncSpendKind(syncCtx, ghclient.SyncSpendWatchedPRRefresh), 2},
+		{ghclient.WithSyncSpendKind(syncCtx, ghclient.SyncSpendDetail), 3},
+		{ghclient.WithArchiveSyncBudget(t.Context()), 4},
+	} {
+		for range work.count {
+			req := httptest.NewRequestWithContext(work.ctx, http.MethodGet, "https://api.github.com/repos/acme/widget", nil)
+			response, err := transport.RoundTrip(req)
+			require.NoError(err)
+			require.NoError(response.Body.Close())
+		}
+	}
 	expectedCeilingResetAt := budget.ResetAt().UTC().Format(time.RFC3339)
 	syncer := ghclient.NewSyncer(
 		map[string]ghclient.Client{"github.com": &serverfake.MockGH{}},
@@ -670,7 +708,8 @@ func TestAPIRateLimitsSeparatesCredentialPoolsFromLocalCeilings(t *testing.T) {
 	require.True(ok)
 	user, ok := body.ProviderPools["github:github.com:user:7"]
 	require.True(ok)
-	assert.Equal(14900, app.REST.Remaining)
+	assert.Equal(14897, app.REST.Remaining)
+	assert.Equal(3, app.REST.AttemptCost)
 	assert.Equal(9900, app.GraphQL.Remaining)
 	assert.Equal(4900, user.REST.Remaining)
 	assert.False(user.GraphQL.Known)
@@ -678,9 +717,10 @@ func TestAPIRateLimitsSeparatesCredentialPoolsFromLocalCeilings(t *testing.T) {
 	require.True(ok)
 	assert.Equal(3001, ceiling.Limit)
 	assert.Equal(2701, ceiling.BackgroundLimit)
-	assert.Equal(2701, ceiling.Spent)
-	assert.Equal(300, ceiling.Remaining)
+	assert.Equal(10, ceiling.Spent)
+	assert.Equal(2991, ceiling.Remaining)
 	assert.Equal(expectedCeilingResetAt, ceiling.ResetAt)
+	assert.Equal(itemapi.LocalSyncSpendByKind{Discovery: 1, WatchedPRRefresh: 2, Detail: 3, Archive: 4}, ceiling.SpentByKind)
 }
 
 func TestAPIRateLimitsMarksExpiredProviderQuotaUnknown(t *testing.T) {

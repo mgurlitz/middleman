@@ -1,5 +1,12 @@
 <script lang="ts">
-  import WorkspaceTargets from "./WorkspaceTargets.svelte";
+  import { providerItemKey } from "../../stores/provider-key.js";
+  import { untrack } from "svelte";
+  import { getAppRuntime } from "../../app/runtime-context.js";
+  import { reportPRViewed } from "../../app/telemetry.js";
+  import { documentVisible } from "../../browser/document-visible.svelte.js";
+  import { pullDetailMatchesRef } from "../detail/detail-match.js";
+  import { getStores } from "../../context.js";
+  import WorkspaceTargets, { type CurrentWorkspaceTarget } from "./WorkspaceTargets.svelte";
   import { repositoryKeyFromWire } from "../../api/repository-key.js";
   import type { WorkspaceTarget } from "../../api/generated/models/workspaceTarget.js";
   import { EmptyState } from "@kenn-io/kit-ui";
@@ -68,7 +75,16 @@
     onselectkata,
   }: Props = $props();
 
+  const appRuntime = getAppRuntime();
+  const { detail, issues } = getStores();
+  $effect(() => {
+    if (visible && activeTab === "pr" && displayedPR && pullDetailMatchesRef(detail.getDetail(), displayedPR) && documentVisible()) {
+      reportPRViewed(appRuntime, displayedPR.provider);
+    }
+  });
+
   let selectedKata = $state<{ daemonID: string; issueUID: string } | undefined>();
+  let kataPanelSelection = $state<{ daemonID: string; issueUID: string } | null>(null);
   function selectTarget(target: WorkspaceTarget): void {
     if (target.type === "kata" && target.kata) {
       selectedKata = { daemonID: target.kata.daemon_id, issueUID: target.kata.issue_uid };
@@ -96,19 +112,37 @@
   const workspaceRepo = $derived({ provider, platformHost, repositoryKey, owner: repoOwner, name: repoName, repoPath });
   const displayedPR = $derived(viewedPR ?? (hasPR && associatedPRNumber !== null ? { ...workspaceRepo, number: associatedPRNumber } : null));
   const displayedIssue = $derived(viewedIssue ?? (hasIssue ? { ...workspaceRepo, number: ownerItemNumber } : null));
+  const visitKey = $derived.by(() => {
+    const ref = activeTab === "pr" ? displayedPR : activeTab === "issue" ? displayedIssue : null;
+    return ref ? `${activeTab}:${providerItemKey({ ...ref, platformHost: ref.platformHost ?? "" })}` : null;
+  });
+  $effect(() => {
+    if (visitKey === null) return;
+    const tab = untrack(() => activeTab);
+    return () => {
+      if (tab === "pr") detail.endDetailVisit();
+      else issues.endIssueVisit();
+    };
+  });
   const hasMergeTarget = $derived(
     ownerItemType === "pull_request"
       ? ownerItemNumber > 0 && hasRepo
       : hasPR
   );
   const defaultDiffBase = $derived(defaultWorkspaceDiffBase(gitState, hasMergeTarget));
+  const currentTarget = $derived.by((): CurrentWorkspaceTarget | null => {
+    if (activeTab === "pr" && displayedPR) return { type: "pr", ref: displayedPR };
+    if (activeTab === "issue" && displayedIssue) return { type: "issue", ref: displayedIssue };
+    if (activeTab === "kata" && kataPanelSelection) return { type: "kata", ...kataPanelSelection };
+    return null;
+  });
 
 </script>
 
 <div class="right-sidebar-content">
   {#if onselect}
     {#key `${workspaceHostKey ?? "self"}:${workspaceID}`}
-      <WorkspaceTargets {workspaceID} {workspaceHostKey} refreshToken={targetsRefreshToken + refreshToken} {disabled} onselect={selectTarget} />
+      <WorkspaceTargets {workspaceID} {workspaceHostKey} refreshToken={targetsRefreshToken + refreshToken} {disabled} current={currentTarget} onselect={selectTarget} />
     {/key}
   {/if}
   {#if activeTab === "diff"}
@@ -132,13 +166,19 @@
     {/key}
   {:else if activeTab === "pr"}
     {#if displayedPR}
-      {#key `pr:${workspaceHostKey ?? "self"}:${workspaceID}:${JSON.stringify(displayedPR)}:${refreshToken}`}
+      {#key `pr:${workspaceHostKey ?? "self"}:${workspaceID}:${refreshToken}`}
         <div class="pr-scroll" inert={disabled}>
           <PullDetail
+            {visible}
             {...displayedPR}
             hideTabs={true}
             hideWorkspaceAction={true}
             hideStaleWhileLoading={true}
+            onStackMemberNavigate={(ref) => {
+              if (!onselect) return false;
+              onselect("pr", { ...displayedPR, ...ref });
+              return true;
+            }}
           />
         </div>
       {/key}
@@ -149,7 +189,7 @@
     {#if displayedIssue}
       {#key `issue:${workspaceHostKey ?? "self"}:${workspaceID}:${JSON.stringify(displayedIssue)}:${refreshToken}`}
         <div class="pr-scroll" inert={disabled}>
-          <IssueDetail {...displayedIssue} hideStaleWhileLoading={true} />
+          <IssueDetail {...displayedIssue} manageVisit={false} hideStaleWhileLoading={true} />
         </div>
       {/key}
     {:else}
@@ -162,6 +202,7 @@
       <KataLinksPanel
         subject={{ kind: "workspace", workspaceID }}
         selection={selectedKata}
+        onselectionchange={(selection) => { kataPanelSelection = selection; }}
         active={activeTab === "kata"}
         {disabled}
       />

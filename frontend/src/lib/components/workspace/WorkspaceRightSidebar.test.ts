@@ -1,4 +1,6 @@
+import { startTestTelemetry } from "../../testing/telemetry.js";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
+import { tick } from "svelte";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { makeAppRuntime, type OwnedAppRuntime } from "../../app/runtime.js";
@@ -11,10 +13,13 @@ import type { StoreInstances } from "../../types.js";
 import WorkspaceRightSidebarTestHarness from "./WorkspaceRightSidebarTestHarness.svelte";
 import type { WorkspaceDiffGitState } from "./workspace-diff-default.js";
 
+const coreActions = vi.fn(async (_body: unknown, _options?: unknown) => ({ status: "queued" }));
 let runtime: OwnedAppRuntime;
 
-beforeEach(() => {
+beforeEach(async () => {
+  coreActions.mockClear();
   runtime = makeAppRuntime();
+  await startTestTelemetry(runtime, coreActions).ready;
 });
 
 vi.mock("../kata/KataLinksPanel.svelte", async () => ({
@@ -23,6 +28,7 @@ vi.mock("../kata/KataLinksPanel.svelte", async () => ({
 
 function makeStores(): Pick<StoreInstances, "diff"> & Partial<StoreInstances> {
   return {
+    detail: createAppStores({ runtime }).stores.detail,
     diff: createDiffStore({ runtime }),
     roborevDaemon: {
       isAvailable: () => false,
@@ -237,16 +243,14 @@ describe("WorkspaceRightSidebar", () => {
       },
       context: new Map([[STORES_KEY, makeStores()]]),
     });
-    await waitFor(() => expect(screen.getByText("Targets").textContent).toContain("3"));
+    await waitFor(() => expect(screen.getByRole("button", { name: /^Targets/ }).textContent).toContain("3"));
     await fireEvent.click(screen.getByText("Targets"));
-    // jsdom does not implement the native details toggle.
-    screen.getByText("Targets").closest("details")!.open = true;
-    await fireEvent.click(screen.getByRole("button", { name: /PR #42/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Stack base PR #42 acme/other open" }));
     expect(onselect).toHaveBeenLastCalledWith(
       "pr",
       expect.objectContaining({ owner: "acme", name: "other", number: 42 }),
     );
-    await fireEvent.click(screen.getByRole("button", { name: /Issue #42/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "Follow up Issue #42 acme/other open" }));
     expect(onselect).toHaveBeenLastCalledWith("issue", expect.objectContaining({ number: 42 }));
     expect((screen.getByRole("button", { name: /Task A/ }) as HTMLButtonElement).disabled).toBe(true);
   });
@@ -286,6 +290,124 @@ describe("WorkspaceRightSidebar", () => {
     await view.rerender({ runtime, sidebarProps: { ...sidebarProps, viewedPR: null } });
     await screen.findByRole("heading", { name: "Add browser regression coverage" });
     expect(api.requests.filter(({ method }) => method === "PATCH" || method === "PUT")).toEqual([]);
+  });
+
+  it.each([
+    ["pr", "pull_request", 42],
+    ["issue", "issue", 7],
+  ] as const)(
+    "keeps a workspace %s visit across refresh and ends it on leaving",
+    async (activeTab, ownerItemType, number) => {
+      const api = createMockApiFetch();
+      vi.spyOn(globalThis, "fetch").mockImplementation(api.fetch);
+      const { stores } = createAppStores({ runtime });
+      const endVisit =
+        activeTab === "pr" ? vi.spyOn(stores.detail, "endDetailVisit") : vi.spyOn(stores.issues, "endIssueVisit");
+      const sidebarProps = {
+        activeTab,
+        workspaceID: "ws-1",
+        worktreePath: "",
+        provider: "github",
+        platformHost: "github.com",
+        repoOwner: "acme",
+        repoName: "widgets",
+        repoPath: "acme/widgets",
+        ownerItemType,
+        ownerItemNumber: number,
+        associatedPRNumber: activeTab === "pr" ? number : null,
+        branch: "work",
+        roborevBaseUrl: "/api/roborev",
+        refreshToken: 0,
+      };
+      const view = render(WorkspaceRightSidebarTestHarness, {
+        props: { runtime, sidebarProps },
+        context: new Map([[STORES_KEY, stores]]),
+      });
+      const heading = activeTab === "pr" ? "Add browser regression coverage" : "Theme toggle does not stick";
+      await screen.findByRole("heading", { name: heading });
+      await view.rerender({ runtime, sidebarProps: { ...sidebarProps, refreshToken: 1 } });
+      await screen.findByRole("heading", { name: heading });
+      expect(endVisit).not.toHaveBeenCalled();
+      await view.rerender({
+        runtime,
+        sidebarProps: { ...sidebarProps, provider: "gh", platformHost: undefined, refreshToken: 1 },
+      });
+      expect(endVisit).not.toHaveBeenCalled();
+      await view.rerender({ runtime, sidebarProps: { ...sidebarProps, activeTab: "diff" } });
+      expect(endVisit).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("counts a hidden failed PR view once when shown", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(
+      createMockApiFetch([
+        (request) =>
+          request.url.pathname === "/api/v1/pulls/github/acme/widgets/42"
+            ? Response.json({ code: "forbidden", title: "Read denied", status: 403 }, { status: 403 })
+            : undefined,
+      ]).fetch,
+    );
+    const { stores } = createAppStores({ runtime });
+    const sidebarProps = {
+      activeTab: "pr" as const,
+      workspaceID: "ws-1",
+      worktreePath: "",
+      provider: "github",
+      platformHost: "github.com",
+      repoOwner: "acme",
+      repoName: "widgets",
+      repoPath: "acme/widgets",
+      ownerItemType: "pull_request" as const,
+      ownerItemNumber: 42,
+      associatedPRNumber: 42,
+      branch: "work",
+      roborevBaseUrl: "/api/roborev",
+      visible: false,
+      refreshToken: 0,
+    };
+    const view = render(WorkspaceRightSidebarTestHarness, {
+      props: { runtime, sidebarProps },
+      context: new Map([[STORES_KEY, stores]]),
+    });
+    await screen.findByText("Error: Read denied");
+    expect(coreActions).not.toHaveBeenCalled();
+    await view.rerender({ runtime, sidebarProps: { ...sidebarProps, visible: true } });
+    await waitFor(() =>
+      expect(coreActions).toHaveBeenCalledExactlyOnceWith(
+        { event: "error_shown", properties: { surface: "web", kind: "pr_viewed" } },
+        {},
+      ),
+    );
+  });
+
+  it("counts visible PR detail on the PR tab even while actions are disabled", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(createMockApiFetch().fetch);
+    const { stores } = createAppStores({ runtime });
+    const sidebarProps = {
+      activeTab: "diff" as "diff" | "pr",
+      workspaceID: "ws-1",
+      worktreePath: "",
+      provider: "github",
+      platformHost: "github.com",
+      repoOwner: "acme",
+      repoName: "widgets",
+      repoPath: "acme/widgets",
+      ownerItemType: "pull_request" as const,
+      ownerItemNumber: 42,
+      associatedPRNumber: 42,
+      branch: "work",
+      roborevBaseUrl: "/api/roborev",
+    };
+    const view = render(WorkspaceRightSidebarTestHarness, {
+      props: { runtime, sidebarProps },
+      context: new Map([[STORES_KEY, stores]]),
+    });
+    await tick();
+    expect(coreActions).not.toHaveBeenCalled();
+    await view.rerender({ runtime, sidebarProps: { ...sidebarProps, activeTab: "pr", disabled: true } });
+    await screen.findByRole("heading", { name: "Add browser regression coverage" });
+    await waitFor(() => expect(coreActions).toHaveBeenCalledTimes(1));
+    expect(coreActions.mock.calls[0]?.[0]).toMatchObject({ event: "pr_viewed" });
   });
 
   it.each([

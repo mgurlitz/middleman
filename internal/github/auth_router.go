@@ -8,7 +8,7 @@ import (
 	"strings"
 	"sync"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"go.kenn.io/forge/internal/tokenauth"
 	"go.kenn.io/forge/platform"
 	platformgithub "go.kenn.io/forge/platform/github"
@@ -40,8 +40,12 @@ type Route struct {
 	DiscoveryClient     Client
 	WriteSnapshotClient Client
 	Fetcher             *GraphQLFetcher
-	ReadIdentity        IdentityKey
-	WriteIdentity       IdentityKey
+	// WriteFetcher reads GraphQL as the write (merge) credential when it
+	// differs from the read credential. Merge queue reads use it: they
+	// belong with merging, and a sync App can be denied the queue.
+	WriteFetcher  *GraphQLFetcher
+	ReadIdentity  IdentityKey
+	WriteIdentity IdentityKey
 	// ArchiveKey and ArchiveClient are optional. When present, requests
 	// carrying the archive budget marker use the dedicated App route and its
 	// independent quota instead of the ordinary sync route.
@@ -69,7 +73,7 @@ func (e *MissingRouteError) Error() string {
 	if target == "" {
 		target = "ownerless request"
 	}
-	return fmt.Sprintf("no GitHub credential route for %s on %s", target, e.Host)
+	return fmt.Sprintf("no GitHub credential route for %s on %s. Configure a GitHub token for this repository or owner in Forge's config.toml and restart Forge.", target, e.Host)
 }
 
 // HostRouter selects exact-repository, owner, or fallback credential routes on
@@ -351,6 +355,16 @@ func withoutArchiveRoute(route *Route) *Route {
 	return &cloned
 }
 
+// WriteFetcherForRepo returns the GraphQL fetcher for the repository's write
+// credential, or nil when the route reads and writes with one credential.
+func (r *HostRouter) WriteFetcherForRepo(owner, name string) (*GraphQLFetcher, error) {
+	route, err := r.RouteForRepo(owner, name)
+	if err != nil {
+		return nil, err
+	}
+	return route.WriteFetcher, nil
+}
+
 func (r *HostRouter) WriteIdentityForRepo(owner, name string) (IdentityKey, error) {
 	route, err := r.RouteForRepo(owner, name)
 	if err != nil {
@@ -398,17 +412,23 @@ type RoutedClient struct {
 var (
 	_ Client                              = (*RoutedClient)(nil)
 	_ platformgithub.ViewerAPI            = (*RoutedClient)(nil)
+	_ platformgithub.MergeQueueAPI        = (*RoutedClient)(nil)
+	_ platformgithub.AutoMergeAPI         = (*RoutedClient)(nil)
+	_ platformgithub.BranchUpdateAPI      = (*RoutedClient)(nil)
 	_ platformgithub.ViewerCacheKeyAPI    = (*RoutedClient)(nil)
 	_ notificationThreadGetter            = (*RoutedClient)(nil)
 	_ routedNotificationPageLister        = (*RoutedClient)(nil)
 	_ notificationReadRateReserveBypasser = (*RoutedClient)(nil)
 	_ rateLimitSnapshotter                = (*RoutedClient)(nil)
 	_ platformgithub.LabelAPI             = (*RoutedClient)(nil)
+	_ platformgithub.ListETagStore        = (*RoutedClient)(nil)
 	_ platformgithub.AssigneeAPI          = (*RoutedClient)(nil)
 	_ platformgithub.ReviewerAPI          = (*RoutedClient)(nil)
 	_ platformgithub.InventoryAPI         = (*RoutedClient)(nil)
 	_ platformgithub.LandingAPI           = (*RoutedClient)(nil)
+	_ platformgithub.LandingInventoryAPI  = (*RoutedClient)(nil)
 	_ markdownImageClient                 = (*RoutedClient)(nil)
+	_ markdownMediaClient                 = (*RoutedClient)(nil)
 	_ repoUserClient                      = (*RoutedClient)(nil)
 	_ platformgithub.NativeStackClient    = (*RoutedClient)(nil)
 )
@@ -479,6 +499,18 @@ func (c *RoutedClient) ListLandingAssociations(ctx context.Context, repo platfor
 	return client.ListLandingAssociations(ctx, repo, commit, cursor)
 }
 
+func (c *RoutedClient) ListMergedLandingChanges(ctx context.Context, repo platform.RepoRef, cursor string) (platform.Page[platform.LandingChangeRef], error) {
+	client, err := c.routeForRepoContext(ctx, repo.Owner, repo.Name)
+	if err != nil {
+		return platform.Page[platform.LandingChangeRef]{}, err
+	}
+	inventory, ok := client.(platformgithub.LandingInventoryAPI)
+	if !ok {
+		return platform.Page[platform.LandingChangeRef]{}, platform.UnsupportedCapability(platform.KindGitHub, c.routes.host, "landing_inventory")
+	}
+	return inventory.ListMergedLandingChanges(ctx, repo, cursor)
+}
+
 func (c *RoutedClient) GetLandingChange(ctx context.Context, repo platform.RepoRef, change platform.LandingChangeRef) (platform.LandingChange, error) {
 	client, err := c.landingClientForRepo(ctx, repo)
 	if err != nil {
@@ -493,6 +525,14 @@ func (c *RoutedClient) ListLandingSource(ctx context.Context, repo platform.Repo
 		return platform.Page[string]{}, err
 	}
 	return client.ListLandingSource(ctx, repo, change, cursor)
+}
+
+func (c *RoutedClient) ListLandingSourceRange(ctx context.Context, repo platform.RepoRef, change platform.LandingChangeRef, base, head, cursor string) (platform.Page[string], error) {
+	client, err := c.landingClientForRepo(ctx, repo)
+	if err != nil {
+		return platform.Page[string]{}, err
+	}
+	return client.ListLandingSourceRange(ctx, repo, change, base, head, cursor)
 }
 
 func (c *RoutedClient) ListInventoryIssuesPage(
@@ -548,6 +588,26 @@ func (c *RoutedClient) GetMarkdownImage(
 		)
 	}
 	return reader.GetMarkdownImage(ctx, owner, repo, sourceURL)
+}
+
+// OpenMarkdownMedia streams a private video attachment with the repository's
+// credential. Without it the embedded Client interface hides the method and
+// routed hosts lose markdown video playback.
+func (c *RoutedClient) OpenMarkdownMedia(
+	ctx context.Context,
+	owner, repo, sourceURL, byteRange string,
+) (platform.MarkdownMedia, error) {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return platform.MarkdownMedia{}, err
+	}
+	reader, ok := client.(markdownMediaClient)
+	if !ok {
+		return platform.MarkdownMedia{}, platform.UnsupportedCapability(
+			platform.KindGitHub, c.routes.host, "read_markdown_media",
+		)
+	}
+	return reader.OpenMarkdownMedia(ctx, owner, repo, sourceURL, byteRange)
 }
 
 // ListOpenPullRequestsWithNativeStackHints and ListNativeStacksPage carry the
@@ -994,6 +1054,22 @@ func (c *RoutedClient) ListWorkflowRunsForHeadSHA(ctx context.Context, owner, re
 	return client.ListWorkflowRunsForHeadSHA(ctx, owner, repo, sha)
 }
 
+func (c *RoutedClient) ListAllWorkflowRunsForHeadSHA(ctx context.Context, owner, repo, sha string) ([]*gh.WorkflowRun, error) {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	return client.ListAllWorkflowRunsForHeadSHA(ctx, owner, repo, sha)
+}
+
+func (c *RoutedClient) GetRequiredChecks(ctx context.Context, owner, repo, branch string) (platformgithub.RequiredChecks, error) {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return platformgithub.RequiredChecks{}, err
+	}
+	return client.GetRequiredChecks(ctx, owner, repo, branch)
+}
+
 func (c *RoutedClient) ApproveWorkflowRun(ctx context.Context, owner, repo string, runID int64) error {
 	client, err := c.routeForRepoContext(ctx, owner, repo)
 	if err != nil {
@@ -1098,12 +1174,101 @@ func (c *RoutedClient) ConvertPullRequestToDraft(ctx context.Context, owner, rep
 	return client.ConvertPullRequestToDraft(ctx, owner, repo, number)
 }
 
-func (c *RoutedClient) MergePullRequest(ctx context.Context, owner, repo string, number int, title, message, method, expectedSHA string) (*gh.PullRequestMergeResult, error) {
+func (c *RoutedClient) MergePullRequest(ctx context.Context, owner, repo string, number int, title, message, method, expectedSHA string, bypassRules bool) (*gh.PullRequestMergeResult, error) {
 	client, err := c.routeForRepoContext(ctx, owner, repo)
 	if err != nil {
 		return nil, err
 	}
-	return client.MergePullRequest(ctx, owner, repo, number, title, message, method, expectedSHA)
+	return client.MergePullRequest(ctx, owner, repo, number, title, message, method, expectedSHA, bypassRules)
+}
+
+func (c *RoutedClient) MergePullRequestSync(ctx context.Context, owner, repo string, number int, title, message, method, expectedSHA string) (*gh.PullRequestMergeResult, error) {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	return client.MergePullRequestSync(ctx, owner, repo, number, title, message, method, expectedSHA)
+}
+
+func (c *RoutedClient) EnqueuePullRequest(ctx context.Context, owner, repo string, number int, expectedSHA string) (platform.MergeResult, error) {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return platform.MergeResult{}, err
+	}
+	enqueuer, ok := client.(platformgithub.MergeQueueAPI)
+	if !ok {
+		return platform.MergeResult{}, fmt.Errorf(
+			"enqueuing %s/%s#%d: routed GitHub client does not support merge queues",
+			owner, repo, number,
+		)
+	}
+	return enqueuer.EnqueuePullRequest(ctx, owner, repo, number, expectedSHA)
+}
+
+func (c *RoutedClient) DequeuePullRequest(ctx context.Context, owner, repo string, number int) error {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return err
+	}
+	dequeuer, ok := client.(platformgithub.MergeQueueAPI)
+	if !ok {
+		return fmt.Errorf(
+			"removing %s/%s#%d from the merge queue: routed GitHub client does not support merge queues",
+			owner, repo, number,
+		)
+	}
+	return dequeuer.DequeuePullRequest(ctx, owner, repo, number)
+}
+
+func (c *RoutedClient) PullRequestAutoMergeState(ctx context.Context, owner, repo string, number int) (platform.AutoMergeState, error) {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return platform.AutoMergeState{}, err
+	}
+	reader, ok := client.(platformgithub.AutoMergeAPI)
+	if !ok {
+		return platform.AutoMergeState{}, platform.UnsupportedCapability(platform.KindGitHub, "", "auto_merge_mutation")
+	}
+	return reader.PullRequestAutoMergeState(ctx, owner, repo, number)
+}
+
+func (c *RoutedClient) EnablePullRequestAutoMerge(ctx context.Context, owner, repo string, number int, title, message, method, expectedSHA string) error {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return err
+	}
+	enabler, ok := client.(platformgithub.AutoMergeAPI)
+	if !ok {
+		return fmt.Errorf(
+			"enabling auto-merge on %s/%s#%d: routed GitHub client does not support auto-merge",
+			owner, repo, number,
+		)
+	}
+	return enabler.EnablePullRequestAutoMerge(ctx, owner, repo, number, title, message, method, expectedSHA)
+}
+
+func (c *RoutedClient) DisablePullRequestAutoMerge(ctx context.Context, owner, repo string, number int) error {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return err
+	}
+	mutator, ok := client.(platformgithub.AutoMergeAPI)
+	if !ok {
+		return platform.UnsupportedCapability(platform.KindGitHub, "", "auto_merge_mutation")
+	}
+	return mutator.DisablePullRequestAutoMerge(ctx, owner, repo, number)
+}
+
+func (c *RoutedClient) UpdatePullRequestBranch(ctx context.Context, owner, repo string, number int, expectedSHA string) error {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return err
+	}
+	updater, ok := client.(platformgithub.BranchUpdateAPI)
+	if !ok {
+		return fmt.Errorf("GitHub route for %s/%s does not support branch updates", owner, repo)
+	}
+	return updater.UpdatePullRequestBranch(ctx, owner, repo, number, expectedSHA)
 }
 
 func (c *RoutedClient) EditPullRequest(ctx context.Context, owner, repo string, number int, opts platformgithub.EditPullRequestOpts) (*gh.PullRequest, error) {
@@ -1153,6 +1318,16 @@ func (c *RoutedClient) InvalidateListETagsForRepo(owner, repo string, endpoints 
 	}
 }
 
+func (c *RoutedClient) SeedListETags(owner, repo string, etags []platformgithub.ListETag) {
+	client, err := c.routeForRepo(owner, repo)
+	if err != nil {
+		return
+	}
+	if store, ok := client.(platformgithub.ListETagStore); ok {
+		store.SeedListETags(owner, repo, etags)
+	}
+}
+
 func (c *RoutedClient) ListRepoLabels(ctx context.Context, owner, repo string) ([]*gh.Label, error) {
 	client, err := c.routeForRepoContext(ctx, owner, repo)
 	if err != nil {
@@ -1163,6 +1338,18 @@ func (c *RoutedClient) ListRepoLabels(ctx context.Context, owner, repo string) (
 		return nil, fmt.Errorf("GitHub route for %s/%s does not support labels", owner, repo)
 	}
 	return labels.ListRepoLabels(ctx, owner, repo)
+}
+
+func (c *RoutedClient) ListOpenDependabotAlerts(ctx context.Context, owner, repo string) ([]*gh.DependabotAlert, error) {
+	client, err := c.routeForRepoContext(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	alerts, ok := client.(platformgithub.DependabotAlertAPI)
+	if !ok {
+		return nil, platform.UnsupportedCapability(platform.KindGitHub, c.routes.host, "read_security_alerts")
+	}
+	return alerts.ListOpenDependabotAlerts(ctx, owner, repo)
 }
 
 func (c *RoutedClient) ReplaceIssueLabels(ctx context.Context, owner, repo string, number int, names []string) ([]*gh.Label, error) {

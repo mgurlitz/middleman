@@ -11,6 +11,7 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/forge/platform"
 )
 
 func TestSpawnWorkspaceWithAgentCallsDirectServicesAndUsesAuthoritativeEvidence(t *testing.T) {
@@ -528,6 +529,81 @@ func TestSpawnWorkspaceWithAgentCreatesIssueAndAdHocWorkspaces(t *testing.T) {
 	})
 }
 
+func TestSpawnWorkspaceWithAgentCreatesKataTaskWorkspace(t *testing.T) {
+	backend := successfulSpawnBackend("ws-kata", "runtime-kata", "coding-kata")
+	backend.createKataWorkspaceFn = func(_ context.Context, target WorkspaceKataTarget) (Workspace, error) {
+		assert.Equal(t, WorkspaceKataTarget{DaemonID: "local", ProjectUID: "project-a", IssueUID: "task-a"}, target)
+		return Workspace{ID: "ws-kata", Status: "ready", Created: true}, nil
+	}
+	s := newMCPTestServer(t, backend)
+
+	out, err := s.spawnWorkspaceWithAgent(t.Context(), spawnWorkspaceWithAgentInput{
+		Source: &workspaceSourceInput{Type: "kata", Kata: &kataWorkspaceSource{
+			DaemonID: " local ", ProjectUID: "project-a", IssueUID: "task-a",
+		}},
+		AgentTarget: "codex", InitialMessage: "start work", Timeout: "2s",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, "ws-kata", out.Workspace.ID)
+	assert.False(t, out.Workspace.Reused)
+}
+
+// The qualified reference is output-only: the tool must refuse it rather than
+// accept and ignore it, so an agent never believes it chose a task by reference.
+func TestSpawnWorkspaceWithAgentRejectsKataReferenceInput(t *testing.T) {
+	backend := successfulSpawnBackend("ws-kata", "runtime-kata", "coding-kata")
+	backend.createKataWorkspaceFn = func(context.Context, WorkspaceKataTarget) (Workspace, error) {
+		assert.Fail(t, "a rejected source must not create a workspace")
+		return Workspace{}, nil
+	}
+	s := newMCPTestServer(t, backend)
+
+	result, err := connectMCPTestSession(t, s).CallTool(t.Context(), &mcp.CallToolParams{
+		Name: "kenn_forge_spawn_workspace_with_agent",
+		Arguments: map[string]any{
+			"source": map[string]any{
+				"type": "kata",
+				"kata": map[string]any{
+					"daemon_id": "local", "project_uid": "project-a", "issue_uid": "task-a",
+					"reference": "Project#task-1",
+				},
+			},
+			"agent_target": "codex", "initial_message": "start", "timeout": "2s",
+		},
+	})
+
+	require.True(t, err != nil || result.IsError, "a source with reference must be rejected")
+}
+
+func TestSpawnWorkspaceWithAgentRejectsIncompleteKataSource(t *testing.T) {
+	s := newMCPTestServer(t, successfulSpawnBackend("ws", "rt", "cs"))
+	validRepo := repoFilterInput{Provider: "github", PlatformHost: "github.com", Owner: "acme", Name: "widgets"}
+	for name, tc := range map[string]struct {
+		source *workspaceSourceInput
+		want   string
+	}{
+		"missing kata": {&workspaceSourceInput{Type: "kata"}, "exactly one tagged kata task"},
+		"missing issue": {
+			&workspaceSourceInput{Type: "kata", Kata: &kataWorkspaceSource{DaemonID: "local", ProjectUID: "p"}},
+			"requires daemon_id, project_uid and issue_uid",
+		},
+		"mixed": {
+			&workspaceSourceInput{
+				Type: "kata", Kata: &kataWorkspaceSource{DaemonID: "local", ProjectUID: "p", IssueUID: "i"},
+				AdHoc: &adHocWorkspaceSource{Repo: validRepo},
+			},
+			"exactly one tagged kata task",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := s.spawnWorkspaceWithAgent(t.Context(), spawnWorkspaceWithAgentInput{
+				Source: tc.source, AgentTarget: "codex", InitialMessage: "go", Timeout: "2s",
+			})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
 func TestSpawnWorkspaceWithAgentRetriesMultilineMessageUntilInputModeIsReady(t *testing.T) {
 	assert := assert.New(t)
 	backend := successfulSpawnBackend("ws-paste", "runtime-paste", "coding-paste")
@@ -761,4 +837,35 @@ func TestNormalizeSpawnInitialMessage(t *testing.T) {
 	require.ErrorContains(t, checkInitialMessageForProtocol("review\tthis", "terminal"), "control character")
 	require.NoError(t, checkInitialMessageForProtocol(message, "acp"))
 	require.NoError(t, checkInitialMessageForProtocol("review\tthis", "acp"))
+}
+
+func TestSpawnWorkspaceWithAgentResolvesRouteOnlyItem(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	backend := successfulSpawnBackend("ws-route", "runtime-route", "coding-route")
+	var resolved RepositoryIdentity
+	backend.resolveRepositoryRouteFn = func(_ context.Context, repo RepositoryIdentity) (RepositoryIdentity, error) {
+		resolved = repo
+		return testRepository(), nil
+	}
+	var created ItemIdentity
+	backend.createPullWorkspaceFn = func(_ context.Context, item ItemIdentity, _ bool) (Workspace, error) {
+		created = item
+		return Workspace{ID: "ws-route", Status: "ready", Created: true}, nil
+	}
+	s := newMCPTestServer(t, backend)
+	input := prSpawnInput("start")
+	input.Source.Item.PlatformRepoID = 0
+
+	out, err := s.spawnWorkspaceWithAgent(t.Context(), input)
+
+	require.NoError(err)
+	assert.Equal(RepositoryIdentity{
+		Provider: "github", PlatformHost: "github.com",
+		RepoPath: "acme/widget", Owner: "acme", Name: "widget",
+	}, resolved)
+	assert.Equal(platform.RepositoryIDKey(1001), created.RepoKey)
+	require.NotNil(out.Source.Item)
+	assert.Equal(int64(1001), out.Source.Item.PlatformRepoID)
+	assert.Equal("github.com", out.Source.Item.PlatformHost)
 }

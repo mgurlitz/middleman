@@ -4,8 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
-	"net"
-	"net/url"
+	"slices"
 	"strings"
 
 	"go.kenn.io/forge/internal/db"
@@ -23,6 +22,7 @@ type PRAssociationUpdate struct {
 // A spoke must provide this source because it has no provider item replicas.
 type PullCandidateSource interface {
 	ListOpenPullCandidates(context.Context, Workspace) ([]db.MergeRequest, error)
+	GetOpenPullCandidate(context.Context, Workspace, int) (*db.MergeRequest, error)
 }
 
 type PRMonitorOptions struct {
@@ -111,10 +111,7 @@ func (m *PRMonitor) RefreshWorkspaceAssociation(
 func (m *PRMonitor) retireUnresolvedRepositoryWorkspace(
 	ctx context.Context, ws *Workspace,
 ) (bool, error) {
-	if ws == nil || ws.RepoID != 0 ||
-		strings.TrimSpace(ws.PlatformHost) == "" ||
-		strings.TrimSpace(ws.RepoOwner) == "" ||
-		strings.TrimSpace(ws.RepoName) == "" {
+	if !ws.RepositoryUnresolved() {
 		return false, nil
 	}
 	if m.retireUnresolvedWorkspace == nil {
@@ -184,38 +181,54 @@ func (m *PRMonitor) detectAssociatedPR(
 			return 0, false, err
 		}
 	}
-	currentBranch, err := gitBranchName(ctx, ws.WorktreePath)
-	if err != nil {
+	match, err := m.detectWorktreePR(ctx, ws)
+	if err != nil || match == nil {
 		return 0, false, err
 	}
+	return match.Number, true, nil
+}
+
+// detectWorktreePR finds the open pull request ws's worktree holds the head
+// branch of, by the branch's upstream or else its branch name and head commit.
+func (m *PRMonitor) detectWorktreePR(ctx context.Context, ws *Workspace) (*db.MergeRequest, error) {
+	currentBranch, err := gitBranchName(ctx, ws.WorktreePath)
+	if err != nil {
+		return nil, err
+	}
 	if currentBranch == "" {
-		return 0, false, nil
+		return nil, nil
 	}
 	candidates, err := m.listOpenPullCandidates(ctx, ws)
 	if err != nil {
-		return 0, false, fmt.Errorf("list merge requests: %w", err)
+		return nil, fmt.Errorf("list merge requests: %w", err)
+	}
+	matched := func(number int) *db.MergeRequest {
+		index := slices.IndexFunc(candidates, func(candidate db.MergeRequest) bool {
+			return candidate.Number == number
+		})
+		return &candidates[index]
 	}
 
 	upstream, err := gitUpstreamState(ctx, ws.WorktreePath, currentBranch)
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
 	if upstream.hasTracking {
 		if prNumber, ok := selectPRByUpstream(ws.Platform, ws.PlatformHost, candidates, upstream); ok {
-			return prNumber, true, nil
+			return matched(prNumber), nil
 		}
 	}
 
 	headSHA, err := gitHeadSHA(ctx, ws.WorktreePath)
 	if err != nil {
-		return 0, false, err
+		return nil, err
 	}
 	if prNumber, ok := selectPRByLocalBranch(
 		ws.Platform, ws.PlatformHost, candidates, currentBranch, headSHA, upstream,
 	); ok {
-		return prNumber, true, nil
+		return matched(prNumber), nil
 	}
-	return 0, false, nil
+	return nil, nil
 }
 
 func (m *PRMonitor) listOpenPullCandidates(
@@ -249,6 +262,23 @@ func (m *PRMonitor) listOpenPullCandidates(
 	})
 }
 
+func (m *PRMonitor) openPullCandidate(
+	ctx context.Context, ws *Workspace, repoID int64, number int,
+) (*db.MergeRequest, error) {
+	if m.pullCandidates != nil {
+		return m.pullCandidates.GetOpenPullCandidate(ctx, *ws, number)
+	}
+	mr, err := m.db.GetVisibleMergeRequestByRepoIDAndNumber(ctx, repoID, number)
+	if err != nil || mr == nil {
+		return nil, err
+	}
+	// Mirror ListMergeRequests' State "open" filter.
+	if mr.State != db.MergeRequestStateOpen || mr.IsLocked {
+		return nil, nil
+	}
+	return mr, nil
+}
+
 func selectPRByUpstream(
 	provider, platformHost string,
 	candidates []db.MergeRequest,
@@ -258,7 +288,7 @@ func selectPRByUpstream(
 		return 0, false
 	}
 
-	remoteRepo := normalizeCloneRepoIdentity(provider, platformHost, upstream.remoteURL)
+	remoteRepo := platform.CloneRepoIdentity(provider, platformHost, upstream.remoteURL)
 	if strings.TrimSpace(upstream.remoteURL) != "" && remoteRepo == "" {
 		return 0, false
 	}
@@ -268,7 +298,7 @@ func selectPRByUpstream(
 		if candidate.HeadBranch != upstream.branchName {
 			continue
 		}
-		candidateRepo := normalizeCloneRepoIdentity(provider, platformHost, candidate.HeadRepoCloneURL)
+		candidateRepo := platform.CloneRepoIdentity(provider, platformHost, candidate.HeadRepoCloneURL)
 		if remoteRepo != "" {
 			if candidateRepo == "" || candidateRepo != remoteRepo {
 				continue
@@ -316,8 +346,8 @@ func localBranchCandidateMatchesUpstream(
 	if !upstream.hasTracking {
 		return true
 	}
-	remoteRepo := normalizeCloneRepoIdentity(provider, platformHost, upstream.remoteURL)
-	candidateRepo := normalizeCloneRepoIdentity(provider, platformHost, candidate.HeadRepoCloneURL)
+	remoteRepo := platform.CloneRepoIdentity(provider, platformHost, upstream.remoteURL)
+	candidateRepo := platform.CloneRepoIdentity(provider, platformHost, candidate.HeadRepoCloneURL)
 	return remoteRepo == "" ||
 		candidateRepo == "" ||
 		candidateRepo == remoteRepo
@@ -403,125 +433,4 @@ func gitOutput(
 		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
 	return string(out), nil
-}
-
-func normalizeCloneRepoIdentity(provider, platformHost, cloneURL string) string {
-	provider = strings.ToLower(strings.TrimSpace(provider))
-	cloneURL = strings.TrimSpace(cloneURL)
-	if provider == "" || cloneURL == "" {
-		return ""
-	}
-	if !strings.Contains(cloneURL, "://") && !strings.Contains(cloneURL, "@") {
-		return ""
-	}
-	host := normalizeCloneURLHost(cloneURL)
-	if host == "" {
-		return ""
-	}
-	repoPath := cloneRepoPath(cloneURL)
-	if provider == string(platform.KindBitbucket) && platformHost != platform.DefaultBitbucketHost {
-		if platform.ValidateRemoteHost(platform.KindBitbucket, platformHost, cloneURL) != nil {
-			return ""
-		}
-		host = normalizePlatformHostIdentity(platformHost)
-		repoPath = platform.RemoteRepoPath(platform.KindBitbucket, platformHost, cloneURL)
-	}
-	if repoPath == "" {
-		return ""
-	}
-	return strings.ToLower(provider + "/" + host + "/" + repoPath)
-}
-
-func cloneRepoPath(cloneURL string) string {
-	var repoPath string
-	if strings.Contains(cloneURL, "://") {
-		parsed, err := url.Parse(cloneURL)
-		if err != nil {
-			return ""
-		}
-		repoPath = parsed.Path
-	} else {
-		beforePath, path, ok := strings.Cut(cloneURL, ":")
-		if !ok || !strings.Contains(beforePath, "@") {
-			return ""
-		}
-		repoPath = path
-	}
-	unescaped, err := url.PathUnescape(repoPath)
-	if err != nil {
-		return ""
-	}
-	repoPath = strings.Trim(strings.TrimSpace(unescaped), "/")
-	repoPath = strings.ReplaceAll(repoPath, "/_git/", "/")
-	repoPath = strings.TrimSuffix(repoPath, ".git")
-	if strings.Count(repoPath, "/") < 1 {
-		return ""
-	}
-	return repoPath
-}
-
-func normalizeCloneURLHost(cloneURL string) string {
-	if strings.Contains(cloneURL, "://") {
-		parsed, err := url.Parse(cloneURL)
-		if err != nil {
-			return ""
-		}
-		return normalizeHostPortIdentity(
-			parsed.Scheme, parsed.Hostname(), parsed.Port(),
-		)
-	}
-	beforePath, _, ok := strings.Cut(cloneURL, ":")
-	if !ok {
-		return ""
-	}
-	_, host, ok := strings.Cut(beforePath, "@")
-	if !ok {
-		return ""
-	}
-	return strings.ToLower(host)
-}
-
-func normalizePlatformHostIdentity(platformHost string) string {
-	platformHost = strings.TrimSpace(platformHost)
-	if platformHost == "" {
-		return ""
-	}
-	if strings.Contains(platformHost, "://") {
-		parsed, err := url.Parse(platformHost)
-		if err != nil {
-			return ""
-		}
-		return normalizeHostPortIdentity(
-			parsed.Scheme, parsed.Hostname(), parsed.Port(),
-		)
-	}
-	host, port, err := net.SplitHostPort(platformHost)
-	if err == nil {
-		return normalizeHostPortIdentity("https", host, port)
-	}
-	return strings.ToLower(platformHost)
-}
-
-func normalizeHostPortIdentity(scheme, host, port string) string {
-	host = strings.ToLower(strings.TrimSpace(host))
-	if host == "" {
-		return ""
-	}
-	if port == "" || isDefaultCloneURLPort(scheme, port) {
-		return host
-	}
-	return strings.ToLower(net.JoinHostPort(host, port))
-}
-
-func isDefaultCloneURLPort(scheme, port string) bool {
-	switch strings.ToLower(scheme) {
-	case "http":
-		return port == "80"
-	case "https":
-		return port == "443"
-	case "ssh":
-		return port == "22"
-	default:
-		return false
-	}
 }

@@ -89,8 +89,6 @@ vi.mock("./lib/stores/pulls.svelte.js", () => ({
     loadPulls,
     loadPullsEffect,
     reconcilePullsEffect,
-    optimisticKanbanUpdate: vi.fn(),
-    getPullKanbanStatus: vi.fn(),
     getPulls: () => [],
     isLoading: () => false,
   }),
@@ -116,7 +114,7 @@ vi.mock("./lib/stores/activity.svelte.js", () => ({
     loadActivity,
     loadActivityEffect,
     reconcileActivityEffect,
-    isInitialized: () => false,
+    markActivityStale: vi.fn(),
     hydrateDefaults: vi.fn(),
     getActivity: () => [],
     isLoading: () => false,
@@ -131,6 +129,7 @@ vi.mock("./lib/stores/sync.svelte.js", () => ({
     setLiveUpdatesConnected: vi.fn(),
     onNextSyncComplete: vi.fn(),
     subscribeSyncComplete: vi.fn(() => () => undefined),
+    subscribeSyncCompleteWithoutLiveUpdates: vi.fn(() => () => undefined),
     refreshSyncStatus: vi.fn(async () => undefined),
     refreshSyncStatusEffect: Effect.void,
     reconcileSyncStatusEffect: Effect.void,
@@ -492,7 +491,7 @@ describe("app store event wiring", () => {
       platformHost: "github.com",
       repoPath: "acme/widget",
     });
-    expect(setProviderAvailable).toHaveBeenNthCalledWith(1, false);
+    expect(setProviderAvailable).not.toHaveBeenCalledWith(false);
     expect(setProviderAvailable).toHaveBeenLastCalledWith(true);
   });
 
@@ -676,7 +675,38 @@ describe("app store event wiring", () => {
     expect(captured.store?.options.getBasePath).toBeUndefined();
   });
 
-  it("routes deferred merge failures only through the error callback", async () => {
+  it("routes deferred merge failures only through the error callback, naming the failed pull request", async () => {
+    const onError = vi.fn();
+    const onNotification = vi.fn();
+    compose({ onError, onNotification });
+
+    await acceptEvent(
+      captured.store?.options.onDeferredMergeCompleted?.({
+        provider: "forgejo",
+        platform_host: "code.example.test",
+        repo_path: "acme/widget",
+        owner: "acme",
+        name: "widget",
+        number: 42,
+        head_sha: "2222222",
+        status: "failed",
+        error: "checks did not pass",
+        completed_at: "2026-07-10T15:00:00Z",
+      }),
+    );
+
+    expect(onError).toHaveBeenCalledWith("Deferred merge for acme/widget#42 failed: checks did not pass", {
+      provider: "forgejo",
+      platformHost: "code.example.test",
+      repoPath: "acme/widget",
+      owner: "acme",
+      name: "widget",
+      number: 42,
+    });
+    expect(onNotification).not.toHaveBeenCalled();
+  });
+
+  it("reports a deferred merge that joined the merge queue as a notification, not a failure", async () => {
     const onError = vi.fn();
     const onNotification = vi.fn();
     compose({ onError, onNotification });
@@ -690,14 +720,14 @@ describe("app store event wiring", () => {
         name: "widget",
         number: 42,
         head_sha: "2222222",
-        status: "failed",
-        error: "checks did not pass",
+        status: "queued",
+        merged: false,
         completed_at: "2026-07-10T15:00:00Z",
       }),
     );
 
-    expect(onError).toHaveBeenCalledWith("Deferred merge for acme/widget#42 failed: checks did not pass");
-    expect(onNotification).not.toHaveBeenCalled();
+    expect(onNotification).toHaveBeenCalledWith("acme/widget#42 was added to the merge queue after CI passed.");
+    expect(onError).not.toHaveBeenCalled();
   });
 
   it("routes merged workspace cleanup failures through the warning callback", async () => {

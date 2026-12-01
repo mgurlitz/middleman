@@ -4,8 +4,8 @@ import (
 	"context"
 	"encoding/json/v2"
 	"errors"
+	"fmt"
 	"slices"
-	"strconv"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -15,69 +15,98 @@ var _ acpsdk.Client = (*ACP)(nil)
 
 func (a *ACP) SessionUpdate(_ context.Context, params acpsdk.SessionNotification) error {
 	a.mu.Lock()
-	defer a.mu.Unlock()
 	if a.sessionID != "" && string(params.SessionId) != a.sessionID {
+		a.mu.Unlock()
 		return nil
 	}
 	u := params.Update
 	// A reload replays history; the saved transcript already holds it. Session
 	// settings and commands the agent sends meanwhile are current, not history.
-	if a.replaying && u.ConfigOptionUpdate == nil && u.AvailableCommandsUpdate == nil && u.SessionInfoUpdate == nil {
+	// An import keeps the replayed conversation, but not the usage of turns
+	// that ran elsewhere.
+	if a.replaying && u.ConfigOptionUpdate == nil && u.AvailableCommandsUpdate == nil && u.SessionInfoUpdate == nil &&
+		(!a.importing || u.UsageUpdate != nil) {
+		a.mu.Unlock()
 		return nil
 	}
 	switch {
+	case u.UserMessageChunk != nil && a.importing:
+		if !a.appendContentLocked("user", u.UserMessageChunk.Content, deref(u.UserMessageChunk.MessageId)) {
+			a.mu.Unlock()
+			return nil
+		}
 	case u.ConfigOptionUpdate != nil:
 		a.state.ConfigOptions = acpConfigOptions(u.ConfigOptionUpdate.ConfigOptions)
 	case u.AvailableCommandsUpdate != nil:
 		a.state.Commands = acpCommands(u.AvailableCommandsUpdate.AvailableCommands)
 	case u.SessionInfoUpdate != nil:
-		a.threadStatusLocked(u.SessionInfoUpdate.Meta)
+		persist := a.threadStatusLocked(u.SessionInfoUpdate.Meta)
+		a.mu.Unlock()
+		if persist {
+			_ = a.persist()
+		}
 		return nil
 	case u.AgentMessageChunk != nil:
 		if !a.appendContentLocked("assistant", u.AgentMessageChunk.Content, deref(u.AgentMessageChunk.MessageId)) {
+			a.mu.Unlock()
 			return nil
 		}
 	case u.AgentThoughtChunk != nil:
 		if !a.appendContentLocked("thought", u.AgentThoughtChunk.Content, deref(u.AgentThoughtChunk.MessageId)) {
+			a.mu.Unlock()
+			return nil
+		}
+	case u.UsageUpdate != nil:
+		if !a.usageLocked(u.UsageUpdate) {
+			a.mu.Unlock()
 			return nil
 		}
 	case u.Plan != nil:
 		a.state.Plan = acpPlan(u.Plan.Entries)
 	case u.ToolCall != nil:
 		// Tool activity follows the text the agent produced before it.
+		turn := a.agentOutputLocked()
 		a.releaseHeldTextLocked()
 		call := u.ToolCall
+		a.trackTerminalLocked(string(call.ToolCallId), call.Meta)
 		status := string(call.Status)
 		if status == "" {
 			status = string(acpsdk.ToolCallStatusPending)
 		}
 		lineage := toolCallLineage(call.Meta, call.RawInput)
-		a.state.Messages = append(a.state.Messages, ACPMessage{
-			Role: "tool", Text: call.Title, ToolCallID: string(call.ToolCallId), Status: status,
+		a.insertMessageLocked(len(a.state.Messages), ACPMessage{
+			Role: "tool", Turn: turn, Text: call.Title, ToolCallID: string(call.ToolCallId), Status: status,
 			Subagent: lineage.subagent, ParentToolCallID: lineage.parent, Kind: string(call.Kind),
 			ToolContent: applyTerminalMeta(acpToolContent(call.Content), call.Meta), Locations: acpToolLocations(call.Locations),
 			RawInput: acpRawJSON(call.RawInput), RawOutput: acpRawJSON(call.RawOutput),
 			CreatedAt: time.Now().UTC().Format(time.RFC3339),
 		})
+		a.refreshBlockedLocked()
 	case u.ToolCallUpdate != nil:
 		a.releaseHeldTextLocked()
+		a.trackTerminalLocked(string(u.ToolCallUpdate.ToolCallId), u.ToolCallUpdate.Meta)
 		a.updateToolLocked(u.ToolCallUpdate)
+		a.refreshBlockedLocked()
 	default:
-		// User echoes, usage, and mode updates are not shown.
+		// User echoes and mode updates are not shown.
+		a.mu.Unlock()
 		return nil
 	}
-	a.publishProgressLocked()
+	a.changedLocked()
+	a.mu.Unlock()
+	_ = a.persist()
 	return nil
 }
 
 // threadStatusLocked follows Codex thread status so a turn the agent started
 // after a steering request keeps the chat busy until the thread goes idle.
-func (a *ACP) threadStatusLocked(meta map[string]any) {
+// It reports whether an external turn ended and should be saved.
+func (a *ACP) threadStatusLocked(meta map[string]any) bool {
 	codex, _ := meta["codex"].(map[string]any)
 	status, _ := codex["threadStatus"].(map[string]any)
 	kind, _ := status["type"].(string)
 	if kind != "active" && kind != "idle" {
-		return
+		return false
 	}
 	a.reportsThreadStatus = true
 	// An idle before the replacement's active transition belongs to the old
@@ -88,22 +117,47 @@ func (a *ACP) threadStatusLocked(meta map[string]any) {
 	if kind == "active" && a.external == nil && a.takeoverPending {
 		// The first status after a takeover confirms it, even when the
 		// original prompt has already completed.
-		a.takeoverPending = false
-		a.external = &acpExternalTurn{active: true}
-		a.state.Busy = true
+		a.beginExternalTurnLocked(ACPQueuedPrompt{Sender: ACPSender{Kind: ACPSenderUser}}, a.lastTurnLocked())
 		a.changedLocked()
-		return
+		return false
 	}
+	return a.reconcileExternalTurnLocked(kind)
+}
+
+// beginExternalTurnLocked confirms the takeover's existing start or the newly
+// accepted steer. A takeover during a running prompt shares that prompt's range.
+func (a *ACP) beginExternalTurnLocked(prompt ACPQueuedPrompt, first int) {
+	a.takeoverPending = false
 	if a.external == nil {
-		return
+		a.external = &acpExternalTurn{promptDone: !a.state.Busy}
 	}
-	if kind == "active" {
-		a.external.active = true
-	} else if a.external.active || a.external.promptDone {
+	a.state.Busy = true
+	if a.runningTurnRecordLocked() == nil {
+		a.beginTurnRecordLocked(prompt, first)
+	} else if a.state.Messages[first].Turn != nil {
+		a.state.Messages[first].Turn = nil
+		a.publishMessageLocked(first)
+	}
+}
+
+// reconcileExternalTurnLocked applies observed status when a takeover or its
+// prompt response arrives. Retained idle status has already followed active.
+// It reports whether the external turn ended and should be saved.
+func (a *ACP) reconcileExternalTurnLocked(kind string) bool {
+	if a.external == nil {
+		return false
+	}
+	if kind == "idle" && a.external.promptDone {
+		result := a.external.result
 		a.external = nil
-		a.endTurnLocked()
-		go a.drain()
+		if result.stopReason == acpsdk.StopReasonEndTurn && a.cancelling {
+			result.stopReason = acpsdk.StopReasonCancelled
+		}
+		a.endTurnLocked(string(result.stopReason), result.err)
+		a.goLocked(a.drain)
+		return true
 	}
+	return false
 }
 
 // Each update replaces the advertised set; it is not a delta.
@@ -125,34 +179,45 @@ func acpCommands(commands []acpsdk.AvailableCommand) []ACPCommandInfo {
 // must publish now; held text publishes on its own schedule.
 func (a *ACP) appendContentLocked(role string, block acpsdk.ContentBlock, messageID string) bool {
 	text, content := acpContent(block)
-	if content != nil {
-		a.releaseHeldTextLocked()
-		a.state.Messages = append(a.state.Messages, ACPMessage{Role: role, MessageID: messageID, Content: content, CreatedAt: time.Now().UTC().Format(time.RFC3339)})
-		return true
-	}
-	if text == "" {
+	if text == "" && content == nil {
 		return false
 	}
+	turn := a.agentOutputLocked()
 	last := len(a.state.Messages) - 1
-	if last >= 0 {
-		previous := a.state.Messages[last]
-		// Consecutive text of one role is one message while its message ID
-		// stays the same; any change, including gaining or losing an ID,
-		// starts a new message.
-		if previous.Role == role && previous.Content == nil && previous.MessageID == messageID && (a.promptIndex == nil || last >= *a.promptIndex) {
-			a.state.Messages[last].Text += text
-			a.holdTextLocked(false, text)
-			return false
+	// Consecutive text of one role is one message while its message ID stays
+	// the same; any change, including gaining or losing an ID, starts a new
+	// message.
+	continues := last >= 0 && a.state.Messages[last].Role == role && a.state.Messages[last].Content == nil &&
+		a.state.Messages[last].MessageID == messageID && (a.promptIndex == nil || last >= *a.promptIndex) && turn == nil
+	if content != nil {
+		a.releaseHeldTextLocked()
+		message := ACPMessage{Role: role, Turn: turn, MessageID: messageID, Content: content, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+		if role == "user" && content.Type == "image" {
+			// The chat shows a user's images, like a prompt sent from Forge, with
+			// the prompt's text.
+			if continues {
+				a.state.Messages[last].Images = append(a.state.Messages[last].Images, *content)
+				a.publishMessageLocked(last)
+				return true
+			}
+			message.Content, message.Images = nil, []ACPContent{*content}
 		}
+		a.insertMessageLocked(len(a.state.Messages), message)
+		return true
 	}
+	if continues {
+		a.state.Messages[last].Text += text
+		return a.holdTextLocked(false, text)
+	}
+	released := false
 	if a.heldBytes > 0 {
 		// The finished message becomes visible before the next one starts.
 		a.releaseHeldTextLocked()
-		a.publishProgressLocked()
+		released = true
 	}
-	a.state.Messages = append(a.state.Messages, ACPMessage{Role: role, MessageID: messageID, Text: text, CreatedAt: time.Now().UTC().Format(time.RFC3339)})
-	a.holdTextLocked(true, text)
-	return false
+	a.insertMessageLocked(len(a.state.Messages), ACPMessage{Role: role, Turn: turn, MessageID: messageID, Text: text, CreatedAt: time.Now().UTC().Format(time.RFC3339)})
+	delivered := a.holdTextLocked(true, text)
+	return released || delivered
 }
 
 // acpToolLineage is what a tool call says about delegated agents. ACP has no
@@ -224,6 +289,7 @@ func (a *ACP) updateToolLocked(update *acpsdk.SessionToolCallUpdate) {
 		if item.ParentToolCallID == "" {
 			item.ParentToolCallID = lineage.parent
 		}
+		a.publishMessageLocked(i)
 		return
 	}
 }
@@ -234,8 +300,7 @@ func (a *ACP) RequestPermission(ctx context.Context, params acpsdk.RequestPermis
 		a.mu.Unlock()
 		return acpsdk.RequestPermissionResponse{Outcome: acpsdk.NewRequestPermissionOutcomeCancelled()}, nil
 	}
-	a.nextPermission++
-	permission := ACPPermission{ID: strconv.Itoa(a.nextPermission)}
+	permission := ACPPermission{ID: a.newRequestIDLocked("p"), toolCallID: string(params.ToolCall.ToolCallId)}
 	if params.ToolCall.Title != nil {
 		permission.Title = *params.ToolCall.Title
 	}
@@ -245,6 +310,7 @@ func (a *ACP) RequestPermission(ctx context.Context, params acpsdk.RequestPermis
 	response := make(chan acpsdk.RequestPermissionOutcome, 1)
 	a.permissions[permission.ID] = response
 	a.state.Permissions = append(a.state.Permissions, permission)
+	a.refreshBlockedLocked()
 	a.changedLocked()
 	a.mu.Unlock()
 	defer func() {
@@ -252,6 +318,7 @@ func (a *ACP) RequestPermission(ctx context.Context, params acpsdk.RequestPermis
 		defer a.mu.Unlock()
 		delete(a.permissions, permission.ID)
 		a.state.Permissions = slices.DeleteFunc(a.state.Permissions, func(p ACPPermission) bool { return p.ID == permission.ID })
+		a.refreshBlockedLocked()
 		a.changedLocked()
 	}()
 	select {
@@ -275,9 +342,8 @@ func (a *ACP) UnstableCreateElicitation(ctx context.Context, params acpsdk.Unsta
 		a.mu.Unlock()
 		return acpsdk.NewUnstableCreateElicitationResponseCancel(), nil
 	}
-	a.nextPermission++
 	schema := params.Form.RequestedSchema
-	elicitation := ACPElicitation{ID: "elicitation-" + strconv.Itoa(a.nextPermission), Message: params.Form.Message, Schema: ACPElicitationSchema{Properties: schema.Properties, Required: schema.Required}}
+	elicitation := ACPElicitation{ID: a.newRequestIDLocked("e"), Message: params.Form.Message, Schema: ACPElicitationSchema{Properties: schema.Properties, Required: schema.Required}}
 	if schema.Title != nil {
 		elicitation.Schema.Title = *schema.Title
 	}
@@ -290,6 +356,7 @@ func (a *ACP) UnstableCreateElicitation(ctx context.Context, params acpsdk.Unsta
 	response := make(chan acpsdk.UnstableCreateElicitationResponse, 1)
 	a.elicitations[elicitation.ID] = response
 	a.state.Elicitations = append(a.state.Elicitations, elicitation)
+	a.refreshBlockedLocked()
 	a.changedLocked()
 	a.mu.Unlock()
 	defer func() {
@@ -297,6 +364,7 @@ func (a *ACP) UnstableCreateElicitation(ctx context.Context, params acpsdk.Unsta
 		defer a.mu.Unlock()
 		delete(a.elicitations, elicitation.ID)
 		a.state.Elicitations = slices.DeleteFunc(a.state.Elicitations, func(e ACPElicitation) bool { return e.ID == elicitation.ID })
+		a.refreshBlockedLocked()
 		a.changedLocked()
 	}()
 	select {
@@ -317,9 +385,9 @@ func (*ACP) UnstableCompleteElicitation(context.Context, acpsdk.UnstableComplete
 
 func (a *ACP) answerElicitation(command ACPCommand) error {
 	var answer acpsdk.UnstableCreateElicitationResponse
+	content := map[string]any{}
 	switch command.Action {
 	case "accept":
-		content := map[string]any{}
 		if len(command.Content) > 0 {
 			if err := json.Unmarshal(command.Content, &content); err != nil || content == nil {
 				return errors.New("elicitation content must be a JSON object")
@@ -334,16 +402,76 @@ func (a *ACP) answerElicitation(command ACPCommand) error {
 	default:
 		return errors.New("elicitation action must be accept, decline, or cancel")
 	}
+	key, err := elicitationAnswerKey(command.Action, content)
+	if err != nil {
+		return err
+	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	if err := a.supervisionGateLocked(command.Generation); err != nil {
+		a.mu.Unlock()
+		return err
+	}
 	response, ok := a.elicitations[command.ID]
 	if !ok {
-		return errors.New("elicitation is no longer pending")
+		replay, err := a.answeredLocked(command.ID, key)
+		a.mu.Unlock()
+		if replay || err != nil {
+			return err
+		}
+		return errACPNotPending
+	}
+	// A coordinator answers only the requests of its own turn.
+	if err := a.turnGateLocked(command.Generation); err != nil {
+		a.mu.Unlock()
+		return err
 	}
 	delete(a.elicitations, command.ID)
 	a.state.Elicitations = slices.DeleteFunc(a.state.Elicitations, func(e ACPElicitation) bool { return e.ID == command.ID })
 	response <- answer
+	a.refreshBlockedLocked()
+	a.recordAnswerLocked(command.ID, key)
 	a.changedLocked()
+	a.mu.Unlock()
+	a.saveTakenEffect("answering an elicitation")
+	return nil
+}
+
+// answerPermission selects one option of a pending permission request.
+func (a *ACP) answerPermission(command ACPCommand) error {
+	a.mu.Lock()
+	if err := a.supervisionGateLocked(command.Generation); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	response, ok := a.permissions[command.ID]
+	if !ok {
+		replay, err := a.answeredLocked(command.ID, command.OptionID)
+		a.mu.Unlock()
+		if replay || err != nil {
+			return err
+		}
+		return errACPNotPending
+	}
+	// A coordinator answers only the requests of its own turn.
+	if err := a.turnGateLocked(command.Generation); err != nil {
+		a.mu.Unlock()
+		return err
+	}
+	index := slices.IndexFunc(a.state.Permissions, func(p ACPPermission) bool {
+		return p.ID == command.ID && slices.ContainsFunc(p.Options, func(o ACPPermissionOption) bool { return o.OptionID == command.OptionID })
+	})
+	if index < 0 {
+		a.mu.Unlock()
+		return fmt.Errorf("permission request has no option %q", command.OptionID)
+	}
+	delete(a.permissions, command.ID)
+	a.state.Permissions = slices.Delete(a.state.Permissions, index, index+1)
+	response <- acpsdk.NewRequestPermissionOutcomeSelected(acpsdk.PermissionOptionId(command.OptionID))
+	a.refreshBlockedLocked()
+	a.recordAnswerLocked(command.ID, command.OptionID)
+	a.changedLocked()
+	a.mu.Unlock()
+	a.saveTakenEffect("answering a permission")
 	return nil
 }
 

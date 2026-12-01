@@ -1,28 +1,32 @@
 <script lang="ts">
+  import RepoPrivateIcon from "../components/shared/RepoPrivateIcon.svelte";
+  import {
+    activityFilterMenu,
+    activityItemVisible,
+    activityLabelIndex,
+    activitySubjectVisible,
+  } from "../components/activityFilters.js";
+  import FilterSectionsPanel from "../components/shared/FilterSectionsPanel.svelte";
+  import LabelFilterMenu from "../components/shared/LabelFilterMenu.svelte";
+  import ListEndItem from "../components/sidebar/ListEndItem.svelte";
+  import AuthorFilterMenu from "../components/shared/AuthorFilterMenu.svelte";
+  import { getGlobalRepo } from "../stores/filter.svelte.js";
+  import { rememberedLabelChoices } from "../utils/label-filter.js";
   import { Effect } from "effect";
   import { onDestroy, onMount, tick } from "svelte";
   import type { Attachment } from "svelte/attachments";
-  import { SvelteMap, SvelteSet } from "svelte/reactivity";
+  import { SvelteMap } from "svelte/reactivity";
   import { getAppRuntime } from "../app/runtime-context.js";
   import { observeIntersection } from "../browser/observers.js";
   import type { AppExecution } from "../app/runtime.js";
   import type { ActivityItem, ActivitySubject, WorkspaceActivitySubject } from "../api/types.js";
   import { getStores } from "../context.js";
   import {
-    buildActivityFilterTypes,
-    DEFAULT_EVENT_TYPES,
-    isActivityItemTypeEnabled,
-    type ActivityItemType,
-    type TimeRange,
-  } from "../stores/activity.svelte.js";
-  import {
     Card,
     Chip,
     ScrollBox,
     Timeline,
     TimelineItem,
-    Toggle,
-    Typeahead,
     type TypeaheadOption,
     type TimelineTone,
   } from "@kenn-io/kit-ui";
@@ -38,15 +42,13 @@
   import ItemStateChip from "../components/shared/ItemStateChip.svelte";
   import RepoTypeahead from "../components/RepoTypeahead.svelte";
   import MobileTriageSearchBar from "../components/mobile/MobileTriageSearchBar.svelte";
-  import { SelectDropdown } from "@kenn-io/kit-ui";
   import WorkspaceIndicator from "../components/shared/WorkspaceIndicator.svelte";
   import AgentStatusIndicator from "../components/shared/AgentStatusIndicator.svelte";
   import CheckIcon from "@lucide/svelte/icons/check";
-  import UserRoundIcon from "@lucide/svelte/icons/user-round";
   import {
     activityBranchKey,
+    activityAuthor,
     activityItemKey,
-    isClosedOrMergedActivity,
     isDefaultBranchActivity,
     isDefaultBranchForcePushActivity,
     notificationReasonLabel,
@@ -58,7 +60,7 @@
   } from "../utils/repo-label.js";
   import { repositoryKeyFromWire } from "../api/repository-key.js";
 
-  const { activity, settings, sync, grouping } = getStores();
+  const { activity, settings, sync, grouping, issues } = getStores();
   const runtime = getAppRuntime();
 
   interface Props {
@@ -79,22 +81,9 @@
     workspaceActivityAt?: string;
   };
 
-  const BOT_SUFFIXES = ["[bot]", "-bot", "bot"];
-  const EVENT_TYPES = DEFAULT_EVENT_TYPES;
-  type EventType = (typeof EVENT_TYPES)[number];
-  const EVENT_LABELS: Record<EventType, string> = {
-    comment: "Comments",
-    review: "Reviews",
-    commit: "Commits",
-    force_push: "Force pushes",
-    iteration: "Iterations",
-    merged: "Merges",
-  };
-  const timeRanges: TimeRange[] = ["24h", "7d", "30d", "90d"];
-  const timeRangeOptions = timeRanges.map((range) => ({
-    value: range,
-    label: range,
-  }));
+  const filterMenu = $derived(
+    activityFilterMenu({ activity, grouping, issues, labelMenu: labelFilterMenu, authorMenu: authorFilterMenu }),
+  );
   let searchInput = $state("");
   let activityPageLimit = $state(30);
   let filtersExpanded = $state(false);
@@ -103,20 +92,30 @@
   // on screen so Back lands on the same cards.
   let pendingScrollTop = $state<number | null>(null);
   let flashedActivityError: string | null = null;
+  let previousScope: string | undefined;
+  $effect(() => {
+    const scope = activity.getActivityScopeKey();
+    if (previousScope !== undefined && scope !== previousScope) {
+      pendingScrollTop = null;
+      const viewport = scrollViewportOf(inboxRoot);
+      if (viewport) viewport.scrollTop = 0;
+    }
+    previousScope = scope;
+  });
   let paginationArmed = true;
   let paginationIntersecting = false;
   let searchExecution: AppExecution<void, never> | null = null;
   let unsubSync: (() => void) | undefined;
 
   onMount(() => {
+    const parked = takeMobileListPosition("activity");
     activity.initializeFromMount();
     searchInput = activity.getActivitySearch() ?? "";
-    const parked = takeMobileListPosition("activity");
     activityPageLimit = parked?.pageLimit ?? 30;
     pendingScrollTop = parked?.scrollTop ?? null;
     activity.setActivityPageLimit(activityPageLimit);
     activity.ensureActivityLoaded();
-    unsubSync = sync.subscribeSyncComplete(() => {
+    unsubSync = sync.subscribeSyncCompleteWithoutLiveUpdates(() => {
       activity.loadActivity();
       activity.loadActivityAuthors(true);
     });
@@ -138,62 +137,28 @@
     searchExecution?.interrupt();
   });
 
-  function isBot(author: string): boolean {
-    const lower = author.toLowerCase();
-    return BOT_SUFFIXES.some((suffix) => lower.endsWith(suffix));
-  }
+  const displayItems = $derived(activity.getActivityItems().filter((item) => activityItemVisible(activity, item)));
 
-  const displayItems = $derived.by(() => {
-    let result = activity.getActivityItems().filter((item) =>
-      isActivityItemTypeEnabled(item.item_type, activity.getEnabledItemTypes())
-    );
+  const visibleWorkspaceActivity = $derived(
+    activity.getUseWorkspaceActivityForRecency()
+      ? activity
+          .getWorkspaceActivity()
+          .filter((subject) => activitySubjectVisible(activity, subject))
+      : [],
+  );
 
-    if (activity.getHideClosedMerged()) {
-      result = result.filter((item) => !isClosedOrMergedActivity(item));
-    }
+  const visibleItemActivity = $derived(
+    activity.getItemActivity().filter((subject) => activitySubjectVisible(activity, subject)),
+  );
 
-    if (activity.getHideBots()) {
-      result = result.filter((item) => !isBot(item.author));
-    }
-
-    if (activity.getHideDefaultBranchActivity()) {
-      result = result.filter((item) => !isDefaultBranchActivity(item));
-    }
-
-    return result;
-  });
-
-  const visibleWorkspaceActivity = $derived.by(() => {
-    if (!activity.getUseWorkspaceActivityForRecency()) return [];
-    let result = activity.getWorkspaceActivity().filter((subject) =>
-      isActivityItemTypeEnabled(subject.item_type, activity.getEnabledItemTypes())
-    );
-
-    if (activity.getHideClosedMerged()) {
-      result = result.filter((subject) =>
-        subject.item_state !== "closed" && subject.item_state !== "merged"
-      );
-    }
-
-    if (activity.getHideBots()) {
-      result = result.filter((subject) => !isBot(subject.item_author ?? ""));
-    }
-
-    return result;
-  });
-
-  const visibleItemActivity = $derived.by(() => {
-    let result = activity.getItemActivity().filter((subject) =>
-      isActivityItemTypeEnabled(subject.item_type, activity.getEnabledItemTypes())
-    );
-    if (activity.getHideClosedMerged()) {
-      result = result.filter((subject) => subject.item_state !== "closed" && subject.item_state !== "merged");
-    }
-    if (activity.getHideBots()) {
-      result = result.filter((subject) => !isBot(subject.item_author ?? ""));
-    }
-    return result;
-  });
+  // One entry per loaded PR or issue, so a label's count is items, not events.
+  const labelIndex = $derived(activityLabelIndex(activity));
+  const activityLabelChoices = rememberedLabelChoices(
+    () => labelIndex.subjects,
+    activity.getLabelFilters,
+    () => JSON.stringify([activity.getTimeRange(), activity.getActivityState(), activity.getActivitySearch(), getGlobalRepo()]),
+  );
+  const labelChoices = $derived(activityLabelChoices());
 
   const groups = $derived.by(() => {
     const map = new SvelteMap<string, ActivityItem[]>();
@@ -341,7 +306,7 @@
     return result;
   });
 
-  const visibleGroups = $derived(groups.slice(0, activityPageLimit));
+  const visibleGroups = $derived(activityPageLimit < 500 ? groups.slice(0, activityPageLimit) : groups);
 
   const authorOptions = $derived.by<TypeaheadOption[]>(() =>
     activity.getActivityAuthors().map((author) => ({
@@ -351,18 +316,9 @@
   );
 
   const activeFilterCount = $derived(
-    (activity.getActivityAuthor() ? 1 : 0)
+    filterMenu.filterCount
     + (selectedRepo ? 1 : 0)
-    + (activity.getEnabledItemTypes().has("pr") ? 0 : 1)
-    + (activity.getEnabledItemTypes().has("issue") ? 0 : 1)
-    + (EVENT_TYPES.length - activity.getEnabledEvents().size)
-    + (activity.getHideBots() ? 1 : 0)
-    + (activity.getHideClosedMerged() ? 1 : 0)
-    + (activity.getHideDefaultBranchActivity() ? 1 : 0)
-    + (grouping.getHideOrgName() ? 1 : 0)
-    + (activity.getShowNotifications() ? 0 : 1)
-    + (activity.getInvolvesMe() ? 1 : 0)
-    + (activity.getUnassigned() ? 1 : 0),
+    + filterMenu.itemTypes.filter((item) => !item.active).length,
   );
 
   const repoLabelFormatter = $derived.by(() =>
@@ -376,42 +332,6 @@
     ),
   );
 
-  function applyFilters(): void {
-    activity.setActivityFilterTypes(buildActivityFilterTypes(
-      activity.getEnabledItemTypes(),
-      activity.getEnabledEvents(),
-      activity.getHideDefaultBranchActivity(),
-      activity.getShowNotifications(),
-    ));
-    activity.syncToURL();
-    activity.loadActivity();
-  }
-
-  function toggleItemType(itemType: ActivityItemType): void {
-    const next = new SvelteSet(activity.getEnabledItemTypes());
-    if (next.has(itemType)) next.delete(itemType);
-    else next.add(itemType);
-    activity.setEnabledItemTypes(next);
-    applyFilters();
-  }
-
-  function toggleEvent(eventType: EventType): void {
-    const next = new SvelteSet(activity.getEnabledEvents());
-    if (next.has(eventType)) next.delete(eventType);
-    else next.add(eventType);
-    activity.setEnabledEvents(next);
-    applyFilters();
-  }
-
-  function setTimeRange(range: TimeRange): void {
-    activity.setTimeRange(range);
-    activity.syncToURL();
-    activity.loadActivity();
-  }
-
-  function handleTimeRangeChange(value: string): void {
-    setTimeRange(value as TimeRange);
-  }
 
   function handleRepoChange(value: string | undefined): void {
     onRepoChange?.(value);
@@ -422,42 +342,6 @@
     activity.setActivityAuthor(author || undefined);
     activity.syncToURL();
     activity.loadActivity();
-  }
-
-  function toggleHideBots(): void {
-    activity.setHideBots(!activity.getHideBots());
-    applyFilters();
-  }
-
-  function toggleHideClosedMerged(): void {
-    activity.setHideClosedMerged(!activity.getHideClosedMerged());
-    activity.loadActivity();
-  }
-
-  function toggleHideNotifications(): void {
-    activity.setShowNotifications(!activity.getShowNotifications());
-    applyFilters();
-  }
-
-  function toggleInvolvesMe(): void {
-    activity.setInvolvesMe(!activity.getInvolvesMe());
-    activity.loadActivity();
-  }
-
-  function toggleUnassigned(): void {
-    activity.setUnassigned(!activity.getUnassigned());
-    activity.loadActivity();
-  }
-
-  function toggleHideDefaultBranchActivity(): void {
-    activity.setHideDefaultBranchActivity(
-      !activity.getHideDefaultBranchActivity(),
-    );
-    applyFilters();
-  }
-
-  function toggleHideOrgName(): void {
-    grouping.setHideOrgName(!grouping.getHideOrgName());
   }
 
   function handleSearchInput(value: string): void {
@@ -751,13 +635,31 @@
   }
 
   function eventDetail(event: ActivityItem): string {
-    if (!isDefaultBranchActivity(event)) return event.author;
+    if (!isDefaultBranchActivity(event)) return activityAuthor(event);
     if (isDefaultBranchForcePushActivity(event)) return branchActivityTitle(event);
-    return [shortSha(event.commit_sha), event.author_name || event.author]
+    return [shortSha(event.commit_sha), activityAuthor(event)]
       .filter(Boolean)
       .join(" · ");
   }
 </script>
+
+{#snippet authorFilterMenu()}
+  <AuthorFilterMenu
+    options={authorOptions}
+    value={activity.getActivityAuthor() ?? ""}
+    loading={activity.isActivityAuthorsLoading()}
+    error={activity.getActivityAuthorsError() ?? ""}
+    onselect={handleAuthorSelect}
+  />
+{/snippet}
+
+{#snippet labelFilterMenu()}
+  <LabelFilterMenu
+    choices={labelChoices}
+    oncycle={(name) => activity.cycleLabelFilter(name)}
+    emptyText="No labels on loaded activity"
+  />
+{/snippet}
 
 <section class="mobile-activity-inbox" aria-label="Mobile activity inbox" bind:this={inboxRoot}>
   <ScrollBox label="Activity inbox">
@@ -797,122 +699,10 @@
             mobile
           />
         </div>
-
-        <div class="mobile-author-filter">
-          <span class="mobile-author-icon">
-            <UserRoundIcon size="16" strokeWidth="2" aria-hidden="true" />
-          </span>
-          <div class="mobile-author-picker">
-            <Typeahead
-              options={authorOptions}
-              value={activity.getActivityAuthor() ?? ""}
-              fallbackLabel="Anyone"
-              placeholder="Filter authors"
-              title="Filter by PR or issue author"
-              allowClear
-              clearLabel="Anyone"
-              loading={activity.isActivityAuthorsLoading()}
-              error={activity.getActivityAuthorsError() ?? ""}
-              onselect={handleAuthorSelect}
-            />
-            <span class="mobile-author-summary">
-              {activity.getActivityAuthor() ? "Selected author" : "All authors"}
-            </span>
-          </div>
-        </div>
       </div>
 
-      <div class="mobile-item-type-toggle">
-        <Toggle
-          checked={activity.getEnabledItemTypes().has("pr")}
-          label="PRs"
-          onchange={() => toggleItemType("pr")}
-        />
-      </div>
-
-      <div class="mobile-item-type-toggle">
-        <Toggle
-          checked={activity.getEnabledItemTypes().has("issue")}
-          label="Issues"
-          onchange={() => toggleItemType("issue")}
-        />
-      </div>
-
-      {#each EVENT_TYPES as eventType (eventType)}
-        <div class="mobile-event-type-toggle">
-          <Toggle
-            checked={activity.getEnabledEvents().has(eventType)}
-            label={EVENT_LABELS[eventType]}
-            onchange={() => toggleEvent(eventType)}
-          />
-        </div>
-      {/each}
-
-      <div class="mobile-event-type-toggle">
-        <Toggle
-          checked={activity.getShowNotifications()}
-          label="Notifications"
-          onchange={toggleHideNotifications}
-        />
-      </div>
-
-      <div class="mobile-filter-select">
-        <span>Range</span>
-        <SelectDropdown
-          class="mobile-filter-dropdown"
-          title="Time range"
-          value={activity.getTimeRange()}
-          options={timeRangeOptions}
-          onchange={handleTimeRangeChange}
-        />
-      </div>
-
-      <div class="mobile-boolean-toggle">
-        <Toggle
-          checked={activity.getInvolvesMe()}
-          label="Involves me"
-          onchange={() => toggleInvolvesMe()}
-        />
-      </div>
-
-      <div class="mobile-boolean-toggle">
-        <Toggle
-          checked={activity.getUnassigned()}
-          label="Unassigned"
-          onchange={() => toggleUnassigned()}
-        />
-      </div>
-
-      <div class="mobile-boolean-toggle">
-        <Toggle
-          checked={activity.getHideClosedMerged()}
-          label="Hide closed/merged"
-          onchange={() => toggleHideClosedMerged()}
-        />
-      </div>
-
-      <div class="mobile-boolean-toggle">
-        <Toggle
-          checked={activity.getHideBots()}
-          label="Hide bots"
-          onchange={() => toggleHideBots()}
-        />
-      </div>
-
-      <div class="mobile-boolean-toggle">
-        <Toggle
-          checked={activity.getHideDefaultBranchActivity()}
-          label="Hide branch"
-          onchange={() => toggleHideDefaultBranchActivity()}
-        />
-      </div>
-
-      <div class="mobile-boolean-toggle">
-        <Toggle
-          checked={grouping.getHideOrgName()}
-          label="Hide org"
-          onchange={() => toggleHideOrgName()}
-        />
+      <div class="mobile-shared-filters">
+        <FilterSectionsPanel sections={filterMenu.sections} resetLabel="Reset filters" onReset={filterMenu.reset} />
       </div>
     </div>
 
@@ -961,7 +751,7 @@
                   {isDefaultBranchActivity(item) ? branchActivityTitle(item) : item.item_title}
                 </span>
                 <span class="mobile-activity-card__meta">
-                  <span>{repoLabel(item)}</span>
+                  <span>{repoLabel(item)}<RepoPrivateIcon isPrivate={item.repo.private} /></span>
                   <span>Recent activity</span>
                 </span>
               </button>
@@ -1016,6 +806,10 @@
         {@attach autoloadMoreActivity}
       >
         {#if activity.isActivityLoading()}Loading more…{/if}
+      </div>
+    {:else if activityPageLimit >= 500 && activity.canLoadOlderItems()}
+      <div class="mobile-activity-older">
+        <ListEndItem rows={activity.getOlderItems()} more={activity.canLoadOlderItems()} idle={!activity.isActivityLoading()} label="older items" onmore={activity.loadOlderItems} />
       </div>
     {/if}
   </div>
@@ -1084,6 +878,11 @@
     display: grid;
   }
 
+  .mobile-shared-filters {
+    grid-column: 1 / -1;
+    min-width: 0;
+  }
+
   .mobile-identity-filters {
     grid-column: 1 / -1;
     min-width: 0;
@@ -1091,87 +890,15 @@
     gap: 0;
   }
 
-  .mobile-author-filter {
-    grid-column: 1 / -1;
-    min-width: 0;
-    display: grid;
-    grid-template-columns: 28px minmax(0, 1fr);
-    align-items: center;
-    gap: var(--mobile-space-sm);
-    min-height: 48px;
-    padding: var(--mobile-space-2xs) var(--mobile-space-xs);
-    border: 0;
-    border-top: 0;
-    border-bottom: thin solid var(--border-muted);
-    border-radius: 0;
-    color: var(--text-secondary);
-    background: transparent;
-  }
 
-  .mobile-author-icon {
-    width: 28px;
-    height: 28px;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    border-radius: var(--radius-sm);
-    color: var(--accent-blue);
-    background: color-mix(in srgb, var(--accent-blue) 13%, transparent);
-  }
 
-  .mobile-author-picker {
-    min-width: 0;
-    display: grid;
-    gap: var(--mobile-space-2xs);
-  }
 
-  .mobile-author-picker :global(.kit-typeahead) {
-    width: 100%;
-    min-width: 0;
-    max-width: none;
-  }
 
-  .mobile-author-picker :global(.kit-typeahead__trigger) {
-    height: auto;
-    min-height: 20px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--font-size-md);
-    font-weight: 700;
-  }
 
-  .mobile-author-picker :global(.kit-typeahead__trigger:hover),
-  .mobile-author-picker :global(.kit-typeahead__trigger:focus) {
-    border: 0;
-  }
 
-  .mobile-author-picker :global(.kit-typeahead__chevron) {
-    width: 16px;
-    height: 16px;
-    transform: rotate(-90deg);
-    opacity: 0.5;
-  }
 
-  .mobile-author-picker :global(.kit-typeahead__input) {
-    min-height: 24px;
-    font-size: var(--font-size-sm);
-  }
 
-  .mobile-author-summary {
-    overflow: hidden;
-    color: var(--text-muted);
-    font-size: var(--font-size-xs);
-    line-height: 1.15;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .mobile-filter-select,
-  .mobile-item-type-toggle,
-  .mobile-event-type-toggle,
-  .mobile-boolean-toggle {
+  .mobile-filter-select {
     min-width: 0;
     min-height: var(--mobile-hit-target);
     display: grid;
@@ -1183,23 +910,6 @@
     border-radius: var(--radius-md);
     color: var(--text-secondary);
     background: var(--bg-inset);
-  }
-
-  .mobile-item-type-toggle,
-  .mobile-event-type-toggle,
-  .mobile-boolean-toggle {
-    display: flex;
-    padding: 0 var(--mobile-space-2xs);
-    border: 0;
-    border-radius: 0;
-    background: transparent;
-  }
-
-  .mobile-item-type-toggle :global(.kit-toggle),
-  .mobile-event-type-toggle :global(.kit-toggle),
-  .mobile-boolean-toggle :global(.kit-toggle) {
-    width: 100%;
-    min-height: var(--mobile-hit-target);
   }
 
   .mobile-filter-select--repo {
@@ -1215,50 +925,6 @@
   .mobile-filter-select--repo :global(.typeahead-popover) {
     left: auto;
     right: 0;
-  }
-
-  .mobile-filter-select span {
-    color: var(--text-muted);
-    font-size: var(--font-size-xs);
-    font-weight: 750;
-    letter-spacing: 0.01em;
-  }
-
-  .mobile-filter-select :global(.mobile-filter-dropdown) {
-    width: 100%;
-    min-width: 0;
-  }
-
-  .mobile-filter-select :global(.mobile-filter-dropdown .kit-select-dropdown__trigger) {
-    height: auto;
-    min-height: calc(var(--mobile-hit-target) - var(--mobile-space-sm));
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text-primary);
-    font-size: var(--font-size-sm);
-    font-weight: 750;
-  }
-
-  .mobile-filter-select :global(.mobile-filter-dropdown .kit-select-dropdown__list) {
-    left: 0;
-    right: auto;
-    width: min(260px, calc(100vw - (var(--mobile-space-sm) * 2)));
-    max-width: calc(100vw - (var(--mobile-space-sm) * 2));
-    padding: var(--mobile-space-2xs);
-    border-radius: var(--radius-md);
-  }
-
-  .mobile-filter-select :global(.mobile-filter-dropdown .kit-select-dropdown__option) {
-    min-height: var(--mobile-hit-target);
-    padding: var(--mobile-space-xs) var(--mobile-space-sm);
-    border-radius: var(--radius-sm);
-    font-size: var(--font-size-sm);
-    line-height: 1.2;
-  }
-
-  .mobile-filter-select :global(.mobile-filter-dropdown .kit-select-dropdown__check) {
-    width: 13px;
   }
 
   .mobile-activity-card-list {
@@ -1466,5 +1132,9 @@
     overflow-anchor: none;
     color: var(--text-muted);
     font-size: var(--font-size-xs);
+  }
+
+  .mobile-activity-older :global(button) {
+    min-height: var(--mobile-hit-target);
   }
 </style>

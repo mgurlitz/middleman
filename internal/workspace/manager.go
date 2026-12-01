@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
@@ -21,15 +22,22 @@ import (
 	"sync"
 	"time"
 
+	"github.com/kballard/go-shellquote"
 	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/gitclone"
 	"go.kenn.io/forge/internal/procutil"
 	"go.kenn.io/forge/internal/providerplane"
+	"go.kenn.io/forge/internal/tracing"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 	"go.kenn.io/forge/platform"
 	gitcmd "go.kenn.io/kit/git/cmd"
+	managed "go.kenn.io/kit/git/managed"
 	gitremote "go.kenn.io/kit/git/remote"
+	"go.kenn.io/kwt/worktree"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 // Manager owns kenn-forge's persisted workspace lifecycle.
@@ -44,7 +52,7 @@ type Manager struct {
 	db                        *db.DB
 	worktreeDir               string
 	clones                    *gitclone.Manager
-	locks                     *FileLockManager
+	repositoryWorktrees       *worktree.Coordinator
 	tmuxCmd                   []string
 	tmuxStripEnvMu            sync.RWMutex
 	tmuxStripEnvVars          []string
@@ -65,6 +73,7 @@ type Manager struct {
 	deletedSummaryIDs         map[string]bool
 	worktreeBaseResolver      WorktreeBasePathResolver
 	launchSpecResolver        providerplane.WorkspaceLaunchSpecResolver
+	pullStackSource           PullStackSource
 	requireProviderCredential bool
 	now                       func() time.Time
 	afterHeadRepoSnapshotRead func()
@@ -80,6 +89,7 @@ type Manager struct {
 	// reconciliation writer against the held read lock.
 	beforeHeadRepoSnapshotRepoLookup func()
 	roborevEndpoint                  string
+	roborevClient                    *http.Client
 	roborevRepositoryInvalidator     func()
 }
 
@@ -121,6 +131,7 @@ type CreateAdHocOptions struct {
 	RepoKey             platform.RepositoryKey
 	BranchName          string
 	ReuseExistingBranch bool
+	SourceRevision      string
 }
 
 // WorkspaceBranchConflictError reports that the requested workspace branch
@@ -196,7 +207,6 @@ var (
 	ErrWorkspaceDuplicate            = errors.New("workspace already exists")
 	ErrWorkspaceRepositoryUnresolved = errors.New("workspace repository identity is unresolved")
 	ErrWorkspaceInvalidState         = errors.New("workspace invalid state")
-	ErrWorkspaceOwnershipUnproven    = errors.New("workspace worktree ownership cannot be verified")
 	errWorkspaceOwnershipMarker      = errors.New("workspace ownership marker failed")
 	// ErrInvalidBranchName lets HTTP handlers map a rejected branch to a
 	// validation response with errors.Is instead of matching on the git
@@ -218,7 +228,7 @@ type TerminalPaneSnapshot struct {
 // NewManager creates a Manager that stores worktrees under
 // worktreeDir.
 func NewManager(
-	database *db.DB, worktreeDir string,
+	database *db.DB, worktreeDir string, repositoryWorktrees *worktree.Coordinator,
 ) *Manager {
 	if worktreeDir != "" {
 		if abs, err := filepath.Abs(worktreeDir); err == nil {
@@ -228,7 +238,7 @@ func NewManager(
 	return &Manager{
 		db:                     database,
 		worktreeDir:            worktreeDir,
-		locks:                  NewFileLockManager(),
+		repositoryWorktrees:    repositoryWorktrees,
 		retryQueued:            make(map[string]bool),
 		issueBranchSlugEnabled: true,
 		now:                    time.Now,
@@ -239,6 +249,13 @@ func NewManager(
 // used by provider-backed creation and lease renewal.
 func (m *Manager) SetLaunchSpecResolver(resolver providerplane.WorkspaceLaunchSpecResolver) {
 	m.launchSpecResolver = resolver
+}
+
+// SetPullStackSource binds the provider authority for PR stacks in
+// generated agent context. Spokes hold no stack rows, so they read the hub;
+// nil reads the local database.
+func (m *Manager) SetPullStackSource(source PullStackSource) {
+	m.pullStackSource = source
 }
 
 // SetNow overrides the clock used for launch-spec leases.
@@ -279,8 +296,9 @@ func (m *Manager) SetRequireProviderCredential(required bool) {
 
 // SetRoborevEndpoint binds the startup-scoped daemon endpoint used for
 // managed-clone initialization. Endpoint edits require a server restart.
-func (m *Manager) SetRoborevEndpoint(endpoint string) {
+func (m *Manager) SetRoborevEndpoint(endpoint string, client *http.Client) {
 	m.roborevEndpoint = endpoint
+	m.roborevClient = client
 }
 
 // SetRoborevRepositoryInvalidator configures the cache invalidation callback
@@ -289,48 +307,20 @@ func (m *Manager) SetRoborevRepositoryInvalidator(invalidate func()) {
 	m.roborevRepositoryInvalidator = invalidate
 }
 
-// withRepoLock acquires a repository-scoped lock, executes the function, and
-// releases the lock. The lock is released even if the function panics.
-func (m *Manager) withRepoLock(ctx context.Context, lockRoot string, fn func() error) error {
-	if err := os.MkdirAll(lockRoot, 0o755); err != nil {
-		return fmt.Errorf("prepare worktree lock for %q: %w", lockRoot, err)
-	}
-	lock, err := m.locks.Acquire(ctx, lockRoot)
-	if err != nil {
-		return fmt.Errorf("acquire worktree lock for %q: %w", lockRoot, err)
-	}
-	defer func() {
-		if err := lock.Unlock(); err != nil {
-			slog.Warn("failed to release worktree lock",
-				"path", lockRoot, "err", err)
-		}
-	}()
-	return fn()
-}
-
 func (m *Manager) withRepoLockForGitDir(
-	ctx context.Context, gitDir string, fn func() error,
-) error {
-	lockRoot, err := m.worktreeLockRoot(ctx, gitDir)
+	ctx context.Context, gitDir string, fn func(*worktree.Scope) error,
+) (err error) {
+	// The time before the acquired event is spent waiting for the lock.
+	ctx, span := workspaceTracer.Start(ctx, "workspace.repo_lock")
+	defer func() { tracing.EndSpan(span, err) }()
+	repo, err := m.openRepositoryWorktrees(ctx, gitDir)
 	if err != nil {
 		return err
 	}
-	return m.withRepoLock(ctx, lockRoot, fn)
-}
-
-func (m *Manager) worktreeLockRoot(ctx context.Context, gitDir string) (string, error) {
-	bare, err := gitIsBareRepository(ctx, gitDir)
-	if err != nil {
-		return "", err
-	}
-	if bare {
-		return gitDir, nil
-	}
-	commonDir, err := worktreeCommonGitDir(ctx, gitDir)
-	if err != nil {
-		return "", err
-	}
-	return m.localWorktreeBaseLockRoot(commonDir), nil
+	return repo.WithLock(ctx, func(scope *worktree.Scope) error {
+		span.AddEvent("repository lock acquired")
+		return fn(scope)
+	})
 }
 
 // SetTmuxCommand sets the command + argv prefix for every tmux
@@ -477,25 +467,7 @@ func (m *Manager) Create(
 func (m *Manager) CreateFromLaunchSpec(
 	ctx context.Context, spec WorkspaceLaunchSpec,
 ) (*Workspace, error) {
-	if spec.ItemType != db.WorkspaceItemTypePullRequest {
-		return nil, errors.New("pull-request workspace requires a pull launch specification")
-	}
-	if err := validateLaunchSpecForCreation(spec); err != nil {
-		return nil, err
-	}
-	if err := spec.RequireVisible(m.launchSpecNow()); err != nil {
-		return nil, err
-	}
-	if existing, err := m.GetByLaunchSpecIdentity(ctx, spec); err != nil {
-		return nil, err
-	} else if existing != nil {
-		return nil, fmt.Errorf("%w: %s", ErrWorkspaceDuplicate, existing.ID)
-	}
-	repo, err := m.repositoryForLaunchSpec(ctx, spec)
-	if err != nil {
-		return nil, err
-	}
-	id, err := newWorkspaceID()
+	repo, err := m.prepareLaunchSpecPullWorkspace(ctx, spec)
 	if err != nil {
 		return nil, err
 	}
@@ -511,24 +483,67 @@ func (m *Manager) CreateFromLaunchSpec(
 	if err != nil {
 		return nil, err
 	}
+	return m.insertPullWorkspace(ctx, spec, repo.ID, worktreePath, workspaceBranchUnknown, false)
+}
 
+// CreateExternalFromLaunchSpec persists a PR-backed workspace on a worktree
+// Forge did not create, already checked out on branch. Setup only verifies the
+// worktree, and deleting the workspace leaves it and the branch alone.
+func (m *Manager) CreateExternalFromLaunchSpec(
+	ctx context.Context, spec WorkspaceLaunchSpec, worktreePath, branch string,
+) (*Workspace, error) {
+	repo, err := m.prepareLaunchSpecPullWorkspace(ctx, spec)
+	if err != nil {
+		return nil, err
+	}
+	return m.insertPullWorkspace(ctx, spec, repo.ID, worktreePath, branch, true)
+}
+
+// prepareLaunchSpecPullWorkspace checks spec can back a new pull request
+// workspace and returns its repository.
+func (m *Manager) prepareLaunchSpecPullWorkspace(ctx context.Context, spec WorkspaceLaunchSpec) (*db.Repo, error) {
+	if spec.ItemType != db.WorkspaceItemTypePullRequest {
+		return nil, errors.New("pull-request workspace requires a pull launch specification")
+	}
+	if err := validateLaunchSpecForCreation(spec); err != nil {
+		return nil, err
+	}
+	if err := spec.RequireVisible(m.launchSpecNow()); err != nil {
+		return nil, err
+	}
+	if existing, err := m.GetByLaunchSpecIdentity(ctx, spec); err != nil {
+		return nil, err
+	} else if existing != nil {
+		return nil, fmt.Errorf("%w: %s", ErrWorkspaceDuplicate, existing.ID)
+	}
+	return m.repositoryForLaunchSpec(ctx, spec)
+}
+
+func (m *Manager) insertPullWorkspace(
+	ctx context.Context, spec WorkspaceLaunchSpec, repoID int64, worktreePath, branch string, external bool,
+) (*Workspace, error) {
+	id, err := newWorkspaceID()
+	if err != nil {
+		return nil, err
+	}
 	ws := &Workspace{
-		ID:              id,
-		Platform:        spec.Repository.Provider,
-		PlatformHost:    spec.Repository.PlatformHost,
-		RepoOwner:       spec.Repository.Owner,
-		RepoName:        spec.Repository.Name,
-		RepoID:          repo.ID,
-		ItemType:        db.WorkspaceItemTypePullRequest,
-		ItemNumber:      spec.ItemNumber,
-		ItemKey:         spec.ItemKey,
-		GitHeadRef:      spec.GitHeadRef,
-		MRHeadRepo:      workspaceHeadRepoFromLaunchSpec(spec),
-		WorkspaceBranch: workspaceBranchUnknown,
-		WorktreePath:    worktreePath,
-		TmuxSession:     "forge-" + id,
-		TerminalBackend: m.PreferredTerminalBackend(),
-		Status:          "creating",
+		ID:               id,
+		Platform:         spec.Repository.Provider,
+		PlatformHost:     spec.Repository.PlatformHost,
+		RepoOwner:        spec.Repository.Owner,
+		RepoName:         spec.Repository.Name,
+		RepoID:           repoID,
+		ItemType:         db.WorkspaceItemTypePullRequest,
+		ItemNumber:       spec.ItemNumber,
+		ItemKey:          spec.ItemKey,
+		GitHeadRef:       spec.GitHeadRef,
+		MRHeadRepo:       workspaceHeadRepoFromLaunchSpec(spec),
+		WorkspaceBranch:  branch,
+		WorktreePath:     worktreePath,
+		TmuxSession:      "forge-" + id,
+		TerminalBackend:  m.PreferredTerminalBackend(),
+		Status:           "creating",
+		ExternalWorktree: external,
 	}
 
 	if err := m.db.CreateWorkspaceWithLaunchSpec(ctx, ws, spec); err != nil {
@@ -641,7 +656,7 @@ func (m *Manager) CreateIssueFromLaunchSpec(
 	)
 	if directoryErr == nil {
 		if !opts.ReuseExistingDirectory {
-			suggested, err := nextAvailableBranchName(
+			suggested, err := m.nextAvailableBranchName(
 				ctx, ws.WorktreePath, existingDirectoryBranch,
 			)
 			if err != nil {
@@ -681,7 +696,7 @@ func (m *Manager) CreateIssueFromLaunchSpec(
 			return nil, err
 		}
 		if ok {
-			branch, err := workspaceBranchForExistingLocalBranch(
+			branch, err := m.workspaceBranchForExistingLocalBranch(
 				ctx, branchDir, gitHeadRef, opts.ReuseExistingBranch,
 				localBase,
 			)
@@ -750,14 +765,14 @@ func (m *Manager) inspectExistingWorkspaceDirectory(
 	}
 	commonDir, err := worktreeCommonGitDir(ctx, ws.WorktreePath)
 	if err != nil {
-		if isGitWorktreeAbsent(err) {
+		if worktree.IsCheckoutAbsent(err) {
 			return "", &WorkspaceDirectoryRecoveryError{
 				Reason: WorkspaceDirectoryNotLinkedWorktree,
 			}
 		}
 		return "", fmt.Errorf("inspect expected workspace directory: %w", err)
 	}
-	owned, err := gitDirOwnsLinkedWorktree(ctx, commonDir, ws.WorktreePath)
+	owned, err := m.gitDirOwnsLinkedWorktree(ctx, commonDir, ws.WorktreePath)
 	if err != nil {
 		return "", fmt.Errorf("inspect expected linked worktree: %w", err)
 	}
@@ -881,6 +896,9 @@ func (m *Manager) CreateAdHoc(
 	provider, platformHost, owner, name string,
 	opts CreateAdHocOptions,
 ) (*Workspace, error) {
+	if opts.SourceRevision != "" && (!db.ValidSourceRevision(opts.SourceRevision) || opts.ReuseExistingBranch) {
+		return nil, errors.New("source_revision requires a full commit ID and a new branch")
+	}
 	repo, err := m.workspaceRepo(ctx, provider, platformHost, owner, name)
 	if err != nil {
 		return nil, fmt.Errorf("look up repo: %w", err)
@@ -923,14 +941,14 @@ func (m *Manager) CreateAdHoc(
 		return nil, err
 	}
 	if ok {
-		branch, err := workspaceBranchForExistingLocalBranch(
+		branch, err := m.workspaceBranchForExistingLocalBranch(
 			ctx, branchDir, gitHeadRef, opts.ReuseExistingBranch, localBase,
 		)
 		if err != nil {
 			if _, ok := errors.AsType[*WorkspaceBranchConflictError](err); !ok {
 				return nil, err
 			}
-			branch, nextHashAttempt, err = nextAvailableAdHocBranchName(
+			branch, nextHashAttempt, err = m.nextAvailableAdHocBranchName(
 				ctx, branchDir, requestedBranch, id, nextHashAttempt,
 			)
 			if err != nil {
@@ -957,8 +975,16 @@ func (m *Manager) CreateAdHoc(
 	}
 	setAdHocWorkspaceIdentity(ws, repoDir, gitHeadRef, workspaceBranch)
 
+	var spec *WorkspaceLaunchSpec
+	if opts.SourceRevision != "" {
+		spec = &WorkspaceLaunchSpec{
+			Version: WorkspaceLaunchSpecVersion, SourceRevision: opts.SourceRevision,
+			Repository: WorkspaceLaunchRepository{Provider: repo.Platform, PlatformHost: platformHost, Key: repo.Key, Owner: owner, Name: name, CloneURL: repoRef.RemoteURL, DefaultBranch: repo.DefaultBranch},
+			ItemType:   ws.ItemType, ItemKey: ws.ItemKey, GitHeadRef: ws.GitHeadRef, IssuedAt: m.launchSpecNow(),
+		}
+	}
 	if err := m.persistAdHocWorkspace(
-		ctx, ws, repoDir, branchDir, requestedBranch, nextHashAttempt,
+		ctx, ws, repoDir, branchDir, requestedBranch, nextHashAttempt, spec,
 	); err != nil {
 		return nil, fmt.Errorf("insert workspace: %w", err)
 	}
@@ -970,9 +996,16 @@ func (m *Manager) persistAdHocWorkspace(
 	ws *Workspace,
 	repoDir, branchDir, requestedBranch string,
 	nextHashAttempt int,
+	spec *WorkspaceLaunchSpec,
 ) error {
 	for {
-		err := m.db.InsertWorkspace(ctx, ws)
+		var err error
+		if spec == nil {
+			err = m.db.InsertWorkspace(ctx, ws)
+		} else {
+			spec.ItemKey, spec.GitHeadRef = ws.ItemKey, ws.GitHeadRef
+			err = m.db.CreateWorkspaceWithLaunchSpec(ctx, ws, *spec)
+		}
 		if err == nil {
 			return nil
 		}
@@ -983,7 +1016,7 @@ func (m *Manager) persistAdHocWorkspace(
 			return fmt.Errorf("%w: %w", ErrWorkspaceDuplicate, err)
 		}
 
-		branch, nextAttempt, nameErr := nextAvailableAdHocBranchName(
+		branch, nextAttempt, nameErr := m.nextAvailableAdHocBranchName(
 			ctx, branchDir, requestedBranch, ws.ID, nextHashAttempt,
 		)
 		if nameErr != nil {
@@ -1205,7 +1238,7 @@ func workspaceCloneRemoteURL(
 	return platform.DefaultCloneURL(platform.Kind(kind), platformHost, owner+"/"+name)
 }
 
-func workspaceBranchForExistingLocalBranch(
+func (m *Manager) workspaceBranchForExistingLocalBranch(
 	ctx context.Context, dir, branch string, reuse, localBase bool,
 ) (string, error) {
 	exists, err := localBranchExists(ctx, dir, branch)
@@ -1213,14 +1246,16 @@ func workspaceBranchForExistingLocalBranch(
 		return "", fmt.Errorf("inspect local branch: %w", err)
 	}
 	if !exists {
-		available, err := localBranchNameAvailable(ctx, dir, branch)
+		// Choosing a name only reads refs; creation re-checks it under the
+		// repository lock, so this request does not wait for another setup.
+		available, err := m.branchNameAvailable(ctx, dir, branch)
 		if err != nil {
 			return "", fmt.Errorf("inspect local branch namespace: %w", err)
 		}
 		if available {
 			return branch, nil
 		}
-		return "", workspaceBranchConflict(ctx, dir, branch)
+		return "", m.workspaceBranchConflict(ctx, dir, branch)
 	}
 	if reuse && !localBase {
 		return "", nil
@@ -1234,13 +1269,25 @@ func workspaceBranchForExistingLocalBranch(
 			return "", nil
 		}
 	}
-	return "", workspaceBranchConflict(ctx, dir, branch)
+	return "", m.workspaceBranchConflict(ctx, dir, branch)
 }
 
-func workspaceBranchConflict(
+func (m *Manager) branchNameAvailable(ctx context.Context, dir, branch string) (bool, error) {
+	common, err := worktreeCommonGitDir(ctx, dir)
+	if err != nil {
+		return false, err
+	}
+	repo, err := m.openRepositoryWorktrees(ctx, common)
+	if err != nil {
+		return false, err
+	}
+	return repo.BranchNameAvailable(ctx, branch)
+}
+
+func (m *Manager) workspaceBranchConflict(
 	ctx context.Context, dir, branch string,
 ) error {
-	suggested, err := nextAvailableBranchName(ctx, dir, branch)
+	suggested, err := m.nextAvailableBranchName(ctx, dir, branch)
 	if err != nil {
 		return fmt.Errorf("suggest branch name: %w", err)
 	}
@@ -1248,29 +1295,6 @@ func workspaceBranchConflict(
 		Branch:          branch,
 		SuggestedBranch: suggested,
 	}
-}
-
-// WorkspaceHeadRepo classifies a pull-request head repository against its
-// base repository identity: nil means confirmed same-repo, a non-nil empty
-// string means the head repository identity could not be determined from
-// cloneURL, and a non-nil clone URL means the head lives in a fork. Exported
-// so the sync engine can reclassify workspace trust rows when a later sync
-// changes an MR's head_repo_clone_url, without duplicating this logic.
-func WorkspaceHeadRepo(provider, platformHost, owner, name, cloneURL string) *string {
-	// MRHeadRepo means "this PR head must be resolved through fork-safe refs"
-	// in setup. GitHub also fills head.repo.clone_url for same-repo PRs, so
-	// compare clone identities before treating a non-empty URL as fork metadata.
-	headRepo := normalizeCloneRepoIdentity(provider, platformHost, cloneURL)
-	if headRepo == "" {
-		unknown := ""
-		return &unknown
-	}
-	baseRepo := strings.ToLower(strings.Join([]string{strings.TrimSpace(provider), normalizePlatformHostIdentity(platformHost), strings.TrimSpace(owner), strings.TrimSpace(name)}, "/"))
-	if headRepo == baseRepo {
-		return nil
-	}
-	s := cloneURL
-	return &s
 }
 
 // Setup clones/fetches the repo, creates the git worktree, starts
@@ -1345,26 +1369,40 @@ func (m *Manager) SetupWithWorktreeBasePath(
 	return m.SetupWithOptions(ctx, ws, SetupOptions{WorktreeBasePath: worktreeBasePath})
 }
 
+var workspaceTracer = otel.Tracer("go.kenn.io/forge/internal/workspace")
+
 // SetupWithOptions sets up a workspace using a committed configuration
 // snapshot captured for this attempt.
 func (m *Manager) SetupWithOptions(
 	ctx context.Context, ws *Workspace, options SetupOptions,
 ) (setupErr error) {
 	started := time.Now()
-	stage, stageStarted := "prepare", started
+	ctx, setupSpan := workspaceTracer.Start(ctx, "workspace.setup",
+		trace.WithAttributes(attribute.String("workspace.id", ws.ID)))
+	// Each stage span starts from setupCtx, which setup may extend, so stages
+	// are siblings under the setup span instead of nesting their contexts.
+	setupCtx := ctx
+	startStage := func(name string) trace.Span {
+		var span trace.Span
+		ctx, span = workspaceTracer.Start(setupCtx, "workspace.setup."+name) //nolint:fatcontext // Derived from setupCtx, not the previous stage.
+		return span
+	}
+	stage, stageStarted, stageSpan := "prepare", started, startStage("prepare")
 	finishStage := func() {
 		slog.Info("workspace setup stage finished", "workspace_id", ws.ID,
 			"stage", stage, "duration_ms", time.Since(stageStarted).Milliseconds(),
 			"success", setupErr == nil)
+		tracing.EndSpan(stageSpan, setupErr)
 	}
 	nextStage := func(next string) {
 		finishStage()
-		stage, stageStarted = next, time.Now()
+		stage, stageStarted, stageSpan = next, time.Now(), startStage(next)
 	}
 	defer func() {
 		finishStage()
 		slog.Info("workspace setup finished", "workspace_id", ws.ID,
 			"duration_ms", time.Since(started).Milliseconds(), "success", setupErr == nil)
+		tracing.EndSpan(setupSpan, setupErr)
 	}()
 	worktreeBasePath := options.WorktreeBasePath
 	recoveryPending := workspaceRequiresExistingDirectory(ws)
@@ -1381,6 +1419,7 @@ func (m *Manager) SetupWithOptions(
 		return m.failSetup(ctx, ws.ID, workspaceSetupStageSetup, err)
 	}
 	if launchSpec != nil && m.requireProviderCredential {
+		setupCtx = gitclone.WithRequiredCredential(setupCtx)
 		ctx = gitclone.WithRequiredCredential(ctx)
 	}
 	// Setup is the chokepoint for every path that fetches code — initial
@@ -1388,6 +1427,9 @@ func (m *Manager) SetupWithOptions(
 	// stable repository identity before any Git or provider access.
 	if err := m.verifyWorkspaceRepository(ctx, ws); err != nil {
 		return m.failSetup(ctx, ws.ID, workspaceSetupStageSetup, err)
+	}
+	if ws.ExternalWorktree {
+		return m.setupExternalWorktree(ctx, ws)
 	}
 	if recoveryPending {
 		if err := m.validateExistingWorkspaceDirectory(ctx, ws); err != nil {
@@ -1466,14 +1508,16 @@ func (m *Manager) SetupWithOptions(
 		remote = gitSetupDir.remote
 	}
 	nextStage("finalize")
-	if err := m.configureExecutionWorktree(ctx, ws.WorktreePath); err != nil {
+	if err := m.configureExecutionWorktree(ctx, ws.WorktreePath, remote); err != nil {
 		return m.failSetup(ctx, ws.ID, workspaceSetupStageWorktree, err)
 	}
 	if ws.ItemType == db.WorkspaceItemTypePullRequest && ws.MRHeadRepo != nil {
-		currentBranch, branchErr := worktreeCurrentBranch(ctx, ws.WorktreePath)
-		if branchErr == nil && currentBranch != "" {
-			branchErr = clearBranchUpstream(ctx, ws.WorktreePath, currentBranch)
-		}
+		branchErr := m.withRepoLockForGitDir(ctx, commonDir, func(scope *worktree.Scope) error {
+			return scope.SetUpstream(ctx, managed.WorktreeUpstreamOptions{
+				Path:   ws.WorktreePath,
+				Policy: managed.UpstreamPolicy{Action: managed.UpstreamClear, Scope: managed.UpstreamRepository},
+			})
+		})
 		if branchErr != nil {
 			if !preserveWorktree {
 				m.rollbackWorktree(ctx, gitDir, ws, branch)
@@ -1522,12 +1566,21 @@ func (m *Manager) SetupWithOptions(
 			"setting up managed repository hooks",
 		)
 		if err := m.setupManagedRepositoryHooks(ctx, commonDir, ws); err != nil {
-			return m.failSetup(ctx, ws.ID, workspaceSetupStageRepositoryHooks, err)
+			// Optional review tooling must not prevent access to the workspace.
+			slog.Warn("workspace Roborev setup incomplete", "workspace_id", ws.ID, "err", err)
+			m.recordSetupEvent(
+				ctx, ws.ID, workspaceSetupStageRepositoryHooks, "warning", err.Error(),
+			)
+		} else {
+			m.recordSetupEvent(
+				ctx, ws.ID, workspaceSetupStageRepositoryHooks, "success",
+				"managed repository hooks ready",
+			)
 		}
-		m.recordSetupEvent(
-			ctx, ws.ID, workspaceSetupStageRepositoryHooks, "success",
-			"managed repository hooks ready",
-		)
+		// Repository validity remains required even when hook setup failed.
+		if err := m.verifyWorkspaceRepository(ctx, ws); err != nil {
+			return m.failSetup(ctx, ws.ID, workspaceSetupStageWorktree, err)
+		}
 	}
 
 	nextStage(workspaceSetupStageTmuxSession)
@@ -1656,7 +1709,7 @@ func (m *Manager) RefreshWorkspaceHeadRepoSnapshot(
 			if ws.RepoID != 0 {
 				return nil, ErrWorkspaceRepositoryUnresolved
 			}
-			refreshed := WorkspaceHeadRepo(
+			refreshed := platform.HeadRepo(
 				ws.Platform, ws.PlatformHost, ws.RepoOwner, ws.RepoName, "",
 			)
 			if m.afterHeadRepoSnapshotRead != nil {
@@ -1695,7 +1748,7 @@ func (m *Manager) RefreshWorkspaceHeadRepoSnapshot(
 				}, nil
 			}
 		}
-		refreshed := WorkspaceHeadRepo(
+		refreshed := platform.HeadRepo(
 			ws.Platform, ws.PlatformHost, ws.RepoOwner, ws.RepoName, cloneURL,
 		)
 		if m.afterHeadRepoSnapshotRead != nil {
@@ -1768,12 +1821,12 @@ func (m *Manager) reuseExistingWorkspaceWorktreeDetails(
 	}
 	commonDir, err := worktreeCommonGitDir(ctx, ws.WorktreePath)
 	if err != nil {
-		if isGitWorktreeAbsent(err) {
+		if worktree.IsCheckoutAbsent(err) {
 			return existingWorkspaceWorktreeResult{}, nil
 		}
 		return existingWorkspaceWorktreeResult{}, fmt.Errorf("inspect existing worktree: %w", err)
 	}
-	owned, err := gitDirOwnsLinkedWorktree(ctx, commonDir, ws.WorktreePath)
+	owned, err := m.gitDirOwnsLinkedWorktree(ctx, commonDir, ws.WorktreePath)
 	if err != nil {
 		return existingWorkspaceWorktreeResult{}, err
 	}
@@ -1793,49 +1846,23 @@ func (m *Manager) reuseExistingWorkspaceWorktreeDetails(
 		m.beforeExistingWorktreeRepoLock()
 	}
 	var branch string
-	if err := m.withRepoLockForGitDir(ctx, commonDir, func() error {
+	if err := m.withRepoLockForGitDir(ctx, commonDir, func(scope *worktree.Scope) error {
 		if err := m.revalidateExistingWorkspaceWorktree(
 			ctx, commonDir, prov.localBase, ws,
 		); err != nil {
 			return err
 		}
-		var previousOriginURLs []string
-		if !prov.localBase {
-			var originErr error
-			previousOriginURLs, originErr = gitConfigValues(
-				ctx, commonDir, "remote.origin.url",
-			)
-			if originErr != nil {
-				return fmt.Errorf("snapshot managed clone origin: %w", originErr)
-			}
-			if err := m.retargetManagedCloneOrigin(
-				ctx, commonDir, ws, launchSpec,
-			); err != nil {
-				restoreErr := restoreGitConfigValues(
-					context.WithoutCancel(ctx), commonDir,
-					"remote.origin.url", previousOriginURLs,
+		var useMergeRequestHeadRef bool
+		if err := m.withCurrentManagedCloneOrigin(
+			ctx, commonDir, prov.localBase, ws, launchSpec, func() error {
+				var refreshErr error
+				useMergeRequestHeadRef, refreshErr = m.refreshExistingWorkspaceWorktree(
+					ctx, scope, commonDir, prov.remote, ws, launchSpec, !prov.localBase,
 				)
-				if restoreErr != nil {
-					restoreErr = fmt.Errorf("restore managed clone origin: %w", restoreErr)
-				}
-				return errors.Join(err, restoreErr)
-			}
-		}
-		useMergeRequestHeadRef, refreshErr := m.refreshExistingWorkspaceWorktree(
-			ctx, commonDir, prov.remote, ws, launchSpec, !prov.localBase,
-		)
-		if refreshErr != nil {
-			if prov.localBase {
 				return refreshErr
-			}
-			restoreErr := restoreGitConfigValues(
-				context.WithoutCancel(ctx), commonDir,
-				"remote.origin.url", previousOriginURLs,
-			)
-			if restoreErr != nil {
-				restoreErr = fmt.Errorf("restore managed clone origin: %w", restoreErr)
-			}
-			return errors.Join(refreshErr, restoreErr)
+			},
+		); err != nil {
+			return err
 		}
 		currentBranch, branchErr := worktreeCurrentBranch(ctx, ws.WorktreePath)
 		if branchErr != nil {
@@ -1855,7 +1882,7 @@ func (m *Manager) reuseExistingWorkspaceWorktreeDetails(
 				currentBranch, ws.ItemType, ws.ItemNumber,
 			)
 		}
-		if err := writeWorkspaceOwnershipMarker(ctx, commonDir, ws); err != nil {
+		if _, err := scope.Recover(ctx, worktree.RecoveryRequest{Path: ws.WorktreePath, Branch: currentBranch, Mode: worktree.AdoptExistingOnly, Identity: workspaceIdentity(ws)}); err != nil {
 			return fmt.Errorf("record workspace ownership: %w", err)
 		}
 		return nil
@@ -1889,7 +1916,7 @@ func (m *Manager) revalidateExistingWorkspaceWorktree(
 	}
 	currentCommonDir, err := worktreeCommonGitDir(ctx, ws.WorktreePath)
 	if err != nil {
-		if isGitWorktreeAbsent(err) {
+		if worktree.IsCheckoutAbsent(err) {
 			return &WorkspaceDirectoryRecoveryError{
 				Reason: WorkspaceDirectoryNotLinkedWorktree,
 			}
@@ -1909,7 +1936,7 @@ func (m *Manager) revalidateExistingWorkspaceWorktree(
 			Reason: WorkspaceDirectoryRepositoryMismatch,
 		}
 	}
-	owned, err := gitDirOwnsLinkedWorktree(ctx, currentCommonDir, ws.WorktreePath)
+	owned, err := m.gitDirOwnsLinkedWorktree(ctx, currentCommonDir, ws.WorktreePath)
 	if err != nil {
 		return fmt.Errorf("revalidate existing linked worktree: %w", err)
 	}
@@ -2119,6 +2146,41 @@ func (m *Manager) workspaceManagedClonePaths(
 	return paths, nil
 }
 
+// withCurrentManagedCloneOrigin runs fetch after pointing a managed clone's
+// origin at the workspace's current repository route, which a rename may have
+// moved. The previous origin is restored when retargeting or fetch fails.
+// Local bases keep their configured remote.
+func (m *Manager) withCurrentManagedCloneOrigin(
+	ctx context.Context,
+	commonDir string,
+	localBase bool,
+	ws *Workspace,
+	launchSpec *WorkspaceLaunchSpec,
+	fetch func() error,
+) error {
+	if localBase {
+		return fetch()
+	}
+	previousOriginURLs, err := gitConfigValues(ctx, commonDir, "remote.origin.url")
+	if err != nil {
+		return fmt.Errorf("snapshot managed clone origin: %w", err)
+	}
+	err = m.retargetManagedCloneOrigin(ctx, commonDir, ws, launchSpec)
+	if err == nil {
+		if err = fetch(); err == nil {
+			return nil
+		}
+	}
+	restoreErr := restoreGitConfigValues(
+		context.WithoutCancel(ctx), commonDir,
+		"remote.origin.url", previousOriginURLs,
+	)
+	if restoreErr != nil {
+		restoreErr = fmt.Errorf("restore managed clone origin: %w", restoreErr)
+	}
+	return errors.Join(err, restoreErr)
+}
+
 func (m *Manager) retargetManagedCloneOrigin(
 	ctx context.Context,
 	commonDir string,
@@ -2152,7 +2214,7 @@ func (m *Manager) retargetManagedCloneOrigin(
 }
 
 func (m *Manager) refreshExistingWorkspaceWorktree(
-	ctx context.Context,
+	ctx context.Context, scope *worktree.Scope,
 	commonDir string,
 	remote string,
 	ws *Workspace,
@@ -2165,7 +2227,7 @@ func (m *Manager) refreshExistingWorkspaceWorktree(
 	); err != nil {
 		return false, err
 	}
-	if err := m.syncWorkspaceBaseBranch(ctx, commonDir, remote, ws, managedClone); err != nil {
+	if err := m.syncWorkspaceBaseBranch(ctx, scope, commonDir, remote, ws, managedClone); err != nil {
 		return false, err
 	}
 	if ws.ItemType != db.WorkspaceItemTypePullRequest {
@@ -2436,14 +2498,6 @@ func (m *Manager) workspaceRepositoryRef(
 	}
 	repoRef.Key = repo.Key
 	return repoRef, nil
-}
-
-func (m *Manager) localWorktreeBaseLockRoot(path string) string {
-	sum := sha256.Sum256([]byte(path))
-	return filepath.Join(
-		m.worktreeDir, ".kenn-forge-worktree-base-locks",
-		hex.EncodeToString(sum[:]),
-	)
 }
 
 // WorktreeBase is the validated local checkout and the remote resolved from its
@@ -2956,8 +3010,7 @@ func localGitConfigKeysForScope(
 }
 
 // addWorktree creates the workspace's worktree and branch under the
-// per-repo lock. The lock prevents concurrent worktree mutations on
-// the same git repository from clobbering each other; see FileLockManager.
+// shared repository scope, retaining provider fetch policy in Forge.
 type workspaceGitFetchOptions struct {
 	launchSpec *WorkspaceLaunchSpec
 }
@@ -2976,7 +3029,7 @@ func (m *Manager) addWorktree(
 ) (string, bool, error) {
 	var branch string
 	var restored bool
-	err := m.withRepoLockForGitDir(ctx, gitDir.path, func() error {
+	err := m.withRepoLockForGitDir(ctx, gitDir.path, func(scope *worktree.Scope) error {
 		if gitDir.localBase {
 			if err := m.fetchWorkspaceBase(
 				ctx, gitDir.path, ws.Platform, ws.PlatformHost,
@@ -2986,7 +3039,7 @@ func (m *Manager) addWorktree(
 				return err
 			}
 		}
-		if err := m.syncWorkspaceBaseBranch(ctx, gitDir.path, gitDir.remote, ws, !gitDir.localBase); err != nil {
+		if err := m.syncWorkspaceBaseBranch(ctx, scope, gitDir.path, gitDir.remote, ws, !gitDir.localBase); err != nil {
 			return err
 		}
 		if err := m.ensureWorkspacePathAvailable(ctx, ws); err != nil {
@@ -2994,26 +3047,26 @@ func (m *Manager) addWorktree(
 		}
 		// The destination is absent, but Git may still reserve its branch for
 		// this path after a checkout was lost. Remove only that registration.
-		metadataDir, registered, err := worktreeRegistrationMetadataDir(ctx, gitDir.path, ws.WorktreePath)
+		registration, err := scope.InspectRegistration(ctx, ws.WorktreePath)
 		if err != nil {
 			return err
 		}
-		if registered && ws.WorkspaceBranch != workspaceBranchUnknown {
+		if registration.GitDir != "" && ws.WorkspaceBranch != workspaceBranchUnknown {
 			// Keep Git's HEAD, index and reflog in place until reconstruction
 			// succeeds; a failed attempt must not lose the next retry's anchor.
-			if err := restoreMissingWorkspaceCheckout(ctx, gitDir.path, metadataDir, ws); err != nil {
+			if _, err := scope.Recover(ctx, worktree.RecoveryRequest{Path: ws.WorktreePath, Branch: ws.WorkspaceBranch, Mode: worktree.ReconstructRegistered, Identity: workspaceIdentity(ws)}); err != nil {
 				return err
 			}
 			restored = true
 			branch = ws.WorkspaceBranch
 			return nil
 		}
-		if err := removeStaleWorktreeRegistrationMetadata(ctx, gitDir.path, ws.WorktreePath); err != nil {
+		if _, err := scope.PruneRegistration(ctx, ws.WorktreePath); err != nil {
 			return err
 		}
 		var addErr error
 		branch, addErr = m.addWorktreeLocked(
-			ctx, gitDir, ws, fetchOptions,
+			ctx, scope, gitDir, ws, fetchOptions,
 		)
 		if addErr != nil {
 			return addErr
@@ -3026,7 +3079,7 @@ func (m *Manager) addWorktree(
 // addWorktreeLocked runs the worktree-add decision tree. Callers must
 // hold the per-repo lock for cloneDir before invoking this function.
 func (m *Manager) addWorktreeLocked(
-	ctx context.Context,
+	ctx context.Context, scope *worktree.Scope,
 	gitDir workspaceGitDir,
 	ws *Workspace,
 	fetchOptions workspaceGitFetchOptions,
@@ -3037,14 +3090,28 @@ func (m *Manager) addWorktreeLocked(
 			return "", err
 		}
 		if exists && ws.ItemType != db.WorkspaceItemTypeAdHoc {
-			if err := m.runOwnedGitWorktreeAdd(ctx, gitDir.path, ws, branch); err != nil {
+			if _, err := createWorkspaceCheckout(ctx, scope, ws, managed.CreateWorktreeOptions{Branch: branch, Mode: managed.CheckoutExistingBranch}, nil); err != nil {
 				return "", err
 			}
 			return branch, nil
 		}
 	}
+	if spec := fetchOptions.launchSpec; spec != nil && spec.SourceRevision != "" {
+		if _, exists, err := gitRefSHA(ctx, gitDir.path, spec.SourceRevision+"^{commit}"); err != nil {
+			return "", err
+		} else if !exists {
+			run := m.branchSyncGit(ws.Platform, ws.PlatformHost, ws.RepoOwner, ws.RepoName)
+			if _, err := run(ctx, gitDir.path, gitDir.remote, "-c", "core.hooksPath=", "fetch", "--no-tags", gitDir.remote, spec.SourceRevision); err != nil {
+				return "", fmt.Errorf("fetch source revision: %w", err)
+			}
+		}
+		if _, err := createWorkspaceCheckout(ctx, scope, ws, managed.CreateWorktreeOptions{Branch: ws.GitHeadRef, BaseRef: spec.SourceRevision + "^{commit}", Mode: managed.CheckoutNewBranch}, nil); err != nil {
+			return "", err
+		}
+		return ws.GitHeadRef, nil
+	}
 	if workspaceUsesOriginHead(ws) {
-		return m.addIssueWorktree(ctx, gitDir, ws)
+		return m.addIssueWorktree(ctx, scope, gitDir, ws)
 	}
 	mergeRequestHeadRefFetched := false
 	if ws.MRHeadRepo != nil {
@@ -3055,7 +3122,7 @@ func (m *Manager) addWorktreeLocked(
 		}
 		mergeRequestHeadRefFetched = true
 	}
-	branch, err := m.addPreferredWorktree(ctx, gitDir, ws)
+	branch, err := m.addPreferredWorktree(ctx, scope, gitDir, ws)
 	if err == nil {
 		return branch, nil
 	}
@@ -3090,7 +3157,7 @@ func (m *Manager) addWorktreeLocked(
 		)
 	}
 	branch, fallbackErr := m.addFallbackWorktree(
-		ctx, gitDir, ws, fallbackBranch, startRef,
+		ctx, scope, gitDir, ws, fallbackBranch, startRef,
 	)
 	if fallbackErr == nil {
 		return branch, nil
@@ -3101,99 +3168,144 @@ func (m *Manager) addWorktreeLocked(
 	)
 }
 
-// addFallbackWorktree checks out the workspace head under a name other than the
-// PR head branch, which is where setup lands whenever the preferred name is
-// unusable (stale local branch, checked out elsewhere, or simply taken).
-//
-// Every failure reachable from here is a naming collision inside kenn-forge's own
-// branch namespace, never a missing commit, so no collision may be terminal: a
-// taken synthetic name is uniquified, and if no branch can be created at all the
-// worktree is checked out detached. A workspace the maintainer can open and
-// rename by hand always beats a setup error with nothing to retry into.
+// addFallbackWorktree keeps Forge's branch names while kwt owns collision
+// selection, checkout creation, identity, and rollback. As before kwt, any
+// failure other than an ownership-marker error moves on to the numbered name
+// and then to a detached checkout, so one bad ref cannot end setup.
 func (m *Manager) addFallbackWorktree(
-	ctx context.Context,
-	gitDir workspaceGitDir,
-	ws *Workspace,
-	fallbackBranch, startRef string,
+	ctx context.Context, scope *worktree.Scope, gitDir workspaceGitDir,
+	ws *Workspace, fallbackBranch, startRef string,
 ) (string, error) {
-	branch, err := m.addFallbackBranchWorktree(
-		ctx, gitDir, ws, fallbackBranch, startRef,
-	)
-	if err == nil {
-		return branch, nil
-	}
-	fallbackErr := err
-	if errors.Is(err, errWorkspaceOwnershipMarker) {
-		return "", err
-	}
-
-	// Uniquifying leaves the colliding branch untouched: it may be a live
-	// workspace's checkout or a user branch kenn-forge never created.
-	if uniqueBranch, nameErr := nextAvailableBranchName(
-		ctx, gitDir.path, fallbackBranch,
-	); nameErr == nil {
-		branch, err = m.addFallbackBranchWorktree(
-			ctx, gitDir, ws, uniqueBranch, startRef,
-		)
+	var failures []error
+	for _, candidate := range []worktree.CheckoutCandidate{
+		{Branch: fallbackBranch, Mode: managed.CheckoutNewBranch},
+		{Branch: fallbackBranch, Mode: managed.CheckoutNewBranch, Numbered: true},
+		{Mode: managed.CheckoutDetached},
+	} {
+		branch, err := m.addFallbackCandidate(ctx, scope, gitDir, ws, startRef, candidate)
 		if err == nil {
+			if candidate.Mode == managed.CheckoutDetached {
+				slog.Warn("workspace worktree checked out detached",
+					"workspace_id", ws.ID, "path", ws.WorktreePath,
+					"branch", fallbackBranch, "err", errors.Join(failures...))
+			}
 			return branch, nil
 		}
-		if errors.Is(err, errWorkspaceOwnershipMarker) {
-			return "", err
+		failures = append(failures, err)
+		_, retained := errors.AsType[*fallbackRetainedError](err)
+		if errors.Is(err, errWorkspaceOwnershipMarker) || retained || ctx.Err() != nil {
+			break
 		}
 	}
-
-	if detachErr := m.runOwnedGitWorktreeAdd(
-		ctx, gitDir.path, ws, "--detach", startRef,
-	); detachErr != nil {
-		return "", fmt.Errorf(
-			"%w; detached checkout failed: %w", fallbackErr, detachErr,
-		)
-	}
-	// An empty managed branch: kenn-forge owns no branch here, so rollback and
-	// delete leave every existing branch in place.
-	slog.Warn("workspace worktree checked out detached",
-		"workspace_id", ws.ID, "path", ws.WorktreePath,
-		"branch", fallbackBranch, "err", fallbackErr)
-	return "", nil
+	return "", errors.Join(failures...)
 }
 
-func (m *Manager) addFallbackBranchWorktree(
-	ctx context.Context,
-	gitDir workspaceGitDir,
-	ws *Workspace,
-	branch, startRef string,
+// fallbackRetainedError reports a failed attempt whose rollback left files at
+// the workspace path, so no further candidate can be created there.
+type fallbackRetainedError struct{ err error }
+
+func (e *fallbackRetainedError) Error() string { return e.err.Error() }
+func (e *fallbackRetainedError) Unwrap() error { return e.err }
+
+func (m *Manager) addFallbackCandidate(
+	ctx context.Context, scope *worktree.Scope, gitDir workspaceGitDir,
+	ws *Workspace, startRef string, candidate worktree.CheckoutCandidate,
 ) (string, error) {
-	branchSHA, err := m.runOwnedGitWorktreeAddCreatingBranch(
-		ctx, gitDir.path, ws, branch, startRef,
-	)
+	// Each attempt names its branch outright, as kwt claims warm spares only
+	// for a single explicit checkout.
+	opts := managed.CreateWorktreeOptions{Branch: candidate.Branch, Mode: candidate.Mode, BaseRef: startRef}
+	if candidate.Numbered {
+		selected, err := scope.SelectBranchName(ctx, worktree.BranchNameRequest{Branch: candidate.Branch, Suffixes: numberedBranchSuffixes()})
+		if err != nil {
+			return "", err
+		}
+		opts.Branch = selected.Branch
+	}
+	result, err := createWorkspaceCheckout(ctx, scope, ws, opts, nil)
 	if err != nil {
+		if _, statErr := os.Lstat(ws.WorktreePath); statErr == nil {
+			return "", &fallbackRetainedError{err: err}
+		}
 		return "", err
 	}
-	if err := configureFallbackBranchUpstream(
-		ctx, gitDir, ws, branch,
-	); err != nil {
-		cleanupErr := cleanupOwnedWorktreeAddOnUpstreamFailure(
-			ctx, gitDir.path, ws, branch, branchSHA,
-		)
-		return "", errors.Join(
-			fmt.Errorf("configure branch upstream: %w", err), cleanupErr,
-		)
+	if result.Branch == "" || ws.MRHeadRepo != nil {
+		return result.OwnedBranch, nil
 	}
-	return branch, nil
+	// A failed probe is not an absent ref; never skip tracking on an error.
+	_, tracked, err := gitRefSHA(ctx, gitDir.path, remoteTrackingRef(gitDir.remote, ws.GitHeadRef))
+	if err == nil && tracked {
+		err = scope.SetUpstream(ctx, managed.WorktreeUpstreamOptions{Path: ws.WorktreePath, Policy: managed.UpstreamPolicy{
+			Action: managed.UpstreamTrack, Condition: managed.TrackingIfHeadMatches, Scope: managed.UpstreamRepository,
+			Remote: gitDir.remote, Ref: "refs/heads/" + ws.GitHeadRef,
+		}})
+	} else if err != nil {
+		err = fmt.Errorf("inspect fallback tracking ref: %w", err)
+	}
+	if err == nil {
+		return result.OwnedBranch, nil
+	}
+	err = rollbackWorkspaceCheckout(ctx, scope, result, fmt.Errorf("configure branch upstream: %w", err))
+	if _, statErr := os.Lstat(ws.WorktreePath); statErr == nil {
+		return "", &fallbackRetainedError{err: err}
+	}
+	return "", err
+}
+
+func workspaceIdentity(ws *Workspace) worktree.IdentityPolicy {
+	return worktree.IdentityPolicy{FileName: workspaceOwnershipMarkerFile, Value: ws.ID}
+}
+
+func createWorkspaceCheckout(ctx context.Context, scope *worktree.Scope, ws *Workspace, opts managed.CreateWorktreeOptions, candidates []worktree.CheckoutCandidate) (_ worktree.CreateResult, err error) {
+	ctx, span := workspaceTracer.Start(ctx, "workspace.checkout")
+	defer func() { tracing.EndSpan(span, err) }()
+	if ws.ID == "" {
+		return worktree.CreateResult{}, fmt.Errorf("%w: workspace ID is required", errWorkspaceOwnershipMarker)
+	}
+	opts.Path = ws.WorktreePath
+	// Forge chooses tracking separately after provider and branch identity checks.
+	opts.Upstream.Action = managed.UpstreamLeave
+	common, err := scope.RunGit(ctx, "", "rev-parse", "--path-format=absolute", "--git-common-dir")
+	if err != nil {
+		return worktree.CreateResult{}, err
+	}
+	commonDir, err := canonicalFilesystemPath(strings.TrimSpace(string(common)))
+	if err != nil {
+		return worktree.CreateResult{}, err
+	}
+	req := worktree.CreateRequest{Git: opts, Candidates: candidates, Identity: workspaceIdentity(ws)}
+	result, claimed, err := scope.ClaimWarm(ctx, worktree.WarmClaimRequest{Warm: workspaceWarmRequest(commonDir, ws.WorktreePath, opts.BaseRef), Create: req})
+	span.SetAttributes(attribute.Bool("workspace.warm_claimed", claimed))
+	if !claimed && err == nil {
+		result, err = scope.Create(ctx, req)
+	}
+	if errors.Is(err, worktree.ErrIdentityUnavailable) {
+		return result, errors.Join(errWorkspaceOwnershipMarker, err)
+	}
+	if err != nil {
+		return result, rollbackWorkspaceCheckout(ctx, scope, result, err)
+	}
+	return result, nil
+}
+
+func rollbackWorkspaceCheckout(ctx context.Context, scope *worktree.Scope, result worktree.CreateResult, cause error) error {
+	if result.Path == "" && result.OwnedBranch == "" {
+		return cause
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, cleanupErr := scope.Rollback(cleanupCtx, result, managed.RollbackFreshOwned)
+	return errors.Join(cause, cleanupErr)
 }
 
 func (m *Manager) addIssueWorktree(
-	ctx context.Context, gitDir workspaceGitDir, ws *Workspace,
+	ctx context.Context, scope *worktree.Scope, gitDir workspaceGitDir, ws *Workspace,
 ) (string, error) {
 	workspaceBranch := ws.WorkspaceBranch
 	if workspaceBranch == workspaceBranchUnknown {
 		workspaceBranch = ws.GitHeadRef
 	}
 	if workspaceBranch == "" {
-		if err := m.runOwnedGitWorktreeAdd(
-			ctx, gitDir.path, ws, ws.GitHeadRef,
-		); err != nil {
+		if _, err := createWorkspaceCheckout(ctx, scope, ws, managed.CreateWorktreeOptions{Branch: ws.GitHeadRef, Mode: managed.CheckoutExistingBranch}, nil); err != nil {
 			return "", err
 		}
 		return "", nil
@@ -3203,22 +3315,20 @@ func (m *Manager) addIssueWorktree(
 		return "", err
 	}
 	if exists && ws.WorkspaceBranch != workspaceBranchUnknown && ws.ItemType != db.WorkspaceItemTypeAdHoc {
-		if err := m.runOwnedGitWorktreeAdd(ctx, gitDir.path, ws, workspaceBranch); err != nil {
+		if _, err := createWorkspaceCheckout(ctx, scope, ws, managed.CreateWorktreeOptions{Branch: workspaceBranch, Mode: managed.CheckoutExistingBranch}, nil); err != nil {
 			return "", err
 		}
 		return workspaceBranch, nil
 	}
 	startRef := workspaceStartRef(ws, gitDir.remote)
-	if _, err := m.runOwnedGitWorktreeAddCreatingBranch(
-		ctx, gitDir.path, ws, workspaceBranch, startRef,
-	); err != nil {
+	if _, err := createWorkspaceCheckout(ctx, scope, ws, managed.CreateWorktreeOptions{Branch: workspaceBranch, BaseRef: startRef, Mode: managed.CheckoutNewBranch}, nil); err != nil {
 		return "", err
 	}
 	return workspaceBranch, nil
 }
 
 func (m *Manager) addPreferredWorktree(
-	ctx context.Context, gitDir workspaceGitDir, ws *Workspace,
+	ctx context.Context, scope *worktree.Scope, gitDir workspaceGitDir, ws *Workspace,
 ) (string, error) {
 	if err := validateLocalBranchName(
 		ctx, gitDir.path, ws.GitHeadRef,
@@ -3227,10 +3337,7 @@ func (m *Manager) addPreferredWorktree(
 	}
 
 	if ws.MRHeadRepo != nil {
-		_, err := m.runOwnedGitWorktreeAddCreatingBranch(
-			ctx, gitDir.path, ws,
-			ws.GitHeadRef, workspaceStartRef(ws, gitDir.remote),
-		)
+		_, err := createWorkspaceCheckout(ctx, scope, ws, managed.CreateWorktreeOptions{Branch: ws.GitHeadRef, BaseRef: workspaceStartRef(ws, gitDir.remote), Mode: managed.CheckoutNewBranch}, nil)
 		if err != nil {
 			return "", err
 		}
@@ -3252,22 +3359,12 @@ func (m *Manager) addPreferredWorktree(
 		return "", err
 	}
 	if !exists {
-		branchSHA, err := m.runOwnedGitWorktreeAddCreatingBranch(
-			ctx, gitDir.path, ws, ws.GitHeadRef, startRef,
-		)
+		result, err := createWorkspaceCheckout(ctx, scope, ws, managed.CreateWorktreeOptions{Branch: ws.GitHeadRef, BaseRef: startRef, Mode: managed.CheckoutNewBranch}, nil)
 		if err != nil {
 			return "", err
 		}
-		if err := setBranchUpstream(
-			ctx, ws.WorktreePath, ws.GitHeadRef,
-			gitDir.remote, "refs/heads/"+ws.GitHeadRef,
-		); err != nil {
-			cleanupErr := cleanupOwnedWorktreeAddOnUpstreamFailure(
-				ctx, gitDir.path, ws, ws.GitHeadRef, branchSHA,
-			)
-			return "", errors.Join(
-				fmt.Errorf("configure branch upstream: %w", err), cleanupErr,
-			)
+		if err := scope.SetUpstream(ctx, managed.WorktreeUpstreamOptions{Path: ws.WorktreePath, Policy: managed.UpstreamPolicy{Action: managed.UpstreamTrack, Scope: managed.UpstreamRepository, Remote: gitDir.remote, Ref: "refs/heads/" + ws.GitHeadRef}}); err != nil {
+			return "", rollbackWorkspaceCheckout(ctx, scope, result, fmt.Errorf("configure branch upstream: %w", err))
 		}
 		return ws.GitHeadRef, nil
 	}
@@ -3290,25 +3387,14 @@ func (m *Manager) addPreferredWorktree(
 		}
 	}
 
-	if err := m.runOwnedGitWorktreeAdd(
-		ctx, gitDir.path, ws, ws.GitHeadRef,
-	); err != nil {
+	result, err := createWorkspaceCheckout(ctx, scope, ws, managed.CreateWorktreeOptions{Branch: ws.GitHeadRef, Mode: managed.CheckoutExistingBranch}, nil)
+	if err != nil {
 		return "", err
 	}
 
 	if !gitDir.localBase {
-		if err := setBranchUpstream(
-			ctx, ws.WorktreePath, ws.GitHeadRef,
-			originRemoteName, "refs/heads/"+ws.GitHeadRef,
-		); err != nil {
-			// Empty branch: the branch pre-existed this workspace and
-			// stays in place; only the worktree is rolled back.
-			cleanupErr := cleanupOwnedWorktreeAddOnUpstreamFailure(
-				ctx, gitDir.path, ws, "", "",
-			)
-			return "", errors.Join(
-				fmt.Errorf("configure branch upstream: %w", err), cleanupErr,
-			)
+		if err := scope.SetUpstream(ctx, managed.WorktreeUpstreamOptions{Path: ws.WorktreePath, Policy: managed.UpstreamPolicy{Action: managed.UpstreamTrack, Scope: managed.UpstreamRepository, Remote: originRemoteName, Ref: "refs/heads/" + ws.GitHeadRef}}); err != nil {
+			return "", rollbackWorkspaceCheckout(ctx, scope, result, fmt.Errorf("configure branch upstream: %w", err))
 		}
 	}
 
@@ -3369,174 +3455,6 @@ func isSyntheticPRWorktreeBranch(mrNumber int, branch string) bool {
 	return err == nil
 }
 
-// cleanupUnmarkedWorktreeAdd rolls back a worktree whose ownership marker
-// could not be published. Callers hold the repository lock. The exact live
-// registration must still be present and unmarked before it can be removed.
-func cleanupUnmarkedWorktreeAdd(
-	ctx context.Context,
-	cloneDir string,
-	ws *Workspace,
-	branch, branchSHA string,
-) error {
-	cleanupCtx, cancel := cleanupContext(ctx)
-	defer cancel()
-	live, err := gitDirHasLiveWorktree(
-		cleanupCtx, cloneDir, ws.WorktreePath,
-	)
-	if err != nil {
-		return fmt.Errorf("verify failed worktree registration: %w", err)
-	}
-	if !live {
-		return fmt.Errorf(
-			"%w: %s", ErrWorkspaceOwnershipUnproven, ws.WorktreePath,
-		)
-	}
-	metadataDir, ok, err := worktreeRegistrationMetadataDir(
-		cleanupCtx, cloneDir, ws.WorktreePath,
-	)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("failed worktree registration metadata not found")
-	}
-	_, marked, err := readWorkspaceOwnershipMarker(
-		filepath.Join(metadataDir, workspaceOwnershipMarkerFile),
-	)
-	if err != nil {
-		return err
-	}
-	if marked {
-		return fmt.Errorf(
-			"%w: %s", ErrWorkspaceOwnershipUnproven, ws.WorktreePath,
-		)
-	}
-	if err := runGitWithoutHooks(
-		cleanupCtx, cloneDir,
-		"worktree", "remove", "--force", ws.WorktreePath,
-	); err != nil {
-		return fmt.Errorf("remove failed worktree: %w", err)
-	}
-	if branch == "" {
-		return nil
-	}
-	if err := deleteWorkspaceBranchIfMatches(
-		cleanupCtx, cloneDir, branch, branchSHA,
-	); err != nil {
-		return fmt.Errorf("remove failed worktree branch: %w", err)
-	}
-	return nil
-}
-
-// cleanupOwnedWorktreeAddOnUpstreamFailure rolls back a marked worktree after
-// post-add configuration fails. Callers hold the repository lock. An empty
-// branch leaves a pre-existing user-owned branch in place.
-func cleanupOwnedWorktreeAddOnUpstreamFailure(
-	ctx context.Context,
-	cloneDir string,
-	ws *Workspace,
-	branch, branchSHA string,
-) error {
-	cleanupCtx, cancel := cleanupContext(ctx)
-	defer cancel()
-	owned, err := workspaceRegistrationMatches(
-		cleanupCtx, cloneDir, ws.WorktreePath, ws.ID,
-	)
-	if err != nil {
-		return fmt.Errorf("verify failed worktree ownership: %w", err)
-	}
-	if !owned {
-		return fmt.Errorf(
-			"%w: %s", ErrWorkspaceOwnershipUnproven, ws.WorktreePath,
-		)
-	}
-	if err := runGitWithoutHooks(
-		cleanupCtx, cloneDir,
-		"worktree", "remove", "--force", ws.WorktreePath,
-	); err != nil {
-		return fmt.Errorf("remove failed worktree: %w", err)
-	}
-	if branch == "" {
-		return nil
-	}
-	if err := deleteWorkspaceBranchIfMatches(
-		cleanupCtx, cloneDir, branch, branchSHA,
-	); err != nil {
-		return fmt.Errorf("remove failed worktree branch: %w", err)
-	}
-	return nil
-}
-
-// configureFallbackBranchUpstream points the synthetic PR fallback branch at
-// the PR's head branch on the selected remote, so divergence counts, push, and
-// pull treat the remote PR branch as the sync target like a preferred-name
-// checkout. Setup classifies MRHeadRepo from the current merge-request
-// row before reaching this path, so nil is explicit same-repository evidence.
-// The SHA check is an additional checkout-consistency check, not repository
-// identity evidence: forks preserve commit IDs. Fork and unknown heads take
-// the merge-request-ref path and remain without a tracking upstream.
-func configureFallbackBranchUpstream(
-	ctx context.Context,
-	gitDir workspaceGitDir,
-	ws *Workspace,
-	fallbackBranch string,
-) error {
-	if ws.ItemType != db.WorkspaceItemTypePullRequest || ws.MRHeadRepo != nil {
-		return nil
-	}
-	trackingSHA, ok, err := gitRefSHA(
-		ctx, gitDir.path, remoteTrackingRef(gitDir.remote, ws.GitHeadRef),
-	)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return nil
-	}
-	headSHA, err := gitHeadSHA(ctx, ws.WorktreePath)
-	if err != nil {
-		return err
-	}
-	if trackingSHA != headSHA {
-		return nil
-	}
-	return setBranchUpstream(
-		ctx, ws.WorktreePath, fallbackBranch,
-		gitDir.remote, "refs/heads/"+ws.GitHeadRef,
-	)
-}
-
-func setBranchUpstream(
-	ctx context.Context,
-	worktreePath, branch, remote, mergeRef string,
-) error {
-	if err := runGitWithoutHooks(
-		ctx, worktreePath,
-		"config", "branch."+branch+".remote", remote,
-	); err != nil {
-		return err
-	}
-	return runGitWithoutHooks(
-		ctx, worktreePath,
-		"config", "branch."+branch+".merge", mergeRef,
-	)
-}
-
-func clearBranchUpstream(ctx context.Context, worktreePath, branch string) error {
-	for _, suffix := range []string{"remote", "merge"} {
-		key := "branch." + branch + "." + suffix
-		if _, err := gitConfigValue(ctx, worktreePath, key); err != nil {
-			continue
-		}
-		if err := runGitWithoutHooks(
-			ctx, worktreePath, "config", "--unset-all", key,
-		); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 func validateLocalBranchName(
 	ctx context.Context, dir, branch string,
 ) error {
@@ -3589,7 +3507,8 @@ func (m *Manager) Delete(
 		return nil, ErrWorkspaceNotFound
 	}
 
-	if !force {
+	// Deleting a workspace on an external worktree leaves its files in place.
+	if !force && !ws.ExternalWorktree {
 		files, checkErr := dirtyFiles(ctx, ws.WorktreePath)
 		if checkErr != nil {
 			// Worktree may be missing/corrupt — surface as a
@@ -3757,7 +3676,7 @@ func (m *Manager) cleanupWorkspaceArtifactsForDelete(
 	if err := m.cleanupTmuxSession(ctx, ws); err != nil {
 		return err
 	}
-	if workspaceRequiresExistingDirectory(ws) {
+	if workspaceRequiresExistingDirectory(ws) || ws.ExternalWorktree {
 		return nil
 	}
 
@@ -3784,115 +3703,75 @@ func (m *Manager) cleanupWorkspaceArtifactsForDelete(
 		}
 	}
 
-	return m.withRepoLockForGitDir(ctx, gitDir, func() error {
-		return m.cleanupWorkspaceArtifactsForDeleteLocked(ctx, gitDir, ws)
+	return m.withRepoLockForGitDir(ctx, gitDir, func(scope *worktree.Scope) error {
+		return m.cleanupWorkspaceArtifactsForDeleteLocked(ctx, scope, ws)
 	})
 }
 
 func (m *Manager) cleanupWorkspaceArtifactsForDeleteLocked(
-	ctx context.Context, gitDir string, ws *Workspace,
+	ctx context.Context, scope *worktree.Scope, ws *Workspace,
 ) error {
-	state, err := currentWorkspaceCleanupState(ctx, gitDir, ws)
+	state, err := scope.InspectRegistration(ctx, ws.WorktreePath)
 	if err != nil {
 		return err
 	}
-	switch state {
-	case workspaceCleanupOwned:
-		if err := runGitWithoutHooks(
-			ctx, gitDir,
-			"worktree", "remove", "--force", ws.WorktreePath,
-		); err != nil && !isGitWorktreeAbsent(err) {
-			return fmt.Errorf("remove git worktree: %w", err)
+	if state.Symlink {
+		return nil
+	}
+	if state.Live {
+		result, err := scope.Remove(ctx, worktree.RemovalRequest{
+			Path: ws.WorktreePath, Force: true, Authority: worktree.ExactRegisteredPath,
+			Branches: workspaceRemovalBranches(ws, ws.WorkspaceBranch),
+		})
+		if condition, ok := errors.AsType[*worktree.ConditionError](err); ok && condition.Reason == worktree.ReasonLocked {
+			unlock := shellquote.Join("git", "worktree", "unlock", ws.WorktreePath)
+			return fmt.Errorf("git has locked the worktree at %s; run `%s` and delete again: %w", ws.WorktreePath, unlock, err)
 		}
-	case workspaceCleanupStaleRegistration:
-		if err := removeStaleWorktreeRegistrationMetadata(
-			ctx, gitDir, ws.WorktreePath,
-		); err != nil {
+		if err != nil && (!result.CheckoutRemoved || !result.RegistrationRemoved) {
 			return err
 		}
-	case workspaceCleanupNone:
+		if err != nil {
+			slog.Warn("workspace branch cleanup failed", "workspace_id", ws.ID, "err", err)
+		}
+		return nil
 	}
-	m.deleteWorkspaceBranches(ctx, gitDir, ws, ws.WorkspaceBranch)
-	_ = runGitWithoutHooks(ctx, gitDir, "worktree", "prune")
+	if _, err := scope.PruneRegistration(ctx, ws.WorktreePath); err != nil {
+		return err
+	}
+	for _, branch := range workspaceRemovalBranches(ws, ws.WorkspaceBranch) {
+		if _, err := scope.RemoveBranch(ctx, branch); err != nil {
+			slog.Warn("workspace branch delete failed", "branch", branch.Name, "err", err)
+		}
+	}
 	return nil
 }
 
-type workspaceCleanupState uint8
-
-const (
-	workspaceCleanupNone workspaceCleanupState = iota
-	workspaceCleanupOwned
-	workspaceCleanupStaleRegistration
-)
-
-func currentWorkspaceCleanupState(
-	ctx context.Context, gitDir string, ws *Workspace,
-) (workspaceCleanupState, error) {
-	owned, err := gitDirOwnsCleanupWorktree(
-		ctx, gitDir, ws.WorktreePath, ws.ID,
-	)
-	if err != nil {
-		return workspaceCleanupNone, err
+func workspaceRemovalBranches(ws *Workspace, branch string) []managed.BranchRemoval {
+	var removals []managed.BranchRemoval
+	for _, name := range workspaceBranchCandidates(ws, branch) {
+		removals = append(removals, managed.BranchRemoval{Name: name, Force: true})
 	}
-	if owned {
-		return workspaceCleanupOwned, nil
-	}
-	stale, err := gitDirHasStaleWorktreeRegistration(
-		ctx, gitDir, ws.WorktreePath,
-	)
-	if err != nil {
-		return workspaceCleanupNone, err
-	}
-	if stale {
-		return workspaceCleanupStaleRegistration, nil
-	}
-	return workspaceCleanupNone, nil
+	return removals
 }
 
 func quarantineOrphanedWorkspacePath(
 	ctx context.Context, worktreePath string,
 ) error {
-	pathInfo, err := os.Lstat(worktreePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("stat orphaned workspace path: %w", err)
-	}
-
-	inspectAsDirectory := pathInfo.IsDir()
-	if pathInfo.Mode()&os.ModeSymlink != 0 {
-		targetInfo, statErr := os.Stat(worktreePath)
-		if statErr == nil {
-			inspectAsDirectory = targetInfo.IsDir()
-		} else if errors.Is(statErr, os.ErrNotExist) {
-			inspectAsDirectory = false
-		} else {
-			return fmt.Errorf("stat orphaned workspace symlink target: %w", statErr)
-		}
-	}
-
-	if inspectAsDirectory {
-		if _, err := worktreeCommonGitDir(ctx, worktreePath); err == nil {
-			isRoot, err := worktreePathIsRoot(ctx, worktreePath)
-			if err != nil {
-				return fmt.Errorf("inspect orphaned workspace root: %w", err)
-			}
-			if isRoot {
-				return nil
-			}
-		} else if !isGitWorktreeAbsent(err) {
-			return fmt.Errorf("inspect orphaned workspace path: %w", err)
-		}
-	}
-
 	recoveryPath, err := nextWorkspaceRecoveryPath(worktreePath, time.Now())
 	if err != nil {
 		return err
 	}
-	if err := os.Rename(worktreePath, recoveryPath); err != nil { //nolint:forbidigo // directory move
+	moved, err := worktree.Quarantine(ctx, worktree.QuarantineOptions{
+		Path: worktreePath, Destination: recoveryPath,
+		Runner: gitcmd.New().WithConfig("core.hooksPath", "/dev/null"), RunGit: runRepositoryWorktreeGit,
+	})
+	if err != nil {
 		return fmt.Errorf("preserve orphaned workspace path: %w", err)
 	}
+	if !moved {
+		return nil
+	}
+
 	slog.Warn(
 		"preserved orphaned workspace path",
 		"path", worktreePath,
@@ -3924,7 +3803,7 @@ func (m *Manager) workspaceCleanupGitDir(
 	ctx context.Context, ws *Workspace,
 ) (string, bool, error) {
 	if commonDir, err := worktreeCommonGitDir(ctx, ws.WorktreePath); err == nil {
-		owned, err := workspaceRegistrationMatches(
+		owned, err := m.workspaceRegistrationMatches(
 			ctx, commonDir, ws.WorktreePath, ws.ID,
 		)
 		if err != nil {
@@ -3946,7 +3825,7 @@ func (m *Manager) workspaceCleanupGitDir(
 			return base.Path, ok, nil
 		}
 		if ok {
-			owned, err := gitDirOwnsCleanupWorktree(
+			owned, err := m.gitDirOwnsCleanupWorktree(
 				ctx, base.Path, ws.WorktreePath, ws.ID,
 			)
 			if err != nil {
@@ -3971,7 +3850,7 @@ func (m *Manager) workspaceCleanupGitDir(
 			if !ready {
 				continue
 			}
-			owned, err := gitDirOwnsCleanupWorktree(
+			owned, err := m.gitDirOwnsCleanupWorktree(
 				ctx, cloneDir, ws.WorktreePath, ws.ID,
 			)
 			if err != nil {
@@ -3994,7 +3873,7 @@ func (m *Manager) workspaceRegisteredCleanupGitDir(
 		return "", false, err
 	}
 	if base, ok, err := m.localWorktreeBaseDir(ctx, repo); err == nil && ok {
-		stale, err := gitDirHasStaleWorktreeRegistration(
+		stale, err := m.gitDirHasStaleWorktreeRegistration(
 			ctx, base.Path, ws.WorktreePath,
 		)
 		if err != nil {
@@ -4020,7 +3899,7 @@ func (m *Manager) workspaceRegisteredCleanupGitDir(
 		if !ready {
 			continue
 		}
-		stale, err := gitDirHasStaleWorktreeRegistration(
+		stale, err := m.gitDirHasStaleWorktreeRegistration(
 			ctx, cloneDir, ws.WorktreePath,
 		)
 		if err != nil {
@@ -4033,329 +3912,41 @@ func (m *Manager) workspaceRegisteredCleanupGitDir(
 	return "", false, nil
 }
 
-// removeStaleWorktreeRegistrationMetadata clears only the linked-worktree
-// administration entry whose gitdir names worktreePath. Git refuses
-// `worktree remove` when a foreign repository now occupies that path, while
-// `worktree prune` keeps the stale entry because the directory still exists.
-// Callers hold the repository worktree lock and have already established that
-// the checkout at worktreePath is not owned by gitDir.
-func removeStaleWorktreeRegistrationMetadata(
-	ctx context.Context, gitDir, worktreePath string,
-) error {
-	tracked, err := gitDirTracksWorktreePath(ctx, gitDir, worktreePath)
+// observeWorkspaceRegistration is advisory: cleanup and recovery revalidate
+// after acquiring their shared repository scope.
+func (m *Manager) observeWorkspaceRegistration(ctx context.Context, gitDir, path string) (worktree.Registration, error) {
+	repo, err := m.openRepositoryWorktrees(ctx, gitDir)
 	if err != nil {
-		return err
+		return worktree.Registration{}, err
 	}
-	if !tracked {
-		return nil
-	}
-
-	metadataDir, ok, err := worktreeRegistrationMetadataDir(
-		ctx, gitDir, worktreePath,
-	)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("remove stale worktree registration: metadata not found")
-	}
-	if err := os.RemoveAll(metadataDir); err != nil {
-		return fmt.Errorf("remove stale worktree registration: %w", err)
-	}
-	return nil
+	return repo.ObserveRegistration(ctx, path, workspaceOwnershipMarkerFile)
 }
 
-func writeWorkspaceOwnershipMarker(
-	ctx context.Context, gitDir string, ws *Workspace,
-) error {
-	if ws == nil || strings.TrimSpace(ws.ID) == "" {
-		return errors.New("workspace ID is required")
-	}
-	metadataDir, ok, err := worktreeRegistrationMetadataDir(
-		ctx, gitDir, ws.WorktreePath,
-	)
-	if err != nil {
-		return err
-	}
-	if !ok {
-		return errors.New("workspace worktree registration metadata not found")
-	}
-	markerPath := filepath.Join(metadataDir, workspaceOwnershipMarkerFile)
-	marker, exists, err := readWorkspaceOwnershipMarker(markerPath)
-	if err != nil {
-		return err
-	}
-	if exists {
-		if marker != ws.ID {
-			return errors.New("workspace ownership marker belongs to another workspace")
-		}
-		return nil
-	}
-	file, err := os.OpenFile(
-		markerPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600,
-	)
-	if err != nil {
-		return fmt.Errorf("create workspace ownership marker: %w", err)
-	}
-	_, writeErr := file.WriteString(ws.ID + "\n")
-	closeErr := file.Close()
-	if err := errors.Join(writeErr, closeErr); err != nil {
-		_ = os.Remove(markerPath)
-		return fmt.Errorf("write workspace ownership marker: %w", err)
-	}
-	return nil
-}
-
-func workspaceRegistrationMatches(
-	ctx context.Context, gitDir, worktreePath, workspaceID string,
-) (bool, error) {
-	workspaceID = strings.TrimSpace(workspaceID)
-	if strings.TrimSpace(worktreePath) == "" || workspaceID == "" {
+func (m *Manager) workspaceRegistrationMatches(ctx context.Context, gitDir, path, workspaceID string) (bool, error) {
+	if strings.TrimSpace(path) == "" || strings.TrimSpace(workspaceID) == "" {
 		return false, nil
 	}
-	metadataDir, ok, err := worktreeRegistrationMetadataDir(
-		ctx, gitDir, worktreePath,
-	)
-	if err != nil || !ok {
-		return false, err
-	}
-	marker, exists, err := readWorkspaceOwnershipMarker(
-		filepath.Join(metadataDir, workspaceOwnershipMarkerFile),
-	)
-	if err != nil || !exists || marker != workspaceID {
-		return false, err
-	}
-
-	info, err := os.Lstat(worktreePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return true, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("stat workspace path: %w", err)
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false, nil
-	}
-	currentGitDir, err := worktreeGitDir(ctx, worktreePath)
-	if err != nil {
-		if isGitWorktreeAbsent(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("inspect workspace git dir: %w", err)
-	}
-	current, err := canonicalFilesystemPath(currentGitDir)
-	if err != nil {
-		return false, fmt.Errorf("resolve workspace git dir: %w", err)
-	}
-	want, err := canonicalFilesystemPath(metadataDir)
-	if err != nil {
-		return false, fmt.Errorf("resolve workspace registration: %w", err)
-	}
-	return current == want, nil
+	state, err := m.observeWorkspaceRegistration(ctx, gitDir, path)
+	return state.Identity == workspaceID && (!state.Exists || state.Live), err
 }
 
-func readWorkspaceOwnershipMarker(markerPath string) (string, bool, error) {
-	info, err := os.Lstat(markerPath)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, fmt.Errorf("stat workspace ownership marker: %w", err)
-	}
-	if !info.Mode().IsRegular() || info.Size() > 256 {
-		return "", true, nil
-	}
-	contents, err := os.ReadFile(markerPath)
-	if err != nil {
-		return "", false, fmt.Errorf("read workspace ownership marker: %w", err)
-	}
-	return strings.TrimSpace(string(contents)), true, nil
+func (m *Manager) gitDirOwnsCleanupWorktree(ctx context.Context, gitDir, path, workspaceID string) (bool, error) {
+	state, err := m.observeWorkspaceRegistration(ctx, gitDir, path)
+	return state.Live || !state.Exists && workspaceID != "" && state.Identity == workspaceID, err
 }
 
-func worktreeRegistrationMetadataDir(
-	ctx context.Context, gitDir, worktreePath string,
-) (string, bool, error) {
-	out, err := gitCombinedOutput(
-		ctx, gitDir,
-		"rev-parse", "--path-format=absolute", "--git-path", "worktrees",
-	)
-	if err != nil {
-		return "", false, fmt.Errorf("resolve git worktree metadata: %w", err)
-	}
-	metadataRoot := strings.TrimSpace(out)
-	entries, err := os.ReadDir(metadataRoot)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", false, nil
-	}
-	if err != nil {
-		return "", false, fmt.Errorf("read git worktree metadata: %w", err)
-	}
-	wantGitFile, err := canonicalWorktreeListPath(
-		filepath.Join(worktreePath, ".git"),
-	)
-	if err != nil {
-		return "", false, fmt.Errorf("resolve worktree gitfile: %w", err)
-	}
-	var found string
-	for _, entry := range entries {
-		if !entry.IsDir() || entry.Type()&os.ModeSymlink != 0 {
-			continue
-		}
-		metadataDir := filepath.Join(metadataRoot, entry.Name())
-		gitFile, err := os.ReadFile(filepath.Join(metadataDir, "gitdir"))
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		if err != nil {
-			return "", false, fmt.Errorf("read worktree registration: %w", err)
-		}
-		registeredGitFile := strings.TrimSpace(string(gitFile))
-		if !filepath.IsAbs(registeredGitFile) {
-			registeredGitFile = filepath.Join(metadataDir, registeredGitFile)
-		}
-		gotGitFile, err := canonicalWorktreeListPath(registeredGitFile)
-		if err != nil {
-			return "", false, fmt.Errorf("resolve registered worktree gitfile: %w", err)
-		}
-		if gotGitFile != wantGitFile {
-			continue
-		}
-		if found != "" {
-			return "", false, errors.New("multiple worktree registrations match path")
-		}
-		found = metadataDir
-	}
-	return found, found != "", nil
+func (m *Manager) gitDirHasStaleWorktreeRegistration(ctx context.Context, gitDir, path string) (bool, error) {
+	state, err := m.observeWorkspaceRegistration(ctx, gitDir, path)
+	return state.GitDir != "" && !state.Live && !state.Symlink, err
 }
 
-func gitDirHasStaleWorktreeRegistration(
-	ctx context.Context, gitDir, worktreePath string,
-) (bool, error) {
-	info, err := os.Lstat(worktreePath)
-	if err == nil && info.Mode()&os.ModeSymlink != 0 {
-		return false, nil
-	}
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("stat workspace path: %w", err)
-	}
-	tracked, err := gitDirTracksWorktreePath(ctx, gitDir, worktreePath)
-	if err != nil || !tracked {
-		return false, err
-	}
-	live, err := gitDirHasLiveWorktree(ctx, gitDir, worktreePath)
+func (m *Manager) gitDirOwnsLinkedWorktree(ctx context.Context, gitDir, path string) (bool, error) {
+	path, err := canonicalWorktreeListPath(path)
 	if err != nil {
 		return false, err
 	}
-	return !live, nil
-}
-
-func gitDirHasLiveWorktree(
-	ctx context.Context, gitDir, worktreePath string,
-) (bool, error) {
-	info, err := os.Lstat(worktreePath)
-	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("stat workspace path: %w", err)
-	}
-	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-		return false, nil
-	}
-	isRoot, err := worktreePathIsRoot(ctx, worktreePath)
-	if err != nil {
-		if isGitWorktreeAbsent(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("inspect workspace worktree root: %w", err)
-	}
-	if !isRoot {
-		return false, nil
-	}
-	commonDir, err := worktreeCommonGitDir(ctx, worktreePath)
-	if err != nil {
-		if isGitWorktreeAbsent(err) {
-			return false, nil
-		}
-		return false, err
-	}
-	candidateCommonDir, err := worktreeCommonGitDir(ctx, gitDir)
-	if err != nil {
-		return false, fmt.Errorf("inspect cleanup git dir: %w", err)
-	}
-	candidate, err := canonicalFilesystemPath(candidateCommonDir)
-	if err != nil {
-		return false, fmt.Errorf("resolve cleanup git dir: %w", err)
-	}
-	current, err := canonicalFilesystemPath(commonDir)
-	if err != nil {
-		return false, fmt.Errorf("resolve workspace git common dir: %w", err)
-	}
-	if current != candidate {
-		return false, nil
-	}
-	metadataDir, ok, err := worktreeRegistrationMetadataDir(
-		ctx, candidateCommonDir, worktreePath,
-	)
-	if err != nil || !ok {
-		return false, err
-	}
-	currentGitDir, err := worktreeGitDir(ctx, worktreePath)
-	if err != nil {
-		if isGitWorktreeAbsent(err) {
-			return false, nil
-		}
-		return false, fmt.Errorf("inspect workspace git dir: %w", err)
-	}
-	currentRegistration, err := canonicalFilesystemPath(currentGitDir)
-	if err != nil {
-		return false, fmt.Errorf("resolve workspace git dir: %w", err)
-	}
-	expectedRegistration, err := canonicalFilesystemPath(metadataDir)
-	if err != nil {
-		return false, fmt.Errorf("resolve workspace registration: %w", err)
-	}
-	return currentRegistration == expectedRegistration, nil
-}
-
-func worktreeGitDir(ctx context.Context, worktreePath string) (string, error) {
-	out, err := gitCombinedOutput(
-		ctx, worktreePath,
-		"rev-parse", "--path-format=absolute", "--git-dir",
-	)
-	if err != nil {
-		return "", err
-	}
-	return strings.TrimSpace(out), nil
-}
-
-func gitDirOwnsCleanupWorktree(
-	ctx context.Context, gitDir, worktreePath, workspaceID string,
-) (bool, error) {
-	owned, err := workspaceRegistrationMatches(
-		ctx, gitDir, worktreePath, workspaceID,
-	)
-	if err != nil || owned {
-		return owned, err
-	}
-	return gitDirHasLiveWorktree(ctx, gitDir, worktreePath)
-}
-
-func gitDirOwnsLinkedWorktree(
-	ctx context.Context, gitDir, worktreePath string,
-) (bool, error) {
-	commonDir, err := canonicalFilesystemPath(gitDir)
-	if err != nil {
-		return false, fmt.Errorf("resolve git common dir: %w", err)
-	}
-	worktreeDir, err := canonicalWorktreeListPath(worktreePath)
-	if err != nil {
-		return false, fmt.Errorf("resolve workspace path: %w", err)
-	}
-	if pathContains(worktreeDir, commonDir) {
-		return false, nil
-	}
-	return gitDirTracksWorktreePath(ctx, gitDir, worktreePath)
+	state, err := m.observeWorkspaceRegistration(ctx, gitDir, path)
+	return state.GitDir != "", err
 }
 
 func canonicalFilesystemPath(path string) (string, error) {
@@ -4367,16 +3958,6 @@ func canonicalFilesystemPath(path string) (string, error) {
 		return evaluated, nil
 	}
 	return abs, nil
-}
-
-func pathContains(parent, child string) bool {
-	rel, err := filepath.Rel(parent, child)
-	if err != nil {
-		return false
-	}
-	return rel == "." ||
-		(rel != ".." &&
-			!strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
 }
 
 func (m *Manager) cleanupTmuxSession(
@@ -4692,13 +4273,26 @@ func (m *Manager) ReapOrphanTmuxSessions(ctx context.Context) error {
 // the host tmux server. Runtime-session rows whose tmux session was killed
 // outside kenn-forge are removed. Ready workspaces whose primary tmux session is
 // missing are marked errored so list responses stop probing dead session names
-// and the UI can offer retry/delete. It reports whether anything was pruned so
-// callers only notify clients about passes that changed state.
-func (m *Manager) PruneMissingTmuxSessions(ctx context.Context, pendingRecovery map[string]bool) (bool, error) {
+// and the UI can offer retry/delete. The hooks are asked after tmux was
+// listed, so a loss during the pass can still keep a row or a workspace
+// status. It reports whether anything was pruned so callers only notify
+// clients about passes that changed state.
+func (m *Manager) PruneMissingTmuxSessions(ctx context.Context, hooks TmuxPruneHooks) (bool, error) {
 	changed := false
 	sessions, err := m.listTmuxSessions(ctx)
 	if err != nil {
 		return false, err
+	}
+	// A server with zero live sessions is the bulk-gone case: machine
+	// reboot, a killed tmux server, or first boot after the
+	// dedicated-socket upgrade while old sessions remain on the previous
+	// server. Runtime rows hold the agents that recovery resumes, and
+	// base sessions are recreated lazily on terminal attach, so ready
+	// workspaces stay ready and self-heal; marking them all errored would
+	// invite retry, whose cleanup force-removes worktrees. Individual
+	// missing sessions on a live server remain real anomalies.
+	if len(sessions) == 0 {
+		return false, nil
 	}
 	live := make(map[string]bool, len(sessions))
 	for _, session := range sessions {
@@ -4710,10 +4304,10 @@ func (m *Manager) PruneMissingTmuxSessions(ctx context.Context, pendingRecovery 
 		return false, err
 	}
 	for _, stored := range storedSessions {
-		if stored.TmuxSession == "" || pendingRecovery[stored.SessionKey] {
+		if stored.TmuxSession == "" || live[stored.TmuxSession] {
 			continue
 		}
-		if live[stored.TmuxSession] {
+		if hooks.RetainRuntime != nil && hooks.RetainRuntime(stored) {
 			continue
 		}
 		slog.Debug(
@@ -4731,15 +4325,9 @@ func (m *Manager) PruneMissingTmuxSessions(ctx context.Context, pendingRecovery 
 		changed = changed || deleted
 	}
 
-	// A server with zero live sessions is the bulk-gone case: machine
-	// reboot, or first boot after the dedicated-socket upgrade while
-	// old sessions remain on the previous server. Base sessions are
-	// recreated lazily on terminal attach, so ready workspaces stay
-	// ready and self-heal; marking them all errored would invite retry,
-	// whose cleanup force-removes worktrees. Individual missing
-	// sessions on a live server remain real anomalies and are errored
-	// below.
-	if len(live) == 0 {
+	// Judging the rows can reveal a lost server, whose bases are restored
+	// rather than errored.
+	if hooks.HoldWorkspaceStatus != nil && hooks.HoldWorkspaceStatus() {
 		return changed, nil
 	}
 	workspaces, err := m.db.ListWorkspaces(ctx)
@@ -4768,6 +4356,16 @@ func (m *Manager) PruneMissingTmuxSessions(ctx context.Context, pendingRecovery 
 		changed = changed || updated
 	}
 	return changed, nil
+}
+
+// TmuxPruneHooks carry evidence a missing-tmux prune reads after listing tmux.
+type TmuxPruneHooks struct {
+	// RetainRuntime reports whether to keep a runtime row whose tmux session
+	// is missing.
+	RetainRuntime func(db.WorkspaceRuntimeSession) bool
+	// HoldWorkspaceStatus reports, once the runtime rows are judged, whether
+	// base terminals are being restored, which leaves ready workspaces ready.
+	HoldWorkspaceStatus func() bool
 }
 
 func isWorkspaceTmuxSessionName(session string) bool {
@@ -4922,6 +4520,70 @@ func (m *Manager) listTmuxSessionInfos(
 	return sessions, nil
 }
 
+// tmuxServerIDFormat names one tmux server process: a replacement server has
+// a new pid and start time even on the same socket.
+const tmuxServerIDFormat = "#{pid}:#{start_time}"
+
+// TmuxServerID identifies the running tmux server, or returns "" when none
+// runs. tmux exits once its last session ends, so an empty server is gone.
+func (m *Manager) TmuxServerID(ctx context.Context) (string, error) {
+	cmd := m.tmuxExec(ctx, "list-sessions", "-F", tmuxServerIDFormat)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := procutil.Run(ctx, cmd, "tmux subprocess capacity"); err != nil {
+		if isTmuxSessionAbsent(stderr.Bytes(), err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("tmux list-sessions: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(stdout.String()), "\n")
+	return strings.TrimSpace(first), nil
+}
+
+// TmuxServerIDWithSession identifies the running tmux server only if it holds
+// session, reading both in one tmux call so a replacement server cannot be
+// mistaken for the one the session runs on. It returns "" otherwise. Fields
+// are separated by a colon, which session names cannot contain, because some
+// tmux builds replace tabs in format output.
+func (m *Manager) TmuxServerIDWithSession(ctx context.Context, session string) (string, error) {
+	cmd := m.tmuxExec(ctx, "list-sessions", "-F", "#{session_name}:"+tmuxServerIDFormat)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := procutil.Run(ctx, cmd, "tmux subprocess capacity"); err != nil {
+		if isTmuxSessionAbsent(stderr.Bytes(), err) {
+			return "", nil
+		}
+		return "", fmt.Errorf("tmux list-sessions: %w: %s", err, strings.TrimSpace(stderr.String()))
+	}
+	for line := range strings.SplitSeq(stdout.String(), "\n") {
+		name, server, ok := strings.Cut(strings.TrimSpace(line), ":")
+		if ok && name == session {
+			return strings.TrimSpace(server), nil
+		}
+	}
+	return "", nil
+}
+
+// TmuxSessionEnded reports whether session ended on its own: it is gone while
+// the tmux server it ran on still runs. A session that still exists, or whose
+// server is gone, replaced, or unknown (empty launchServer), did not.
+func (m *Manager) TmuxSessionEnded(ctx context.Context, session, launchServer string) (bool, error) {
+	if launchServer == "" {
+		return false, nil
+	}
+	exists, err := m.tmuxSessionExists(ctx, session)
+	if err != nil || exists {
+		return false, err
+	}
+	current, err := m.TmuxServerID(ctx)
+	if err != nil || current == "" {
+		return false, err
+	}
+	return current == launchServer, nil
+}
+
 func (m *Manager) listTmuxSessions(
 	ctx context.Context,
 ) ([]string, error) {
@@ -4995,6 +4657,14 @@ func (m *Manager) ForgetRuntimeSessionCreatedAt(
 	)
 }
 
+// exitedRuntimeTmuxCheckTimeout bounds the tmux probe that decides whether an
+// exited runtime's session is gone.
+const exitedRuntimeTmuxCheckTimeout = 2 * time.Second
+
+// ForgetRuntimeSessionAfterExit deletes an exited runtime's row once its tmux
+// session, if it had one, is gone. Only the tmux probe has a deadline: the
+// delete waits for SQLite's single writer under ctx, because no later pass
+// deletes the row of a runtime without tmux.
 func (m *Manager) ForgetRuntimeSessionAfterExit(
 	ctx context.Context,
 	workspaceID string,
@@ -5007,7 +4677,9 @@ func (m *Manager) ForgetRuntimeSessionAfterExit(
 	}
 	tmuxSession = strings.TrimSpace(tmuxSession)
 	if tmuxSession != "" {
-		exists, err := m.tmuxSessionExists(ctx, tmuxSession)
+		checkCtx, cancel := context.WithTimeout(ctx, exitedRuntimeTmuxCheckTimeout)
+		exists, err := m.tmuxSessionExists(checkCtx, tmuxSession)
+		cancel()
 		if err != nil {
 			return false, fmt.Errorf(
 				"check exited runtime tmux session %q: %w",
@@ -5172,10 +4844,14 @@ func (m *Manager) TerminalPaneSnapshot(
 func (m *Manager) tmuxPaneSnapshot(
 	ctx context.Context, session string,
 ) (TerminalPaneSnapshot, error) {
-	title, err := m.tmuxPaneTitle(ctx, session)
-	if err != nil {
-		return TerminalPaneSnapshot{}, err
-	}
+	// The title read and the capture are independent tmux reads, so run the
+	// title read alongside the capture rather than before it.
+	var (
+		title    string
+		titleErr error
+		wg       sync.WaitGroup
+	)
+	wg.Go(func() { title, titleErr = m.tmuxPaneTitle(ctx, session) })
 
 	cmd := m.tmuxExec(
 		ctx,
@@ -5186,7 +4862,11 @@ func (m *Manager) tmuxPaneSnapshot(
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
-	err = procutil.Run(ctx, cmd, "tmux subprocess capacity")
+	err := procutil.Run(ctx, cmd, "tmux subprocess capacity")
+	wg.Wait()
+	if titleErr != nil {
+		return TerminalPaneSnapshot{}, titleErr
+	}
 	if err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
@@ -5228,12 +4908,13 @@ func (m *Manager) tmuxPaneTitle(
 func (m *Manager) newTmuxSession(
 	ctx context.Context, session, cwd string,
 ) error {
-	shell := userLoginShell()
+	shell := userLoginShell(ctx)
 	// The pane receives the credential-sanitized full daemon
 	// environment through the env-file handoff, matching runtime shell
 	// sessions: benign daemon variables stay usable in the base
 	// terminal while the tmux client itself stays allowlisted.
 	paneCommand, cleanupHandoff, err := localruntime.NewTmuxPaneHandoff(
+		filepath.Join(filepath.Dir(m.worktreeDir), "tmux-env"),
 		localruntime.SessionEnvironment(
 			os.Environ(), m.currentTmuxStripEnvVars(),
 		),
@@ -5304,12 +4985,12 @@ func (m *Manager) configureTmuxSession(
 		if err := m.applyTmuxServerGraphics(ctx, graphics); err != nil {
 			return err
 		}
-		if err := m.ApplyTmuxClipboard(ctx); err != nil {
-			return err
-		}
 		if err := m.applyTmuxMouse(ctx); err != nil {
 			return err
 		}
+	}
+	if err := m.ApplyTmuxClipboard(ctx); err != nil {
+		return err
 	}
 	if !graphics && !dedicatedServer {
 		return nil
@@ -5469,13 +5150,9 @@ func (m *Manager) ApplyTmuxGraphics(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
-// ApplyTmuxClipboard forwards application OSC 52 writes on Forge's dedicated
-// server, including retained sessions created before clipboard forwarding.
-// Custom commands may address a shared server whose policy belongs to the user.
+// ApplyTmuxClipboard repairs drag copies for retained Forge sessions. Only the
+// dedicated server enables application OSC 52 forwarding.
 func (m *Manager) ApplyTmuxClipboard(ctx context.Context) error {
-	if !config.IsDefaultTmuxCommand(m.tmuxCmd) {
-		return nil
-	}
 	sessions, err := m.listTmuxSessions(ctx)
 	if err != nil {
 		return err
@@ -5483,7 +5160,7 @@ func (m *Manager) ApplyTmuxClipboard(ctx context.Context) error {
 	if len(sessions) == 0 {
 		return nil
 	}
-	if err := runBuiltCmd(ctx, m.tmuxExec(ctx, "set-option", "-s", "set-clipboard", "on")); err != nil {
+	if err := runBuiltCmd(ctx, m.tmuxExec(ctx, localruntime.TmuxClipboardArgs(m.tmuxCmd, config.IsDefaultTmuxCommand(m.tmuxCmd))...)); err != nil {
 		return fmt.Errorf("configure tmux clipboard: %w", err)
 	}
 	return nil
@@ -5566,7 +5243,10 @@ func (m *Manager) setTmuxStatus(
 func (m *Manager) tmuxSessionExists(
 	ctx context.Context, session string,
 ) (bool, error) {
-	cmd := m.tmuxExec(ctx, "has-session", "-t", session)
+	// "=" asks for this exact name: tmux otherwise also accepts a session
+	// whose name merely starts with it, such as a workspace agent's session
+	// for a missing base terminal.
+	cmd := m.tmuxExec(ctx, "has-session", "-t", "="+session)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -5607,9 +5287,7 @@ func isTmuxKillSessionGone(err error) bool {
 	if err == nil {
 		return true
 	}
-	msg := err.Error()
-	return isTmuxSessionAbsent([]byte(msg), err) ||
-		strings.Contains(msg, "server exited unexpectedly")
+	return localruntime.IsTmuxKillSessionGone([]byte(err.Error()), err)
 }
 
 // killTmuxSession kills a tmux session via the manager's prefix.
@@ -5625,26 +5303,42 @@ func (m *Manager) killTmuxSession(
 
 // userLoginShell resolves the current user's login shell from
 // the OS user database (passwd), falling back to $SHELL, then
-// /bin/sh.
-func userLoginShell() string {
+// /bin/sh. It skips a shell that is no longer executable: $SHELL is
+// fixed when the daemon starts, and a base terminal launched with a
+// shell removed since (as a system profile switch can do) exits at
+// once and takes its tmux session with it.
+func userLoginShell(ctx context.Context) string {
+	var passwdShell string
 	if u, err := user.Current(); err == nil && u.Username != "" {
-		if shell := lookupPasswdShell(u.Username); shell != "" {
-			return shell
-		}
+		passwdShell = lookupPasswdShell(ctx, u.Username)
 	}
-	if sh := os.Getenv("SHELL"); sh != "" {
-		return sh
+	for _, shell := range []string{passwdShell, os.Getenv("SHELL")} {
+		if shell == "" {
+			continue
+		}
+		path, err := exec.LookPath(shell)
+		if err == nil {
+			return path
+		}
+		slog.Warn("skip unusable login shell for base terminal", "shell", shell, "err", err)
 	}
 	return "/bin/sh"
 }
 
-func lookupPasswdShell(username string) string {
-	cmd := procutil.Command("getent", "passwd", username)
-	out, err := procutil.Output(
-		context.Background(), cmd, "shell lookup subprocess capacity",
-	)
-	if err == nil {
-		return shellFromPasswdLine(string(out))
+func lookupPasswdShell(ctx context.Context, username string) string {
+	// getent covers Linux; macOS has no getent and keeps users out of
+	// /etc/passwd, but its id -P prints the passwd line.
+	for _, args := range [][]string{
+		{"getent", "passwd", username},
+		{"id", "-P", username},
+	} {
+		cmd := procutil.CommandContext(ctx, args[0], args[1:]...)
+		out, err := procutil.Output(
+			ctx, cmd, "shell lookup subprocess capacity",
+		)
+		if err == nil {
+			return shellFromPasswdLine(string(out))
+		}
 	}
 	// Fallback: read /etc/passwd directly with exact field match
 	// (no grep — avoids regex injection from metacharacters in
@@ -5731,6 +5425,51 @@ func (m *Manager) fetchWorkspaceBase(
 		}
 	}
 	return fetchWorkspaceBaseWithGit(ctx, run, dir, remote, requireRemoteHead)
+}
+
+// RefreshWorkspaceMergeRequestHeadRef re-fetches the merge-request head ref
+// of a ready pull-request workspace into its repository, under the
+// repository lock. The worktree must pass the same provenance checks and
+// origin retargeting that gate reuse, so a checkout kenn-forge does not own
+// is never fetched into and a renamed repository still authenticates.
+func (m *Manager) RefreshWorkspaceMergeRequestHeadRef(
+	ctx context.Context, ws *Workspace,
+) error {
+	if ws == nil || ws.ItemType != db.WorkspaceItemTypePullRequest {
+		return errors.New("merge request head refresh requires a pull-request workspace")
+	}
+	launchSpec, err := m.RequireWorkspaceLaunchSpec(ctx, ws)
+	if err != nil {
+		return err
+	}
+	if launchSpec != nil && m.requireProviderCredential {
+		ctx = gitclone.WithRequiredCredential(ctx)
+	}
+	commonDir, err := worktreeCommonGitDir(ctx, ws.WorktreePath)
+	if err != nil {
+		return fmt.Errorf("inspect workspace worktree: %w", err)
+	}
+	prov, err := m.existingWorkspaceWorktreeProvenance(ctx, commonDir, ws)
+	if err != nil {
+		return err
+	}
+	if !prov.reusable {
+		return errors.New("workspace worktree is not owned by kenn-forge")
+	}
+	return m.withRepoLockForGitDir(ctx, commonDir, func(*worktree.Scope) error {
+		if err := m.revalidateExistingWorkspaceWorktree(
+			ctx, commonDir, prov.localBase, ws,
+		); err != nil {
+			return err
+		}
+		return m.withCurrentManagedCloneOrigin(
+			ctx, commonDir, prov.localBase, ws, launchSpec, func() error {
+				return m.fetchWorkspaceMergeRequestHeadRef(
+					ctx, commonDir, prov.remote, ws, launchSpec,
+				)
+			},
+		)
+	})
 }
 
 func (m *Manager) fetchWorkspaceMergeRequestHeadRef(
@@ -5866,8 +5605,10 @@ func fetchWorkspaceBaseWithGit(
 }
 
 func (m *Manager) syncWorkspaceBaseBranch(
-	ctx context.Context, dir, remote string, ws *Workspace, managedClone bool,
-) error {
+	ctx context.Context, scope *worktree.Scope, dir, remote string, ws *Workspace, managedClone bool,
+) (err error) {
+	ctx, span := workspaceTracer.Start(ctx, "workspace.sync_base_branch")
+	defer func() { tracing.EndSpan(span, err) }()
 	if ws == nil || ws.ItemType != db.WorkspaceItemTypePullRequest ||
 		ws.Platform == "" || ws.PlatformHost == "" ||
 		ws.RepoOwner == "" || ws.RepoName == "" {
@@ -5894,128 +5635,7 @@ func (m *Manager) syncWorkspaceBaseBranch(
 	if mr == nil || strings.TrimSpace(mr.BaseBranch) == "" {
 		return nil
 	}
-	return syncLocalBaseBranch(ctx, dir, remote, ws.ID, strings.TrimSpace(mr.BaseBranch), managedClone)
-}
-
-func syncLocalBaseBranch(
-	ctx context.Context, dir, remote, workspaceID, branch string,
-	managedClone bool,
-) error {
-	localRef := "refs/heads/" + branch
-	remoteRef := remoteTrackingRef(remote, branch)
-	remoteSHA, exists, err := gitRefSHA(ctx, dir, remoteRef)
-	if err != nil {
-		return fmt.Errorf("inspect remote base branch %q: %w", branch, err)
-	}
-	if !exists {
-		slog.Warn("workspace base branch sync skipped",
-			"workspace_id", workspaceID, "branch", branch,
-			"reason", "remote-tracking branch is missing")
-		return nil
-	}
-	localSHA, exists, err := gitRefSHA(ctx, dir, localRef)
-	if err != nil {
-		return fmt.Errorf("inspect local base branch %q: %w", branch, err)
-	}
-	if exists {
-		if localSHA == remoteSHA {
-			return nil
-		}
-		checkedOut, err := localBranchCheckedOut(ctx, dir, branch)
-		if err != nil {
-			return fmt.Errorf("inspect base branch worktrees: %w", err)
-		}
-		if checkedOut {
-			slog.Warn("workspace base branch sync skipped",
-				"workspace_id", workspaceID, "branch", branch,
-				"reason", "local branch is checked out")
-			return nil
-		}
-		ancestor, err := gitCommitIsAncestor(ctx, dir, localSHA, remoteSHA)
-		if err != nil {
-			return fmt.Errorf("check base branch fast-forward: %w", err)
-		}
-		if !ancestor && !managedClone {
-			slog.Warn("workspace base branch sync skipped",
-				"workspace_id", workspaceID, "branch", branch,
-				"local_sha", localSHA, "remote_sha", remoteSHA,
-				"reason", "update is not a fast-forward")
-			return nil
-		}
-		if !ancestor {
-			// Bare clones may have no reflog. Keep the old history reachable
-			// before following a force-push, including any local-only commits.
-			backupRef := "refs/kenn-forge/base-backups/" + localSHA
-			if err := runGitWithoutHooks(ctx, dir, "update-ref", backupRef, localSHA); err != nil {
-				return fmt.Errorf("preserve local base branch %q: %w", branch, err)
-			}
-			slog.Info("workspace base branch history preserved",
-				"workspace_id", workspaceID, "branch", branch,
-				"backup_ref", backupRef, "remote_sha", remoteSHA)
-		}
-	}
-	if err := runGitWithoutHooks(
-		ctx, dir, "branch", "--force", "--", branch, remoteSHA,
-	); err == nil {
-		return nil
-	} else if ctx.Err() != nil {
-		return ctx.Err()
-	} else {
-		checkedOut, checkErr := localBranchCheckedOut(ctx, dir, branch)
-		if checkErr == nil && checkedOut {
-			slog.Warn("workspace base branch sync skipped",
-				"workspace_id", workspaceID, "branch", branch,
-				"reason", "local branch became checked out")
-			return nil
-		}
-		if !exists {
-			occupied, checkErr := localBranchRefNamespaceOccupied(ctx, dir, branch)
-			if checkErr == nil && occupied {
-				slog.Warn("workspace base branch sync skipped",
-					"workspace_id", workspaceID, "branch", branch,
-					"reason", "local branch ref namespace is occupied")
-				return nil
-			}
-		}
-		return fmt.Errorf("update local base branch %q: %w", branch, err)
-	}
-}
-
-func localBranchRefNamespaceOccupied(
-	ctx context.Context, dir, branch string,
-) (bool, error) {
-	parts := strings.Split(branch, "/")
-	for i := 1; i < len(parts); i++ {
-		_, exists, err := gitRefSHA(ctx, dir, "refs/heads/"+strings.Join(parts[:i], "/"))
-		if err != nil {
-			return false, err
-		}
-		if exists {
-			return true, nil
-		}
-	}
-	out, err := gitCombinedOutput(
-		ctx, dir, "for-each-ref", "--format=%(refname)", "refs/heads/"+branch+"/",
-	)
-	if err != nil {
-		return false, err
-	}
-	return strings.TrimSpace(out) != "", nil
-}
-
-func gitCommitIsAncestor(
-	ctx context.Context, dir, ancestor, descendant string,
-) (bool, error) {
-	_, err := gitCombinedOutput(
-		ctx, dir, "merge-base", "--is-ancestor", ancestor, descendant,
-	)
-	if err == nil {
-		return true, nil
-	}
-	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
-		return false, nil
-	}
-	return false, err
+	return scope.SyncBase(ctx, worktree.BaseSyncRequest{Branch: strings.TrimSpace(mr.BaseBranch), SourceRef: remoteTrackingRef(remote, strings.TrimSpace(mr.BaseBranch)), BackupPrefix: "refs/kenn-forge/base-backups/", Managed: managedClone})
 }
 
 func refreshWorkspaceBaseRemoteHeadWithGit(
@@ -6067,183 +5687,6 @@ func gitRefExists(ctx context.Context, dir, ref string) bool {
 	return err == nil
 }
 
-func runGitWorktreeAdd(
-	ctx context.Context, dir, worktreePath string, args ...string,
-) error {
-	if claimed, err := tryHotWorktree(ctx, dir, worktreePath, args...); claimed || err != nil {
-		return err
-	}
-	gitArgs := make([]string, 0, len(args)+3)
-	gitArgs = append(gitArgs, "worktree", "add", worktreePath)
-	gitArgs = append(gitArgs, args...)
-	if err := runGitWithoutHooks(ctx, dir, gitArgs...); err != nil {
-		return err
-	}
-	if err := configureBareLinkedWorktree(ctx, dir, worktreePath); err != nil {
-		cleanupErr := runGitWithoutHooks(
-			ctx, dir, "worktree", "remove", "--force", worktreePath,
-		)
-		return errors.Join(err, cleanupErr)
-	}
-	return nil
-}
-
-// Bare clones stay bare in shared config so repository tools can identify the
-// layout. Each linked checkout overrides that value once worktree config is on.
-func configureBareLinkedWorktree(
-	ctx context.Context, commonDir, worktreePath string,
-) error {
-	bare, err := gitOutput(ctx, commonDir, "config", "--bool", "core.bare")
-	if err != nil {
-		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
-			return nil
-		}
-		return fmt.Errorf("inspect shared core.bare: %w", err)
-	}
-	if strings.TrimSpace(bare) != "true" {
-		return nil
-	}
-	worktreeConfig, err := gitOutput(
-		ctx, commonDir, "config", "--bool", "extensions.worktreeConfig",
-	)
-	if err != nil {
-		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok && exitErr.ExitCode() == 1 {
-			return nil
-		}
-		return fmt.Errorf("inspect shared worktree config: %w", err)
-	}
-	if strings.TrimSpace(worktreeConfig) != "true" {
-		return nil
-	}
-	gitDir, err := gitOutput(
-		ctx, worktreePath, "-c", "core.bare=false",
-		"rev-parse", "--path-format=absolute", "--git-dir",
-	)
-	if err != nil {
-		return fmt.Errorf("resolve linked worktree Git directory: %w", err)
-	}
-	if err := runGitWithoutHooks(
-		ctx, commonDir, "config", "--file",
-		filepath.Join(strings.TrimSpace(gitDir), "config.worktree"),
-		"core.bare", "false",
-	); err != nil {
-		return fmt.Errorf("configure linked worktree: %w", err)
-	}
-	return nil
-}
-
-func (m *Manager) runOwnedGitWorktreeAdd(
-	ctx context.Context, dir string, ws *Workspace, args ...string,
-) error {
-	if err := runGitWorktreeAdd(ctx, dir, ws.WorktreePath, args...); err != nil {
-		return err
-	}
-	if err := writeWorkspaceOwnershipMarker(ctx, dir, ws); err != nil {
-		markerErr := fmt.Errorf("%w: %w", errWorkspaceOwnershipMarker, err)
-		cleanupErr := cleanupUnmarkedWorktreeAdd(ctx, dir, ws, "", "")
-		if cleanupErr != nil {
-			return errors.Join(
-				markerErr,
-				fmt.Errorf("roll back unmarked worktree: %w", cleanupErr),
-			)
-		}
-		return markerErr
-	}
-	return nil
-}
-
-func runGitWorktreeAddCreatingBranch(
-	ctx context.Context, dir, worktreePath, branch, startRef string,
-) error {
-	_, err := createBranchAndAddWorktree(
-		ctx, dir, worktreePath, branch, startRef,
-	)
-	return err
-}
-
-func (m *Manager) runOwnedGitWorktreeAddCreatingBranch(
-	ctx context.Context,
-	dir string,
-	ws *Workspace,
-	branch, startRef string,
-) (string, error) {
-	branchSHA, err := createBranchAndAddWorktree(
-		ctx, dir, ws.WorktreePath, branch, startRef,
-	)
-	if err != nil {
-		return "", err
-	}
-	if err := writeWorkspaceOwnershipMarker(ctx, dir, ws); err != nil {
-		markerErr := fmt.Errorf("%w: %w", errWorkspaceOwnershipMarker, err)
-		cleanupErr := cleanupUnmarkedWorktreeAdd(
-			ctx, dir, ws, branch, branchSHA,
-		)
-		if cleanupErr != nil {
-			return "", errors.Join(
-				markerErr,
-				fmt.Errorf("roll back unmarked worktree: %w", cleanupErr),
-			)
-		}
-		return "", markerErr
-	}
-	return branchSHA, nil
-}
-
-func createBranchAndAddWorktree(
-	ctx context.Context, dir, worktreePath, branch, startRef string,
-) (string, error) {
-	if err := validateLocalBranchName(ctx, dir, branch); err != nil {
-		return "", err
-	}
-	startSHA, ok, err := gitRefSHA(ctx, dir, startRef)
-	if err != nil {
-		return "", fmt.Errorf("resolve worktree start ref %q: %w", startRef, err)
-	}
-	if !ok {
-		return "", fmt.Errorf("worktree start ref %q not found", startRef)
-	}
-	branchRef := "refs/heads/" + branch
-	zeroOID := strings.Repeat("0", len(startSHA))
-	if err := runGitWithoutHooks(
-		ctx, dir, "update-ref", branchRef, startSHA, zeroOID,
-	); err != nil {
-		return "", fmt.Errorf("create worktree branch %q: %w", branch, err)
-	}
-	addErr := runGitWorktreeAdd(
-		ctx, dir, worktreePath, branch,
-	)
-	if addErr == nil {
-		return startSHA, nil
-	}
-	if cleanupErr := deleteWorkspaceBranchIfMatches(
-		ctx, dir, branch, startSHA,
-	); cleanupErr != nil {
-		return "", errors.Join(
-			addErr,
-			fmt.Errorf("clean up failed worktree branch: %w", cleanupErr),
-		)
-	}
-	return "", addErr
-}
-
-func deleteWorkspaceBranchIfMatches(
-	ctx context.Context, dir, branch, expectedSHA string,
-) error {
-	if strings.TrimSpace(expectedSHA) == "" {
-		return errors.New("expected branch SHA is required")
-	}
-	if err := validateLocalBranchName(ctx, dir, branch); err != nil {
-		return err
-	}
-	if err := runGitWithoutHooks(
-		ctx, dir,
-		"update-ref", "-d", "refs/heads/"+branch, expectedSHA,
-	); err != nil {
-		return fmt.Errorf("delete git branch %q if unchanged: %w", branch, err)
-	}
-	return nil
-}
-
 // runBuiltCmd runs a pre-built exec.Cmd and wraps any failure with
 // the combined output. Used for tmux invocations whose *exec.Cmd is
 // assembled by tmuxExec so argv[0] access stays inside that helper.
@@ -6264,7 +5707,7 @@ func dirtyFiles(
 	ctx context.Context, worktreePath string,
 ) ([]string, error) {
 	cmd := workspaceGitCommand(
-		ctx, "", "-C", worktreePath, "status", "--porcelain",
+		ctx, "", "-C", worktreePath, "status", "--porcelain=v1", "-z",
 	)
 	out, err := procutil.Output(
 		ctx, cmd, "git subprocess capacity",
@@ -6272,20 +5715,20 @@ func dirtyFiles(
 	if err != nil {
 		return nil, err
 	}
-	out = bytes.TrimSpace(out)
-	if len(out) == 0 {
-		return nil, nil
-	}
+	// Each record is "XY path\0". X or Y is a space for changes on one
+	// side only, so records must not be trimmed. Renames and copies are
+	// followed by a second record that holds the source path.
 	var files []string
-	for line := range strings.SplitSeq(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if line != "" {
-			// porcelain format: "XY filename"
-			if len(line) > 3 {
-				files = append(files, line[3:])
-			} else {
-				files = append(files, line)
-			}
+	records := strings.Split(string(out), "\x00")
+	for i := 0; i < len(records); i++ {
+		record := records[i]
+		if len(record) < 4 {
+			continue
+		}
+		files = append(files, record[3:])
+		if record[0] == 'R' || record[0] == 'C' ||
+			record[1] == 'R' || record[1] == 'C' {
+			i++
 		}
 	}
 	return files, nil
@@ -6396,85 +5839,20 @@ func (m *Manager) rollbackWorktree(
 ) {
 	cleanupCtx, cancel := cleanupContext(ctx)
 	defer cancel()
-	err := m.withRepoLockForGitDir(cleanupCtx, cloneDir, func() error {
-		owned, err := workspaceRegistrationMatches(
-			cleanupCtx, cloneDir, ws.WorktreePath, ws.ID,
-		)
+	err := m.withRepoLockForGitDir(cleanupCtx, cloneDir, func(scope *worktree.Scope) error {
+		result, err := scope.Remove(cleanupCtx, worktree.RemovalRequest{
+			Path: ws.WorktreePath, Force: true, Authority: worktree.MatchingIdentity,
+			Identity: workspaceIdentity(ws), Branches: workspaceRemovalBranches(ws, branch),
+		})
 		if err != nil {
-			return fmt.Errorf("verify rollback worktree ownership: %w", err)
+			slog.Warn("rollback: worktree cleanup incomplete", "workspace_id", ws.ID, "path", ws.WorktreePath, "registration_removed", result.RegistrationRemoved, "err", err)
 		}
-		if !owned {
-			slog.Warn("rollback: preserved worktree without matching ownership marker",
-				"workspace_id", ws.ID, "path", ws.WorktreePath)
-			return nil
-		}
-		if err := runGitWithoutHooks(
-			cleanupCtx, cloneDir,
-			"worktree", "remove", "--force", ws.WorktreePath,
-		); err != nil {
-			if isGitWorktreeAbsent(err) {
-				if staleErr := removeStaleWorktreeRegistrationMetadata(
-					cleanupCtx, cloneDir, ws.WorktreePath,
-				); staleErr == nil {
-					m.deleteWorkspaceBranches(cleanupCtx, cloneDir, ws, branch)
-					return nil
-				}
-			}
-			slog.Warn("rollback: worktree remove failed",
-				"path", ws.WorktreePath, "err", err)
-			return nil
-		}
-		m.deleteWorkspaceBranches(cleanupCtx, cloneDir, ws, branch)
 		return nil
 	})
 	if err != nil {
 		slog.Warn("rollback: acquire worktree lock failed",
 			"path", cloneDir, "err", err)
 	}
-}
-
-func (m *Manager) deleteWorkspaceBranches(
-	ctx context.Context, cloneDir string, ws *Workspace,
-	managedBranch string,
-) {
-	for _, branch := range workspaceBranchCandidates(ws, managedBranch) {
-		if err := validateLocalBranchName(
-			ctx, cloneDir, branch,
-		); err != nil {
-			slog.Warn("workspace branch delete skipped",
-				"branch", branch, "err", err)
-			continue
-		}
-		if err := runGitWithoutHooks(
-			ctx, cloneDir, "branch", "-D", "--", branch,
-		); err != nil {
-			slog.Warn("workspace branch delete failed",
-				"branch", branch, "err", err)
-		}
-	}
-}
-
-func isGitWorktreeAbsent(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "is not a working tree") ||
-		strings.Contains(msg, "is not a worktree") ||
-		strings.Contains(msg, "not a git repository") ||
-		strings.Contains(msg, "no such file or directory") ||
-		// A worktree whose .git gitfile was left empty or partial by
-		// an interrupted "git worktree add" is unusable: rev-parse
-		// reports "invalid gitfile format" and "worktree remove"
-		// reports "is not a .git file". Treat both as absent so
-		// cleanup skips the dead worktree instead of failing.
-		strings.Contains(msg, "invalid gitfile format") ||
-		strings.Contains(msg, "is not a .git file") ||
-		// A linked worktree can disappear between Git opening its
-		// metadata directory and reading commondir. Git reports this
-		// race with a misleading "Success" suffix.
-		(strings.Contains(msg, "failed to read worktrees/") &&
-			strings.Contains(msg, "/commondir: success"))
 }
 
 func gitCloneDirReady(cloneDir string) (bool, error) {
@@ -6615,68 +5993,6 @@ func worktreeCommonGitDir(
 	return strings.TrimSpace(out), nil
 }
 
-func worktreePathIsRoot(
-	ctx context.Context, worktreePath string,
-) (bool, error) {
-	insideWorktree, err := gitCombinedOutput(
-		ctx, worktreePath, "rev-parse", "--is-inside-work-tree",
-	)
-	if err != nil {
-		return false, err
-	}
-	if strings.TrimSpace(insideWorktree) != "true" {
-		return false, nil
-	}
-	out, err := gitCombinedOutput(
-		ctx, worktreePath,
-		"rev-parse", "--path-format=absolute", "--show-toplevel",
-	)
-	if err != nil {
-		return false, err
-	}
-	root, err := canonicalFilesystemPath(strings.TrimSpace(out))
-	if err != nil {
-		return false, err
-	}
-	candidate, err := canonicalFilesystemPath(worktreePath)
-	if err != nil {
-		return false, err
-	}
-	return root == candidate, nil
-}
-
-func gitDirTracksWorktreePath(
-	ctx context.Context, gitDir, worktreePath string,
-) (bool, error) {
-	if strings.TrimSpace(worktreePath) == "" {
-		return false, nil
-	}
-	want, err := canonicalWorktreeListPath(worktreePath)
-	if err != nil {
-		return false, fmt.Errorf("resolve workspace path: %w", err)
-	}
-	out, err := gitCombinedOutput(
-		ctx, gitDir, "worktree", "list", "--porcelain",
-	)
-	if err != nil {
-		return false, err
-	}
-	for line := range strings.SplitSeq(out, "\n") {
-		path, ok := strings.CutPrefix(line, "worktree ")
-		if !ok {
-			continue
-		}
-		got, err := canonicalWorktreeListPath(strings.TrimSpace(path))
-		if err != nil {
-			return false, fmt.Errorf("resolve tracked worktree path: %w", err)
-		}
-		if got == want {
-			return true, nil
-		}
-	}
-	return false, nil
-}
-
 func canonicalWorktreeListPath(path string) (string, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -6695,16 +6011,6 @@ func canonicalWorktreeListPath(path string) (string, error) {
 		suffix = append([]string{filepath.Base(current)}, suffix...)
 		current = parent
 	}
-}
-
-func gitIsBareRepository(ctx context.Context, dir string) (bool, error) {
-	out, err := gitCombinedOutput(
-		ctx, dir, "rev-parse", "--is-bare-repository",
-	)
-	if err != nil {
-		return false, err
-	}
-	return strings.TrimSpace(out) == "true", nil
 }
 
 func localBranchExists(
@@ -6726,35 +6032,6 @@ func localBranchExists(
 		return false, nil
 	}
 	return false, err
-}
-
-func localBranchNameAvailable(
-	ctx context.Context, dir, branch string,
-) (bool, error) {
-	available, _, err := localBranchNameStatus(ctx, dir, branch)
-	return available, err
-}
-
-func localBranchNameStatus(
-	ctx context.Context, dir, branch string,
-) (available, ancestorConflict bool, err error) {
-	out, err := gitCombinedOutput(
-		ctx, dir, "for-each-ref", "--format=%(refname)", "refs/heads",
-	)
-	if err != nil {
-		return false, false, err
-	}
-	want := "refs/heads/" + branch
-	for ref := range strings.SplitSeq(out, "\n") {
-		ref = strings.TrimSpace(ref)
-		if strings.HasPrefix(want, ref+"/") {
-			return false, true, nil
-		}
-		if ref == want || strings.HasPrefix(ref, want+"/") {
-			return false, false, nil
-		}
-	}
-	return true, false, nil
 }
 
 func localBranchCheckedOut(
@@ -6783,90 +6060,51 @@ func workspaceGitCommand(
 	// kit's automation defaults: no inherited GIT_* hook state, no global or
 	// system config, and no terminal prompts. Callers remain responsible for
 	// wrapping commands in procutil when they need the shared capacity guard.
-	return gitcmd.New().Command(ctx, dir, args...)
+	runner := gitcmd.New()
+	runner.Env = procutil.RemoveEnvironmentVariable(runner.Env, "KENN_FORGE_ROBOREV_AUTH_KEY")
+	return runner.Command(ctx, dir, args...)
 }
 
-func nextAvailableBranchName(
-	ctx context.Context, dir, branch string,
-) (string, error) {
-	_, ancestorConflict, err := localBranchNameStatus(ctx, dir, branch)
-	if err != nil {
-		return "", err
-	}
-	for i := 2; i < 1000; i++ {
-		for _, candidate := range numberedBranchCandidates(
-			branch, i, ancestorConflict,
-		) {
-			available, err := localBranchNameAvailable(ctx, dir, candidate)
-			if err != nil {
-				return "", err
-			}
-			if available {
-				return candidate, nil
-			}
-		}
-	}
-	return "", fmt.Errorf(
-		"could not find an available branch name derived from %q",
-		branch,
-	)
+func (m *Manager) nextAvailableBranchName(ctx context.Context, dir, branch string) (string, error) {
+	result, err := m.selectWorkspaceBranch(ctx, dir, worktree.BranchNameRequest{Branch: branch, Suffixes: numberedBranchSuffixes()})
+	return result.Branch, err
 }
 
-func nextAvailableAdHocBranchName(
-	ctx context.Context,
-	dir, branch, workspaceID string,
-	startAttempt int,
-) (string, int, error) {
-	_, ancestorConflict, err := localBranchNameStatus(ctx, dir, branch)
+// numberedBranchSuffixes are the -2 through -999 suffixes Forge tries when a
+// branch name is taken.
+func numberedBranchSuffixes() []string {
+	suffixes := make([]string, 998)
+	for i := range suffixes {
+		suffixes[i] = strconv.Itoa(i + 2)
+	}
+	return suffixes
+}
+
+func (m *Manager) nextAvailableAdHocBranchName(ctx context.Context, dir, branch, workspaceID string, startAttempt int) (string, int, error) {
+	suffixes := make([]string, 1000)
+	for i := range suffixes {
+		suffixes[i] = adHocBranchHash(workspaceID, i)
+	}
+	result, err := m.selectWorkspaceBranch(ctx, dir, worktree.BranchNameRequest{Branch: branch, Suffixes: suffixes, Start: startAttempt})
 	if err != nil {
 		return "", startAttempt, err
 	}
-	for attempt := startAttempt; attempt < 1000; attempt++ {
-		suffix := adHocBranchHash(workspaceID, attempt)
-		for _, candidate := range suffixedBranchCandidates(
-			branch, suffix, ancestorConflict,
-		) {
-			available, err := localBranchNameAvailable(ctx, dir, candidate)
-			if err != nil {
-				return "", attempt, err
-			}
-			if available {
-				return candidate, attempt + 1, nil
-			}
-		}
+	return result.Branch, result.Next, nil
+}
+
+func (m *Manager) selectWorkspaceBranch(ctx context.Context, dir string, req worktree.BranchNameRequest) (worktree.BranchNameResult, error) {
+	common, err := worktreeCommonGitDir(ctx, dir)
+	if err != nil {
+		return worktree.BranchNameResult{}, err
 	}
-	return "", startAttempt, fmt.Errorf(
-		"could not find an available branch name derived from %q",
-		branch,
-	)
+	repo, err := m.openRepositoryWorktrees(ctx, common)
+	if err != nil {
+		return worktree.BranchNameResult{}, err
+	}
+	return repo.SelectBranchName(ctx, req)
 }
 
 func adHocBranchHash(workspaceID string, attempt int) string {
 	sum := sha256.Sum256(fmt.Appendf(nil, "%s:%d", workspaceID, attempt))
 	return hex.EncodeToString(sum[:2])
-}
-
-func numberedBranchCandidates(
-	branch string, number int, escapeAncestors bool,
-) []string {
-	return suffixedBranchCandidates(
-		branch, strconv.Itoa(number), escapeAncestors,
-	)
-}
-
-func suffixedBranchCandidates(
-	branch, suffix string, escapeAncestors bool,
-) []string {
-	parts := strings.Split(branch, "/")
-	candidates := make([]string, 0, len(parts))
-	candidates = append(candidates, branch+"-"+suffix)
-	if !escapeAncestors {
-		return candidates
-	}
-	for i := len(parts) - 2; i >= 0; i-- {
-		candidate := slices.Clone(parts)
-		candidate[i] += "-" + suffix
-		candidates = append(candidates, strings.Join(candidate, "/"))
-	}
-	return candidates
 }

@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"time"
 
 	"go.kenn.io/forge/internal/db"
@@ -12,7 +14,6 @@ import (
 	"go.kenn.io/forge/internal/server/issueapi"
 	"go.kenn.io/forge/internal/server/itemapi"
 	"go.kenn.io/forge/internal/server/mcpapi"
-	"go.kenn.io/forge/internal/server/providerapi"
 	"go.kenn.io/forge/internal/server/pullapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/platform"
@@ -27,6 +28,28 @@ type mcpBackend struct {
 	server *Server
 }
 
+// localPulls returns the hub's pull request handler. Execution workers never
+// have a hub, so they serve MCP without this handler.
+func (b mcpBackend) localPulls() (*pullapi.Handler, error) {
+	if b.server.pullAPI == nil {
+		return nil, mcpapi.McpBackendError(httpapi.ServiceUnavailable(
+			"pull requests are not available on this server",
+		))
+	}
+	return b.server.pullAPI, nil
+}
+
+// localIssues returns the hub's issue handler. Execution workers never
+// have a hub, so they serve MCP without this handler.
+func (b mcpBackend) localIssues() (*issueapi.Handler, error) {
+	if b.server.issueAPI == nil {
+		return nil, mcpapi.McpBackendError(httpapi.ServiceUnavailable(
+			"issues are not available on this server",
+		))
+	}
+	return b.server.issueAPI, nil
+}
+
 func (b mcpBackend) ListRepositories(ctx context.Context) ([]mcpserver.RepositorySummary, error) {
 	var (
 		rows []itemapi.RepoSummaryResponse
@@ -35,6 +58,11 @@ func (b mcpBackend) ListRepositories(ctx context.Context) ([]mcpserver.Repositor
 	if b.server.providerSource != nil {
 		rows, err = b.server.providerSource.ListRepositorySummaries(ctx)
 	} else {
+		if b.server.syncer == nil {
+			return nil, mcpapi.McpBackendError(httpapi.ServiceUnavailable(
+				"repositories are not available on this server",
+			))
+		}
 		rows, err = b.server.activityapi.ListRepoSummariesService(ctx)
 	}
 	if err != nil {
@@ -49,6 +77,32 @@ func (b mcpBackend) ListRepositories(ctx context.Context) ([]mcpserver.Repositor
 		})
 	}
 	return out, nil
+}
+
+// ResolveRepositoryRoute resolves a route an MCP caller named without a
+// provider ID to the active repository occupying it, through the hub when
+// this node has one.
+func (b mcpBackend) ResolveRepositoryRoute(
+	ctx context.Context, identity mcpserver.RepositoryIdentity,
+) (mcpserver.RepositoryIdentity, error) {
+	if b.server.providerSource != nil {
+		repo, err := b.server.providerSource.ResolveRepository(ctx, identity)
+		if err != nil {
+			return mcpserver.RepositoryIdentity{}, mcpapi.McpBackendError(err)
+		}
+		return mcpapi.RepositoryIdentityFromRepo(*repo), nil
+	}
+	entry, err := b.server.db.ResolveActiveRepositoryRoute(ctx, db.RepoIdentity{
+		Platform: identity.Provider, PlatformHost: identity.PlatformHost,
+		Owner: identity.Owner, Name: identity.Name, RepoPath: identity.RepoPath,
+	})
+	if err != nil {
+		return mcpserver.RepositoryIdentity{}, mcpapi.McpBackendError(httpapi.Internal("resolve repository route failed"))
+	}
+	if entry == nil {
+		return mcpserver.RepositoryIdentity{}, mcpapi.McpRepositoryRouteNotFoundError(identity)
+	}
+	return mcpapi.RepositoryIdentityFromRepo(entry.Repository), nil
 }
 
 func (b mcpBackend) ListActivity(
@@ -83,7 +137,7 @@ func (b mcpBackend) ListActivity(
 			},
 			ItemType: row.ItemType, ItemNumber: row.ItemNumber,
 			ItemTitle: row.ItemTitle, ItemURL: row.ItemURL, ItemState: row.ItemState,
-			Author: row.Author, ItemAuthor: row.ItemAuthor, CreatedAt: row.CreatedAt,
+			Author: row.Author, CommitAuthor: row.CommitAuthor, ItemAuthor: row.ItemAuthor, CreatedAt: row.CreatedAt,
 			BodyPreview: row.BodyPreview, BranchName: row.BranchName,
 			CommitSHA: row.CommitSHA, BeforeSHA: row.BeforeSHA, AfterSHA: row.AfterSHA,
 			AuthorName: row.AuthorName, AuthorEmail: row.AuthorEmail,
@@ -100,18 +154,22 @@ func (b mcpBackend) ListActivity(
 func (b mcpBackend) ListPulls(
 	ctx context.Context, query mcpserver.ItemListQuery,
 ) ([]mcpserver.Pull, error) {
+	pulls, err := b.localPulls()
+	if err != nil {
+		return nil, err
+	}
 	var resolved mcpapi.ResolvedMCPRepository
 	if query.Repository.Provider != "" {
-		var err error
 		resolved, err = b.resolveProviderRepository(ctx, query.Repository)
 		if err != nil {
 			return nil, err
 		}
 		query.Repository = mcpapi.RepositoryAtResolvedRoute(query.Repository, resolved.Repo)
 	}
-	rows, err := b.server.pullAPI.ListService(ctx, pullapi.ListQuery{
-		Repo: mcpapi.McpRepositoryFilter(query.Repository), State: query.State,
-		Text: query.Text, Label: query.Label, Limit: query.Limit, Offset: query.Offset,
+	rows, err := pulls.ListService(ctx, pullapi.ListQuery{
+		Numbers: query.Numbers,
+		Repo:    mcpapi.McpRepositoryFilter(query.Repository), State: query.State,
+		Text: query.Text, Semantic: query.Semantic, Label: query.Label, Attributes: pullListAttributes(query), Limit: query.Limit, Offset: query.Offset,
 	})
 	if err != nil {
 		return nil, mcpapi.McpBackendError(err)
@@ -123,21 +181,38 @@ func (b mcpBackend) ListPulls(
 	return out, nil
 }
 
+// pullListAttributes returns the pull list inclusion filters a query asks
+// for.
+func pullListAttributes(query mcpserver.ItemListQuery) string {
+	var attributes []string
+	if query.MergeQueue {
+		attributes = append(attributes, "merge_queue")
+	}
+	if query.Roborev != "" {
+		attributes = append(attributes, "roborev_"+query.Roborev)
+	}
+	return strings.Join(attributes, ",")
+}
+
 func (b mcpBackend) ListIssues(
 	ctx context.Context, query mcpserver.ItemListQuery,
 ) ([]mcpserver.Issue, error) {
+	issues, err := b.localIssues()
+	if err != nil {
+		return nil, err
+	}
 	var resolved mcpapi.ResolvedMCPRepository
 	if query.Repository.Provider != "" {
-		var err error
 		resolved, err = b.resolveProviderRepository(ctx, query.Repository)
 		if err != nil {
 			return nil, err
 		}
 		query.Repository = mcpapi.RepositoryAtResolvedRoute(query.Repository, resolved.Repo)
 	}
-	rows, err := b.server.issueAPI.ListService(ctx, issueapi.ListQuery{
-		Repo: mcpapi.McpRepositoryFilter(query.Repository), State: query.State,
-		Text: query.Text, Limit: query.Limit, Offset: query.Offset,
+	rows, err := issues.ListService(ctx, issueapi.ListQuery{
+		Numbers: query.Numbers,
+		Repo:    mcpapi.McpRepositoryFilter(query.Repository), State: query.State,
+		Text: query.Text, Semantic: query.Semantic, Limit: query.Limit, Offset: query.Offset,
 	})
 	if err != nil {
 		return nil, mcpapi.McpBackendError(err)
@@ -152,15 +227,57 @@ func (b mcpBackend) ListIssues(
 func (b mcpBackend) GetPull(
 	ctx context.Context, item mcpserver.ItemIdentity,
 ) (mcpserver.PullDetail, error) {
-	resolved, err := b.resolveProviderRepository(ctx, mcpapi.ItemRepositoryIdentity(item))
+	pulls, err := b.localPulls()
 	if err != nil {
 		return mcpserver.PullDetail{}, err
 	}
-	item = mcpapi.ItemAtResolvedRoute(item, resolved.Repo)
-	detail, err := b.server.pullAPI.GetService(ctx, mcpapi.PullServiceIdentity(item))
+	resolved, err := b.resolveProviderRepository(ctx, item.Repository())
+	if err != nil {
+		return mcpserver.PullDetail{}, err
+	}
+	detail, err := pulls.GetService(ctx, mcpapi.PullServiceIdentity(mcpapi.ItemAtResolvedRoute(item, resolved.Repo)))
 	if err != nil {
 		return mcpserver.PullDetail{}, mcpapi.McpBackendError(err)
 	}
+	return mcpPullDetail(detail), nil
+}
+
+// GetPulls resolves each distinct repository once. On a spoke every
+// resolution is a hub round trip, so resolving per pull doubled the requests.
+func (b mcpBackend) GetPulls(
+	ctx context.Context, items []mcpserver.ItemIdentity,
+) ([]mcpserver.PullDetail, error) {
+	pulls, err := b.localPulls()
+	if err != nil {
+		return nil, err
+	}
+	routes := map[mcpserver.RepositoryIdentity]*db.Repo{}
+	identities := make([]pullapi.ItemIdentity, 0, len(items))
+	for _, item := range items {
+		identity := item.Repository()
+		repo, ok := routes[identity]
+		if !ok {
+			resolved, err := b.resolveProviderRepository(ctx, identity)
+			if err != nil {
+				return nil, fmt.Errorf("PR %d context: %w", item.Number, err)
+			}
+			repo = resolved.Repo
+			routes[identity] = repo
+		}
+		identities = append(identities, mcpapi.PullServiceIdentity(mcpapi.ItemAtResolvedRoute(item, repo)))
+	}
+	details, err := pulls.GetServices(ctx, identities)
+	if err != nil {
+		return nil, mcpapi.McpBackendError(err)
+	}
+	out := make([]mcpserver.PullDetail, 0, len(details))
+	for _, detail := range details {
+		out = append(out, mcpPullDetail(detail))
+	}
+	return out, nil
+}
+
+func mcpPullDetail(detail pullapi.MergeRequestDetailResponse) mcpserver.PullDetail {
 	out := mcpserver.PullDetail{
 		DetailLoaded: detail.DetailLoaded, DetailFetchedAt: detail.DetailFetchedAt,
 		Workspace: mcpapi.McpWorkspaceRef(detail.Workspace),
@@ -177,13 +294,18 @@ func (b mcpBackend) GetPull(
 			State: string(detail.MergeRequest.State), Author: detail.MergeRequest.Author,
 			URL: detail.MergeRequest.URL, IsDraft: detail.MergeRequest.IsDraft,
 			Body:           detail.MergeRequest.Body,
-			WorkflowStatus: string(detail.MergeRequest.KanbanStatus),
 			LastActivityAt: detail.MergeRequest.LastActivityAt,
 			Repository:     mcpapi.RepositoryIdentityFromResponse(detail.Repo),
 			Workspace:      mcpapi.McpWorkspaceRef(detail.Workspace),
 			DetailLoaded:   detail.DetailLoaded, DetailFetchedAt: detail.DetailFetchedAt,
 		}
+		pull.MergeQueue, pull.MergeQueueRemoval = mcpapi.McpMergeQueue(detail.MergeQueue, detail.MergeQueueRemoval)
 		out.Pull = &pull
+	}
+	if detail.MergeQueueTarget != nil {
+		out.MergeQueueTarget = &mcpserver.MergeQueueTarget{
+			Branch: detail.MergeQueueTarget.Branch, MergeMethod: detail.MergeQueueTarget.MergeMethod,
+		}
 	}
 	for _, event := range detail.Events {
 		out.Events = append(out.Events, mcpserver.DetailEvent{
@@ -206,18 +328,22 @@ func (b mcpBackend) GetPull(
 		out.Stack = &stack
 	}
 	out.Checks = mcpapi.McpChecks(detail.Checks)
-	return out, nil
+	return out
 }
 
 func (b mcpBackend) GetIssue(
 	ctx context.Context, item mcpserver.ItemIdentity,
 ) (mcpserver.IssueDetail, error) {
-	resolved, err := b.resolveProviderRepository(ctx, mcpapi.ItemRepositoryIdentity(item))
+	issues, err := b.localIssues()
+	if err != nil {
+		return mcpserver.IssueDetail{}, err
+	}
+	resolved, err := b.resolveProviderRepository(ctx, item.Repository())
 	if err != nil {
 		return mcpserver.IssueDetail{}, err
 	}
 	item = mcpapi.ItemAtResolvedRoute(item, resolved.Repo)
-	detail, err := b.server.issueAPI.GetService(ctx, mcpapi.IssueServiceIdentity(item))
+	detail, err := issues.GetService(ctx, mcpapi.IssueServiceIdentity(item))
 	if err != nil {
 		return mcpserver.IssueDetail{}, mcpapi.McpBackendError(err)
 	}
@@ -230,7 +356,7 @@ func (b mcpBackend) GetIssue(
 		issue := mcpserver.Issue{
 			Number: detail.Issue.Number, Title: detail.Issue.Title,
 			State: detail.Issue.State, Author: detail.Issue.Author, URL: detail.Issue.URL,
-			Body: detail.Issue.Body, WorkflowStatus: string(detail.Issue.WorkflowStatus),
+			Body:           detail.Issue.Body,
 			LastActivityAt: detail.Issue.LastActivityAt,
 			Repository:     mcpapi.RepositoryIdentityFromResponse(detail.Repo),
 			Workspace:      mcpapi.McpWorkspaceRef(detail.Workspace),
@@ -244,22 +370,17 @@ func (b mcpBackend) GetIssue(
 			Body: event.Body, CreatedAt: event.CreatedAt,
 		})
 	}
-	if detail.Workflow != nil {
-		workflow := mcpserver.WorkflowState{
-			Status: string(detail.Workflow.Status), UpdatedAt: detail.Workflow.UpdatedAt,
-			UpdatedSource: detail.Workflow.UpdatedSource,
-			UpdatedActor:  detail.Workflow.UpdatedActor,
-			UpdatedReason: detail.Workflow.UpdatedReason,
-		}
-		out.Workflow = &workflow
-	}
 	return out, nil
 }
 
 func (b mcpBackend) GetPullDiff(
 	ctx context.Context, item mcpserver.ItemIdentity, includePatches bool,
 ) (mcpserver.Diff, error) {
-	resolved, err := b.resolveMCPRepository(ctx, mcpapi.ItemRepositoryIdentity(item))
+	pulls, err := b.localPulls()
+	if err != nil {
+		return mcpserver.Diff{}, err
+	}
+	resolved, err := b.resolveMCPRepository(ctx, item.Repository())
 	if err != nil {
 		return mcpserver.Diff{}, err
 	}
@@ -270,14 +391,14 @@ func (b mcpBackend) GetPullDiff(
 		files []mcpserver.DiffFile
 	)
 	if includePatches {
-		result, err := b.server.pullAPI.GetDiffService(ctx, identity, pullapi.DiffQuery{})
+		result, err := pulls.GetDiffService(ctx, identity, pullapi.DiffQuery{})
 		if err != nil {
 			return mcpserver.Diff{}, mcpapi.McpBackendError(err)
 		}
 		stale = result.Stale
 		files = mcpapi.McpDiffFiles(result.Files)
 	} else {
-		result, err := b.server.pullAPI.GetFilesService(ctx, identity)
+		result, err := pulls.GetFilesService(ctx, identity)
 		if err != nil {
 			return mcpserver.Diff{}, mcpapi.McpBackendError(err)
 		}
@@ -290,7 +411,11 @@ func (b mcpBackend) GetPullDiff(
 func (b mcpBackend) GetPullStack(
 	ctx context.Context, item mcpserver.ItemIdentity,
 ) (mcpserver.Stack, error) {
-	resolved, err := b.resolveProviderRepository(ctx, mcpapi.ItemRepositoryIdentity(item))
+	pulls, err := b.localPulls()
+	if err != nil {
+		return mcpserver.Stack{}, err
+	}
+	resolved, err := b.resolveProviderRepository(ctx, item.Repository())
 	if err != nil {
 		return mcpserver.Stack{}, err
 	}
@@ -299,166 +424,12 @@ func (b mcpBackend) GetPullStack(
 	if b.server.providerSource != nil {
 		stack, err = b.server.providerSource.GetPullStack(ctx, item)
 	} else {
-		stack, err = b.server.pullAPI.GetStackService(ctx, mcpapi.PullServiceIdentity(item))
+		stack, err = pulls.GetStackService(ctx, mcpapi.PullServiceIdentity(item))
 	}
 	if err != nil {
 		return mcpserver.Stack{}, mcpapi.McpBackendError(err)
 	}
 	return mcpapi.McpStack(stack), nil
-}
-
-func (b mcpBackend) ListWorkflowStates(
-	ctx context.Context, query mcpserver.WorkflowQuery,
-) (mcpserver.WorkflowPage, error) {
-	if b.server.providerSource != nil {
-		page, err := b.server.providerSource.ListWorkflowStates(ctx, query)
-		if err != nil {
-			return mcpserver.WorkflowPage{}, mcpapi.McpBackendError(err)
-		}
-		return page, nil
-	}
-	return b.listWorkflowStatesLocal(ctx, query)
-}
-
-func (b mcpBackend) listWorkflowStatesLocal(
-	ctx context.Context, query mcpserver.WorkflowQuery,
-) (mcpserver.WorkflowPage, error) {
-	var resolved mcpapi.ResolvedMCPRepository
-	if query.Repository.Provider != "" {
-		var err error
-		resolved, err = b.resolveMCPRepository(ctx, query.Repository)
-		if err != nil {
-			return mcpserver.WorkflowPage{}, err
-		}
-		query.Repository = mcpapi.RepositoryAtResolvedRoute(query.Repository, resolved.Repo)
-	}
-	rows, next, err := b.server.db.ListItemWorkflowStates(ctx, db.ListWorkflowStatesOpts{
-		RepoFilters: mcpapi.McpRepoFilters(query.Repository), ItemTypes: query.ItemTypes,
-		States: query.States, IncludeClosed: query.IncludeClosed,
-		ExcludeRemovedUpstream: true, Limit: query.Limit, Cursor: query.Cursor,
-	})
-	if err != nil {
-		if errors.Is(err, db.ErrInvalidWorkflowCursor) {
-			return mcpserver.WorkflowPage{}, &mcpserver.Error{
-				Kind: "invalid_request", Code: string(httpapi.CodeValidationError),
-				Message: "invalid cursor",
-			}
-		}
-		return mcpserver.WorkflowPage{}, mcpapi.McpBackendError(err)
-	}
-	out := mcpserver.WorkflowPage{
-		Items: make([]mcpserver.WorkflowItem, 0, len(rows)), NextCursor: next,
-	}
-	for _, row := range rows {
-		workflow := mcpserver.WorkflowState{Status: string(mcpapi.NormalizeMCPWorkflowStatus(row.Status))}
-		if row.HasRow && row.UpdatedAt != nil {
-			workflow.UpdatedAt = itemapi.FormatUTCRFC3339(*row.UpdatedAt)
-			workflow.UpdatedSource = row.UpdatedSource
-			workflow.UpdatedActor = row.UpdatedActor
-			workflow.UpdatedReason = row.UpdatedReason
-		}
-		repository := mcpserver.RepositoryIdentity{
-			Provider: row.Platform, PlatformHost: row.PlatformHost,
-			Key:      row.RepoKey,
-			RepoPath: row.RepoPath, Owner: row.Owner, Name: row.Name,
-		}
-		out.Items = append(out.Items, mcpserver.WorkflowItem{
-			Identity: mcpserver.ItemIdentity{
-				Type: row.ItemType, Provider: row.Platform, PlatformHost: row.PlatformHost,
-				RepoKey: row.RepoKey,
-				Owner:   row.Owner, Name: row.Name, Number: row.Number,
-			},
-			Repository: repository, Title: row.Title, State: row.State,
-			URL: row.URL, Author: row.Author, IsDraft: row.IsDraft,
-			LastActivityAt: itemapi.FormatUTCRFC3339(row.LastActivityAt), Workflow: workflow,
-		})
-	}
-	return out, nil
-}
-
-func (b mcpBackend) SetWorkflowState(
-	ctx context.Context, item mcpserver.ItemIdentity, update mcpserver.WorkflowUpdate,
-) (mcpserver.WorkflowMutation, error) {
-	if b.server.providerSource != nil {
-		mutation, err := b.server.providerSource.SetWorkflowState(ctx, item, update)
-		if err != nil {
-			return mcpserver.WorkflowMutation{}, mcpapi.McpBackendMutationError(err)
-		}
-		return mutation, nil
-	}
-	return b.setWorkflowStateLocal(ctx, item, update)
-}
-
-func (b mcpBackend) setWorkflowStateLocal(
-	ctx context.Context, item mcpserver.ItemIdentity, update mcpserver.WorkflowUpdate,
-) (mcpserver.WorkflowMutation, error) {
-	if b.server.providerWriteGate != nil {
-		release, err := b.server.providerWriteGate.Admit(ctx)
-		if err != nil {
-			if errors.Is(err, providerplane.ErrSpokePreparationInProgress) {
-				return mcpserver.WorkflowMutation{}, mcpapi.McpBackendError(providerapi.SpokePreparationProblem())
-			}
-			return mcpserver.WorkflowMutation{}, mcpapi.McpBackendMutationError(err)
-		}
-		defer release()
-	}
-	repo, err := b.resolveRepository(ctx, mcpapi.ItemRepositoryIdentity(item))
-	if err != nil {
-		return mcpserver.WorkflowMutation{}, err
-	}
-	switch item.Type {
-	case db.ItemTypePR:
-		visible, readErr := b.server.db.GetVisibleMergeRequestByRepoIDAndNumber(ctx, repo.ID, item.Number)
-		if readErr != nil {
-			return mcpserver.WorkflowMutation{}, mcpapi.McpBackendError(httpapi.Internal("read pull request failed"))
-		}
-		if visible == nil {
-			return mcpserver.WorkflowMutation{}, mcpapi.McpBackendError(httpapi.NotFound(
-				httpapi.CodePullNotFound, "pull request not found", nil,
-			))
-		}
-	case db.ItemTypeIssue:
-		visible, readErr := b.server.db.GetVisibleIssueByRepoIDAndNumber(ctx, repo.ID, item.Number)
-		if readErr != nil {
-			return mcpserver.WorkflowMutation{}, mcpapi.McpBackendError(httpapi.Internal("read issue failed"))
-		}
-		if visible == nil {
-			return mcpserver.WorkflowMutation{}, mcpapi.McpBackendError(httpapi.NotFound(
-				httpapi.CodeIssueNotFound, "issue not found", nil,
-			))
-		}
-	default:
-		return mcpserver.WorkflowMutation{}, &mcpserver.Error{
-			Kind: "invalid_request", Code: string(httpapi.CodeValidationError),
-			Message: "item type must be pr or issue",
-		}
-	}
-	result, err := b.server.db.SetItemWorkflowState(ctx, db.SetItemWorkflowStateParams{
-		RepoID: repo.ID, ItemType: item.Type, ItemNumber: item.Number,
-		Status: update.Status, ExpectedStatus: update.ExpectedStatus,
-		Source: update.Source, Actor: update.Actor, Reason: update.Reason,
-	})
-	if conflict, ok := errors.AsType[*db.WorkflowStateConflictError](err); ok {
-		return mcpserver.WorkflowMutation{}, &mcpserver.Error{
-			Kind: "conflict", Code: string(httpapi.CodeConflict),
-			Message: "workflow state changed", Details: map[string]any{
-				"current_status": conflict.Current, "expected_status": conflict.Expected,
-			},
-		}
-	}
-	if err != nil {
-		return mcpserver.WorkflowMutation{}, mcpapi.McpBackendMutationError(err)
-	}
-	return mcpserver.WorkflowMutation{
-		PreviousStatus: string(mcpapi.NormalizeMCPWorkflowStatus(result.PreviousStatus)),
-		State: mcpserver.WorkflowState{
-			Status:        string(mcpapi.NormalizeMCPWorkflowStatus(result.State.Status)),
-			UpdatedAt:     itemapi.FormatUTCRFC3339(result.State.UpdatedAt),
-			UpdatedSource: result.State.UpdatedSource,
-			UpdatedActor:  result.State.UpdatedActor,
-			UpdatedReason: result.State.UpdatedReason,
-		},
-	}, nil
 }
 
 func (b mcpBackend) ListLaunchTargets(context.Context) ([]mcpserver.LaunchTarget, error) {
@@ -509,7 +480,7 @@ func (b mcpBackend) GetWorkspace(
 func (b mcpBackend) CreatePullWorkspace(
 	ctx context.Context, item mcpserver.ItemIdentity, suppressAutoAssign bool,
 ) (mcpserver.Workspace, error) {
-	resolved, err := b.resolveWorkspaceRepository(ctx, mcpapi.ItemRepositoryIdentity(item))
+	resolved, err := b.resolveWorkspaceRepository(ctx, item.Repository())
 	if err != nil {
 		return mcpserver.Workspace{}, err
 	}
@@ -529,7 +500,7 @@ func (b mcpBackend) CreatePullWorkspace(
 func (b mcpBackend) CreateIssueWorkspace(
 	ctx context.Context, item mcpserver.ItemIdentity, suppressAutoAssign bool,
 ) (mcpserver.Workspace, error) {
-	resolved, err := b.resolveWorkspaceRepository(ctx, mcpapi.ItemRepositoryIdentity(item))
+	resolved, err := b.resolveWorkspaceRepository(ctx, item.Repository())
 	if err != nil {
 		return mcpserver.Workspace{}, err
 	}
@@ -569,6 +540,18 @@ func (b mcpBackend) CreateAdHocWorkspace(
 	return mcpapi.McpWorkspace(result), nil
 }
 
+func (b mcpBackend) CreateKataWorkspace(
+	ctx context.Context, target mcpserver.WorkspaceKataTarget,
+) (mcpserver.Workspace, error) {
+	result, err := b.server.workspaceAPI.CreateKataWorkspaceService(ctx, workspaceapi.WorkspaceKataTarget{
+		DaemonID: target.DaemonID, ProjectUID: target.ProjectUID, IssueUID: target.IssueUID,
+	})
+	if err != nil {
+		return mcpserver.Workspace{}, mcpapi.McpBackendMutationError(err)
+	}
+	return mcpapi.McpWorkspace(result), nil
+}
+
 func (b mcpBackend) LaunchWorkspaceRuntime(
 	ctx context.Context, workspaceID, targetKey, initialMessage string,
 ) (mcpserver.RuntimeSession, error) {
@@ -597,7 +580,7 @@ func (b mcpBackend) PreferredWorkspaceAgentTarget(
 func (b mcpBackend) GetWorkspaceRuntime(
 	ctx context.Context, workspaceID string,
 ) (mcpserver.WorkspaceRuntime, error) {
-	result, err := b.server.workspaceAPI.GetWorkspaceRuntimeService(ctx, workspaceID)
+	result, err := b.server.workspaceAPI.GetWorkspaceRuntimeService(ctx, workspaceID, false)
 	if err != nil {
 		return mcpserver.WorkspaceRuntime{}, mcpapi.McpBackendError(err)
 	}
@@ -637,7 +620,7 @@ func (b mcpBackend) SubmitInitialMessage(
 ) (mcpserver.InitialMessageStatus, error) {
 	result, err := b.server.workspaceAPI.SubmitInitialMessageService(ctx, workspaceapi.InitialMessageRequest{
 		WorkspaceID: req.WorkspaceID, RuntimeSessionKey: req.RuntimeSessionKey,
-		TargetKey: req.TargetKey, Message: req.Message,
+		TargetKey: req.TargetKey, Message: req.Message, FromAgent: true,
 	})
 	status := *mcpapi.McpInitialMessage(result)
 	if errors.Is(err, workspaceapi.ErrInitialMessageInputModeNotReady) {

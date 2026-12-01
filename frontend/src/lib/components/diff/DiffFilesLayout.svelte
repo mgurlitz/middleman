@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { SplitResizeHandle } from "@kenn-io/kit-ui";
+  import { overlayScrollbars, SplitResizeHandle } from "@kenn-io/kit-ui";
   import { Effect } from "effect";
   import { untrack } from "svelte";
   import { getAppRuntime } from "../../app/runtime-context.js";
@@ -13,6 +13,7 @@
   import type { ReviewThread } from "./review-thread-context.js";
 
   interface Props {
+    reportErrors?: boolean;
     provider: string;
     platformHost?: string | undefined;
     owner: string;
@@ -38,6 +39,7 @@
   const {
     provider,
     platformHost,
+    reportErrors = false,
     owner,
     name,
     repoPath,
@@ -193,6 +195,7 @@
         class="files-sidebar"
         aria-label="Changed files"
         style:--diff-file-tree-width={`${fileTreeWidth}px`}
+        {@attach overlayScrollbars({ axis: "y" })}
       >
         <DiffSidebar
           showCommits={false}
@@ -212,6 +215,7 @@
     {/if}
     <div class="files-main">
       <DiffView
+        {reportErrors}
         {provider}
         {platformHost}
         {owner}

@@ -16,7 +16,8 @@
     buildPullRequestRoute,
     type PullRequestRouteRef,
   } from "../../routes.js";
-  import { Chip } from "@kenn-io/kit-ui";
+  import { Chip, overlayScrollbars } from "@kenn-io/kit-ui";
+  import ItemStateChip from "../shared/ItemStateChip.svelte";
   import type { StoreInstances } from "../../types.js";
 
   const runtime = getAppRuntime();
@@ -294,7 +295,7 @@
 
     {#if showPanel && expanded}
       <div class="stack-collapse">
-        <div class="stack-panel">
+        <div class="stack-panel" {@attach overlayScrollbars({ axis: "both" })}>
           <div class="stack-summary">{summary}</div>
           <div class="stack-rows">
             {#each displayMembers as member, i (member.number)}
@@ -318,12 +319,14 @@
                 <span class="stack-row-body">
                   <button
                     class="stack-member-link"
+                    aria-label={member.state === "merged" ? `#${member.number} ${member.title}, Merged` : undefined}
                     onclick={() => navigateToMember(member.number)}
                   >
                     #{member.number} {member.title}
                   </button>
                 </span>
                 <span class="stack-badges">
+                  {#if member.state === "merged"}<ItemStateChip state="merged" size="xs" />{/if}
                   {#if mergeable}<span class={`stack-status-label ${mergeable.className}`}>{mergeable.text}</span>{/if}
                   {#if ci}<span class={`stack-status-label ${ci.className}`}>{ci.text}</span>{/if}
                   {#if review}<span class={`stack-status-label ${review.className}`}>{review.text}</span>{/if}
@@ -434,8 +437,10 @@
   }
 
   .stack-row--current {
-    background: color-mix(in srgb, var(--accent-purple) 13%, transparent);
-    border-left: 2px solid var(--accent-purple);
+    background: color-mix(in srgb, var(--accent-blue) 13%, transparent);
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
+    border-left: 2px solid var(--accent-blue);
     padding-left: 10px;
   }
 
@@ -470,7 +475,7 @@
   .stack-dot--current {
     width: 10px;
     height: 10px;
-    background: var(--accent-purple);
+    background: var(--accent-blue);
   }
 
   .stack-dot--merged {

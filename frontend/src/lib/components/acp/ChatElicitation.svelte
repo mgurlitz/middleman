@@ -1,6 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
-  import { Button, Checkbox, TextInput } from "@kenn-io/kit-ui";
+  import { Button, Checkbox, overlayScrollbars, TextInput } from "@kenn-io/kit-ui";
   import type { Elicitation } from "./chat-types.js";
   import {
     canSubmit,
@@ -49,6 +49,22 @@
     values[field.key] = field.choices
       .map((choice) => choice.value)
       .filter((choice) => (choice === value ? checked : current.includes(choice)));
+  }
+  // Activating the picked option of an optional question clears it in place,
+  // so the form never grows a separate clear control. A click on an already
+  // checked radio fires no change event, so this listens to clicks (arrow keys
+  // also click the radio they move to). Space on a checked radio fires nothing,
+  // so its keydown clears instead.
+  function clears(field: ElicitationField, value: string): boolean {
+    return !field.required && textOf(field.key) === value;
+  }
+  function pick(field: ElicitationField, value: string) {
+    values[field.key] = clears(field, value) ? "" : value;
+  }
+  function clearOnSpace(event: KeyboardEvent, field: ElicitationField, value: string) {
+    if (event.key !== " " || !clears(field, value)) return;
+    event.preventDefault();
+    values[field.key] = "";
   }
   function respond(response: ElicitationResponse) {
     if (disabled || sent) return;
@@ -99,7 +115,7 @@
         >{@render labelText(field)}</Checkbox>
       {:else if field.kind === "multi" || field.kind === "select"}
         {@const picked = field.kind === "multi" ? picksOf(field.key) : [textOf(field.key)]}
-        {@const preview = field.kind === "select" ? field.choices.find((choice) => choice.value === picked[0])?.preview : ""}
+        {@const previews = field.kind === "select" ? field.choices.filter((choice) => choice.preview) : []}
         <fieldset
           aria-describedby={describedBy || undefined}
           role={field.kind === "select" ? "radiogroup" : undefined}
@@ -107,6 +123,9 @@
           aria-invalid={problem ? "true" : undefined}
         >
           <legend>{@render labelText(field)}</legend>
+          <!-- A choice field's description is usually the question itself, so
+               it reads before the options rather than after them. -->
+          {#if field.description}<small class="question" id={`${id}-hint`}>{field.description}</small>{/if}
           <div class="choices">
             {#each field.choices as choice (choice.value)}
               {@const checked = picked.includes(choice.value)}
@@ -117,23 +136,34 @@
                 </Checkbox>
               {:else}
                 <label class={row}>
+                  <!-- kit-ui-check-ignore: a choice has a title, description, and preview, which RadioGroup cannot show -->
                   <input
                     type="radio"
                     name={id}
                     value={choice.value}
                     {checked}
                     {disabled}
-                    onchange={() => { values[field.key] = choice.value; }}
+                    onclick={() => pick(field, choice.value)}
+                    onkeydown={(event) => clearOnSpace(event, field, choice.value)}
                   />
                   {@render choiceText(choice)}
                 </label>
               {/if}
             {/each}
           </div>
-          {#if preview}<pre class="preview" aria-label={`${field.label} preview`}>{preview}</pre>{/if}
-          {#if field.kind === "select" && !field.required && picked[0]}
-            <div class="clear">
-              <Button size="sm" {disabled} onclick={() => { values[field.key] = ""; }}>Clear selection</Button>
+          <!-- Every preview sits in one grid cell from the first render, so the
+               slot is as tall as the tallest one and picking an option only
+               changes which preview is visible; the form below never moves. -->
+          {#if previews.length}
+            <div class="preview" {@attach overlayScrollbars({ axis: "both" })}>
+              {#each previews as choice (choice.value)}
+                {@const shown = picked[0] === choice.value}
+                <pre
+                  class={["preview-text", !shown && "preview-text--hidden"]}
+                  aria-hidden={shown ? undefined : "true"}
+                  aria-label={shown ? `${field.label} preview` : undefined}
+                >{choice.preview}</pre>
+              {/each}
             </div>
           {/if}
         </fieldset>
@@ -152,7 +182,7 @@
           oninput={(value) => { values[field.key] = value; }}
         />
       {/if}
-      {#if field.description}<small id={`${id}-hint`}>{field.description}</small>{/if}
+      {#if field.description && field.kind !== "multi" && field.kind !== "select"}<small id={`${id}-hint`}>{field.description}</small>{/if}
       {#if problem}<small class="problem" id={`${id}-error`}>{problem}</small>{/if}
     </div>
   {/each}
@@ -172,6 +202,7 @@
   .label, legend { font-size: var(--font-size-xs); font-weight: var(--font-weight-medium); color: var(--text-secondary); }
   fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
   legend { padding: 0; margin-bottom: var(--space-2); }
+  .question { display: block; margin-bottom: var(--space-2); white-space: pre-wrap; }
   .choices { display: flex; flex-direction: column; border: 1px solid var(--border-muted); border-radius: var(--radius-md); overflow: hidden; }
   fieldset[aria-invalid="true"] .choices { border-color: var(--accent-red); }
   .choices :global(.choice) { display: flex; align-items: flex-start; gap: var(--space-3); padding: var(--space-2) var(--space-3); border-bottom: 1px solid var(--border-muted); cursor: pointer; }
@@ -184,8 +215,9 @@
   .choice-text { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
   .choice-title { font-size: var(--font-size-sm); font-weight: var(--font-weight-medium); color: var(--text-primary); overflow-wrap: anywhere; }
   .choice-description { font-size: var(--font-size-xs); color: var(--text-secondary); overflow-wrap: anywhere; white-space: pre-wrap; }
-  .preview { margin: var(--space-2) 0 0; padding: var(--space-2) var(--space-3); max-height: 16rem; overflow: auto; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--bg-inset); font-family: var(--font-mono); font-size: var(--font-size-xs); color: var(--text-primary); white-space: pre; }
-  .clear { margin-top: var(--space-2); }
+  .preview { display: grid; margin: var(--space-2) 0 0; padding: var(--space-2) var(--space-3); max-height: 16rem; overflow: auto; border: 1px solid var(--border-muted); border-radius: var(--radius-md); background: var(--bg-inset); }
+  .preview-text { grid-area: 1 / 1; margin: 0; font-family: var(--font-mono); font-size: var(--font-size-xs); color: var(--text-primary); white-space: pre; }
+  .preview-text--hidden { visibility: hidden; }
   .required { color: var(--accent-red); }
   small { font-size: var(--font-size-xs); color: var(--text-secondary); overflow-wrap: anywhere; }
   .problem { color: var(--accent-red); }

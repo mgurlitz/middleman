@@ -52,10 +52,14 @@ import type {
   RepoBrowserRefsResponse as GeneratedRepoBrowserRefsResponse,
   RepoBrowserTreeEntry as GeneratedRepoBrowserTreeEntry,
   RepoLabelsResponse as GeneratedRepoLabelsResponse,
+  RepoListItemResponse,
   RepoOperations as GeneratedRepoOperations,
   RepoPreset as GeneratedRepoPreset,
-  RepoCatalogResponse,
   RepoResponse,
+  RepoSecurityAlertResponse,
+  RepoSecurityAlertsResponse,
+  RepoSecurityScannerStatusResponse,
+  RepoSecuritySummaryResponse,
   RepoSummaryAuthorResponse,
   RepoSummaryCommitPointResponse as GeneratedRepoSummaryCommitPointResponse,
   RepoSummaryIssueResponse,
@@ -80,8 +84,12 @@ import type {
 } from "./generated/models/index.js";
 
 export type Repo = RepoResponse;
-export type RepoCatalog = RepoCatalogResponse;
+export type RepoCatalog = RepoListItemResponse;
 export type RepoSummary = RepoSummaryResponse;
+export type RepoSecuritySummary = RepoSecuritySummaryResponse;
+export type RepoSecurityScannerStatus = RepoSecurityScannerStatusResponse;
+export type RepoSecurityAlert = RepoSecurityAlertResponse;
+export type RepoSecurityAlerts = RepoSecurityAlertsResponse;
 export type RepoSummaryAuthor = RepoSummaryAuthorResponse;
 export type RepoSummaryIssue = RepoSummaryIssueResponse;
 export type RepoSummaryCommitPointResponse = GeneratedRepoSummaryCommitPointResponse;
@@ -134,10 +142,7 @@ export type Label = GeneratedLabel;
 export type RepoLabelsResponse = GeneratedRepoLabelsResponse;
 export type ItemLabelsResponse = GeneratedItemLabelsResponse;
 
-export type KanbanStatus = PullRequest["KanbanStatus"];
-
-export type CICheckWire = GeneratedCICheck;
-export type CICheck = CICheckWire & { readonly required?: boolean };
+export type CICheck = GeneratedCICheck;
 
 export type ActivitySettings = Activity;
 export type IssueSettings = Issues;
@@ -176,7 +181,7 @@ export const DEFAULT_MODE_VISIBILITY: ModeVisibility = {
 
 export const DEFAULT_PULL_REQUEST_SETTINGS: PullRequestSettings = {
   allow_mid_stack_merges: false,
-  prefer_github_native_stacks: false,
+  prefer_github_native_stacks: true,
 };
 
 export const DEFAULT_DETAIL_SETTINGS: DetailSettings = {

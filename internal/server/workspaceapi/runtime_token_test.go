@@ -21,8 +21,8 @@ import (
 	ptyownerruntime "go.kenn.io/forge/internal/ptyowner/runtime"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 	"go.kenn.io/forge/internal/testutil/gitsafe"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/tokenauth"
-	"go.kenn.io/forge/internal/workspace"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 	"go.kenn.io/forge/platform"
 )
@@ -33,7 +33,7 @@ func TestWorkspaceRuntimeLaunchMissingTokenReturnsBadRequestE2E(t *testing.T) {
 	require := require.New(t)
 	dir := t.TempDir()
 	database := dbtest.Open(t)
-	manager := workspace.NewManager(database, filepath.Join(dir, "worktrees"))
+	manager := workspacetest.NewManager(t, database, filepath.Join(dir, "worktrees"))
 	runtime := localruntime.NewManager(localruntime.Options{
 		Targets: []localruntime.LaunchTarget{{
 			Key:       "tokenfail",
@@ -75,6 +75,8 @@ func TestWorkspaceRuntimeLaunchMissingTokenReturnsBadRequestE2E(t *testing.T) {
 }
 
 type missingTokenRuntimePtyOwner struct{}
+
+func (missingTokenRuntimePtyOwner) Gone(context.Context, string) bool { return false }
 
 func (missingTokenRuntimePtyOwner) Attach(context.Context, string) (ptyownerruntime.PTY, error) {
 	return nil, errors.New("unexpected attach")

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -30,6 +31,7 @@ import (
 
 type fleetRESTProxyRoute struct {
 	responseType reflect.Type
+	responseCode int
 	operationID  string
 	method       string
 	path         string
@@ -172,6 +174,18 @@ func (s *Handler) registerFleetOperationRoutes(api huma.API) {
 			},
 		},
 		{
+			operationID:  "update-fleet-workspace-target",
+			method:       http.MethodPut,
+			path:         "/fleet/hosts/{host_key}/workspaces/{id}/targets",
+			summary:      "Track or hide a workspace target on fleet host",
+			pathParams:   []string{"host_key", "id"},
+			body:         true,
+			responseCode: http.StatusNoContent,
+			targetPath: func(r *http.Request) string {
+				return "/api/v1/workspaces/" + escapePath(r.PathValue("id")) + "/targets"
+			},
+		},
+		{
 			operationID:  "get-fleet-workspace-view-state",
 			responseType: reflect.TypeFor[workspaceapi.WorkspaceViewState](),
 			method:       http.MethodGet,
@@ -250,8 +264,25 @@ func (s *Handler) registerFleetOperationRoutes(api huma.API) {
 			path:        "/fleet/hosts/{host_key}/workspaces/{id}/runtime",
 			summary:     "Get workspace runtime on fleet host",
 			pathParams:  []string{"host_key", "id"},
+			queryParams: []*huma.Param{
+				{Name: "viewing", In: "query", Description: "Set to true when the workspace view is showing.", Schema: &huma.Schema{Type: "boolean"}},
+			},
 			targetPath: func(r *http.Request) string {
 				return "/api/v1/workspaces/" + escapePath(r.PathValue("id")) + "/runtime"
+			},
+		},
+		{
+			operationID:  "list-fleet-workspace-acp-sessions",
+			responseType: reflect.TypeFor[workspaceapi.WorkspaceACPSessionsResponse](),
+			method:       http.MethodGet,
+			path:         "/fleet/hosts/{host_key}/workspaces/{id}/runtime/acp-sessions",
+			summary:      "List resumable ACP agent sessions in a workspace on fleet host",
+			pathParams:   []string{"host_key", "id"},
+			queryParams: []*huma.Param{
+				fleetStringQueryParam("target_key", "ACP agent target whose sessions to list."),
+			},
+			targetPath: func(r *http.Request) string {
+				return "/api/v1/workspaces/" + escapePath(r.PathValue("id")) + "/runtime/acp-sessions"
 			},
 		},
 		{
@@ -319,6 +350,18 @@ func (s *Handler) registerFleetOperationRoutes(api huma.API) {
 			body:        true,
 			targetPath: func(r *http.Request) string {
 				return "/api/v1/workspaces/" + escapePath(r.PathValue("id")) + "/runtime/sessions"
+			},
+		},
+		{
+			operationID:  "launch-fleet-workspace-agent-handoff",
+			responseType: reflect.TypeFor[workspaceapi.WorkspaceAgentHandoffResponse](),
+			method:       http.MethodPost,
+			path:         "/fleet/hosts/{host_key}/workspaces/{id}/runtime/agent-handoffs",
+			summary:      "Launch an agent with a prompt in a workspace on fleet host",
+			pathParams:   []string{"host_key", "id"},
+			body:         true,
+			targetPath: func(r *http.Request) string {
+				return "/api/v1/workspaces/" + escapePath(r.PathValue("id")) + "/runtime/agent-handoffs"
 			},
 		},
 		{
@@ -638,6 +681,11 @@ func (s *Handler) registerFleetOperationRoutes(api huma.API) {
 			Responses:    fleetProxyResponses(),
 			MaxBodyBytes: maxBodyBytes,
 		}
+		if route.responseCode != 0 {
+			op.Responses[strconv.Itoa(route.responseCode)] = &huma.Response{
+				Description: http.StatusText(route.responseCode),
+			}
+		}
 		if route.responseType != nil {
 			op.Responses["200"] = &huma.Response{
 				Description: "Response returned by the owning fleet host.",
@@ -866,7 +914,7 @@ func (s *Handler) serveFleetRESTProxy(
 	r *http.Request,
 	targetPath string,
 ) {
-	target, ok := s.resolveFleetHostTarget(r.PathValue("host_key"))
+	target, targetPath, ok := s.resolveFleetRouteTarget(r, targetPath)
 	if !ok {
 		writeProblemResponse(w, fleetHostNotFoundProblem(r.PathValue("host_key")))
 		return
@@ -949,7 +997,7 @@ func (s *Handler) serveFleetWebSocketProxy(
 	r *http.Request,
 	targetPath string,
 ) {
-	target, ok := s.resolveFleetHostTarget(r.PathValue("host_key"))
+	target, targetPath, ok := s.resolveFleetRouteTarget(r, targetPath)
 	if !ok {
 		writeProblemResponse(w, fleetHostNotFoundProblem(r.PathValue("host_key")))
 		return
@@ -1076,6 +1124,52 @@ func (s *Handler) resolveFleetHostTarget(hostKey string) (fleetHostTarget, bool)
 	return fleetHostTarget{}, false
 }
 
+// resolveFleetRouteTarget resolves the member a fleet host route addresses
+// and the path to send it. A hub forwards to the owning member's own route.
+// An active spoke sends a route for another member to its hub unchanged; the
+// hub resolves the owner. Requests from federation peers are never forwarded
+// again, so a peer cannot bounce a request between members.
+func (s *Handler) resolveFleetRouteTarget(
+	r *http.Request, targetPath string,
+) (fleetHostTarget, string, bool) {
+	hostKey := r.PathValue("host_key")
+	if target, ok := s.resolveFleetHostTarget(hostKey); ok {
+		return target, targetPath, true
+	}
+	if _, peer := federationauth.PrincipalFromContext(r.Context()); peer {
+		return fleetHostTarget{}, "", false
+	}
+	target, ok := s.resolveSpokeHub()
+	if !ok {
+		return fleetHostTarget{}, "", false
+	}
+	return target, hubFleetHostPath(hostKey, targetPath), true
+}
+
+// resolveSpokeHub returns the hub of an active spoke as a proxy target.
+func (s *Handler) resolveSpokeHub() (fleetHostTarget, bool) {
+	fleetCfg := s.configSnapshot().Fleet
+	if !fleetCfg.Enabled || fleetCfg.RoleOrDefault() != config.FleetRoleSpoke ||
+		fleetCfg.Hub == nil || !s.federationActive {
+		return fleetHostTarget{}, false
+	}
+	return s.resolveEnrolledMember(config.FleetMember{
+		NodeID: fleetCfg.Hub.NodeID, Name: fleetCfg.Hub.Name,
+		BaseURL: fleetCfg.Hub.BaseURL, State: federation.EnrollmentActive,
+	})
+}
+
+// hubFleetHostPath turns a member's own route, such as /api/v1/workspaces,
+// back into the hub's fleet host route for hostKey.
+func hubFleetHostPath(hostKey, targetPath string) string {
+	for _, prefix := range []string{"/api/v1", "/ws/v1"} {
+		if rest, ok := strings.CutPrefix(targetPath, prefix+"/"); ok {
+			return prefix + "/fleet/hosts/" + escapePath(hostKey) + "/" + rest
+		}
+	}
+	return targetPath
+}
+
 func (s *Handler) fleetSelfKey(localHostname string) string {
 	if federation.ValidNodeID(s.nodeID) {
 		return s.nodeID
@@ -1091,7 +1185,7 @@ func (s *Handler) fleetSelfKey(localHostname string) string {
 func (s *Handler) resolveEnrolledSpoke(
 	member config.FleetMember,
 ) (fleetHostTarget, bool) {
-	if member.OutboundDisabled {
+	if !s.memberReachable(member) {
 		return fleetHostTarget{}, false
 	}
 	enrollment, ok := s.enrollments.EnrollmentForSpoke(member.NodeID)
@@ -1117,18 +1211,38 @@ func (s *Handler) resolveEnrolledMember(
 	}
 	return fleetHostTarget{
 		member: member, credential: credential,
-		clients: s.memberClientsForOrigin(member.BaseURL),
+		clients: s.memberClientsFor(member.NodeID, member.BaseURL, !member.OutboundDisabled),
 	}, true
 }
 
-func (s *Handler) memberClientsForOrigin(origin string) federationMemberClients {
+// memberReachable reports whether the hub may send member requests: either
+// over the spoke's connected tunnel or, unless outbound access is disabled,
+// by dialing the spoke directly.
+func (s *Handler) memberReachable(member config.FleetMember) bool {
+	return !member.OutboundDisabled || s.tunnels.Connected(member.NodeID)
+}
+
+type memberClientsKey struct {
+	nodeID string
+	origin string
+	direct bool
+}
+
+// memberClientsFor returns the clients for one member. They use the member's
+// tunnel while it is connected and otherwise dial origin, but only when
+// direct is set.
+func (s *Handler) memberClientsFor(nodeID, origin string, direct bool) federationMemberClients {
+	key := memberClientsKey{nodeID: nodeID, origin: origin, direct: direct}
 	s.memberClientsMu.Lock()
 	defer s.memberClientsMu.Unlock()
-	if clients, ok := s.memberClients[origin]; ok {
+	if clients, ok := s.memberClients[key]; ok {
 		return clients
 	}
 	clients := newFederationMemberClients(s.federationHTTPClient)
-	s.memberClients[origin] = clients
+	for _, client := range []*http.Client{clients.rest, clients.proxy, clients.websocket} {
+		client.Transport = tracing.PeerHTTPTransport(s.tunnels.Transport(nodeID, client.Transport, direct))
+	}
+	s.memberClients[key] = clients
 	return clients
 }
 

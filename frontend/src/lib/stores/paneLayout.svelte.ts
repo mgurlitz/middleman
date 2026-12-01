@@ -1,5 +1,6 @@
 import {
   activateTabbedPanelTab,
+  adjacentTabbedPanelLeaf,
   appendTabbedPanelTabToLeaf,
   insertTabbedPanelTab,
   collectTabbedPanelLeafIDs,
@@ -8,21 +9,25 @@ import {
   findTabbedPanelLeafByTab,
   moveTabbedPanelTabBefore,
   parseTabbedPanelLayout,
+  maskTabbedPanelTreeToAvailable,
   removeTabbedPanelTab,
   pruneTabbedPanelTreeToAvailable,
   serializeTabbedPanelLayout,
   splitTabbedPanelTabIntoLeaf,
+  tabbedPanelSplitPlacementForEdge,
   updateTabbedPanelSplitRatio,
   type TabbedPanelDirection,
   type TabbedPanelInsertTarget,
   type TabbedPanelLayoutState,
   type TabbedPanelNode,
 } from "../components/shared/tabbed-panel-layout.js";
+import type { Settings } from "../api/types.js";
+import type { WorkspaceRuntimeLaunchLeaf } from "../components/terminal/workspace-runtime-workflow.js";
 import { getStackDepth } from "./keyboard/modal-stack.svelte.js";
 import { PANE_SURFACES } from "./pane-surfaces.js";
 import { parseSessionPaneKey, sessionPaneKeyMatchesWorkspace } from "./session-pane-key.js";
 
-export type PaneSurfaceKey = "prs" | "issues" | "activity";
+export type PaneSurfaceKey = "prs" | "issues" | "activity" | "worklists";
 
 /** One entry per pane a surface can show. Lives here, not in the component, so it is re-exportable. */
 export interface PaneTabSpec {
@@ -81,6 +86,11 @@ export interface PaneLayoutStore {
   readonly dragScope: string;
   /** The tree to render: stored tree minus unavailable and hidden tabs. */
   renderTree(availableTabs: readonly string[]): TabbedPanelNode | null;
+  /**
+   * The same panes in the stored shape, with emptied leaves kept for the renderer
+   * to hide, so a pane coming or going never remounts the panes beside it.
+   */
+  drawTree(availableTabs: readonly string[]): TabbedPanelNode | null;
   /** Stored zoom, which may name a leaf that does not currently render. */
   zoomedLeafID(): string | null;
   /** Zoom filtered to leaves that actually render — what the view should use. */
@@ -208,6 +218,8 @@ export function createPaneLayoutStore(
     dragScope: `detail:${surface}`,
 
     renderTree: (availableTabs) => pruneTabbedPanelTreeToAvailable(state.tree, visibleTabs(availableTabs)),
+
+    drawTree: (availableTabs) => maskTabbedPanelTreeToAvailable(state.tree, visibleTabs(availableTabs)),
 
     zoomedLeafID: () => state.zoomedLeafID,
 
@@ -410,22 +422,76 @@ export function promoteSessionBesideWorkspace(layout: PaneLayoutStore, tabKey: s
       : render.onScreenTabs.find((candidate) =>
           sessionPaneKeyMatchesWorkspace(candidate, target.workspaceId, target.hostKey),
         );
-  const focused = layout.lastFocusedTabKey();
-  const focusedDetail =
-    focused !== null && render.onScreenTabs.includes(focused) && parseSessionPaneKey(focused) === null
-      ? focused
-      : undefined;
-  const firstDetail = render.onScreenTabs.find(
-    (candidate) => candidate !== "workspace" && parseSessionPaneKey(candidate) === null,
-  );
   const anchorTab = render.onScreenTabs.includes("workspace")
     ? "workspace"
-    : (sameWorkspaceSession ?? focusedDetail ?? firstDetail);
+    : (sameWorkspaceSession ?? onScreenDetailTab(layout, render));
   if (anchorTab === undefined) return false;
 
   const leafID = layout.leafIDForTab(anchorTab);
   if (leafID === null) return false;
   return layout.promoteTab(tabKey, { kind: "split", leafID, direction: "horizontal", placement: "after" });
+}
+
+/** The detail pane the user last focused if it is on screen, else the first one on screen. */
+function onScreenDetailTab(layout: PaneLayoutStore, render: PaneRenderReport): string | undefined {
+  const isDetail = (candidate: string) => candidate !== "workspace" && parseSessionPaneKey(candidate) === null;
+  const focused = layout.lastFocusedTabKey();
+  if (focused !== null && render.onScreenTabs.includes(focused) && isDetail(focused)) return focused;
+  return render.onScreenTabs.find(isDetail);
+}
+
+/**
+ * Where a session started from a pull request or issue header opens, per the
+ * user's `detail_session_placement` setting.
+ *
+ * Undefined means the workspace pane, which is what "bottom" asks for and the
+ * fallback for every other choice when no detail pane is on screen or the
+ * narrow-width strip has structural edits off: a split must not land beside a
+ * pane the user cannot see.
+ *
+ * The anchor is the Conversation pane, which holds the header these launches start
+ * from. Last focus cannot say that: revealing the workspace pane for the launch
+ * records the workspace as focused before this runs.
+ */
+export function detailSessionLaunchLeaf(
+  surface: PaneSurfaceKey,
+  placement: Settings["workspaces"]["detail_session_placement"],
+): WorkspaceRuntimeLaunchLeaf | undefined {
+  if (placement === "bottom") return undefined;
+  const layout = getPaneLayoutStore(surface);
+  const render = layout.paneRender();
+  if (render === null || render.flattened) return undefined;
+  const anchor = render.onScreenTabs.includes("conversation") ? "conversation" : onScreenDetailTab(layout, render);
+  const id = anchor === undefined ? null : layout.leafIDForTab(anchor);
+  if (id === null) return undefined;
+  return placement === "tab" ? { surface: "detail", id } : { surface: "detail", id, edge: placement };
+}
+
+/**
+ * Where a session launched into a detail leaf goes in that surface's tree, or null
+ * to leave it in the workspace pane.
+ *
+ * Checked when the launch completes, not when it starts. A launch takes seconds,
+ * and a leaf that another pane's zoom or the narrow-width strip has taken off
+ * screen since then would hide the new session.
+ */
+export function detailLaunchInsertTarget(
+  layout: PaneLayoutStore,
+  leaf: WorkspaceRuntimeLaunchLeaf,
+): TabbedPanelInsertTarget | null {
+  const render = layout.paneRender();
+  if (render === null || render.flattened) return null;
+  const onScreen = (leafID: string) => render.onScreenTabs.some((tab) => layout.leafIDForTab(tab) === leafID);
+  if (!onScreen(leaf.id)) return null;
+  if (leaf.edge === undefined) return { kind: "tab", leafID: leaf.id };
+  // A pane already on that side, such as Files changed beside Conversation, takes
+  // the session as a tab: splitting would squeeze a third column between them.
+  // Not the workspace pane, which the session tab would cover.
+  const neighbor = adjacentTabbedPanelLeaf(layout.renderTree(render.editableTabs), leaf.id, leaf.edge);
+  if (neighbor !== null && !neighbor.tabs.includes("workspace") && onScreen(neighbor.id)) {
+    return { kind: "tab", leafID: neighbor.id };
+  }
+  return { kind: "split", leafID: leaf.id, ...tabbedPanelSplitPlacementForEdge(leaf.edge) };
 }
 
 const stores = new Map<PaneSurfaceKey, PaneLayoutStore>();

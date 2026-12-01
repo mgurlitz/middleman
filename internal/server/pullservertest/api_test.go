@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/shurcooL/githubv4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -52,11 +52,27 @@ func setupTestServerWithMock(t *testing.T, mock *serverfake.MockGH) (*server.Ser
 func setupTestServerWithRepos(
 	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef,
 ) (*server.Server, *db.DB, *ghclient.Syncer) {
+	t.Helper()
+
 	return setupTestServerWithReposAndOptions(t, mock, repos, server.ServerOptions{})
 }
 
 func setupTestServerWithReposAndOptions(
 	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef, options server.ServerOptions,
+) (*server.Server, *db.DB, *ghclient.Syncer) {
+	t.Helper()
+	var cfg *config.Config
+	if options.WorktreeDir != "" {
+		cfg = &config.Config{Tmux: config.Tmux{
+			Command: []string{filepath.Join(t.TempDir(), "missing-tmux")},
+		}}
+	}
+	return setupTestServerWithConfig(t, mock, repos, cfg, options)
+}
+
+func setupTestServerWithConfig(
+	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef,
+	cfg *config.Config, options server.ServerOptions,
 ) (*server.Server, *db.DB, *ghclient.Syncer) {
 	t.Helper()
 
@@ -91,12 +107,6 @@ func setupTestServerWithReposAndOptions(
 	// cleanup so LIFO ordering runs Stop first: without this, a
 	// leaked goroutine from one test's handler can outlive its DB.
 	t.Cleanup(syncer.Stop)
-	var cfg *config.Config
-	if options.WorktreeDir != "" {
-		cfg = &config.Config{Tmux: config.Tmux{
-			Command: []string{filepath.Join(t.TempDir(), "missing-tmux")},
-		}}
-	}
 	srv := server.New(
 		database, syncer, nil, "/",
 		cfg, options,
@@ -646,7 +656,7 @@ func TestE2EPRDetailPersistsCombinedGraphQLDiscussions(t *testing.T) {
 
 	syncer.RunOnce(ctx)
 	assert.Zero(restCommentCalls.Load())
-	firstResp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(int64(prNumber))}})
+	firstResp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(prNumber)}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, firstResp.StatusCode)
 	require.NotNil(firstResp.JSON200)
@@ -691,7 +701,7 @@ func TestE2EPRDetailPersistsCombinedGraphQLDiscussions(t *testing.T) {
 	reviewThreadsPageInfo = `{"hasNextPage":true,"endCursor":"thread-cursor"}`
 	syncer.RunOnce(ctx)
 	assert.Zero(restCommentCalls.Load())
-	secondResp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(int64(prNumber))}})
+	secondResp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(prNumber)}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, secondResp.StatusCode)
 	require.NotNil(secondResp.JSON200)
@@ -832,7 +842,7 @@ func TestE2EGraphQLBulkSyncPersistsWorkflowApprovalForForkPR(t *testing.T) {
 
 	syncer.RunOnce(ctx)
 
-	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(int64(prNumber))}})
+	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(prNumber)}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode)
 	require.NotNil(resp.JSON200)
@@ -848,7 +858,7 @@ func TestE2EGraphQLBulkSyncKeepsNewestCICheckBySuiteCreatedAt(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	older := time.Date(2026, 4, 9, 12, 0, 0, 0, time.UTC)
 	newer := older.Add(10 * time.Minute)
@@ -942,7 +952,7 @@ func TestE2EGraphQLBulkSyncKeepsNewestCICheckBySuiteCreatedAt(t *testing.T) {
 
 	syncer.RunOnce(ctx)
 
-	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(int64(prNumber))}})
+	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(prNumber)}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode)
 	require.NotNil(resp.JSON200)
@@ -1053,10 +1063,10 @@ func TestAPIGetRepoCommitDiff(t *testing.T) {
 }
 
 // TestAPIStacks_DetectionViaSyncHook exercises the production wiring:
-// SetOnSyncCompleted(stacks.SyncCompletedHook) fires after RunOnce and
+// SetOnRepoSynced(stacks.DetectionHook) fires during RunOnce and
 // populates stacks without calling RunDetection directly. Verifies that
 // GET /stacks and GET /repos/{owner}/{name}/pulls/{number}/stack return
-// data produced entirely by the sync-completion callback path.
+// data produced entirely by the per-repository sync callback path.
 func TestAPIStacks_DetectionViaSyncHook(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	assert := assert.New(t)
@@ -1109,9 +1119,9 @@ func TestAPIStacks_DetectionViaSyncHook(t *testing.T) {
 	client := servertest.SetupTestClient(t, srv)
 
 	// Wire the production hook and run one sync pass. RunOnce will fetch
-	// from the mock, persist PRs into DB, then invoke OnSyncCompleted,
+	// from the mock, persist PRs into DB, then invoke OnRepoSynced,
 	// which runs stack detection.
-	syncer.SetOnSyncCompleted(stacks.SyncCompletedHook(ctx, database, nil))
+	syncer.SetOnRepoSynced(stacks.DetectionHook(ctx, database, nil))
 	syncer.RunOnce(ctx)
 
 	// Stacks should be populated purely by the hook path.
@@ -1188,7 +1198,7 @@ func TestAPIStacks_DetectionViaSyncHookPrefersGitHubNativeOrder(t *testing.T) {
 	srv, database, syncer := setupTestServerWithMock(t, mock)
 	client := servertest.SetupTestClient(t, srv)
 	syncer.SetPreferGitHubNativeStacks(true)
-	syncer.SetOnSyncCompleted(stacks.SyncCompletedHook(ctx, database, nil))
+	syncer.SetOnRepoSynced(stacks.DetectionHook(ctx, database, nil))
 	syncer.RunOnce(ctx)
 
 	stackResp, err := client.HTTP.GetPullStackWithResponse(ctx, &generated.GetPullStackRequestOptions{PathParams: &generated.GetPullStackPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(10)}})
@@ -1204,6 +1214,83 @@ func TestAPIStacks_DetectionViaSyncHookPrefersGitHubNativeOrder(t *testing.T) {
 	require.NotNil(detailResp.JSON200)
 	require.NotNil(detailResp.JSON200.Stack)
 	assert.Equal(int64(2), detailResp.JSON200.Stack.Position)
+}
+
+// A stack made with GitHub's stack tooling merges from its top pull request
+// without the user first opting into native stack detection.
+func TestAPIStacks_GitHubNativeStackTopMergesWithDefaultSettings(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	repoCloneURL := "https://github.com/acme/widget.git"
+	makeGHPR := func(id int64, number int, head, base string) *gh.PullRequest {
+		sha := fmt.Sprintf("sha%d", number)
+		title := fmt.Sprintf("PR #%d", number)
+		return &gh.PullRequest{
+			ID: &id, Number: &number, State: new("open"), Title: &title,
+			Body: new(""), User: &gh.User{Login: new("testuser")},
+			CreatedAt: &gh.Timestamp{Time: now}, UpdatedAt: &gh.Timestamp{Time: now},
+			Head: &gh.PullRequestBranch{
+				Ref: &head, SHA: &sha,
+				Repo: &gh.Repository{CloneURL: &repoCloneURL},
+			},
+			Base: &gh.PullRequestBranch{Ref: &base, SHA: new("basesha")},
+		}
+	}
+	prs := []*gh.PullRequest{
+		makeGHPR(1001, 10, "feat/base", "main"),
+		makeGHPR(1011, 11, "feat/tip", "feat/base"),
+	}
+	mock := &serverfake.MockGH{
+		GetRepositoryFn: func(_ context.Context, owner, repo string) (*gh.Repository, error) {
+			return &gh.Repository{
+				Name: &repo, ID: new(testutil.FixtureRepoID(owner, repo)), Owner: &gh.User{Login: &owner},
+				CloneURL: &repoCloneURL, Archived: new(false),
+			}, nil
+		},
+		// Served when native detection is off, so the stack is then inferred
+		// from branch names.
+		ListOpenPullRequestsFn: func(context.Context, string, string) ([]*gh.PullRequest, error) {
+			return prs, nil
+		},
+		NativeStackAPI: &serverfake.MockGHNativeStackAPI{
+			ListOpenPullRequests: func(
+				context.Context, string, string,
+			) ([]*gh.PullRequest, map[int]*platformgithub.NativeStackHint, error) {
+				return prs, map[int]*platformgithub.NativeStackHint{
+					10: {Number: 42, Size: 2, Position: 1, BaseRef: "main"},
+					11: {Number: 42, Size: 2, Position: 2, BaseRef: "main"},
+				}, nil
+			},
+			ListStackPage: func(
+				context.Context, string, string, int,
+			) (platformgithub.NativeStackPage, error) {
+				return platformgithub.NativeStackPage{Stacks: []platformgithub.NativeStack{{
+					ID: 9001, Number: 42, BaseRef: "main", Open: true, CreatedAt: now,
+					Members: []platformgithub.NativeStackMember{
+						{Position: 1, PullRequestNumber: 10, State: "open", HeadRef: "feat/base", HeadSHA: "sha10"},
+						{Position: 2, PullRequestNumber: 11, State: "open", HeadRef: "feat/tip", HeadSHA: "sha11"},
+					},
+				}}}, nil
+			},
+		},
+	}
+	srv, database, syncer := setupTestServerWithConfig(
+		t, mock, serverfake.DefaultTestRepos, &config.Config{}, server.ServerOptions{},
+	)
+	client := servertest.SetupTestClient(t, srv)
+	syncer.SetOnRepoSynced(stacks.DetectionHook(ctx, database, nil))
+	syncer.RunOnce(ctx)
+
+	detailResp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(11)}})
+	require.NoError(err)
+	require.Equal(http.StatusOK, detailResp.StatusCode, string(detailResp.Body))
+	require.NotNil(detailResp.JSON200)
+	require.NotNil(detailResp.JSON200.Stack)
+	assert.True(detailResp.JSON200.Stack.Native)
+	assert.Nil(detailResp.JSON200.Stack.MidStackBlocker)
 }
 
 func TestAPIStacks_DetectionViaSyncHookIgnoresForkHeadBranchCollision(t *testing.T) {
@@ -1262,7 +1349,7 @@ func TestAPIStacks_DetectionViaSyncHookIgnoresForkHeadBranchCollision(t *testing
 	}})
 	client := servertest.SetupTestClient(t, srv)
 
-	syncer.SetOnSyncCompleted(stacks.SyncCompletedHook(ctx, database, nil))
+	syncer.SetOnRepoSynced(stacks.DetectionHook(ctx, database, nil))
 	syncer.RunOnce(ctx)
 
 	ctxResp, err := client.HTTP.GetPullStackWithResponse(ctx, &generated.GetPullStackRequestOptions{PathParams: &generated.GetPullStackPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(101)}})
@@ -1334,7 +1421,7 @@ func TestAPIStacks_DetectionViaSyncHookIgnoresSameRepoSelfEdge(t *testing.T) {
 	}})
 	client := servertest.SetupTestClient(t, srv)
 
-	syncer.SetOnSyncCompleted(stacks.SyncCompletedHook(ctx, database, nil))
+	syncer.SetOnRepoSynced(stacks.DetectionHook(ctx, database, nil))
 	syncer.RunOnce(ctx)
 
 	ctxResp, err := client.HTTP.GetPullStackWithResponse(ctx, &generated.GetPullStackRequestOptions{PathParams: &generated.GetPullStackPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(751)}})

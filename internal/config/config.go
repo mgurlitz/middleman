@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"math"
 	"net"
 	"net/url"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"go.kenn.io/kit/atomicfile"
+	"go.kenn.io/kit/embedconfig"
 
 	"go.kenn.io/forge/internal/federation"
 	"go.kenn.io/forge/internal/procutil"
@@ -320,7 +322,7 @@ type GitHubOwnerTokenConfig struct {
 }
 
 // GitHubAppConfig registers a GitHub App created by the
-// kenn-forge-github-app CLI. Installation tokens minted from the app's
+// kenn-forge github-app command. Installation tokens minted from the app's
 // private key carry their own rate-limit budget, taking sync traffic
 // off the host's PAT.
 //
@@ -352,7 +354,7 @@ type GitHubAppConfig struct {
 	// This is a startup routing snapshot: kenn-forge does not detect selection
 	// changes made on GitHub afterwards. Narrowed access can surface as sync
 	// 404s, while newly granted repositories keep using PAT fallback. Re-run
-	// "kenn-forge-github-app install" and restart kenn-forge to load either
+	// "kenn-forge github-app install" and restart kenn-forge to load either
 	// change into the bounded route table.
 	SelectedRepos []string `toml:"selected_repos,omitempty" json:"selected_repos,omitempty"`
 }
@@ -788,6 +790,8 @@ type Activity struct {
 	TimeRange                      string   `toml:"time_range" json:"time_range" enum:"24h,7d,30d,90d"`
 	HideClosed                     bool     `toml:"hide_closed" json:"hide_closed"`
 	HideBots                       bool     `toml:"hide_bots" json:"hide_bots"`
+	HideDrafts                     bool     `toml:"hide_drafts" json:"hide_drafts"`
+	HideMergeQueued                bool     `toml:"hide_merge_queued" json:"hide_merge_queued"`
 	CollapseThreads                bool     `toml:"collapse_threads" json:"collapse_threads"`
 	ItemTypes                      []string `toml:"item_types" json:"item_types"`
 	EventTypes                     []string `toml:"event_types" json:"event_types"`
@@ -804,9 +808,17 @@ type PullRequests struct {
 	// AllowMidStackMerges permits merging a stack member while an earlier
 	// member remains unmerged. The default is deliberately false.
 	AllowMidStackMerges bool `toml:"allow_mid_stack_merges,omitempty" json:"allow_mid_stack_merges"`
-	// PreferGitHubNativeStacks opts into GitHub's read-only stack preview.
-	// Branch-based detection remains the fallback when native data is unusable.
-	PreferGitHubNativeStacks bool `toml:"prefer_github_native_stacks,omitempty" json:"prefer_github_native_stacks"`
+	// PreferGitHubNativeStacks reads GitHub's stack membership so a stack
+	// made with GitHub's stack tooling merges from its top pull request.
+	// Omitted means on; branch-based detection remains the fallback when
+	// native data is unusable.
+	PreferGitHubNativeStacks *bool `toml:"prefer_github_native_stacks,omitempty" json:"prefer_github_native_stacks" nullable:"false"`
+}
+
+// GitHubNativeStacksEnabled reports whether Forge reads GitHub's native stack
+// membership. It defaults to true when the setting is omitted.
+func (p PullRequests) GitHubNativeStacksEnabled() bool {
+	return p.PreferGitHubNativeStacks == nil || *p.PreferGitHubNativeStacks
 }
 
 // Detail configures presentation shared by pull-request and issue detail.
@@ -832,11 +844,25 @@ type Workspaces struct {
 	// DefaultSidebarView selects the initial right-sidebar tab for a workspace
 	// created from a pull request or issue. A saved per-workspace choice wins.
 	DefaultSidebarView string `toml:"default_sidebar_view,omitempty" json:"default_sidebar_view" enum:"diff,item"`
+	// DetailSessionPlacement decides where an agent or chat session started
+	// from a pull request or issue detail opens: "bottom" keeps it in the
+	// workspace pane, docked below the detail by default; "right", "left",
+	// and "top" split the detail pane; "tab" adds it beside the detail tabs.
+	DetailSessionPlacement string `toml:"detail_session_placement,omitempty" json:"detail_session_placement" enum:"bottom,right,left,top,tab"`
+	// IdleRuntimeStopHours stops a pty-owner workspace's idle agents and
+	// shells after this many hours with no viewer; zero disables it.
+	IdleRuntimeStopHours int `toml:"idle_runtime_stop_hours,omitempty" json:"-"`
+	// AdoptExternalAgents gives an agent started outside Forge a workspace once
+	// its worktree holds an open pull request's head.
+	AdoptExternalAgents bool `toml:"adopt_external_agents,omitempty" json:"-"`
 }
 
 func (w Workspaces) withDefaults() Workspaces {
 	if w.DefaultSidebarView == "" {
 		w.DefaultSidebarView = "diff"
+	}
+	if w.DetailSessionPlacement == "" {
+		w.DetailSessionPlacement = "bottom"
 	}
 	return w
 }
@@ -879,11 +905,15 @@ type Terminal struct {
 }
 
 type Agent struct {
-	Protocol string   `toml:"protocol,omitempty" json:"protocol,omitempty" enum:"terminal,acp"`
-	Key      string   `toml:"key" json:"key"`
-	Label    string   `toml:"label,omitempty" json:"label"`
-	Command  []string `toml:"command,omitempty" json:"command,omitempty" nullable:"false"`
-	Enabled  *bool    `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	DisableForgeTools bool     `toml:"disable_forge_tools,omitempty" json:"disable_forge_tools,omitempty"`
+	Protocol          string   `toml:"protocol,omitempty" json:"protocol,omitempty" enum:"terminal,acp"`
+	Key               string   `toml:"key" json:"key"`
+	Label             string   `toml:"label,omitempty" json:"label"`
+	Command           []string `toml:"command,omitempty" json:"command,omitempty" nullable:"false"`
+	Enabled           *bool    `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Env sets environment variables for the agent's process. They apply
+	// after Forge removes credential variables, so a value set here wins.
+	Env map[string]string `toml:"env,omitempty" json:"env,omitempty" doc:"Environment variables for the agent's process, keyed by name."`
 }
 
 func (a Agent) EnabledOrDefault() bool {
@@ -895,10 +925,16 @@ func (a Agent) EnabledOrDefault() bool {
 // prompt as its initial message. Agent is a launch target key; it is checked
 // against the resolved targets at use time, not at config load, so a
 // temporarily missing binary does not reject the whole config.
+//
+// ACPOptions choose ACP session options, such as the model, for the launched
+// chat only, keyed by the option ID the agent reports. The agent reports its
+// options only once it runs, so unoffered values are skipped at launch rather
+// than rejected here.
 type QuickAction struct {
-	Label  string `toml:"label" json:"label"`
-	Agent  string `toml:"agent" json:"agent"`
-	Prompt string `toml:"prompt" json:"prompt"`
+	Label      string            `toml:"label" json:"label"`
+	Agent      string            `toml:"agent" json:"agent"`
+	Prompt     string            `toml:"prompt" json:"prompt"`
+	ACPOptions map[string]string `toml:"acp_options,omitempty" json:"acp_options,omitempty" doc:"ACP session options for the launched chat, keyed by option ID."`
 }
 
 // MaxQuickActionPromptBytes matches the initial agent message limit.
@@ -979,6 +1015,18 @@ type FleetHub struct {
 	NodeID  string `toml:"node_id" json:"node_id"`
 	Name    string `toml:"name,omitempty" json:"name,omitempty"`
 	BaseURL string `toml:"base_url" json:"base_url"`
+	// EnrollmentSecretFile declares this spoke's membership: at startup the
+	// spoke joins the hub with the one-time secret in this file. NodeID stays
+	// empty until that join records the hub's identity.
+	EnrollmentSecretFile string `toml:"enrollment_secret_file,omitempty" json:"-"`
+}
+
+// FleetDeclaredSpoke is a hub-side membership declaration. The spoke joins
+// with the one-time secret in EnrollmentSecretFile from exactly BaseURL.
+type FleetDeclaredSpoke struct {
+	Name                 string `toml:"name" json:"name"`
+	BaseURL              string `toml:"base_url" json:"base_url"`
+	EnrollmentSecretFile string `toml:"enrollment_secret_file" json:"-"`
 }
 
 type FleetMember struct {
@@ -998,6 +1046,9 @@ type Fleet struct {
 	Members     []FleetMember `toml:"members,omitempty" json:"members,omitempty"`
 	PeerTimeout string        `toml:"peer_timeout,omitempty" json:"peer_timeout,omitempty"`
 	Sessions    FleetSessions `toml:"sessions" json:"sessions"`
+	// DeclaredSpokes is operator-owned; Forge never writes it. Members holds
+	// the enrolled state Forge records for declared and CLI-enrolled spokes.
+	DeclaredSpokes []FleetDeclaredSpoke `toml:"declared_spokes,omitempty" json:"-"`
 }
 
 func (f *Fleet) RoleOrDefault() FleetRole {
@@ -1039,9 +1090,9 @@ type Shell struct {
 }
 
 type MCP struct {
-	Enabled     bool `toml:"enabled,omitempty" json:"enabled,omitempty"`
-	Port        int  `toml:"port,omitempty" json:"port,omitempty"`
-	DiffCacheMB int  `toml:"diff_cache_mb,omitempty" json:"diff_cache_mb,omitempty"`
+	Enabled     *bool `toml:"enabled,omitempty" json:"enabled,omitempty"`
+	Port        int   `toml:"port,omitempty" json:"port,omitempty"`
+	DiffCacheMB int   `toml:"diff_cache_mb,omitempty" json:"diff_cache_mb,omitempty"`
 }
 
 // ExternalContextSource is configured through TOML, never through settings writes.
@@ -1053,7 +1104,8 @@ type ExternalContextSource struct {
 }
 
 type Config struct {
-	runtime *runtimeOverlay
+	runtime        *runtimeOverlay
+	roborevAuthKey string
 
 	AirplaneMode                bool   `toml:"airplane_mode"`
 	SyncInterval                string `toml:"sync_interval"`
@@ -1109,6 +1161,10 @@ type Config struct {
 	MCP               MCP                      `toml:"mcp"`
 	ExecutionWorker   ExecutionWorker          `toml:"execution_worker"`
 	Devboxes          Devboxes                 `toml:"devboxes"`
+	// Embeddings configures the optional embedding endpoint behind semantic
+	// search. The zero value disables it.
+	Embeddings      embedconfig.Embedder `toml:"embeddings"`
+	LocalEmbeddings string               `toml:"local_embeddings"`
 
 	// parsedAllowedHosts is the canonicalised form of AllowedHosts,
 	// populated by Validate so the server constructor does not have
@@ -1140,6 +1196,10 @@ type API struct {
 type TailscaleServeAPI struct {
 	Enabled      bool     `toml:"enabled,omitempty" json:"enabled,omitempty"`
 	AllowedUsers []string `toml:"allowed_users,omitempty" json:"allowed_users,omitempty"`
+	// AppCapability names a Tailscale app capability whose holders, including
+	// tagged devices that send no login header, get the same full access as an
+	// allowed user. Serve must forward it with --accept-app-caps.
+	AppCapability string `toml:"app_capability,omitempty" json:"app_capability,omitempty"`
 }
 
 // SSEBufferSizeOrDefault returns the configured SSE replay ring size,
@@ -1153,14 +1213,39 @@ func (c *Config) SSEBufferSizeOrDefault() int {
 	return c.SSEBufferSize
 }
 
+func (c *Config) MCPEnabled() bool {
+	if c == nil {
+		return false
+	}
+	if c.MCP.Enabled != nil {
+		return *c.MCP.Enabled
+	}
+	return c.mcpDefaultOn()
+}
+
+func (c *Config) mcpDefaultOn() bool {
+	return c.MCP.Port == 0 && !c.ExecutionWorker.Enabled && IsLoopbackHostname(c.Host)
+}
+
+func (c *Config) SetMCPEnabled(want bool) {
+	if want && c.MCPEnabled() {
+		return
+	}
+	if want && c.mcpDefaultOn() {
+		c.MCP.Enabled = nil
+	} else {
+		c.MCP.Enabled = new(want)
+	}
+}
+
 func (c *Config) MCPPort() int {
-	if c == nil || !c.MCP.Enabled {
+	if !c.MCPEnabled() {
 		return 0
 	}
 	if c.MCP.Port != 0 {
 		return c.MCP.Port
 	}
-	return c.Port + 1
+	return c.Port
 }
 
 func (c *Config) MCPListenAddr() string {
@@ -1169,11 +1254,24 @@ func (c *Config) MCPListenAddr() string {
 		return ""
 	}
 	// The companion stays local even when the main listener faces a network.
-	host := c.Host
-	if !IsLoopbackHostname(host) {
-		host = "127.0.0.1"
+	host := "127.0.0.1"
+	if ip := net.ParseIP(c.Host); ip != nil && ip.IsLoopback() {
+		host = ip.String()
 	}
 	return net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// MCPURL returns the effective companion endpoint, or an empty string when off.
+func (c *Config) MCPURL() string {
+	addr := c.MCPListenAddr()
+	if addr == "" {
+		return ""
+	}
+	path := "/mcp"
+	if c.MCPSharesMainListener() {
+		path = c.BasePath + "mcp"
+	}
+	return "http://" + addr + path
 }
 
 // MCPSharesMainListener reports whether the companion's loopback address is
@@ -1339,6 +1437,15 @@ func LoadWithOverrides(path string, overrides Overrides) (*Config, error) {
 
 // load reads and normalizes path without running validation.
 func load(path string, overrides Overrides) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading config %s: %w", path, err)
+	}
+	return decodeConfig(path, data, overrides)
+}
+
+// decodeConfig normalizes data as the config at path without running validation.
+func decodeConfig(path string, data []byte, overrides Overrides) (*Config, error) {
 	cfg := &Config{
 		SyncInterval:                defaultSyncInterval,
 		ActivePRRefreshInterval:     defaultActivePRRefreshInterval,
@@ -1355,11 +1462,6 @@ func load(path string, overrides Overrides) (*Config, error) {
 		Detail: Detail{
 			InitialTimelineEntryLimit: DefaultInitialTimelineEntryLimit,
 		},
-	}
-
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, fmt.Errorf("reading config %s: %w", path, err)
 	}
 
 	text, upgraded, err := upgradeRepositoryIDs(string(data))
@@ -1506,6 +1608,16 @@ func (c *Config) validate() error {
 	if err := c.Relay.Validate(); err != nil {
 		return err
 	}
+	if c.LocalEmbeddings != "" && c.LocalEmbeddings != "auto" && c.LocalEmbeddings != "builtin" {
+		return errors.New("config: local_embeddings must be auto or builtin")
+	}
+	embeddings := c.Embeddings
+	if c.LocalEmbeddings != "" && strings.TrimSpace(embeddings.BaseURL) == "" {
+		embeddings = LocalEmbeddingRecipe(embeddings)
+	}
+	if err := embeddings.Validate(); err != nil {
+		return fmt.Errorf("config: embeddings: %w", err)
+	}
 	var err error
 	if err := c.Fleet.Validate(); err != nil {
 		return err
@@ -1567,6 +1679,14 @@ func (c *Config) validate() error {
 	c.Workspaces = c.Workspaces.withDefaults()
 	if c.Workspaces.DefaultSidebarView != "diff" && c.Workspaces.DefaultSidebarView != "item" {
 		return errors.New("config: workspaces.default_sidebar_view must be one of diff or item")
+	}
+	switch c.Workspaces.DetailSessionPlacement {
+	case "bottom", "right", "left", "top", "tab":
+	default:
+		return errors.New("config: workspaces.detail_session_placement must be one of bottom, right, left, top, or tab")
+	}
+	if c.Workspaces.IdleRuntimeStopHours < 0 || c.Workspaces.IdleRuntimeStopHours > 720 {
+		return errors.New("config: workspaces.idle_runtime_stop_hours must be between 0 and 720")
 	}
 
 	for i := range c.Repos {
@@ -1691,12 +1811,6 @@ func (c *Config) validate() error {
 	}
 	if c.MCP.DiffCacheMB < 0 || c.MCP.DiffCacheMB > math.MaxInt64>>20 {
 		return errors.New("config: MCP diff cache size is outside the supported range")
-	}
-	if c.MCP.Enabled {
-		mcpPort := c.MCPPort()
-		if mcpPort < 1 || mcpPort > 65535 {
-			return fmt.Errorf("config: invalid resolved MCP port %d", mcpPort)
-		}
 	}
 
 	bindKey, err := ParseHostKey(net.JoinHostPort(c.Host, strconv.Itoa(c.Port)))
@@ -1872,6 +1986,9 @@ func (c *Config) validate() error {
 		cursorBlink := DefaultTerminalCursorBlink
 		c.Terminal.CursorBlink = &cursorBlink
 	}
+	if c.PullRequests.PreferGitHubNativeStacks == nil {
+		c.PullRequests.PreferGitHubNativeStacks = new(true)
+	}
 	if c.Terminal.Graphics == nil {
 		graphics := DefaultTerminalGraphics
 		c.Terminal.Graphics = &graphics
@@ -1992,11 +2109,24 @@ func (t *TailscaleServeAPI) Validate() error {
 		seen[login] = struct{}{}
 		t.AllowedUsers[index] = login
 	}
-	if t.Enabled && len(t.AllowedUsers) == 0 {
-		return errors.New("api.tailscale_serve.enabled requires at least one allowed user")
+	t.AppCapability = strings.TrimSpace(t.AppCapability)
+	if t.AppCapability != "" && !tailscaleAppCapabilityPattern.MatchString(t.AppCapability) {
+		return fmt.Errorf(
+			"api.tailscale_serve.app_capability %q must have the form {domain}/{name}",
+			t.AppCapability,
+		)
+	}
+	if t.Enabled && len(t.AllowedUsers) == 0 && t.AppCapability == "" {
+		return errors.New("api.tailscale_serve.enabled requires allowed_users or app_capability")
 	}
 	return nil
 }
+
+// tailscaleAppCapabilityPattern is the app capability name grammar that
+// `tailscale serve --accept-app-caps` enforces (tailscale cmd/tailscale/cli
+// validAppCap): a fully qualified domain, a slash, then a name that may
+// contain further slashes.
+var tailscaleAppCapabilityPattern = regexp.MustCompile(`^([\pL\pN-]+\.)+[\pL\pN-]+/[\pL\pN-/]+$`)
 
 // NormalizeTailscaleLogin returns the exact case-insensitive login identity
 // used by Tailscale Serve. Forge accepts the email-shaped login names emitted
@@ -2043,8 +2173,14 @@ func (f *Fleet) Validate() error {
 		f.Hub.NodeID = strings.TrimSpace(f.Hub.NodeID)
 		f.Hub.Name = strings.TrimSpace(f.Hub.Name)
 		f.Hub.BaseURL = strings.TrimSpace(f.Hub.BaseURL)
-		if !validFleetNodeID(f.Hub.NodeID) {
+		f.Hub.EnrollmentSecretFile = strings.TrimSpace(f.Hub.EnrollmentSecretFile)
+		// A declared spoke learns the hub's node ID when it joins.
+		if (f.Hub.NodeID != "" || f.Hub.EnrollmentSecretFile == "") &&
+			!validFleetNodeID(f.Hub.NodeID) {
 			return errors.New("fleet.hub.node_id must be 32 lowercase hexadecimal characters")
+		}
+		if f.Hub.EnrollmentSecretFile != "" && role != FleetRoleSpoke {
+			return errors.New("fleet.hub.enrollment_secret_file is only valid when fleet.role is spoke")
 		}
 		baseURL, err := federation.CanonicalOrigin(f.Hub.BaseURL)
 		if err != nil {
@@ -2054,6 +2190,9 @@ func (f *Fleet) Validate() error {
 	}
 	if role == FleetRoleSpoke && len(f.Members) > 0 {
 		return errors.New("fleet.members is only valid when fleet.role is hub")
+	}
+	if err := f.validateDeclaredSpokes(role); err != nil {
+		return err
 	}
 	memberIDs := make(map[string]struct{}, len(f.Members))
 	memberOrigins := make(map[string]struct{}, len(f.Members))
@@ -2092,6 +2231,52 @@ func (f *Fleet) Validate() error {
 		}
 	}
 	return nil
+}
+
+func (f *Fleet) validateDeclaredSpokes(role FleetRole) error {
+	if role == FleetRoleSpoke && len(f.DeclaredSpokes) > 0 {
+		return errors.New("fleet.declared_spokes is only valid when fleet.role is hub")
+	}
+	names := make(map[string]struct{}, len(f.DeclaredSpokes))
+	origins := make(map[string]struct{}, len(f.DeclaredSpokes))
+	for index := range f.DeclaredSpokes {
+		spoke := &f.DeclaredSpokes[index]
+		spoke.Name = strings.TrimSpace(spoke.Name)
+		spoke.EnrollmentSecretFile = strings.TrimSpace(spoke.EnrollmentSecretFile)
+		if spoke.Name == "" {
+			return fmt.Errorf("fleet.declared_spokes[%d].name is required", index)
+		}
+		if spoke.EnrollmentSecretFile == "" {
+			return fmt.Errorf("fleet.declared_spokes[%d].enrollment_secret_file is required", index)
+		}
+		baseURL, err := federation.CanonicalOrigin(spoke.BaseURL)
+		if err != nil {
+			return fmt.Errorf("fleet.declared_spokes[%d].base_url: %w", index, err)
+		}
+		spoke.BaseURL = baseURL
+		if baseURL == f.BaseURL {
+			return fmt.Errorf("fleet.declared_spokes[%d].base_url is this hub's fleet.base_url", index)
+		}
+		if _, duplicate := names[spoke.Name]; duplicate {
+			return fmt.Errorf("fleet.declared_spokes contains duplicate name %q", spoke.Name)
+		}
+		names[spoke.Name] = struct{}{}
+		if _, duplicate := origins[baseURL]; duplicate {
+			return fmt.Errorf("fleet.declared_spokes contains duplicate origin %q", baseURL)
+		}
+		origins[baseURL] = struct{}{}
+	}
+	return nil
+}
+
+// DeclaredSpokeForOrigin returns the declared spoke at a canonical origin.
+func (f *Fleet) DeclaredSpokeForOrigin(origin string) (FleetDeclaredSpoke, bool) {
+	for _, spoke := range f.DeclaredSpokes {
+		if spoke.BaseURL == origin {
+			return spoke, true
+		}
+	}
+	return FleetDeclaredSpoke{}, false
 }
 
 func validFleetNodeID(nodeID string) bool {
@@ -2389,6 +2574,21 @@ func (c *Config) GitHubAppForHost(host string) (GitHubAppConfig, bool) {
 	return apps[0], true
 }
 
+// ValidateAgentEnv checks an agent's environment variables.
+func ValidateAgentEnv(env map[string]string) error {
+	for _, name := range slices.Sorted(maps.Keys(env)) {
+		if !procutil.IsShellIdentifier(name) {
+			return fmt.Errorf("env name %q must be a letter or underscore followed by letters, digits, or underscores", name)
+		}
+		// One line per value keeps the settings editor's NAME=value lines
+		// lossless.
+		if strings.ContainsAny(env[name], "\x00\r\n") {
+			return fmt.Errorf("env %s must be a single line without NUL bytes", name)
+		}
+	}
+	return nil
+}
+
 func (c *Config) validateAgents() error {
 	seen := make(map[string]struct{}, len(c.Agents))
 	for i := range c.Agents {
@@ -2416,6 +2616,9 @@ func (c *Config) validateAgents() error {
 			)
 		}
 		seen[agent.Key] = struct{}{}
+		if err := ValidateAgentEnv(agent.Env); err != nil {
+			return fmt.Errorf("config: agents[%d]: %w", i, err)
+		}
 
 		if !agent.EnabledOrDefault() {
 			continue
@@ -2451,6 +2654,11 @@ func (c *Config) validateQuickActions() error {
 			return fmt.Errorf("config: quick_actions[%d]: %w", i, err)
 		}
 		action.Prompt = prompt
+		options, err := NormalizeACPOptions(action.ACPOptions)
+		if err != nil {
+			return fmt.Errorf("config: quick_actions[%d]: acp_options: %w", i, err)
+		}
+		action.ACPOptions = options
 		labelKey := strings.ToLower(action.Label)
 		if _, ok := seen[labelKey]; ok {
 			return fmt.Errorf("config: duplicate quick action %q", action.Label)
@@ -2458,6 +2666,29 @@ func (c *Config) validateQuickActions() error {
 		seen[labelKey] = struct{}{}
 	}
 	return nil
+}
+
+// NormalizeACPOptions trims ACP session option IDs and values and refuses
+// blank ones. It returns nil for no options.
+func NormalizeACPOptions(options map[string]string) (map[string]string, error) {
+	if len(options) == 0 {
+		return nil, nil
+	}
+	normalized := make(map[string]string, len(options))
+	for id, value := range options {
+		id, value = strings.TrimSpace(id), strings.TrimSpace(value)
+		if id == "" {
+			return nil, errors.New("option ID is required")
+		}
+		if value == "" {
+			return nil, fmt.Errorf("option %q needs a value", id)
+		}
+		if _, ok := normalized[id]; ok {
+			return nil, fmt.Errorf("duplicate option %q", id)
+		}
+		normalized[id] = value
+	}
+	return normalized, nil
 }
 
 // normalizeQuickActionPrompt applies the initial agent message contract at
@@ -3439,6 +3670,16 @@ func (c *Config) normalizeTokenFilePaths(configDir string) {
 			configDir, c.GitHubApps[i].PrivateKeyPath,
 		)
 	}
+	if c.Fleet.Hub != nil {
+		c.Fleet.Hub.EnrollmentSecretFile = normalizeTokenFilePath(
+			configDir, c.Fleet.Hub.EnrollmentSecretFile,
+		)
+	}
+	for i := range c.Fleet.DeclaredSpokes {
+		c.Fleet.DeclaredSpokes[i].EnrollmentSecretFile = normalizeTokenFilePath(
+			configDir, c.Fleet.DeclaredSpokes[i].EnrollmentSecretFile,
+		)
+	}
 }
 
 func normalizeTokenFilePath(configDir, raw string) string {
@@ -3564,6 +3805,11 @@ func (c *Config) ParsedAllowedHosts() []HostKey {
 
 func (c *Config) DBPath() string {
 	return filepath.Join(c.DataDir, "forge.db")
+}
+
+// RoborevAuthKey returns the startup-only daemon credential. It is never serialized.
+func (c *Config) RoborevAuthKey() string {
+	return c.roborevAuthKey
 }
 
 // RoborevEndpoint returns the configured roborev daemon endpoint,
@@ -3734,7 +3980,7 @@ func (c *Config) IssueWorkspaceBranchSlugEnabled() bool {
 	}
 }
 
-func reposForSave(repos []Repo) []Repo {
+func reposForSave(repos []Repo, defaultGitHubHost string) []Repo {
 	if repos == nil {
 		return nil
 	}
@@ -3745,7 +3991,8 @@ func reposForSave(repos []Repo) []Repo {
 			out[i].Platform = ""
 		}
 		if out[i].PlatformOrDefault() == defaultPlatform &&
-			out[i].PlatformHost == defaultPlatformHost {
+			out[i].PlatformHost == defaultPlatformHost &&
+			defaultGitHubHost == defaultPlatformHost {
 			out[i].PlatformHost = ""
 		}
 	}
@@ -3799,6 +4046,46 @@ type configFile struct {
 	MCP                         MCP                      `toml:"mcp,omitempty"`
 	ExecutionWorker             ExecutionWorker          `toml:"execution_worker,omitempty"`
 	Devboxes                    Devboxes                 `toml:"devboxes,omitempty"`
+	Embeddings                  *embedconfig.Embedder    `toml:"embeddings,omitempty"`
+	LocalEmbeddings             string                   `toml:"local_embeddings,omitempty"`
+}
+
+// CheckSavable reports whether Save could replace the config at path. It
+// leaves the config unchanged but, like Save, creates a missing directory.
+func CheckSavable(path string) error {
+	file, err := createConfigReplacement(path)
+	if err != nil {
+		return err
+	}
+	return file.Abort()
+}
+
+// createConfigReplacement opens the temporary file that atomically replaces
+// the config at path. A symlinked config is written through to its target.
+func createConfigReplacement(path string) (*atomicfile.File, error) {
+	savePath := path
+	info, err := os.Lstat(path)
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, fmt.Errorf("resolving config symlink: %w", err)
+		}
+		savePath = resolved
+	} else if err != nil && !os.IsNotExist(err) {
+		return nil, fmt.Errorf("checking config path: %w", err)
+	}
+
+	dir := filepath.Dir(savePath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, fmt.Errorf("creating config directory: %w", err)
+		}
+	}
+	file, err := atomicfile.Create(savePath)
+	if err != nil {
+		return nil, fmt.Errorf("creating temp config: %w", err)
+	}
+	return file, nil
 }
 
 // Save writes the current config to the given path.
@@ -3823,7 +4110,7 @@ func (c *Config) Save(path string) error {
 		Port:                        cfg.Port,
 		AllowedHosts:                slices.Clone(cfg.AllowedHosts),
 		TrustReverseProxy:           cfg.TrustReverseProxy,
-		Repos:                       reposForSave(cfg.Repos),
+		Repos:                       reposForSave(cfg.Repos, cfg.DefaultPlatformHost),
 		RepoPresets:                 cloneRepoPresets(cfg.RepoPresets),
 		KataProjects:                slices.Clone(cfg.KataProjects),
 		Platforms:                   cfg.Platforms,
@@ -3851,6 +4138,11 @@ func (c *Config) Save(path string) error {
 		MCP:                         cfg.MCP,
 		ExecutionWorker:             cfg.ExecutionWorker,
 		Devboxes:                    cfg.Devboxes,
+		LocalEmbeddings:             cfg.LocalEmbeddings,
+	}
+	if cfg.Embeddings != (embedconfig.Embedder{}) {
+		embeddings := cfg.Embeddings
+		f.Embeddings = &embeddings
 	}
 	if cfg.DefaultPlatformHost == defaultPlatformHost {
 		f.DefaultPlatformHost = ""
@@ -3871,30 +4163,9 @@ func (c *Config) Save(path string) error {
 		f.IssueWorkspaceBranchStyle = cfg.IssueWorkspaceBranchStyle
 	}
 
-	savePath := path
-	info, err := os.Lstat(path)
-	if err == nil && info.Mode()&os.ModeSymlink != 0 {
-		resolved, err := filepath.EvalSymlinks(path)
-		if err != nil {
-			return fmt.Errorf("resolving config symlink: %w", err)
-		}
-		savePath = resolved
-	} else if err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("checking config path: %w", err)
-	}
-
-	dir := filepath.Dir(savePath)
-	if dir != "" && dir != "." {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return fmt.Errorf("creating config directory: %w", err)
-		}
-	}
-
-	// savePath is already resolved, so a symlinked config is written
-	// through to its target.
-	file, err := atomicfile.Create(savePath)
+	file, err := createConfigReplacement(path)
 	if err != nil {
-		return fmt.Errorf("creating temp config: %w", err)
+		return err
 	}
 	defer func() { _ = file.Abort() }()
 	if err := toml.NewEncoder(file).Encode(f); err != nil {
@@ -3926,6 +4197,9 @@ func (c *Config) copyForSave() Config {
 	cfg.DocFolders = slices.Clone(c.DocFolders)
 	cfg.Agents = slices.Clone(c.Agents)
 	cfg.QuickActions = slices.Clone(c.QuickActions)
+	for i := range cfg.QuickActions {
+		cfg.QuickActions[i].ACPOptions = maps.Clone(c.QuickActions[i].ACPOptions)
+	}
 	cfg.ExternalContext = slices.Clone(c.ExternalContext)
 	for i := range cfg.ExternalContext {
 		cfg.ExternalContext[i].Command = slices.Clone(c.ExternalContext[i].Command)
@@ -3936,6 +4210,7 @@ func (c *Config) copyForSave() Config {
 		cfg.Fleet.Hub = &hub
 	}
 	cfg.Fleet.Members = slices.Clone(c.Fleet.Members)
+	cfg.Fleet.DeclaredSpokes = slices.Clone(c.Fleet.DeclaredSpokes)
 	if cfg.SyncInterval == "" {
 		cfg.SyncInterval = defaultSyncInterval
 	}

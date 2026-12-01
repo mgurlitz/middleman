@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
@@ -33,10 +34,12 @@ import (
 	"go.kenn.io/forge/internal/gitclone"
 	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/githubapp"
+	"go.kenn.io/forge/internal/linekinds"
 	"go.kenn.io/forge/internal/mcpserver"
 	"go.kenn.io/forge/internal/profiler"
 	"go.kenn.io/forge/internal/ptyowner"
 	"go.kenn.io/forge/internal/runtimelock"
+	"go.kenn.io/forge/internal/semantic"
 	"go.kenn.io/forge/internal/server"
 	"go.kenn.io/forge/internal/server/authapi"
 	"go.kenn.io/forge/internal/server/fleetapi"
@@ -49,8 +52,8 @@ import (
 	"go.kenn.io/forge/internal/tokenauth"
 	"go.kenn.io/forge/internal/web"
 	"go.kenn.io/forge/platform"
+	"go.kenn.io/kit/agentsetup"
 	"go.kenn.io/kit/daemon"
-	oteltelemetry "go.kenn.io/kit/telemetry"
 )
 
 type splitLogHandler struct {
@@ -90,7 +93,7 @@ func bindDaemonListeners(cfg *config.Config) (net.Listener, net.Listener, error)
 	if err != nil {
 		return nil, nil, fmt.Errorf("listen on %s: %w", primaryAddr, err)
 	}
-	if !cfg.MCP.Enabled || cfg.MCPSharesMainListener() {
+	if cfg.MCPPort() == 0 || cfg.MCPSharesMainListener() {
 		return primary, nil, nil
 	}
 	mcpAddr := cfg.MCPListenAddr()
@@ -174,6 +177,9 @@ func runMain() int {
 	}()
 
 	if err := runCLI(cliArgs(os.Args), os.Stdout); err != nil {
+		if errors.Is(err, agentsetup.ErrNotReady) {
+			return 1
+		}
 		if exit, ok := errors.AsType[*ghcli.ExitError](err); ok {
 			return exit.Code
 		}
@@ -283,7 +289,7 @@ func writeVersion(stdout io.Writer, asJSON bool) error {
 	})
 }
 
-func runPtyOwner(root, session, cwd, commandJSON string) error {
+func runPtyOwner(root, session, cwd, commandJSON, keepEnv string) error {
 	if session == "" {
 		return errors.New("pty-owner session is required")
 	}
@@ -299,11 +305,23 @@ func runPtyOwner(root, session, cwd, commandJSON string) error {
 			return fmt.Errorf("parse pty-owner command-json: %w", err)
 		}
 	}
+	// Configured variables arrive in this environment; keeping them by name
+	// applies them after the owner strips credentials.
+	var extraEnv map[string]string
+	for name := range strings.SplitSeq(keepEnv, ",") {
+		if value, ok := os.LookupEnv(name); ok && name != "" {
+			if extraEnv == nil {
+				extraEnv = make(map[string]string)
+			}
+			extraEnv[name] = value
+		}
+	}
 	return ptyowner.RunOwner(context.Background(), ptyowner.Options{
-		Root:    root,
-		Session: session,
-		Cwd:     cwd,
-		Command: command,
+		Root:     root,
+		Session:  session,
+		Cwd:      cwd,
+		Command:  command,
+		ExtraEnv: extraEnv,
 	})
 }
 
@@ -357,7 +375,17 @@ func logRuntimeConfig(logger *slog.Logger, cfg *config.Config) {
 	)
 }
 
+func detachRuntimeSessionsForRestart(executionWorker bool) bool {
+	return executionWorker || cmp.Or(os.Getenv("KENN_FORGE_DEV_RESTART"), "1") == "1"
+}
+
 func run(opts serve.Options) error {
+	return runWithTelemetry(context.Background(), opts, func(opts telemetry.Options) telemetry.Client {
+		return telemetry.NewReporterOrDisabled(opts)
+	})
+}
+
+func runWithTelemetry(parent context.Context, opts serve.Options, newReporter func(telemetry.Options) telemetry.Client) error {
 	configPath := opts.ConfigPath
 	cfg, err := config.LoadOrCreateWithOverrides(configPath, opts.ConfigOverrides)
 	if err != nil {
@@ -385,7 +413,7 @@ func run(opts serve.Options) error {
 		)
 	}
 
-	lockHandle, err := runtimelock.Acquire(cfg.DataDir)
+	lockHandle, err := runtimelock.Acquire(parent, cfg.DataDir)
 	if err != nil {
 		if cerr, ok := errors.AsType[*runtimelock.CollisionError](err); ok {
 			runtimelock.FormatCollisionBanner(
@@ -405,7 +433,7 @@ func run(opts serve.Options) error {
 	}()
 
 	ctx, stopSignals := signal.NotifyContext(
-		context.Background(),
+		parent,
 		syscall.SIGINT,
 		syscall.SIGTERM,
 	)
@@ -447,15 +475,10 @@ func run(opts serve.Options) error {
 	if err != nil {
 		return err
 	}
-	mcpListenAddr := ""
-	mcpURL := ""
-	if mcpLn != nil {
-		mcpListenAddr = mcpLn.Addr().String()
-		mcpURL = "http://" + mcpListenAddr + "/mcp"
-	} else if cfg.MCP.Enabled {
-		// The main listener already accepts the companion's loopback address.
-		mcpListenAddr = cfg.MCPListenAddr()
-		mcpURL = "http://" + mcpListenAddr + cfg.BasePath + "mcp"
+	mcpListenAddr := cfg.MCPListenAddr()
+	mcpURL := cfg.MCPURL()
+	if cfg.MCP.Enabled == nil && cfg.MCPEnabled() {
+		slog.Info("MCP companion enabled by default; set [mcp] enabled = false to disable", "url", mcpURL)
 	}
 	closeListeners := func() {
 		_ = ln.Close()
@@ -496,9 +519,10 @@ func run(opts serve.Options) error {
 	}
 	daemonAccess := authapi.DaemonAccessOptions{
 		Token: authToken, RequireAPIAuth: cfg.API.RequireAuth,
-		ProofHandler:          daemonProofHandler,
-		TailscaleServeEnabled: cfg.API.TailscaleServe.Enabled,
-		TailscaleServeUsers:   cfg.API.TailscaleServe.AllowedUsers,
+		ProofHandler:                daemonProofHandler,
+		TailscaleServeEnabled:       cfg.API.TailscaleServe.Enabled,
+		TailscaleServeUsers:         cfg.API.TailscaleServe.AllowedUsers,
+		TailscaleServeAppCapability: cfg.API.TailscaleServe.AppCapability,
 	}
 
 	startupOptions := server.ServerOptions{DaemonAccess: daemonAccess, MCPURL: mcpURL, ExecutionWorker: cfg.ExecutionWorker.Enabled}
@@ -596,9 +620,13 @@ func run(opts serve.Options) error {
 	var srv *server.Server
 	var mcpSrv *mcpserver.Server
 	var syncer *ghclient.Syncer
-	var telemetryReporter *telemetry.Reporter
+	var providerPlane *providerControlPlane
+	var hostRecovery *providerHostRecovery
+	var telemetryReporter telemetry.Client
+	var setup *setupFinished
 	var profilerSrv *profiler.Server
 	var backgroundLoops *backgroundLoopHandle
+	var semanticIndexer *semantic.Indexer
 	defer func() {
 		if err := waitForRuntimeShutdownDelay(); err != nil {
 			slog.Warn("test shutdown delay", "err", err)
@@ -648,6 +676,13 @@ func run(opts serve.Options) error {
 					if telemetryReporter == nil {
 						return nil
 					}
+					if setup != nil {
+						ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
+						if err := setup.capture(ctx); err != nil {
+							slog.Debug("capture setup finished", "err", err)
+						}
+						cancel()
+					}
 					return telemetryReporter.Close()
 				},
 				CloseMCP: func() error {
@@ -657,10 +692,20 @@ func run(opts serve.Options) error {
 					return mcpSrv.Close()
 				},
 				CloseDatabase: func() error {
-					if database == nil {
-						return nil
+					var err error
+					if semanticIndexer != nil {
+						err = semanticIndexer.Close()
 					}
-					return database.Close()
+					if database == nil {
+						return err
+					}
+					if providerPlane != nil {
+						providerPlane.flushRateTrackers()
+					}
+					if hostRecovery != nil {
+						hostRecovery.flushRateTrackers()
+					}
+					return errors.Join(err, database.Close())
 				},
 			},
 		) {
@@ -736,19 +781,6 @@ func run(opts serve.Options) error {
 			)
 		},
 	})
-	spokeStartup := federationSpokeStartup{}
-	if federationEnrollments != nil {
-		spokeStartup = activateFederationSpokeAtStartup(
-			ctx, database, cfg, runtimeIdentity.LockMetadata.NodeID,
-			federationEnrollments, federationCredentials, nil,
-		)
-	}
-	if cfg.Fleet.RoleOrDefault() == config.FleetRoleSpoke && !spokeStartup.Active() {
-		slog.Warn(
-			"fleet spoke started with local execution only",
-			"state", spokeStartup.State, "reason", spokeStartup.Reason,
-		)
-	}
 	var identityResolver ghclient.IdentityResolver
 	if !opts.DisableSync {
 		identityResolver = ghclient.HTTPIdentityResolver{}
@@ -776,11 +808,34 @@ func run(opts serve.Options) error {
 	}
 	configureCloneTransportPolicy(cloneMgr, cfg)
 
+	// Preparation checks Git credential routes, so a declared spoke joins
+	// once the clone manager exists.
+	spokeStartup := federationSpokeStartup{}
+	if federationEnrollments != nil {
+		spokeStartup, err = startFederationSpoke(ctx, declaredSpokeStartup{
+			database: database, cfg: cfg, configPath: configPath,
+			nodeID:      runtimeIdentity.LockMetadata.NodeID,
+			enrollments: federationEnrollments, credentials: federationCredentials,
+			clones: cloneMgr,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if cfg.Fleet.RoleOrDefault() == config.FleetRoleSpoke && !spokeStartup.Active() {
+		slog.Warn(
+			"fleet spoke started with local execution only",
+			"state", spokeStartup.State, "reason", spokeStartup.Reason,
+		)
+	}
+
 	var archiveService *archive.Service
 	var repos []ghclient.RepoRef
 	var startupRouters map[string]*ghclient.HostRouter
+	var hostRecoveryLoops []func(context.Context)
 	if controlPlanes.Provider != nil {
 		controlPlane := controlPlanes.Provider
+		providerPlane = controlPlane
 		startupRouters = controlPlane.githubRouters
 		syncer = ghclient.NewSyncerWithRegistry(
 			controlPlane.registry, database, cloneMgr, nil,
@@ -800,7 +855,7 @@ func run(opts serve.Options) error {
 		syncer.SetWatchInterval(cfg.ActivePRRefreshDuration())
 		syncer.SetActiveMRWindow(cfg.ActivePRWindowDuration())
 		syncer.SetActiveMRRefreshPolicy(cfg.ActivePRHotWindowDuration(), cfg.ActivePRWarmRefreshDuration())
-		syncer.SetPreferGitHubNativeStacks(cfg.PullRequests.PreferGitHubNativeStacks)
+		syncer.SetPreferGitHubNativeStacks(cfg.PullRequests.GitHubNativeStacksEnabled())
 		syncer.SetFetchers(controlPlane.fetchers)
 		syncer.SetGitHubRouters(controlPlane.githubRouters)
 		syncer.SetRatePrincipalLabels(controlPlane.ratePrincipalLabels)
@@ -819,14 +874,28 @@ func run(opts serve.Options) error {
 		if err := syncer.SetReposWithContext(ctx, repos, false); err != nil {
 			return fmt.Errorf("prepare archive repositories: %w", err)
 		}
+		if len(controlPlanes.HostFailures) > 0 {
+			hostRecovery = &providerHostRecovery{
+				database: database, set: tokenSources,
+				factories: defaultProviderFactories(), resolver: identityResolver,
+				syncer: syncer, quota: controlPlane.quotaRegistry,
+				git: controlPlanes.GitRoutes, now: time.Now, wait: waitUntil,
+			}
+			for key, err := range controlPlanes.HostFailures {
+				if loop := hostRecovery.begin(key, err); loop != nil {
+					hostRecoveryLoops = append(hostRecoveryLoops, loop)
+				}
+			}
+		}
 	}
 
-	telemetryReporter = telemetry.NewReporterOrDisabled(telemetry.Options{
+	telemetryReporter = newReporter(telemetry.Options{
 		Database:        database,
 		DailyClaimsPath: filepath.Join(cfg.DataDir, "telemetry-daily.json"),
 		Version:         version,
 		Commit:          commit,
 	})
+	wireSyncFailed(syncer, telemetryReporter)
 	if telemetryReporter.Enabled() {
 		repoCount := func() int {
 			if syncer == nil {
@@ -838,6 +907,15 @@ func run(opts serve.Options) error {
 			slog.Warn("capture telemetry event", "err", err)
 		}
 		startTelemetryHeartbeat(backgroundLoops, telemetryReporter, repoCount)
+	}
+
+	// Only the provider owner syncs pull requests and issues, so only it
+	// embeds them; spokes forward semantic list requests to their hub.
+	if syncer != nil {
+		semanticIndexer, err = openSemanticSearch(ctx, cfg, database, defaultLocalEmbeddingDeps())
+		if err != nil {
+			slog.Warn("semantic search disabled", "err", err)
+		}
 	}
 
 	var devboxConnections *devbox.Connections
@@ -861,7 +939,7 @@ func run(opts serve.Options) error {
 			FederationSpokeUnavailableReason: spokeStartup.Reason,
 			MaintainFederationSpokeActivation: func(ctx context.Context) {
 				maintainFederationSpokeActivation(
-					ctx, federationEnrollments, federationCredentials, nil,
+					ctx, database, federationEnrollments, federationCredentials, nil,
 				)
 			},
 			MCPURL:                          mcpURL,
@@ -871,10 +949,13 @@ func run(opts serve.Options) error {
 			Telemetry:                       telemetryReporter,
 			TokenSources:                    tokenSources,
 			Archive:                         archiveService,
-			DetachRuntimeSessionsForRestart: cfg.ExecutionWorker.Enabled || os.Getenv("KENN_FORGE_DEV_RESTART") == "1",
+			SemanticSearch:                  semanticIndexer,
+			DetachRuntimeSessionsForRestart: detachRuntimeSessionsForRestart(cfg.ExecutionWorker.Enabled),
 		},
 	)
+	srv.ReconcileDeclaredSpokes(ctx)
 	srv.AttachHTTPServer(httpSrv, ln)
+	setup = startSetupFinished(backgroundLoops, cfg.ExecutionWorker.Enabled, database, telemetryReporter, srv.HasSetupWork)
 	slog.Debug(
 		"server initialized",
 		"base_path", cfg.BasePath,
@@ -890,13 +971,26 @@ func run(opts serve.Options) error {
 		syncer.SetOnWatchedMRSyncCompleted(func() {
 			srv.Hub().Broadcast(syncevents.Event{Type: "data_changed", Data: struct{}{}})
 		})
-		syncer.SetOnSyncCompleted(
-			fleetapi.WorktreeLinksSyncHook(
-				ctx, database, syncer,
-				srv.Fleet().NotifyWorktreeLinksChanged,
-				stacks.SyncCompletedHook(ctx, database, nil),
-			),
+		wireRepoSynced(ctx, syncer, database, srv.Hub())
+		syncCompleted := fleetapi.WorktreeLinksSyncHook(
+			ctx, database, syncer,
+			srv.Fleet().NotifyWorktreeLinksChanged,
+			stacks.DetectionHook(ctx, database, nil),
 		)
+		// A sync can fetch the commits of new diffs, so line counting runs
+		// after each one.
+		lineKinds := linekinds.New(database, cloneMgr)
+		syncer.SetOnSyncCompleted(func(results []ghclient.RepoSyncResult) {
+			syncCompleted(results)
+			lineKinds.Wake()
+			if semanticIndexer != nil {
+				semanticIndexer.Wake()
+			}
+		})
+		backgroundLoops.start(lineKinds.Run)
+		if semanticIndexer != nil {
+			backgroundLoops.start(semanticIndexer.Run)
+		}
 		if !opts.DisableSync && cfg.Relay.URL != "" {
 			backgroundLoops.start(func(runCtx context.Context) {
 				syncer.RunRelay(runCtx, ghclient.RelayOptions{URL: cfg.Relay.URL, Client: relayHTTPClient()})
@@ -907,19 +1001,11 @@ func run(opts serve.Options) error {
 		}
 	}
 
-	otelShutdown, err := oteltelemetry.Init(ctx)
+	stopTelemetry, err := initTelemetry(ctx, "kenn-forge")
 	if err != nil {
 		return err
 	}
-	defer func() {
-		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(), shutdownbudget.OpenTelemetry,
-		)
-		defer cancel()
-		if err := otelShutdown(shutdownCtx); err != nil {
-			slog.Warn("telemetry shutdown failed", "err", err)
-		}
-	}()
+	defer stopTelemetry()
 
 	srv.SetBuildInfo(buildInfo)
 	mcpSrv, err = mcpserver.New(mcpserver.Options{
@@ -930,8 +1016,7 @@ func run(opts serve.Options) error {
 		return fmt.Errorf("initialize MCP server: %w", err)
 	}
 	agentMCPSwitcher.Swap(mcpSrv.HTTPHandler())
-	switcher.Swap(srv)
-	if mcpListenAddr != "" {
+	if cfg.MCPEnabled() {
 		srv.SetTailnetMCPHandler(mainMCPGate.Wrap(mcpSrv.TailnetHTTPHandler()))
 	}
 	if mcpSwitcher != nil {
@@ -939,6 +1024,7 @@ func run(opts serve.Options) error {
 	} else if mcpListenAddr != "" {
 		srv.SetLocalMCPHandler(mainMCPGate.Wrap(mcpSrv.HTTPHandler()), mcpGuard)
 	}
+	switcher.Swap(srv)
 
 	if syncer != nil && !opts.DisableSync {
 		backgroundLoops.start(func(runCtx context.Context) {
@@ -949,6 +1035,18 @@ func run(opts serve.Options) error {
 			}
 			syncer.Start(runCtx)
 		})
+		if hostRecovery != nil {
+			hostRecovery.withConfig = srv.WithConfig
+			hostRecovery.restartRequired = func(current *config.Config, kind platform.Kind, host string) bool {
+				return srv.ProviderHostRestartRequired(current, string(kind), host)
+			}
+			hostRecovery.onStarted = func(runCtx context.Context, kind platform.Kind, host string) {
+				resolveStartedProviderHost(runCtx, srv, syncer, database, kind, host)
+			}
+			for _, loop := range hostRecoveryLoops {
+				backgroundLoops.start(loop)
+			}
+		}
 	}
 
 	select {
@@ -959,6 +1057,25 @@ func run(opts serve.Options) error {
 		return fmt.Errorf("profiler: %w", err)
 	case err := <-errCh:
 		return fmt.Errorf("server: %w", err)
+	}
+}
+
+// resolveStartedProviderHost resolves the configured repositories again now
+// that a provider host started late, so its globs expand and its credential
+// aliases register. The next scheduled pass syncs them, which keeps airplane
+// mode in force.
+func resolveStartedProviderHost(
+	ctx context.Context,
+	srv *server.Server,
+	syncer *ghclient.Syncer,
+	database *db.DB,
+	kind platform.Kind,
+	host string,
+) {
+	if err := srv.InitializeProviderRepositories(ctx, func(resolveCtx context.Context, current *config.Config) []ghclient.RepoRef {
+		return resolveProviderRepos(resolveCtx, current, syncer.SyncRegistry(), database, syncer.GitHubRouters())
+	}); err != nil {
+		slog.Warn("resolve repositories of started provider host", "platform", kind, "host", host, "err", err)
 	}
 }
 

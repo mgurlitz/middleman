@@ -7,11 +7,21 @@
   import type { AppExecution } from "../../app/runtime.js";
   import { getStores, getNavigate, getSidebar } from "../../context.js";
   import IssueItem from "./IssueItem.svelte";
+  import ItemActionsMenu from "./ItemActionsMenu.svelte";
+  import type { MenuAnchorPoint } from "@kenn-io/kit-ui";
+  import type { ListItemTarget } from "../../stores/item-actions.js";
+  import { createRangeSelection, isSelectAllShortcut } from "../../utils/range-selection.svelte.js";
   import GroupedSidebarSection from "../shared/GroupedSidebarSection.svelte";
+  import ListEndItem from "./ListEndItem.svelte";
+  import ListCountChip from "./ListCountChip.svelte";
+  import LabelFilterMenu from "../shared/LabelFilterMenu.svelte";
+  import { rememberedLabelChoices } from "../../utils/label-filter.js";
+  import { getGlobalRepo } from "../../stores/filter.svelte.js";
+  import { issueListFilterMenu } from "../shared/list-filter-menus.js";
   import {
-    Chip,
     FilterDropdown,
     ScrollBox,
+    showListTop,
     SidebarToggle,
     StatusDot,
   } from "@kenn-io/kit-ui";
@@ -40,14 +50,9 @@
 
   const { sidebarWidth = 340 }: Props = $props();
 
-  const issueStateOptions = ["open", "closed", "all"] as const;
-  const groupingOptions = [
-    { byRepo: true, label: "By Repo" },
-    { byRepo: false, label: "All" },
-  ];
-  // Playwright-measured with a buffered "9999 issues" count label and the
-  // icon-only visibility control: the full issue filter row first fits at 402px.
-  const COMPACT_FILTER_MAX_WIDTH = 401;
+  // Playwright-measured in Inter with a buffered "9999 issues" count label and
+  // the icon-only visibility control: the full issue filter row first fits at 442px.
+  const COMPACT_FILTER_MAX_WIDTH = 441;
 
   let searchInput = $state(issues.getIssueSearchQuery() ?? "");
   let searchExecution: AppExecution<void, never> | null = null;
@@ -69,7 +74,7 @@
       pollWhileVisible(Effect.sync(issues.loadIssues), "15 seconds", { immediate: true }),
       { operation: "poll issue sidebar", safeContext: {}, onFailure: () => {} },
     ));
-    const unsubscribeSync = sync.subscribeSyncComplete(issues.loadIssues);
+    const unsubscribeSync = sync.subscribeSyncCompleteWithoutLiveUpdates(issues.loadIssues);
 
     return () => {
       execution.interrupt();
@@ -79,135 +84,36 @@
 
   onDestroy(() => searchExecution?.interrupt());
 
+  function applySearch(value: string, submitted = false): void {
+    if (submitted) searchExecution?.interrupt();
+    issues.setIssueSearchQuery(value.trim() === "" ? undefined : value.trim());
+    issues.loadIssues(undefined, { submitted: submitted && value.trim() !== "" });
+  }
+
   function onSearchInput(value: string): void {
     searchInput = value;
-
+    issues.searchTextChanged();
     searchExecution?.interrupt();
     searchExecution = runtime.runCommand(
       Effect.sleep("300 millis").pipe(
         Effect.andThen(Effect.sync(() => {
-          issues.setIssueSearchQuery(value.trim() === "" ? undefined : value.trim());
-          issues.loadIssues();
+          applySearch(value);
         })),
       ),
       { operation: "debounce issue sidebar search", safeContext: {}, onFailure: () => {} },
     );
   }
 
-  function issueStateLabel(state: string): string {
-    if (state === "open") return "Open";
-    if (state === "closed") return "Closed";
-    return "All";
-  }
-
-  function setIssueState(state: string): void {
-    issues.setIssueFilterState(state);
-    issues.loadIssues();
-  }
-
-  function resetCompactView(): void {
-    const reloadIssues = issues.getIssueFilterState() !== "open"
-      || issues.getInvolvesMe()
-      || issues.getUnassigned()
-      || issues.getReferencedByPR();
-    if (issues.getIssueFilterState() !== "open") issues.setIssueFilterState("open");
-    grouping.setGroupByRepo(true);
-    grouping.setHideOrgName(false);
-    if (issues.getHideBots()) void issues.setHideBots(false);
-    issues.setInvolvesMe(false);
-    issues.setUnassigned(false);
-    issues.setReferencedByPR(false);
-    if (reloadIssues) issues.loadIssues();
-  }
-
-  function resetVisibility(): void {
-    grouping.setHideOrgName(false);
-    if (issues.getHideBots()) void issues.setHideBots(false);
-    const reloadIssues = issues.getInvolvesMe() || issues.getUnassigned() || issues.getReferencedByPR();
-    issues.setInvolvesMe(false);
-    issues.setUnassigned(false);
-    issues.setReferencedByPR(false);
-    if (reloadIssues) {
-      issues.loadIssues();
-    }
-  }
-
-  const visibilityFilterSection = $derived({
-    title: "Visibility",
-    items: [
-      {
-        id: "involves-me",
-        label: "Involves me",
-        active: issues.getInvolvesMe(),
-        onSelect: () => {
-          issues.setInvolvesMe(!issues.getInvolvesMe());
-          issues.loadIssues();
-        },
-      },
-      {
-        id: "unassigned",
-        label: "Unassigned",
-        active: issues.getUnassigned(),
-        onSelect: () => {
-          issues.setUnassigned(!issues.getUnassigned());
-          issues.loadIssues();
-        },
-      },
-      ...(issues.canFilterReferencedByPR() ? [{
-        id: "referenced-by-pr",
-        label: "Referenced by PR",
-        active: issues.getReferencedByPR(),
-        onSelect: () => {
-          issues.setReferencedByPR(!issues.getReferencedByPR());
-          issues.loadIssues();
-        },
-      }] : []),
-      {
-        id: "hide-org-name",
-        label: "Hide org name",
-        active: grouping.getHideOrgName(),
-        onSelect: () => grouping.setHideOrgName(!grouping.getHideOrgName()),
-      },
-      {
-        id: "hide-bot-authored-issues",
-        label: "Hide bot-authored issues",
-        active: issues.getHideBots(),
-        onSelect: () => void issues.setHideBots(!issues.getHideBots()),
-      },
-    ],
-  });
-
-  const compactFilterSections = $derived.by(() => [
-    {
-      title: "State",
-      items: issueStateOptions.map((state) => ({
-        id: `state-${state}`,
-        label: issueStateLabel(state),
-        active: issues.getIssueFilterState() === state,
-        onSelect: () => setIssueState(state),
-      })),
-    },
-    {
-      title: "Group",
-      items: groupingOptions.map((option) => ({
-        id: `group-${option.byRepo ? "byRepo" : "all"}`,
-        label: option.label,
-        active: grouping.getGroupByRepo() === option.byRepo,
-        onSelect: () => grouping.setGroupByRepo(option.byRepo),
-      })),
-    },
-    visibilityFilterSection,
-  ]);
-
-  const hasCompactFilterChanges = $derived(
-    issues.getIssueFilterState() !== "open"
-      || !grouping.getGroupByRepo()
-      || grouping.getHideOrgName()
-      || issues.getHideBots()
-      || issues.getInvolvesMe()
-      || issues.getUnassigned()
-      || issues.getReferencedByPR(),
+  const issueLabelChoices = rememberedLabelChoices(issues.getIssues, issues.getLabelFilters, () =>
+    JSON.stringify([issues.getIssueFilterState(), issues.getIssueSearchQuery(), getGlobalRepo()]),
   );
+  const labelChoices = $derived(issueLabelChoices());
+  const filterMenu = $derived(issueListFilterMenu({
+    issues,
+    grouping,
+    labelMenu: labelFilterMenu,
+    reload: () => issues.loadIssues(),
+  }));
   const useCompactFilters = $derived(
     sidebarWidth <= COMPACT_FILTER_MAX_WIDTH,
   );
@@ -248,6 +154,7 @@
   // Mount rows progressively so large result sets do not block the main
   // thread on every filter change. The budget resets when the query changes.
   const renderViewKey = $derived(JSON.stringify([
+    getGlobalRepo(),
     issues.getIssueFilterState(),
     issues.getIssueSearchQuery(),
     issues.getIssueFilterStarred(),
@@ -255,8 +162,14 @@
     issues.getUnassigned(),
     issues.getReferencedByPR(),
     issues.getHideBots(),
+    [...issues.getLabelFilters()],
     grouping.getGroupByRepo(),
   ]));
+  let listViewport = $state<HTMLDivElement>();
+  $effect(() => {
+    void renderViewKey;
+    if (listViewport) showListTop(listViewport);
+  });
   let renderBudget = $derived.by(() => {
     void renderViewKey;
     return INITIAL_RENDER_BUDGET;
@@ -276,7 +189,7 @@
   const selectedDisplayIndex = $derived.by(() => {
     if (issues.getSelectedIssue() === null) return -1;
     const ordered = displayGroups === null
-      ? issues.getIssues()
+      ? issues.getFilteredIssues()
       : displayGroups.flatMap((group) => (group.collapsed ? [] : group.items));
     return ordered.findIndex((issue) => isSelected(routeRefForIssue(issue)));
   });
@@ -285,37 +198,100 @@
   const renderedGroups = $derived(
     displayGroups === null ? null : applyGroupRenderBudget(displayGroups, mountBudget),
   );
-  const renderedFlatIssues = $derived(issues.getIssues().slice(0, mountBudget));
+  const renderedFlatIssues = $derived(issues.getFilteredIssues().slice(0, mountBudget));
   const hasUnmountedRows = $derived(
-    renderedGroups === null ? issues.getIssues().length > mountBudget : renderedGroups.truncated,
+    renderedGroups === null ? issues.getFilteredIssues().length > mountBudget : renderedGroups.truncated,
   );
 
   function revealMoreRows(): void {
     renderBudget = mountBudget + RENDER_BUDGET_STEP;
   }
+
+  // On-screen order: issues in collapsed groups or not yet mounted are not
+  // selectable, so a range never reaches issues the user cannot see.
+  const renderedIssues = $derived(
+    renderedGroups === null
+      ? renderedFlatIssues
+      : renderedGroups.groups.flatMap((group) => (group.collapsed ? [] : group.items)),
+  );
+  const issueSelection = createRangeSelection<Issue>({
+    rows: () => renderedIssues,
+    key: (issue) => String(issue.ID),
+    openedKey: () => {
+      const opened = renderedIssues.find((issue) => isSelected(routeRefForIssue(issue)));
+      return opened ? String(opened.ID) : null;
+    },
+  });
+  let contextMenu = $state.raw<{
+    targets: ListItemTarget[];
+    anchor: MenuAnchorPoint;
+    row: HTMLElement | undefined;
+  } | null>(null);
+  let contextMenuOpen = $state(false);
+
+  function handleRowClick(event: MouseEvent, issue: Issue): void {
+    if (issueSelection.activate(event, issue)) handleSelect(routeRefForIssue(issue));
+  }
+
+  function openContextMenu(event: MouseEvent, issue: Issue): void {
+    event.preventDefault();
+    // Right-clicking outside the selection acts on that issue alone.
+    const multi = issueSelection.selected.length > 1 && issueSelection.has(issue);
+    if (!multi) issueSelection.clear();
+    contextMenu = {
+      targets: (multi ? issueSelection.selected : [issue]).map((item) => ({ kind: "issue", item })),
+      anchor: { x: event.clientX, y: event.clientY },
+      row: event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined,
+    };
+    contextMenuOpen = true;
+  }
+
+  // Menu actions change items on the provider; the open issue reloads too,
+  // in case it was one of them.
+  function reloadAfterItemAction(): void {
+    issues.loadIssues();
+    runtime.runCommand(issues.refreshActiveIssueDetailEffect(), {
+      operation: "refresh issue detail after list action",
+      safeContext: {},
+      onFailure: () => {},
+    });
+  }
+
+  function handleSelectionKeys(event: KeyboardEvent): void {
+    if (event.key === "Escape" && issueSelection.active) {
+      event.preventDefault();
+      issueSelection.clear();
+    } else if (isSelectAllShortcut(event)) {
+      event.preventDefault();
+      issueSelection.selectAll();
+    }
+  }
 </script>
 
-<div class="issue-list">
+{#snippet labelFilterMenu()}
+  <LabelFilterMenu
+    choices={labelChoices}
+    oncycle={(name) => issues.cycleLabelFilter(name)}
+    emptyText="No labels on loaded issues"
+  />
+{/snippet}
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="issue-list" onkeydown={handleSelectionKeys}>
   <div class="filter-bar" class:filter-bar--compact={useCompactFilters}>
-    <Chip size="xs" tone="muted" uppercase={false} class="list-count-chip">
-      {issues.getIssues().length} issues
-    </Chip>
+    <ListCountChip
+      count={issues.getFilteredIssues().length}
+      capped={issues.isIssueListCapped()}
+      noun="issues"
+    />
     <div class="state-toggle">
-      {#each issueStateOptions as s (s)}
-        <button
-          class="state-btn"
-          class:state-btn--active={issues.getIssueFilterState() === s}
-          onclick={() => setIssueState(s)}
-        >{issueStateLabel(s)}</button>
+      {#each filterMenu.state.items as item (item.id)}
+        <button class="state-btn" class:state-btn--active={item.active} onclick={item.onSelect}>{item.shortLabel}</button>
       {/each}
     </div>
     <div class="group-toggle">
-      {#each groupingOptions as option (option.label)}
-        <button
-          class="group-btn"
-          class:group-btn--active={grouping.getGroupByRepo() === option.byRepo}
-          onclick={() => grouping.setGroupByRepo(option.byRepo)}
-        >{option.label}</button>
+      {#each filterMenu.group.items as item (item.id)}
+        <button class="group-btn" class:group-btn--active={item.active} onclick={item.onSelect}>{item.shortLabel}</button>
       {/each}
     </div>
     <div class="compact-filter-menu">
@@ -323,11 +299,11 @@
         label="Filters"
         title="Filters"
         icon="more"
-        active={hasCompactFilterChanges}
+        active={filterMenu.changed}
         showBadge={false}
-        sections={compactFilterSections}
+        sections={filterMenu.sections}
         resetLabel="Reset view"
-        onReset={resetCompactView}
+        onReset={filterMenu.reset}
         minWidth="160px"
       />
     </div>
@@ -335,15 +311,11 @@
       <FilterDropdown
         label="Visibility"
         title="Issue visibility"
-        active={grouping.getHideOrgName()
-          || issues.getHideBots()
-          || issues.getInvolvesMe()
-          || issues.getUnassigned()
-          || issues.getReferencedByPR()}
+        active={filterMenu.filterCount > 0}
         showBadge={false}
-        sections={[visibilityFilterSection]}
+        sections={filterMenu.filterSections}
         resetLabel="Reset visibility"
-        onReset={resetVisibility}
+        onReset={filterMenu.clearFilters}
         minWidth="180px"
       />
     </div>
@@ -363,15 +335,16 @@
         placeholder="Search issues..."
         ariaLabel="Search issues"
         oninput={onSearchInput}
+        onsubmit={(value) => applySearch(value, true)}
       />
     </div>
     <button
       class="star-filter-btn"
-      class:star-filter-btn--active={issues.getIssueFilterStarred()}
-      onclick={() => { issues.setIssueFilterStarred(!issues.getIssueFilterStarred()); issues.loadIssues(); }}
-      title={issues.getIssueFilterStarred() ? "Show all" : "Show starred only"}
+      class:star-filter-btn--active={filterMenu.starred.active}
+      onclick={filterMenu.starred.onSelect}
+      title={filterMenu.starred.active ? "Show all" : "Show starred only"}
     >
-      {#if issues.getIssueFilterStarred()}
+      {#if filterMenu.starred.active}
         <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
           <path d="M8 .25a.75.75 0 01.673.418l1.882 3.815 4.21.612a.75.75 0 01.416 1.279l-3.046 2.97.719 4.192a.75.75 0 01-1.088.791L8 12.347l-3.766 1.98a.75.75 0 01-1.088-.79l.72-4.194L.818 6.374a.75.75 0 01.416-1.28l4.21-.611L7.327.668A.75.75 0 018 .25z"/>
         </svg>
@@ -386,7 +359,7 @@
   {#if issues.getIssueFilterState() !== "open"}
     <p class="state-note">Showing items closed after kenn-forge began tracking them</p>
   {/if}
-  <ScrollBox class="list-body" label="Issues">
+  <ScrollBox class="list-body" label="Issues" bind:viewport={listViewport}>
     {#if settings.isSettingsLoaded() && !settings.hasConfiguredRepos()}
       <p class="state-message">No repositories configured.<br />
         <button class="settings-link" onclick={() => navigate("/settings")}>Add one in Settings</button></p>
@@ -401,7 +374,9 @@
       </div>
     {:else if issues.getIssues().length === 0 && !sync.getSyncState()?.last_run_at}
       <p class="state-message">Waiting for first sync…</p>
-    {:else if issues.getIssues().length === 0}
+    {:else if issues.getFilteredIssues().length === 0 && !issues.isIssueListCapped() && filterMenu.filterCount > 0}
+      <p class="state-message">No issues match these filters.</p>
+    {:else if issues.getIssues().length === 0 && !issues.isIssueListCapped()}
       <p class="state-message">No issues found.</p>
     {:else}
       {#if renderedGroups !== null}
@@ -415,7 +390,8 @@
           }) : repo}
           <GroupedSidebarSection
             label={repoLabel}
-            {count}
+            isPrivate={repoIssues[0]?.repo.private}
+            count={issues.isIssueListCapped() ? `${count}+` : count}
             {collapsed}
             onclick={() => collapsedRepos.toggle("issues", repo)}
           >
@@ -432,7 +408,9 @@
                   })}
                   showRepo={false}
                   selected={isSelected(issueRef)}
-                  onclick={() => handleSelect(issueRef)}
+                  multiSelected={issueSelection.has(issue)}
+                  onclick={(event) => handleRowClick(event, issue)}
+                  oncontextmenu={(event) => openContextMenu(event, issue)}
                 />
               {/each}
           </GroupedSidebarSection>
@@ -451,7 +429,9 @@
             })}
             showRepo={true}
             selected={isSelected(issueRef)}
-            onclick={() => handleSelect(issueRef)}
+            multiSelected={issueSelection.has(issue)}
+            onclick={(event) => handleRowClick(event, issue)}
+            oncontextmenu={(event) => openContextMenu(event, issue)}
           />
         {/each}
       {/if}
@@ -460,6 +440,9 @@
           <div class="render-sentinel" aria-hidden="true" {@attach revealWhenNear(revealMoreRows)}></div>
         {/key}
       {/if}
+    {/if}
+    {#if !hasUnmountedRows && issues.isIssueListCapped()}
+      <ListEndItem rows={issues.getMoreRows()} more={true} idle={!issues.isIssuesLoading()} label="issues" onmore={issues.loadMoreIssues} />
     {/if}
   </ScrollBox>
   <div class="sidebar-footer">
@@ -470,6 +453,16 @@
 
   </div>
 </div>
+
+<ItemActionsMenu
+  bind:open={contextMenuOpen}
+  anchor={contextMenu?.anchor}
+  returnFocus={contextMenu?.row}
+  targets={contextMenu?.targets ?? []}
+  onChanged={reloadAfterItemAction}
+  selectionActive={issueSelection.active}
+  onClearSelection={() => issueSelection.clear()}
+/>
 
 <style>
   .render-sentinel {
@@ -529,10 +522,6 @@
 
   .star-filter-btn--active {
     color: var(--accent-amber);
-  }
-
-  :global(.list-count-chip) {
-    flex-shrink: 0;
   }
 
   .state-message {

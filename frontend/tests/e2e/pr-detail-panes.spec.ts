@@ -132,7 +132,6 @@ async function mockSplitViewPR(page: Page): Promise<void> {
         ClosedAt: null,
         MergeableState: "clean",
         DetailFetchedAt: "2026-03-30T14:00:00Z",
-        KanbanStatus: "reviewing",
         Starred: false,
         labels: [],
       },
@@ -168,8 +167,12 @@ test.beforeEach(async ({ page }) => {
 
 const LAYOUT_KEY = "kenn-forge-pane-layout-v1:prs";
 
+/** Width of the pane on the dragged side of the detail-pane divider. */
 async function firstPaneWidth(page: Page): Promise<number> {
-  const box = await page.locator(".tabbed-panel-split-child.first").boundingBox();
+  const box = await page
+    .getByRole("separator", { name: "Resize detail panes" })
+    .locator("xpath=preceding-sibling::*[contains(@class, 'tabbed-panel-split-child')][1]")
+    .boundingBox();
   return box?.width ?? 0;
 }
 
@@ -207,12 +210,13 @@ test("splits the PR detail panes apart and remembers the dragged ratio", async (
 
   await expect(page.locator(".detail-title")).toContainText("Add browser regression coverage");
   // Conversation and files start stacked in one leaf, so only one body shows.
-  await expect(page.locator(".tabbed-panel-split-child")).toHaveCount(0);
+  // The workspace leaf has no pane here and stays hidden.
+  await expect(page.locator(".tabbed-panel-leaf:visible")).toHaveCount(1);
   await expect(page.locator(".files-layout")).toHaveCount(0);
 
   await splitFocusedPane(page, "right");
 
-  await expect(page.locator(".tabbed-panel-split-child")).toHaveCount(2);
+  await expect(page.locator(".tabbed-panel-leaf:visible")).toHaveCount(2);
   await expect(page.locator(".pull-detail")).toBeVisible();
   await expect(page.locator(".files-layout")).toBeVisible();
   await expect(page.getByText("src/split-view.ts")).toBeVisible();
@@ -431,21 +435,21 @@ test("keeps the arrangement at an ordinary window width and flattens below 720px
   await expect(page.getByRole("button", { name: "Maximize pane" })).toBeVisible();
 
   await splitFocusedPane(page, "right");
-  await expect(page.locator(".tabbed-panel-split-child")).toHaveCount(2);
+  await expect(page.locator(".tabbed-panel-leaf:visible")).toHaveCount(2);
   await expect(page.getByRole("separator", { name: "Resize detail panes" })).toBeVisible();
 
   // Below the threshold every structural control goes away and the panes collapse
   // into one flat tab strip, without discarding the stored arrangement.
   await page.setViewportSize({ width: 700, height: 900 });
   await expect.poll(async () => detailPaneHostWidth(page)).toBeLessThan(720);
-  await expect(page.locator(".tabbed-panel-split-child")).toHaveCount(0);
+  await expect(page.locator(".tabbed-panel-leaf:visible")).toHaveCount(1);
   await expect(page.getByRole("button", { name: "Maximize pane" })).toHaveCount(0);
   await expect(page.getByRole("separator", { name: "Resize detail panes" })).toHaveCount(0);
   await expect(page.getByRole("tab", { name: "Files changed" })).toBeVisible();
 
   // Back above the threshold the split the user made is still there.
   await page.setViewportSize({ width: 1280, height: 900 });
-  await expect(page.locator(".tabbed-panel-split-child")).toHaveCount(2);
+  await expect(page.locator(".tabbed-panel-leaf:visible")).toHaveCount(2);
 });
 
 test("restores layout focus when a focused pane is replaced across the flatten threshold", async ({ page }) => {
@@ -466,7 +470,7 @@ test("restores layout focus when a focused pane is replaced across the flatten t
   await expect(filesTab).toBeFocused();
 
   await page.setViewportSize({ width: 1280, height: 900 });
-  await expect(page.locator(".tabbed-panel-split-child")).toHaveCount(2);
+  await expect(page.locator(".tabbed-panel-leaf:visible")).toHaveCount(2);
   await expect(layout).toBeFocused();
 });
 
@@ -486,3 +490,56 @@ test("restores layout focus when history replaces focused same-tab content", asy
   await expect(layout).toBeFocused();
   await expect(page.locator(".tabbed-panel-leaf.input-active")).toHaveCount(0);
 });
+
+for (const theme of ["e-reader", "e-reader-color"] as const) {
+  test(`${theme} diffs mark additions and deletions with distinct fills and signs`, async ({ page }) => {
+    await page.addInitScript((name) => {
+      localStorage.setItem("kenn-forge-theme-name", name);
+      localStorage.setItem("diff-view-mode", "unified");
+    }, theme);
+    await page.goto("/pulls/github/acme/widgets/42/files");
+
+    const rendered = () =>
+      page
+        .locator(".pierre-diff")
+        .first()
+        .evaluate((host) => {
+          const root = host.shadowRoot;
+          const line = (type: string) =>
+            root?.querySelector<HTMLElement>(`[data-line][data-line-type="${type}"]`) ?? null;
+          const addition = line("change-addition");
+          const deletion = line("change-deletion");
+          if (!addition || !deletion) return null;
+          // Paint each computed color over the white page so any CSS color
+          // syntax or alpha compares as the RGB an e-ink panel shows.
+          const canvas = document.createElement("canvas");
+          canvas.width = canvas.height = 1;
+          const context = canvas.getContext("2d")!;
+          const shown = (color: string) => {
+            context.fillStyle = "#fff";
+            context.fillRect(0, 0, 1, 1);
+            context.fillStyle = color;
+            context.fillRect(0, 0, 1, 1);
+            return Array.from(context.getImageData(0, 0, 1, 1).data.slice(0, 3));
+          };
+          const page = shown(getComputedStyle(document.body).backgroundColor);
+          const add = shown(getComputedStyle(addition).backgroundColor);
+          const del = shown(getComputedStyle(deletion).backgroundColor);
+          const distance = (a: number[], b: number[]) => Math.max(...a.map((value, i) => Math.abs(value - b[i]!)));
+          return {
+            indicators: root?.querySelector("[data-indicators]")?.getAttribute("data-indicators") ?? null,
+            additionToDeletion: distance(add, del),
+            additionToPage: distance(add, page),
+            deletionToPage: distance(del, page),
+          };
+        });
+
+    await expect.poll(rendered).not.toBeNull();
+    const result = (await rendered())!;
+    // At least 20 of 255 on some channel: visibly different on e-ink.
+    expect(result.additionToDeletion).toBeGreaterThanOrEqual(20);
+    expect(result.additionToPage).toBeGreaterThanOrEqual(20);
+    expect(result.deletionToPage).toBeGreaterThanOrEqual(20);
+    expect(result.indicators).toBe("classic");
+  });
+}

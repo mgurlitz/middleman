@@ -33,7 +33,7 @@ func TestExternalContextHelper(t *testing.T) {
 	args := os.Args[separator+1:]
 	mode, dir := args[0], args[1]
 	if mode == "hold-pipes" {
-		time.Sleep(time.Second)
+		time.Sleep(time.Second) //nolint:kennlint // sleeptest: holds inherited subprocess pipes open beyond WaitDelay
 		os.Exit(0)
 	}
 	data, err := io.ReadAll(os.Stdin)
@@ -53,7 +53,7 @@ func TestExternalContextHelper(t *testing.T) {
 			if _, err := os.Stat(filepath.Join(dir, "release")); err == nil {
 				break
 			}
-			time.Sleep(time.Millisecond)
+			time.Sleep(time.Millisecond) //nolint:kennlint // sleeptest: polls the parent-created release file in the external command subprocess
 		}
 	}
 	if mode == "gate-action-exit" && request.Operation == "action" {
@@ -61,7 +61,7 @@ func TestExternalContextHelper(t *testing.T) {
 	}
 	switch mode {
 	case "timeout":
-		time.Sleep(time.Minute)
+		time.Sleep(time.Minute) //nolint:kennlint // sleeptest: keeps the external command alive until the runner kills it at its timeout
 	case "stdout":
 		_, _ = io.WriteString(os.Stdout, strings.Repeat("x", 1024*1024+1))
 	case "stderr":
@@ -79,6 +79,10 @@ func TestExternalContextHelper(t *testing.T) {
 	default:
 		summary := request.Operation + ":" + request.PullRequest.HeadSHA + ":" + request.ActionID
 		result := ExternalContextResult{Card: &ExternalContextCard{Status: "success", Summary: summary, ResultHeadSHA: request.PullRequest.HeadSHA, RefreshAfterSeconds: 1}}
+		if mode == "card" {
+			result.Card.Summary += os.Getenv("KENN_FORGE_ROBOREV_AUTH_KEY")
+			result.Card.Markdown = os.Getenv("FORGE_TEST_ADAPTER_TEXT")
+		}
 		require.NoError(t, json.MarshalWrite(os.Stdout, result))
 	}
 	os.Exit(0)
@@ -113,6 +117,8 @@ func invocations(t *testing.T, dir string) []os.DirEntry {
 
 func TestReadProtocolCacheAndAction(t *testing.T) {
 	assert := assert.New(t)
+	t.Setenv("KENN_FORGE_ROBOREV_AUTH_KEY", "forge-adapter-secret")
+	t.Setenv("FORGE_TEST_ADAPTER_TEXT", "adapter context")
 	source, dir := fixtureSource(t, "card")
 	runner := New([]config.ExternalContextSource{source})
 	t.Cleanup(runner.Close)
@@ -121,6 +127,7 @@ func TestReadProtocolCacheAndAction(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, result.Card)
 	assert.Equal("read:head-one:", result.Card.Summary)
+	assert.Equal("adapter context", result.Card.Markdown)
 	assert.Equal(5, result.Card.RefreshAfterSeconds)
 	files := invocations(t, dir)
 	require.Len(t, files, 1)
@@ -137,6 +144,7 @@ func TestReadProtocolCacheAndAction(t *testing.T) {
 	result, err = runner.Action(t.Context(), "metrics", pull, "run", "")
 	require.NoError(t, err)
 	assert.Equal("action:head-one:run", result.Card.Summary)
+	assert.Equal("adapter context", result.Card.Markdown)
 	assert.Len(invocations(t, dir), 3)
 	_, err = runner.Read(t.Context(), "metrics", pull, false)
 	require.NoError(t, err)
@@ -177,6 +185,9 @@ func TestReadValidationAndFailureCache(t *testing.T) {
 		{"action input max length", "raw", `{"card":{"status":"success","summary":"hello","actions":[{"id":"note","label":"Add note","input":{"max_length":2000}}]}}`, nil, []ExternalContextAction{{ID: "note", Label: "Add note", Input: &ExternalContextActionInput{MaxLength: 2000}}}},
 		{"action input max length range", "raw", `{"card":{"status":"success","summary":"hello","actions":[{"id":"note","label":"Add note","input":{"max_length":16385}}]}}`, ErrInvalidResponse, nil},
 		{"action input placeholder limit", "raw", `{"card":{"status":"success","summary":"hello","actions":[{"id":"note","label":"Add note","input":{"placeholder":"` + strings.Repeat("x", 257) + `"}}]}}`, ErrInvalidResponse, nil},
+		{"recommendation verdict", "raw", `{"card":{"status":"neutral","summary":"Grade","recommendation":{"verdict":"Ship","reason":"Ready."}}}`, ErrInvalidResponse, nil},
+		{"recommendation reason", "raw", `{"card":{"status":"neutral","summary":"Grade","recommendation":{"verdict":"Merge","reason":" "}}}`, ErrInvalidResponse, nil},
+		{"recommendation reason limit", "raw", `{"card":{"status":"neutral","summary":"Grade","recommendation":{"verdict":"Merge","reason":"` + strings.Repeat("x", 513) + `"}}}`, ErrInvalidResponse, nil},
 		{"duplicate action", "raw", `{"card":{"status":"success","summary":"hello","actions":[{"id":"run","label":"Run"},{"id":"run","label":"Again"}]}}`, ErrInvalidResponse, nil},
 		{"stdout limit", "stdout", "", ErrOutputLimit, nil},
 		{"stderr limit", "stderr", "", ErrOutputLimit, nil},
@@ -337,8 +348,13 @@ func TestCacheExpiresAndEvictsOldest(t *testing.T) {
 	_, err = runner.Read(t.Context(), "metrics", pull, false)
 	require.NoError(t, err)
 	assert.Len(t, invocations(t, dir), 66)
-	// Exercise the real fixed TTL; subprocess I/O cannot run inside synctest.
-	time.Sleep(5 * time.Second)
+	// Seed expired completions to test the normal TTL comparison without waiting for wall-clock expiry.
+	runner.mu.Lock()
+	for key, cached := range runner.cache {
+		cached.completed = time.Now().Add(-cacheLifetime)
+		runner.cache[key] = cached
+	}
+	runner.mu.Unlock()
 	_, err = runner.Read(t.Context(), "metrics", pull, false)
 	require.NoError(t, err)
 	assert.Len(t, invocations(t, dir), 67)
@@ -407,4 +423,19 @@ func TestCloseCancelsInflightCommand(t *testing.T) {
 	require.Eventually(t, func() bool { return len(invocations(t, dir)) == 1 }, 3*time.Second, time.Millisecond)
 	runner.Close()
 	require.ErrorIs(t, <-readDone, ErrInvocation)
+}
+
+func TestReadRecommendation(t *testing.T) {
+	for _, verdict := range []string{"Merge", "Hold"} {
+		t.Run(verdict, func(t *testing.T) {
+			source, _ := fixtureSource(t, "raw", `{"card":{"status":"neutral","summary":"Importance 8/10","recommendation":{"verdict":"`+verdict+`","reason":"Fix the failing CI checks."}}}`)
+			runner := New([]config.ExternalContextSource{source})
+			t.Cleanup(runner.Close)
+			result, err := runner.Read(t.Context(), "metrics", fixturePull(), false)
+			require.NoError(t, err)
+			require.NotNil(t, result.Card.Recommendation)
+			assert.Equal(t, verdict, result.Card.Recommendation.Verdict)
+			assert.Equal(t, "Fix the failing CI checks.", result.Card.Recommendation.Reason)
+		})
+	}
 }

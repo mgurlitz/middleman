@@ -12,10 +12,11 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/creack/pty/v2"
+	"github.com/creack/pty"
 	"go.opentelemetry.io/otel/attribute"
 
 	"go.kenn.io/forge/internal/config"
+	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/procutil"
 	"go.kenn.io/forge/internal/ptyowner"
 	"go.kenn.io/forge/internal/ptysize"
@@ -30,9 +31,17 @@ import (
 type Handler struct {
 	Workspaces  *workspace.Manager
 	TmuxCommand []string
+	// Typed reports input typed into a pty-owner workspace terminal.
+	Typed func(workspaceID string)
 
 	mu     sync.Mutex
-	active map[string]int
+	active map[string]*terminalSlot
+}
+
+// Attachments share the running process; idle stop must exclude every attachment.
+type terminalSlot struct {
+	attachments int
+	stopping    bool
 }
 
 func (h *Handler) ServeHTTP(
@@ -103,7 +112,7 @@ func (h *Handler) ServeHTTP(
 		"rows", rows,
 	)
 
-	releaseTerminal, err := h.claimTerminalSlot(id)
+	releaseTerminal, err := h.claimTerminalSlot(id, false)
 	if err != nil {
 		logWebsocketDebug(
 			"workspace terminal rejected: slot unavailable",
@@ -145,7 +154,11 @@ func (h *Handler) ServeHTTP(
 		// Setup is complete; end the span before the long-lived bridge
 		// loop so terminal.attach stays bounded to the attach phase.
 		endAttachSpan()
-		exited := bridgePtyOwnerAttachment(ctx, conn, attachment)
+		exited := bridgePtyOwnerAttachment(ctx, conn, attachment, func() {
+			if h.Typed != nil {
+				h.Typed(ws.ID)
+			}
+		})
 		if exited {
 			conn.Close(websocket.StatusNormalClosure, "session ended")
 		} else {
@@ -213,6 +226,14 @@ func (h *Handler) ServeHTTP(
 	}
 	defer releaseProc()
 
+	// A new tmux client needs a size. A shared PTY owner instead preserves its
+	// current size when an inactive browser attaches without resize authority.
+	if geometry.Cols == 0 {
+		geometry.Cols = 120
+	}
+	if geometry.Rows == 0 {
+		geometry.Rows = 30
+	}
 	winSize := ptysize.Winsize(geometry)
 	ptmx, err := pty.StartWithSize(cmd, winSize)
 	if err != nil {
@@ -336,6 +357,7 @@ func bridgePtyOwnerAttachment(
 	ctx context.Context,
 	conn *websocket.Conn,
 	attachment *ptyowner.Attachment,
+	onInput func(),
 ) bool {
 	defer attachment.Close()
 
@@ -352,6 +374,9 @@ func bridgePtyOwnerAttachment(
 			}
 			switch typ {
 			case websocket.MessageBinary:
+				if !localruntime.TerminalRepliesOnly(data) {
+					onInput()
+				}
 				if err := attachment.Write(data); err != nil {
 					return
 				}
@@ -434,45 +459,67 @@ func writeTerminalExit(conn *websocket.Conn, exitCode int) {
 		"type": "exited",
 		"code": exitCode,
 	})
+	// Callers cancel the bridge context first, so the frame gets its own.
 	writeCtx, writeCancel := context.WithTimeout(
 		context.Background(), 2*time.Second)
 	_ = conn.Write(writeCtx, websocket.MessageText, exitMsg)
 	writeCancel()
 }
 
+// StopUnattachedTerminal claims the workspace slot so an attach cannot restart it mid-pass.
+func (h *Handler) StopUnattachedTerminal(ctx context.Context, ws *db.Workspace) error {
+	release, err := h.claimTerminalSlot(ws.ID, true)
+	if err != nil {
+		return nil
+	}
+	defer release()
+	return h.Workspaces.StopPtyOwnerTerminal(ctx, ws)
+}
+
 func (h *Handler) claimTerminalSlot(
-	id string,
+	id string, stopping bool,
 ) (func(), error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.active == nil {
-		h.active = make(map[string]int)
+		h.active = make(map[string]*terminalSlot)
 	}
-	if h.active[id] > 0 {
+	slot := h.active[id]
+	if slot == nil {
+		slot = &terminalSlot{}
+	}
+	if slot.stopping || (stopping && slot.attachments > 0) {
 		return nil, errors.New("workspace terminal already active")
 	}
-	h.active[id]++
-	active := h.active[id]
+	slot.stopping = stopping
+	if !stopping {
+		slot.attachments++
+	}
+	h.active[id] = slot
 	logWebsocketDebug(
 		"workspace terminal slot claimed",
 		"workspace_id", id,
-		"active", active,
+		"active", slot.attachments,
+		"stopping", slot.stopping,
 	)
 	var once sync.Once
 	return func() {
 		once.Do(func() {
 			h.mu.Lock()
 			defer h.mu.Unlock()
-			h.active[id]--
-			active := h.active[id]
-			if active <= 0 {
+			if stopping {
+				slot.stopping = false
+			} else {
+				slot.attachments--
+			}
+			if slot.attachments == 0 && !slot.stopping {
 				delete(h.active, id)
-				active = 0
 			}
 			logWebsocketDebug(
 				"workspace terminal slot released",
 				"workspace_id", id,
-				"active", active,
+				"active", slot.attachments,
+				"stopping", slot.stopping,
 			)
 		})
 	}, nil

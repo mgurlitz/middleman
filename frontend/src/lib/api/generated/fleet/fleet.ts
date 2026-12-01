@@ -50,14 +50,12 @@ import type {
   EnrollmentToken,
   EnsureFleetProjectWorktreeRuntimeShellDefaultOne,
   EnsureFleetProjectWorktreeRuntimeShellPathParameters,
+  FederationClearWorklistMarksPathParameters,
   FederationDiffDescriptorRequest,
   FederationIdentityOutputBody,
-  FederationSetWorkflowStateRequest,
   FederationUnassignedActivitySubjectsRequest,
   FederationUnassignedActivitySubjectsResponse,
-  FederationWorkflowMutation,
-  FederationWorkflowPage,
-  FederationWorkflowQuery,
+  FederationWorklistPut,
   FederationWorkspaceProviderStateRequest,
   FederationWorkspaceProviderStateResponse,
   GetFleetHostRuntimeSessionAttachSpecDefaultOne,
@@ -82,16 +80,20 @@ import type {
   GetFleetWorkspaceFilesPathParameters,
   GetFleetWorkspacePathParameters,
   GetFleetWorkspaceRuntimeDefaultOne,
+  GetFleetWorkspaceRuntimeParams,
   GetFleetWorkspaceRuntimePathParameters,
   GetFleetWorkspaceRuntimeSessionAttachSpecDefaultOne,
   GetFleetWorkspaceRuntimeSessionAttachSpecPathParameters,
   GetFleetWorkspaceViewStatePathParameters,
+  GetPullsInputBody,
   GetSnapshotAggregateParams,
   GetSnapshotParams,
   GitHubRepositoryIDRequest,
   GitHubRepositoryIDResponse,
   InspectFleetProjectWorktreeDefaultOne,
   InspectFleetProjectWorktreePathParameters,
+  IssueFleetHostBrowserLoginTicketParams,
+  IssueFleetHostBrowserLoginTicketPathParameters,
   JoinRequest,
   JoinResponse,
   LaunchFleetHostRuntimeSessionBody,
@@ -100,6 +102,8 @@ import type {
   LaunchFleetProjectWorktreeRuntimeSessionBody,
   LaunchFleetProjectWorktreeRuntimeSessionDefaultOne,
   LaunchFleetProjectWorktreeRuntimeSessionPathParameters,
+  LaunchFleetWorkspaceAgentHandoffBody,
+  LaunchFleetWorkspaceAgentHandoffPathParameters,
   LaunchFleetWorkspaceRuntimeSessionBody,
   LaunchFleetWorkspaceRuntimeSessionDefaultOne,
   LaunchFleetWorkspaceRuntimeSessionPathParameters,
@@ -107,18 +111,20 @@ import type {
   ListFleetProjectBranchesPathParameters,
   ListFleetProjectWorktreesDefaultOne,
   ListFleetProjectWorktreesPathParameters,
+  ListFleetWorkspaceAcpSessionsParams,
+  ListFleetWorkspaceAcpSessionsPathParameters,
   ListFleetWorkspaceTargetsPathParameters,
   ListFleetWorkspacesDefaultOne,
   ListFleetWorkspacesPathParameters,
   LocalEnrollment,
   LocalJoinInputBody,
+  MergeRequestDetailResponse,
   NeutralSnapshot,
   ProblemError,
   ProviderSettingsResponse,
   ProviderSettingsUpdate,
   ProviderStateImportResult,
   ProviderStateReviewDraftPayload,
-  ProviderStateWorkflowPayload,
   ProviderWorkspaceItemRequest,
   PullFleetWorkspaceBranchDefaultOne,
   PullFleetWorkspaceBranchPathParameters,
@@ -154,6 +160,7 @@ import type {
   SetFleetProjectWorktreeSessionBackendBody,
   SetFleetProjectWorktreeSessionBackendDefaultOne,
   SetFleetProjectWorktreeSessionBackendPathParameters,
+  SiblingBrowserLoginTicketBody,
   Snapshot,
   SpokePreparationAbortReport,
   SpokePreparationReport,
@@ -168,6 +175,8 @@ import type {
   StoreFleetTerminalPasteImagePathParameters,
   StreamFederationProviderEventsHeaders,
   StreamFederationProviderEventsParams,
+  UpdateFleetWorkspaceTargetBody,
+  UpdateFleetWorkspaceTargetPathParameters,
   UpdateFleetWorkspaceViewStateBody,
   UpdateFleetWorkspaceViewStatePathParameters,
   ValidateFleetFilesystemRepoDefaultOne,
@@ -176,6 +185,10 @@ import type {
   WatchFleetWorkspaceDiffDefaultOne,
   WatchFleetWorkspaceDiffParams,
   WatchFleetWorkspaceDiffPathParameters,
+  WorklistMarksCleared,
+  WorklistPutResult,
+  WorkspaceACPSessionsResponse,
+  WorkspaceAgentHandoffResponse,
   WorkspaceLaunchRequest,
   WorkspaceLaunchSpec,
   WorkspaceTargetsResponse,
@@ -232,8 +245,16 @@ export const beginFederationEnrollment = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<JoinResponse>(getBeginFederationEnrollmentUrl(), {
     ...options,
@@ -275,8 +296,16 @@ export const activateFederationEnrollment = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<Enrollment>(getActivateFederationEnrollmentUrl({ enrollmentId }), {
     ...options,
@@ -322,8 +351,16 @@ export const sealFederationSpokePreparation = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<SpokePreparationSeal>(getSealFederationSpokePreparationUrl({ enrollmentId }), {
     ...options,
@@ -358,8 +395,16 @@ export const streamFederationProviderEvents = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<ProblemError>(getStreamFederationProviderEventsUrl(params), {
     ...options,
@@ -398,39 +443,22 @@ export const federationImportReviewDraft = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<ProviderStateImportResult>(getFederationImportReviewDraftUrl(), {
     ...options,
     method: "POST",
     headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
     body: JSON.stringify(providerStateReviewDraftPayload),
-  });
-};
-
-export const getFederationImportWorkflowStateUrl = () => {
-  return `/federation/provider-state/workflow-states/import`;
-};
-
-/**
- * @summary Import one workflow row while preparing a Forge spoke
- */
-export const federationImportWorkflowState = async (
-  providerStateWorkflowPayload: NonReadonly<ProviderStateWorkflowPayload>,
-  options?: Parameters<typeof orvalFetch>[1],
-): Promise<ProviderStateImportResult> => {
-  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
-  return orvalFetch<ProviderStateImportResult>(getFederationImportWorkflowStateUrl(), {
-    ...options,
-    method: "POST",
-    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
-    body: JSON.stringify(providerStateWorkflowPayload),
   });
 };
 
@@ -448,8 +476,16 @@ export const federationFilterUnassignedActivitySubjects = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<FederationUnassignedActivitySubjectsResponse>(getFederationFilterUnassignedActivitySubjectsUrl(), {
     ...options,
@@ -473,8 +509,16 @@ export const federationGetDiffDescriptor = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<DiffDescriptor>(getFederationGetDiffDescriptorUrl(), {
     ...options,
@@ -498,14 +542,55 @@ export const federationResolveGithubRepositoryId = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<GitHubRepositoryIDResponse>(getFederationResolveGithubRepositoryIdUrl(), {
     ...options,
     method: "POST",
     headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
     body: JSON.stringify(gitHubRepositoryIDRequest),
+  });
+};
+
+export const getFederationGetPullsUrl = () => {
+  return `/federation/provider/pulls/query`;
+};
+
+/**
+ * @summary Read cached pull details for a Forge spoke
+ */
+export const federationGetPulls = async (
+  getPullsInputBody: NonReadonly<GetPullsInputBody>,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<MergeRequestDetailResponse[]> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<MergeRequestDetailResponse[]>(getFederationGetPullsUrl(), {
+    ...options,
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
+    body: JSON.stringify(getPullsInputBody),
   });
 };
 
@@ -523,8 +608,16 @@ export const federationGetRepositoryDescriptor = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<RepositoryDescriptor>(getFederationGetRepositoryDescriptorUrl(), {
     ...options,
@@ -564,8 +657,16 @@ export const federationUpdateProviderSettings = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<ProviderSettingsResponse>(getFederationUpdateProviderSettingsUrl(), {
     ...options,
@@ -575,53 +676,53 @@ export const federationUpdateProviderSettings = async (
   });
 };
 
-export const getFederationSetWorkflowStateUrl = () => {
-  return `/federation/provider/workflow-state`;
+export const getFederationPutWorklistUrl = () => {
+  return `/federation/provider/worklist`;
 };
 
 /**
- * @summary Set hub workflow state for a Forge spoke
+ * @summary Put hub worklist for a Forge spoke
  */
-export const federationSetWorkflowState = async (
-  federationSetWorkflowStateRequest: NonReadonly<FederationSetWorkflowStateRequest>,
+export const federationPutWorklist = async (
+  federationWorklistPut: NonReadonly<FederationWorklistPut>,
   options?: Parameters<typeof orvalFetch>[1],
-): Promise<FederationWorkflowMutation> => {
+): Promise<WorklistPutResult> => {
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
-  return orvalFetch<FederationWorkflowMutation>(getFederationSetWorkflowStateUrl(), {
+  return orvalFetch<WorklistPutResult>(getFederationPutWorklistUrl(), {
     ...options,
     method: "PUT",
     headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
-    body: JSON.stringify(federationSetWorkflowStateRequest),
+    body: JSON.stringify(federationWorklistPut),
   });
 };
 
-export const getFederationListWorkflowStatesUrl = () => {
-  return `/federation/provider/workflow-states/query`;
+export const getFederationClearWorklistMarksUrl = ({ id }: FederationClearWorklistMarksPathParameters) => {
+  return `/federation/provider/worklist/${encodeURIComponent(String(id))}/clear-marks`;
 };
 
 /**
- * @summary List hub workflow states for a Forge spoke
+ * @summary Clear hub worklist handled marks for a Forge spoke
  */
-export const federationListWorkflowStates = async (
-  federationWorkflowQuery: NonReadonly<FederationWorkflowQuery>,
+export const federationClearWorklistMarks = async (
+  { id }: FederationClearWorklistMarksPathParameters,
   options?: Parameters<typeof orvalFetch>[1],
-): Promise<FederationWorkflowPage> => {
-  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
-  };
-  return orvalFetch<FederationWorkflowPage>(getFederationListWorkflowStatesUrl(), {
+): Promise<WorklistMarksCleared> => {
+  return orvalFetch<WorklistMarksCleared>(getFederationClearWorklistMarksUrl({ id }), {
     ...options,
     method: "POST",
-    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
-    body: JSON.stringify(federationWorkflowQuery),
   });
 };
 
@@ -639,8 +740,16 @@ export const federationAutoAssignWorkspaceItem = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<void>(getFederationAutoAssignWorkspaceItemUrl(), {
     ...options,
@@ -664,8 +773,16 @@ export const federationResolveWorkspaceLaunchSpec = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<WorkspaceLaunchSpec>(getFederationResolveWorkspaceLaunchSpecUrl(), {
     ...options,
@@ -689,8 +806,16 @@ export const federationRefreshWorkspaceLaunchSpec = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<WorkspaceLaunchSpec>(getFederationRefreshWorkspaceLaunchSpecUrl(), {
     ...options,
@@ -714,8 +839,16 @@ export const federationQueryWorkspaceProviderState = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<FederationWorkspaceProviderStateResponse>(getFederationQueryWorkspaceProviderStateUrl(), {
     ...options,
@@ -739,8 +872,16 @@ export const createFleetEnrollmentToken = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<EnrollmentToken>(getCreateFleetEnrollmentTokenUrl(), {
     ...options,
@@ -855,8 +996,16 @@ export const createFleetIssueWorkspaceOnPlatformHost = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<CreateFleetIssueWorkspaceOnPlatformHostDefaultOne>(
     getCreateFleetIssueWorkspaceOnPlatformHostUrl({ hostKey, platformHost, provider, owner, name, number }),
@@ -890,8 +1039,16 @@ export const createFleetRepoWorkspaceOnPlatformHost = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<CreateFleetRepoWorkspaceOnPlatformHostDefaultOne>(
     getCreateFleetRepoWorkspaceOnPlatformHostUrl({ hostKey, platformHost, provider, owner, name }),
@@ -925,8 +1082,16 @@ export const createFleetIssueWorkspace = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<CreateFleetIssueWorkspaceDefaultOne>(
     getCreateFleetIssueWorkspaceUrl({ hostKey, provider, owner, name, number }),
@@ -954,8 +1119,16 @@ export const registerFleetProject = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<RegisterFleetProjectDefaultOne>(getRegisterFleetProjectUrl({ hostKey }), {
     ...options,
@@ -980,8 +1153,16 @@ export const cloneFleetProject = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<CloneFleetProjectDefaultOne>(getCloneFleetProjectUrl({ hostKey }), {
     ...options,
@@ -1074,8 +1255,16 @@ export const createFleetProjectWorktree = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<CreateFleetProjectWorktreeDefaultOne>(getCreateFleetProjectWorktreeUrl({ hostKey, projectId }), {
     ...options,
@@ -1103,8 +1292,16 @@ export const createFleetProjectWorktreeFromMergeRequest = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<CreateFleetProjectWorktreeFromMergeRequestDefaultOne>(
     getCreateFleetProjectWorktreeFromMergeRequestUrl({ hostKey, projectId }),
@@ -1136,8 +1333,16 @@ export const removeFleetProjectWorktree = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<RemoveFleetProjectWorktreeDefaultOne>(
     getRemoveFleetProjectWorktreeUrl({ hostKey, projectId, worktreeId }),
@@ -1193,8 +1398,16 @@ export const setFleetProjectWorktreeLinks = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<SetFleetProjectWorktreeLinksDefaultOne>(
     getSetFleetProjectWorktreeLinksUrl({ hostKey, projectId, worktreeId }),
@@ -1274,8 +1487,16 @@ export const launchFleetProjectWorktreeRuntimeSession = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<LaunchFleetProjectWorktreeRuntimeSessionDefaultOne>(
     getLaunchFleetProjectWorktreeRuntimeSessionUrl({ hostKey, projectId, worktreeId }),
@@ -1381,8 +1602,16 @@ export const setFleetProjectWorktreeSessionBackend = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<SetFleetProjectWorktreeSessionBackendDefaultOne>(
     getSetFleetProjectWorktreeSessionBackendUrl({ hostKey, projectId, worktreeId }),
@@ -1415,8 +1644,16 @@ export const createFleetRepoWorkspace = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<CreateFleetRepoWorkspaceDefaultOne>(
     getCreateFleetRepoWorkspaceUrl({ hostKey, provider, owner, name }),
@@ -1444,8 +1681,16 @@ export const launchFleetHostRuntimeSession = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<LaunchFleetHostRuntimeSessionDefaultOne>(getLaunchFleetHostRuntimeSessionUrl({ hostKey }), {
     ...options,
@@ -1513,8 +1758,16 @@ export const storeFleetTerminalPasteImage = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<StoreFleetTerminalPasteImageDefaultOne>(getStoreFleetTerminalPasteImageUrl({ hostKey }), {
     ...options,
@@ -1556,8 +1809,16 @@ export const createFleetWorkspace = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<CreateFleetWorkspaceDefaultOne>(getCreateFleetWorkspaceUrl({ hostKey }), {
     ...options,
@@ -1854,8 +2115,23 @@ export const revealFleetWorkspace = async (
   });
 };
 
-export const getGetFleetWorkspaceRuntimeUrl = ({ hostKey, id }: GetFleetWorkspaceRuntimePathParameters) => {
-  return `/fleet/hosts/${encodeURIComponent(String(hostKey))}/workspaces/${encodeURIComponent(String(id))}/runtime`;
+export const getGetFleetWorkspaceRuntimeUrl = (
+  { hostKey, id }: GetFleetWorkspaceRuntimePathParameters,
+  params?: GetFleetWorkspaceRuntimeParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/fleet/hosts/${encodeURIComponent(String(hostKey))}/workspaces/${encodeURIComponent(String(id))}/runtime?${stringifiedParams}`
+    : `/fleet/hosts/${encodeURIComponent(String(hostKey))}/workspaces/${encodeURIComponent(String(id))}/runtime`;
 };
 
 /**
@@ -1863,11 +2139,82 @@ export const getGetFleetWorkspaceRuntimeUrl = ({ hostKey, id }: GetFleetWorkspac
  */
 export const getFleetWorkspaceRuntime = async (
   { hostKey, id }: GetFleetWorkspaceRuntimePathParameters,
+  params?: GetFleetWorkspaceRuntimeParams,
   options?: Parameters<typeof orvalFetch>[1],
 ): Promise<GetFleetWorkspaceRuntimeDefaultOne> => {
-  return orvalFetch<GetFleetWorkspaceRuntimeDefaultOne>(getGetFleetWorkspaceRuntimeUrl({ hostKey, id }), {
+  return orvalFetch<GetFleetWorkspaceRuntimeDefaultOne>(getGetFleetWorkspaceRuntimeUrl({ hostKey, id }, params), {
     ...options,
     method: "GET",
+  });
+};
+
+export const getListFleetWorkspaceAcpSessionsUrl = (
+  { hostKey, id }: ListFleetWorkspaceAcpSessionsPathParameters,
+  params?: ListFleetWorkspaceAcpSessionsParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/fleet/hosts/${encodeURIComponent(String(hostKey))}/workspaces/${encodeURIComponent(String(id))}/runtime/acp-sessions?${stringifiedParams}`
+    : `/fleet/hosts/${encodeURIComponent(String(hostKey))}/workspaces/${encodeURIComponent(String(id))}/runtime/acp-sessions`;
+};
+
+/**
+ * @summary List resumable ACP agent sessions in a workspace on fleet host
+ */
+export const listFleetWorkspaceAcpSessions = async (
+  { hostKey, id }: ListFleetWorkspaceAcpSessionsPathParameters,
+  params?: ListFleetWorkspaceAcpSessionsParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<WorkspaceACPSessionsResponse> => {
+  return orvalFetch<WorkspaceACPSessionsResponse>(getListFleetWorkspaceAcpSessionsUrl({ hostKey, id }, params), {
+    ...options,
+    method: "GET",
+  });
+};
+
+export const getLaunchFleetWorkspaceAgentHandoffUrl = ({
+  hostKey,
+  id,
+}: LaunchFleetWorkspaceAgentHandoffPathParameters) => {
+  return `/fleet/hosts/${encodeURIComponent(String(hostKey))}/workspaces/${encodeURIComponent(String(id))}/runtime/agent-handoffs`;
+};
+
+/**
+ * @summary Launch an agent with a prompt in a workspace on fleet host
+ */
+export const launchFleetWorkspaceAgentHandoff = async (
+  { hostKey, id }: LaunchFleetWorkspaceAgentHandoffPathParameters,
+  launchFleetWorkspaceAgentHandoffBody: LaunchFleetWorkspaceAgentHandoffBody,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<WorkspaceAgentHandoffResponse> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<WorkspaceAgentHandoffResponse>(getLaunchFleetWorkspaceAgentHandoffUrl({ hostKey, id }), {
+    ...options,
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
+    body: JSON.stringify(launchFleetWorkspaceAgentHandoffBody),
   });
 };
 
@@ -1889,8 +2236,16 @@ export const launchFleetWorkspaceRuntimeSession = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<LaunchFleetWorkspaceRuntimeSessionDefaultOne>(
     getLaunchFleetWorkspaceRuntimeSessionUrl({ hostKey, id }),
@@ -1946,8 +2301,16 @@ export const renameFleetWorkspaceRuntimeSession = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<RenameFleetWorkspaceRuntimeSessionDefaultOne>(
     getRenameFleetWorkspaceRuntimeSessionUrl({ hostKey, id, sessionKey }),
@@ -2001,6 +2364,40 @@ export const listFleetWorkspaceTargets = async (
   });
 };
 
+export const getUpdateFleetWorkspaceTargetUrl = ({ hostKey, id }: UpdateFleetWorkspaceTargetPathParameters) => {
+  return `/fleet/hosts/${encodeURIComponent(String(hostKey))}/workspaces/${encodeURIComponent(String(id))}/targets`;
+};
+
+/**
+ * @summary Track or hide a workspace target on fleet host
+ */
+export const updateFleetWorkspaceTarget = async (
+  { hostKey, id }: UpdateFleetWorkspaceTargetPathParameters,
+  updateFleetWorkspaceTargetBody: UpdateFleetWorkspaceTargetBody,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<void> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<void>(getUpdateFleetWorkspaceTargetUrl({ hostKey, id }), {
+    ...options,
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
+    body: JSON.stringify(updateFleetWorkspaceTargetBody),
+  });
+};
+
 export const getGetFleetWorkspaceViewStateUrl = ({ hostKey, id }: GetFleetWorkspaceViewStatePathParameters) => {
   return `/fleet/hosts/${encodeURIComponent(String(hostKey))}/workspaces/${encodeURIComponent(String(id))}/view-state`;
 };
@@ -2033,8 +2430,16 @@ export const updateFleetWorkspaceViewState = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<WorkspaceViewState>(getUpdateFleetWorkspaceViewStateUrl({ hostKey, id }), {
     ...options,
@@ -2059,14 +2464,55 @@ export const createFleetBrowserLogin = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<BrowserLoginOutputBody>(getCreateFleetBrowserLoginUrl({ nodeId }), {
     ...options,
     method: "POST",
     headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
     body: JSON.stringify(browserLoginRequestBody),
+  });
+};
+
+export const getIssueFleetHostBrowserLoginTicketUrl = (
+  { nodeId }: IssueFleetHostBrowserLoginTicketPathParameters,
+  params?: IssueFleetHostBrowserLoginTicketParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/fleet/hosts/${encodeURIComponent(String(nodeId))}/federation/browser-login-tickets?${stringifiedParams}`
+    : `/fleet/hosts/${encodeURIComponent(String(nodeId))}/federation/browser-login-tickets`;
+};
+
+/**
+ * @summary Obtain a sibling spoke's one-time browser login ticket for a spoke
+ */
+export const issueFleetHostBrowserLoginTicket = async (
+  { nodeId }: IssueFleetHostBrowserLoginTicketPathParameters,
+  params?: IssueFleetHostBrowserLoginTicketParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<SiblingBrowserLoginTicketBody> => {
+  return orvalFetch<SiblingBrowserLoginTicketBody>(getIssueFleetHostBrowserLoginTicketUrl({ nodeId }, params), {
+    ...options,
+    method: "POST",
   });
 };
 
@@ -2084,8 +2530,16 @@ export const joinFederation = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<LocalEnrollment>(getJoinFederationUrl(), {
     ...options,
@@ -2125,8 +2579,16 @@ export const abortFederationSpokePreparation = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<SpokePreparationAbortReport>(getAbortFederationSpokePreparationUrl(), {
     ...options,

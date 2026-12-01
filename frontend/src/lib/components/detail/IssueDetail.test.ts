@@ -1,3 +1,4 @@
+import { startTestTelemetry } from "../../testing/telemetry.js";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { Effect } from "effect";
 import type { ComponentProps } from "svelte";
@@ -19,6 +20,7 @@ import {
 import type { InlineWorkspaceController, WorkspaceItemIdentity } from "../../workspace-inline.js";
 import { openLabelPickerFor } from "./labelPickerCommand.js";
 import { createTestController } from "../workspace/inlineWorkspaceTestController.svelte.js";
+import { getInlineWorkspaceController, resetWorkspaceHostForTest } from "../../stores/workspace-host.svelte.js";
 
 const launchTargets = [
   {
@@ -36,6 +38,16 @@ const launchTargets = [
 // remounts; tests that leave a deferred create unresolved must not leak
 // that pending identity into later tests.
 afterEach(resetWorkspaceCreatePendingForTest);
+
+// Create Workspace waits until the page has looked for the item's workspace on
+// other machines.
+async function waitForWorkspaceLookup(): Promise<void> {
+  await waitFor(() =>
+    expect(
+      (screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement).disabled,
+    ).toBe(false),
+  );
+}
 
 const clipboardMockState = vi.hoisted(() => ({
   resolvers: [] as Array<(ok: boolean) => void>,
@@ -190,7 +202,7 @@ function renderIssueDetail(
     deferRefresh?: boolean;
     refreshFailure?: string;
     inlineWorkspace?: InlineWorkspaceController | null;
-    onOpenWorkspace?: (workspaceId: string) => void;
+    onOpenWorkspace?: (workspaceId: string, hostKey?: string) => void;
     runtimeClient?: GeneratedClient;
     quickActions?: QuickAction[];
     detailProps?: Partial<ComponentProps<typeof IssueDetailComponent>>;
@@ -204,6 +216,7 @@ function renderIssueDetail(
   let pendingRefreshCallbacks: MutationCallbacks | null = null;
   const issuesStore = {
     loadIssueDetail: vi.fn(),
+    endIssueVisit: vi.fn(),
     startIssueDetailPolling: vi.fn(),
     stopIssueDetailPolling: vi.fn(),
     getIssueDetail: () => detail,
@@ -227,7 +240,6 @@ function renderIssueDetail(
       },
     ),
     loadIssues: vi.fn(),
-    updateIssueKanbanState: vi.fn(),
     toggleIssueStar: vi.fn(),
     setIssueState: vi.fn(),
     editIssueComment: vi.fn(),
@@ -266,6 +278,7 @@ function renderIssueDetail(
           issues: issuesStore,
           activity: { loadActivity: vi.fn() },
           detailActivityView: createDetailActivityViewStore(),
+          events: { subscribeWorkspaceEvents: () => () => undefined },
           settings: {
             getWorkspaceSettings: () => ({ default_execution_target: options.defaultExecutionTarget ?? "" }),
             getLaunchTargets: () => launchTargets,
@@ -425,6 +438,23 @@ describe("IssueDetail activity view", () => {
     expect(navigating.issuesStore.syncIssueDetailNow).not.toHaveBeenCalled();
   });
 
+  it("does not reload issue detail when repositoryKey hydrates for the same repository, but reloads on replacement", async () => {
+    const detail = issueDetail();
+    const loadedKey = repositoryKeyFromWire(detail.repo);
+    expect(loadedKey).toBeDefined();
+
+    const { rerender, issuesStore } = renderIssueDetail(detail, undefined, {
+      detailProps: { repositoryKey: undefined },
+    });
+    expect(issuesStore.loadIssueDetail).toHaveBeenCalledTimes(1);
+
+    await rerender({ repositoryKey: loadedKey });
+    expect(issuesStore.loadIssueDetail).toHaveBeenCalledTimes(1);
+
+    await rerender({ repositoryKey: { kind: "id", id: 7999 } });
+    expect(issuesStore.loadIssueDetail).toHaveBeenCalledTimes(2);
+  });
+
   it("drops pending manual refresh UI and late failures after an issue reroute", async () => {
     const { failRefresh, rerender } = renderIssueDetail(issueDetail(), undefined, { deferRefresh: true });
     await fireEvent.click(screen.getByRole("button", { name: "Refresh detail" }));
@@ -438,11 +468,12 @@ describe("IssueDetail activity view", () => {
     expect(getFlashes()).toHaveLength(0);
   });
 
-  it("drops a manual refresh failure after the issue detail unmounts", async () => {
-    const { failRefresh, unmount } = renderIssueDetail(issueDetail(), undefined, { deferRefresh: true });
+  it("ends the visit and drops a manual refresh failure on unmount", async () => {
+    const { failRefresh, unmount, issuesStore } = renderIssueDetail(issueDetail(), undefined, { deferRefresh: true });
     await fireEvent.click(screen.getByRole("button", { name: "Refresh detail" }));
 
     unmount();
+    expect(issuesStore.endIssueVisit).toHaveBeenCalledOnce();
     failRefresh("unmounted issue failed");
 
     expect(getFlashes()).toHaveLength(0);
@@ -465,7 +496,11 @@ describe("IssueDetail activity view", () => {
     const fresh = issueDetail();
     fresh.issue.Title = "Fresh issue detail";
     const syncResponse = Promise.withResolvers<{ data: IssueDetail; error: undefined }>();
-    const get = vi.fn(async () => ({ data: cached, error: undefined }));
+    const get = vi.fn(async (path: string) =>
+      path === "/snapshot" ? { data: {}, error: undefined } : { data: cached, error: undefined },
+    );
+    // The page also looks for the issue's workspace on other machines.
+    const detailReads = () => get.mock.calls.filter(([path]) => path !== "/snapshot");
     const post = vi.fn(() => syncResponse.promise);
     issueRuntime = makeTestAppRuntime({ GET: get, POST: post } as unknown as GeneratedClient);
     const issuesStore = createIssuesStore({ runtime: issueRuntime });
@@ -487,6 +522,7 @@ describe("IssueDetail activity view", () => {
             issues: issuesStore,
             activity: { loadActivity: vi.fn() },
             detailActivityView: createDetailActivityViewStore(),
+            events: { subscribeWorkspaceEvents: () => () => undefined },
             settings: {
               getWorkspaceSettings: () => ({ default_execution_target: "" }),
               getLaunchTargets: () => launchTargets,
@@ -498,7 +534,7 @@ describe("IssueDetail activity view", () => {
         [NAVIGATE_KEY, vi.fn()],
       ]),
     });
-    await waitFor(() => expect(get).toHaveBeenCalledOnce());
+    await waitFor(() => expect(detailReads()).toHaveLength(1));
     await waitFor(() => expect(issuesStore.isIssueDetailLoading()).toBe(false));
 
     await fireEvent.click(screen.getByRole("button", { name: "Refresh detail" }));
@@ -508,12 +544,13 @@ describe("IssueDetail activity view", () => {
     syncResponse.resolve({ data: fresh, error: undefined });
 
     await waitFor(() => expect(screen.queryByLabelText("Refreshing detail")).toBeNull());
-    expect(get).toHaveBeenCalledOnce();
+    expect(detailReads()).toHaveLength(1);
     expect(issuesStore.getIssueDetail()?.issue.Title).toBe("Fresh issue detail");
   });
 
-  it("explains that creating a workspace enables agent sessions", () => {
+  it("explains that creating a workspace enables agent sessions", async () => {
     renderIssueDetail(issueDetail());
+    await waitForWorkspaceLookup();
 
     const button = screen.getByRole("button", { name: "Create Workspace" });
     expect(button.getAttribute("aria-describedby")).toBe("issue-create-workspace-description");
@@ -671,6 +708,21 @@ describe("IssueDetail inline workspace handoff", () => {
       await fireEvent.click(create);
       expect(apiClient.POST).not.toHaveBeenCalled();
     } else {
+      // A devbox create also waits until the page has looked for a workspace
+      // on other machines.
+      expect((create as HTMLButtonElement).disabled).toBe(true);
+      snapshot.resolve({
+        data: {
+          hosts: [
+            {
+              configKey: "devbox:compute-a",
+              kind: "devbox",
+              operationAvailability: { workspaceWrite: { available: true } },
+            },
+          ],
+          workspaces: [],
+        },
+      });
       await waitFor(() => expect((create as HTMLButtonElement).disabled).toBe(false));
       await fireEvent.click(create);
       await waitFor(() =>
@@ -684,6 +736,113 @@ describe("IssueDetail inline workspace handoff", () => {
       );
     }
     snapshot.resolve({ data: { hosts: [] } });
+  });
+
+  it("opens a quick action's workspace on the saved devbox beside the issue", async () => {
+    const controller = createTestController("split");
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({
+        data: {
+          hosts: [
+            {
+              configKey: "devbox:compute-a",
+              kind: "devbox",
+              name: "compute-a",
+              operationAvailability: { workspaceWrite: { available: true } },
+            },
+          ],
+        },
+      }),
+      POST: vi.fn(async (path: string) =>
+        path === "/devboxes/{connection_id}/workspaces"
+          ? { data: { id: "ws-devbox", status: "provisioning" } }
+          : { data: { session: { key: "runtime-1" }, initial_message: { state: "delivered" } } },
+      ),
+    };
+    const { navigate } = renderIssueDetail(
+      issueDetail(),
+      undefined,
+      {
+        defaultExecutionTarget: "devbox:compute-a",
+        inlineWorkspace: controller,
+        quickActions: [{ label: "Triage", agent: "codex", prompt: "Triage this issue" }],
+      },
+      apiClient,
+    );
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Quick actions" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /Triage/ }));
+
+    await waitFor(() =>
+      expect(apiClient.POST).toHaveBeenCalledWith(
+        "/devboxes/{connection_id}/workspaces/{id}/runtime/agent-handoffs",
+        expect.objectContaining({
+          params: { path: { connection_id: "compute-a", id: "ws-devbox" } },
+          body: expect.objectContaining({ target_key: "codex", message: "Triage this issue" }),
+        }),
+      ),
+    );
+    expect(controller.recordCreated).toHaveBeenCalledWith(identity, {
+      id: "ws-devbox",
+      status: "provisioning",
+      hostKey: "devbox:compute-a",
+      hostLabel: "compute-a (devbox)",
+    });
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("launches in a linked remote workspace, and asks its machine again when its setup failed since", async () => {
+    // The link still says ready; only the devbox knows its setup failed since.
+    const controller = {
+      ...createTestController("split"),
+      effectiveWorkspaceRef: () => ({ id: "ws-devbox", status: "ready", hostKey: "devbox:compute-a" }),
+    };
+    const posts: string[] = [];
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: [] } }),
+      POST: vi.fn(async (path: string) => {
+        posts.push(path);
+        if (path === "/devboxes/{connection_id}/workspaces") {
+          return { data: { id: "ws-devbox", status: "error", reused: true } };
+        }
+        if (path === "/devboxes/{connection_id}/workspaces/{id}/retry") return { data: { id: "ws-devbox" } };
+        // The first handoff finds the setup failure; the one after the retry runs.
+        if (posts.filter((posted) => posted === path).length === 1) {
+          return {
+            error: { status: 409, code: "conflict", title: "Conflict", detail: "workspace setup failed: clone failed" },
+            response: new Response(null, { status: 409 }),
+          };
+        }
+        return { data: { session: { key: "runtime-1" }, initial_message: { state: "delivered" } } };
+      }),
+    };
+    const { navigate } = renderIssueDetail(
+      issueDetail(),
+      undefined,
+      {
+        inlineWorkspace: controller,
+        quickActions: [{ label: "Triage", agent: "codex", prompt: "Triage this issue" }],
+      },
+      apiClient,
+    );
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Quick actions" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /Triage/ }));
+
+    await waitFor(() =>
+      expect(posts).toEqual([
+        "/devboxes/{connection_id}/workspaces/{id}/runtime/agent-handoffs",
+        "/devboxes/{connection_id}/workspaces",
+        "/devboxes/{connection_id}/workspaces/{id}/retry",
+        "/devboxes/{connection_id}/workspaces/{id}/runtime/agent-handoffs",
+      ]),
+    );
+    // The recovered action reports no failure.
+    expect(getFlashes()).toEqual([]);
+    expect(controller.revealWorkspace).toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it("shows a quiet status hint after directory failure and still creates on the saved devbox", async () => {
@@ -819,7 +978,8 @@ describe("IssueDetail inline workspace handoff", () => {
     });
   });
 
-  it("keeps directory recovery errors in the conflict dialog", async () => {
+  it.each([false, true])("keeps directory recovery errors in the conflict dialog, launch=%s", async (launch) => {
+    const telemetry = vi.fn();
     const conflict = workspaceBranchConflict("kenn-forge/issue-7-original-title", true);
     const apiClient = {
       GET: vi.fn(),
@@ -835,29 +995,56 @@ describe("IssueDetail inline workspace handoff", () => {
         }),
     };
     renderIssueDetail(issueDetail(), undefined, {}, apiClient);
+    await waitForWorkspaceLookup();
+    await startTestTelemetry(issueRuntime!, (event) => telemetry(event)).ready;
 
-    await fireEvent.click(screen.getByRole("button", { name: "Create Workspace" }));
+    if (launch) {
+      await fireEvent.click(screen.getByRole("button", { name: "Create Workspace options" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Codex" }));
+    } else await fireEvent.click(screen.getByRole("button", { name: "Create Workspace" }));
     await fireEvent.click(await screen.findByRole("button", { name: "Use Existing Directory" }));
 
     expect(await screen.findByRole("dialog", { name: "Existing Workspace Directory" })).toBeTruthy();
     expect(await screen.findByText("the expected Kenn Forge worktree directory does not exist")).toBeTruthy();
+    if (!launch) expect(telemetry).not.toHaveBeenCalled();
+    else
+      await waitFor(() =>
+        expect(telemetry).toHaveBeenCalledExactlyOnceWith({
+          event: "error_shown",
+          properties: { surface: "web", kind: "workspace_opened" },
+        }),
+      );
   });
 
-  it("explains when the existing branch is checked out elsewhere", async () => {
+  it.each([false, true])("explains when the existing branch is checked out elsewhere, launch=%s", async (launch) => {
+    const telemetry = vi.fn();
     const conflict = workspaceBranchConflict();
     const apiClient = {
       GET: vi.fn(),
       POST: vi.fn().mockResolvedValueOnce({ error: conflict }).mockResolvedValueOnce({ error: conflict }),
     };
     renderIssueDetail(issueDetail(), undefined, {}, apiClient);
+    await waitForWorkspaceLookup();
+    await startTestTelemetry(issueRuntime!, (event) => telemetry(event)).ready;
 
-    await fireEvent.click(screen.getByRole("button", { name: "Create Workspace" }));
+    if (launch) {
+      await fireEvent.click(screen.getByRole("button", { name: "Create Workspace options" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Codex" }));
+    } else await fireEvent.click(screen.getByRole("button", { name: "Create Workspace" }));
     await fireEvent.click(await screen.findByRole("button", { name: "Use Existing Branch" }));
 
     expect(
       await screen.findByText("This branch is already checked out in another worktree. Create a new branch instead."),
     ).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Use Existing Directory" })).toBeNull();
+    if (!launch) expect(telemetry).not.toHaveBeenCalled();
+    else
+      await waitFor(() =>
+        expect(telemetry).toHaveBeenCalledExactlyOnceWith({
+          event: "error_shown",
+          properties: { surface: "web", kind: "workspace_opened" },
+        }),
+      );
   });
 
   it("create with inline controller records the override and does not navigate", async () => {
@@ -945,6 +1132,40 @@ describe("IssueDetail inline workspace handoff", () => {
     await vi.waitFor(() => expect(apiClient.POST).toHaveBeenCalled());
   });
 
+  it.each(["create", "agent", "quick action"])("reports rejected creation only for launches: %s", async (intent) => {
+    const apiClient = {
+      GET: vi.fn(),
+      POST: vi.fn().mockResolvedValue({ error: { status: 403, title: "Create denied" } }),
+    };
+    renderIssueDetail(
+      issueDetail(),
+      undefined,
+      { quickActions: [{ label: "Rebase", agent: "codex", prompt: "Rebase this change" }] },
+      apiClient,
+    );
+    await waitForWorkspaceLookup();
+    const telemetry = vi.fn();
+    await startTestTelemetry(issueRuntime!, (event) => telemetry(event)).ready;
+    if (intent === "agent") {
+      await fireEvent.click(screen.getAllByRole("button", { name: "Create Workspace options" })[0]!);
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Codex" }));
+    } else if (intent === "quick action") {
+      await fireEvent.click(screen.getByRole("button", { name: "Quick actions" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: /Rebase/ }));
+    } else await fireEvent.click(screen.getByRole("button", { name: "Create Workspace" }));
+    await waitFor(() =>
+      expect(getFlashes()).toEqual(expect.arrayContaining([expect.objectContaining({ message: "Create denied" })])),
+    );
+    if (intent === "create") expect(telemetry).not.toHaveBeenCalled();
+    else
+      await waitFor(() =>
+        expect(telemetry).toHaveBeenCalledExactlyOnceWith({
+          event: "error_shown",
+          properties: { surface: "web", kind: "workspace_opened" },
+        }),
+      );
+  });
+
   it("keeps the primary workspace create action launch-free", async () => {
     const controller = createTestController("split");
     const { apiClient, resolvePost } = deferredWorkspaceApiClient();
@@ -962,6 +1183,7 @@ describe("IssueDetail inline workspace handoff", () => {
     const controller = createTestController("split");
     const { apiClient, resolvePost } = deferredWorkspaceApiClient();
     renderIssueDetail(issueDetail(), undefined, { inlineWorkspace: controller }, apiClient);
+    await waitForWorkspaceLookup();
 
     await fireEvent.click(
       screen.getByRole("button", {
@@ -978,6 +1200,7 @@ describe("IssueDetail inline workspace handoff", () => {
 
   it("runs a quick action after creation and keeps it through a branch-conflict retry", async () => {
     const controller = createTestController("split");
+    const telemetry = vi.fn();
     const triage = { label: "Triage", agent: "codex", prompt: "/triage-pr\nquestion all assumptions" };
     const posts: Array<{ path: string; options: Record<string, unknown> | undefined }> = [];
     let creates = 0;
@@ -999,6 +1222,8 @@ describe("IssueDetail inline workspace handoff", () => {
       }),
     };
     renderIssueDetail(issueDetail(), undefined, { inlineWorkspace: controller, quickActions: [triage] }, apiClient);
+    await waitForWorkspaceLookup();
+    startTestTelemetry(issueRuntime!, (event) => telemetry(event));
 
     await fireEvent.click(screen.getByRole("button", { name: "Quick actions" }));
     await fireEvent.click(screen.getByRole("menuitem", { name: /Triage/ }));
@@ -1011,6 +1236,14 @@ describe("IssueDetail inline workspace handoff", () => {
       body: { target_key: "codex", message: "/triage-pr\nquestion all assumptions" },
     });
     await waitFor(() => expect(controller.recordCreated).toHaveBeenCalled());
+    // The retry succeeded, so the conflict dialog no longer covers the pane.
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Use Existing Branch" })).toBeNull());
+    await waitFor(() =>
+      expect(telemetry).toHaveBeenCalledExactlyOnceWith({
+        event: "workspace_opened",
+        properties: { item_type: "issue", surface: "web" },
+      }),
+    );
     expect(discardWorkspaceLaunch("ws-existing", undefined)).toBeNull();
   });
 
@@ -1024,6 +1257,7 @@ describe("IssueDetail inline workspace handoff", () => {
         .mockResolvedValueOnce({ data: { id: "ws-existing", status: "ready" } }),
     };
     renderIssueDetail(issueDetail(), undefined, { inlineWorkspace: controller }, apiClient);
+    await waitForWorkspaceLookup();
 
     await fireEvent.click(
       screen.getByRole("button", {
@@ -1171,6 +1405,158 @@ describe("IssueDetail inline workspace handoff", () => {
     expect(navigate).not.toHaveBeenCalledWith("/terminal/ws-new");
   });
 
+  it("opens a workspace created on another fleet member through the host callback", async () => {
+    const buildBNode = "b".repeat(32);
+    const apiClient = {
+      GET: vi.fn(async () => ({
+        data: {
+          hosts: [
+            {
+              configKey: buildBNode,
+              kind: "remote",
+              name: "build-b",
+              operationAvailability: { workspaceWrite: { available: true } },
+            },
+          ],
+        },
+      })),
+      POST: vi.fn(async () => ({ data: { id: "ws-remote", status: "provisioning" } })),
+    };
+    const onOpenWorkspace = vi.fn();
+    const { navigate } = renderIssueDetail(
+      issueDetail(),
+      undefined,
+      { onOpenWorkspace, defaultExecutionTarget: buildBNode },
+      apiClient,
+    );
+
+    await fireEvent.click(screen.getByRole("button", { name: "Create Workspace" }));
+
+    await vi.waitFor(() => expect(onOpenWorkspace).toHaveBeenCalledWith("ws-remote", buildBNode));
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("directs the user to Workspaces when remote workspace deletion failed", async () => {
+    const buildBNode = "b".repeat(32);
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({
+        data: {
+          hosts: [
+            {
+              configKey: buildBNode,
+              kind: "remote",
+              name: "build-b",
+              operationAvailability: { workspaceWrite: { available: true } },
+            },
+          ],
+        },
+      }),
+      POST: vi.fn().mockResolvedValue({ data: { id: "ws-going", status: "deletion_failed" } }),
+    };
+    const onOpenWorkspace = vi.fn();
+    renderIssueDetail(issueDetail(), undefined, { onOpenWorkspace, defaultExecutionTarget: buildBNode }, apiClient);
+
+    const create = screen.getByRole<HTMLButtonElement>("button", { name: "Create Workspace" });
+    await waitFor(() => expect(create.disabled).toBe(false));
+    await fireEvent.click(create);
+
+    await waitFor(() =>
+      expect(getFlashes()).toEqual([
+        expect.objectContaining({
+          tone: "warning",
+          message: "Workspace deletion on build-b failed. Open Workspaces to retry.",
+        }),
+      ]),
+    );
+    expect(onOpenWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("opens the workspace another fleet member runs for the issue", async () => {
+    const buildBNode = "b".repeat(32);
+    const fleetWorkspace = (id: string, number: number) => ({
+      id,
+      status: "ready",
+      fleet_host_key: buildBNode,
+      item_type: "issue",
+      item_number: number,
+      platform_host: "github.com",
+      repo_owner: "acme",
+      repo_name: "widget",
+      repo: {
+        provider: "github",
+        platform_host: "github.com",
+        platform_repo_id: 1001,
+        owner: "acme",
+        name: "widget",
+        repo_path: "acme/widget",
+      },
+    });
+    const apiClient = {
+      GET: vi.fn(async () => ({
+        data: { hosts: [], workspaces: [fleetWorkspace("ws-other-issue", 8), fleetWorkspace("ws-remote", 7)] },
+      })),
+      POST: vi.fn(),
+    };
+    const onOpenWorkspace = vi.fn();
+    renderIssueDetail(issueDetail(), undefined, { onOpenWorkspace }, apiClient);
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Open Workspace", exact: true }));
+    expect(onOpenWorkspace).toHaveBeenCalledWith("ws-remote", buildBNode);
+    expect(apiClient.POST).not.toHaveBeenCalled();
+  });
+
+  it("lets the surface beside the issue claim the workspace another fleet member runs", async () => {
+    resetWorkspaceHostForTest();
+    onTestFinished(resetWorkspaceHostForTest);
+    const buildBNode = "b".repeat(32);
+    const apiClient = {
+      GET: vi.fn(async () => ({
+        data: {
+          hosts: [],
+          workspaces: [
+            {
+              id: "ws-remote",
+              status: "ready",
+              fleet_host_key: buildBNode,
+              item_type: "issue",
+              item_number: 7,
+              platform_host: "github.com",
+              repo_owner: "acme",
+              repo_name: "widget",
+              repo: {
+                provider: "github",
+                platform_host: "github.com",
+                platform_repo_id: 1001,
+                owner: "acme",
+                name: "widget",
+                repo_path: "acme/widget",
+              },
+            },
+          ],
+        },
+      })),
+      POST: vi.fn(),
+    };
+    const controller = getInlineWorkspaceController("issues");
+    const identity: WorkspaceItemIdentity = {
+      provider: "github",
+      platformHost: "github.com",
+      owner: "acme",
+      name: "widget",
+      repoPath: "acme/widget",
+      number: 7,
+      itemType: "issue",
+    };
+    // A fresh page: this machine has no workspace for the issue and nothing
+    // was created in this tab.
+    renderIssueDetail(issueDetail(), undefined, { inlineWorkspace: controller }, apiClient);
+
+    await screen.findByRole("button", { name: "Focus Terminal", exact: true });
+    // The surface claims from the controller with the detail's own workspace,
+    // which names none here.
+    expect(controller.effectiveWorkspaceRef(identity, null)).toMatchObject({ id: "ws-remote", hostKey: buildBNode });
+  });
+
   it("discards a create failure that lands after the component unmounted (no flash)", async () => {
     const controller = createTestController("split");
     let resolvePost!: (value: { error?: { detail?: string } }) => void;
@@ -1253,6 +1639,38 @@ describe("IssueDetail inline workspace handoff", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Open in Workspaces" }));
     expect(controller.openInWorkspaces).toHaveBeenCalledWith({ id: "ws-1", status: "ready" });
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("runs quick actions and agent launches in the issue's existing workspace", async () => {
+    const detail = issueDetail();
+    detail.workspace = { id: "ws-1", status: "ready" };
+    const controller = createTestController("split");
+    controller.effectiveWorkspaceRef = vi.fn((_identity, envelopeRef) => envelopeRef ?? null);
+    const triage = { label: "Triage", agent: "codex", prompt: "triage this issue" };
+    const posts: Array<{ path: string; options: Record<string, unknown> | undefined }> = [];
+    const apiClient = {
+      GET: vi.fn(),
+      POST: vi.fn(async (path: string, options?: Record<string, unknown>) => {
+        posts.push({ path, options });
+        return { data: { session: { key: "runtime-1" }, initial_message: { state: "delivered" } } };
+      }),
+    };
+    renderIssueDetail(detail, undefined, { inlineWorkspace: controller, quickActions: [triage] }, apiClient);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Quick actions" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /Triage/ }));
+
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      path: "/workspaces/{id}/runtime/agent-handoffs",
+      options: { params: { path: { id: "ws-1" } }, body: { target_key: "codex", message: "triage this issue" } },
+    });
+    expect(controller.revealWorkspace).toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Launch an agent" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Codex" }));
+    expect(controller.launchSession).toHaveBeenCalledWith("codex");
+    expect(posts).toHaveLength(1);
   });
 
   it.each(["deleting", "deletion_failed"])(
@@ -1433,7 +1851,9 @@ describe("IssueDetail inline workspace handoff", () => {
     detail.repo.capabilities = { ...capabilities, read_labels: true, label_mutation: true };
     const oldCatalog = Promise.withResolvers<{ data: { labels: Label[] } }>();
     const freshCatalog = Promise.withResolvers<{ data: { labels: Label[] } }>();
-    const get = vi.fn().mockReturnValueOnce(oldCatalog.promise).mockReturnValueOnce(freshCatalog.promise);
+    const catalogs = [oldCatalog.promise, freshCatalog.promise];
+    // The page also looks for the issue's workspace on other machines.
+    const get = vi.fn((path: string) => (path === "/snapshot" ? Promise.resolve({ data: {} }) : catalogs.shift()));
     renderIssueDetail(detail, undefined, {}, { GET: get, POST: vi.fn() });
     const command = {
       itemType: "issue" as const,

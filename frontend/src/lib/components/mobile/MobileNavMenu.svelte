@@ -3,15 +3,18 @@
   import CircleDotIcon from "@lucide/svelte/icons/circle-dot";
   import GitPullRequestIcon from "@lucide/svelte/icons/git-pull-request";
   import InboxIcon from "@lucide/svelte/icons/inbox";
+  import ListChecksIcon from "@lucide/svelte/icons/list-checks";
   import MenuIcon from "@lucide/svelte/icons/menu";
   import TerminalIcon from "@lucide/svelte/icons/terminal";
   import { untrack } from "svelte";
-  import { MonitorIcon } from "../../icons.ts";
+  import { MonitorIcon, SettingsIcon } from "../../icons.ts";
   import { pushModalFrame } from "../../stores/keyboard/modal-stack.svelte.js";
   import ForgeSelector from "../layout/ForgeSelector.svelte";
+  import AppearanceSettings from "../settings/AppearanceSettings.svelte";
   import { getMobileNavMenuContext, mobileNavModes, mobileNavSelectedPath } from "./mobile-nav-menu.js";
 
   const nav = getMobileNavMenuContext();
+  const nativeHost = window.ReactNativeWebView;
   let open = $state(false);
 
   const selectedPath = $derived(nav ? mobileNavSelectedPath(nav.page()) : "");
@@ -22,6 +25,7 @@
     "/m/pulls": GitPullRequestIcon,
     "/m/issues": CircleDotIcon,
     "/m/workspaces": TerminalIcon,
+    "/m/worklists": ListChecksIcon,
   } as const;
 
   // An open sheet owns the keyboard, so Escape closes it instead of running
@@ -76,8 +80,22 @@
             </button>
           {/each}
         </nav>
+        <section class="mobile-nav-sheet__appearance" aria-label="Appearance">
+          <h2>Appearance</h2>
+          <AppearanceSettings />
+        </section>
+        {#if nativeHost}
+          <button
+            class="mobile-nav-sheet__action"
+            type="button"
+            onclick={() => choose(() => nativeHost.postMessage(JSON.stringify({ type: "connection-settings" })))}
+          >
+            <SettingsIcon size="18" strokeWidth="1.75" aria-hidden="true" />
+            Connection settings
+          </button>
+        {/if}
         <button
-          class="mobile-nav-sheet__desktop"
+          class="mobile-nav-sheet__action"
           type="button"
           onclick={() => choose(nav.onDesktopView)}
         >
@@ -139,6 +157,17 @@
     border-bottom: thin solid var(--border-muted);
   }
 
+  .mobile-nav-sheet__appearance {
+    margin: 0 0.875rem 0.875rem;
+    padding: 0.875rem 0;
+    border-block: thin solid var(--border-default);
+  }
+
+  .mobile-nav-sheet__appearance h2 {
+    margin-bottom: 0.75rem;
+    font-size: var(--font-size-md);
+  }
+
   .mobile-nav-sheet nav {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -166,6 +195,12 @@
     font-weight: 600;
   }
 
+  /* An odd mode count leaves the last tile alone on its row; it takes the
+     whole row rather than half of it. */
+  .mobile-nav-sheet nav button:last-child:nth-child(odd) {
+    grid-column: 1 / -1;
+  }
+
   .mobile-nav-sheet nav button :global(svg) {
     color: var(--text-secondary);
   }
@@ -180,12 +215,15 @@
     color: var(--accent-blue);
   }
 
-  .mobile-nav-sheet button.mobile-nav-sheet__desktop {
+  .mobile-nav-sheet button.mobile-nav-sheet__action {
     width: calc(100% - 1.75rem);
     min-height: var(--mobile-chrome-hit-target);
     gap: 0.5rem;
     margin: 0 0.875rem;
     color: var(--text-secondary);
     background: transparent;
+  }
+  .mobile-nav-sheet__action + .mobile-nav-sheet__action {
+    margin-top: 0.5rem;
   }
 </style>

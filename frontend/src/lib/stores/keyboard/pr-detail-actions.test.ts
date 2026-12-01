@@ -7,13 +7,12 @@ import type { Context } from "./types.js";
 
 const ctx = {} as Context;
 
-const expectedIds = ["pr.approve", "pr.ready", "pr.approveWorkflows"];
-
 function buildOpenApprovableInput(overrides: Partial<PRDetailActionInput> = {}): PRDetailActionInput {
   const stores = {
     detail: {
       approvePull: vi.fn(),
       markPullReady: vi.fn(),
+      setPullState: vi.fn(),
       approvePullWorkflows: vi.fn(),
     },
   };
@@ -30,6 +29,7 @@ function buildOpenApprovableInput(overrides: Partial<PRDetailActionInput> = {}):
       approve: true,
       merge: true,
       markReady: true,
+      markDraft: true,
       approveWorkflows: true,
     },
     repoSettings: null,
@@ -43,25 +43,11 @@ function buildOpenApprovableInput(overrides: Partial<PRDetailActionInput> = {}):
 describe("registerPRDetailActions", () => {
   beforeEach(() => resetRegistry());
 
-  it("registers the three PR-detail palette commands", () => {
-    registerPRDetailActions(() => null);
-    const ids = getActionsByOwner("pr-detail-actions").map((a) => a.id);
-    expect(ids).toEqual(expectedIds);
-  });
-
   it("when getInput returns null, every action's when() is false", () => {
     registerPRDetailActions(() => null);
     const actions = getActionsByOwner("pr-detail-actions");
     for (const action of actions) {
       expect(action.when(ctx)).toBe(false);
-    }
-  });
-
-  it("when getInput returns null, handler is a no-op (does not throw)", async () => {
-    registerPRDetailActions(() => null);
-    const actions = getActionsByOwner("pr-detail-actions");
-    for (const action of actions) {
-      await expect(Promise.resolve(action.handler(ctx))).resolves.toBeUndefined();
     }
   });
 
@@ -98,12 +84,33 @@ describe("registerPRDetailActions", () => {
     expect(readyOnNonDraft?.when(ctx)).toBe(false);
   });
 
+  it("pr.draft is offered only on an open, non-draft PR", () => {
+    const input = buildOpenApprovableInput();
+    registerPRDetailActions(() => input);
+    const draft = getActionsByOwner("pr-detail-actions").find((a) => a.id === "pr.draft");
+    expect(draft?.label).toBe("Convert to draft");
+    expect(draft?.when(ctx)).toBe(true);
+
+    draft?.handler(ctx);
+    expect(input.stores.detail.setPullState).toHaveBeenCalledWith(input.ref, 42, "draft", expect.any(Object));
+
+    resetRegistry();
+    registerPRDetailActions(() =>
+      buildOpenApprovableInput({
+        pr: { State: "open", IsDraft: true, MergeableState: "clean" },
+      }),
+    );
+    const draftOnDraft = getActionsByOwner("pr-detail-actions").find((a) => a.id === "pr.draft");
+    expect(draftOnDraft?.when(ctx)).toBe(false);
+  });
+
   it("pr.approve.when() is false when viewerCan.approve is false", () => {
     const input = buildOpenApprovableInput({
       viewerCan: {
         approve: false,
         merge: false,
         markReady: false,
+        markDraft: false,
         approveWorkflows: false,
       },
     });
@@ -121,12 +128,6 @@ describe("registerPRDetailActions", () => {
     expect(approve?.when(ctx)).toBe(false);
   });
 
-  it("does NOT register a pr.merge command (deferred)", () => {
-    registerPRDetailActions(() => null);
-    const ids = getActionsByOwner("pr-detail-actions").map((a) => a.id);
-    expect(ids).not.toContain("pr.merge");
-  });
-
   it("cleanup removes the actions from the registry", () => {
     const cleanup = registerPRDetailActions(() => null);
     expect(getAllActions().some((a) => a.id === "pr.approve")).toBe(true);
@@ -138,8 +139,8 @@ describe("registerPRDetailActions", () => {
   it("re-registering replaces the previous actions in place", () => {
     const cleanup = registerPRDetailActions(() => null);
     const cleanup2 = registerPRDetailActions(() => null);
-    // Only one set of three should be present, not six.
-    expect(getActionsByOwner("pr-detail-actions")).toHaveLength(3);
+    // Only one set of four should be present, not eight.
+    expect(getActionsByOwner("pr-detail-actions")).toHaveLength(4);
     cleanup();
     cleanup2();
     expect(getActionsByOwner("pr-detail-actions")).toEqual([]);

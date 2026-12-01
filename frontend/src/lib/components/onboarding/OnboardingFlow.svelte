@@ -1,10 +1,12 @@
 <script lang="ts">
+  import RepoPrivateIcon from "../shared/RepoPrivateIcon.svelte";
   import { Effect } from "effect";
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import type { Attachment } from "svelte/attachments";
   import {
     Button,
     Checkbox,
+    overlayScrollbars,
+    PageHeader,
     SearchInput,
     Spinner,
     StatusDot,
@@ -28,7 +30,8 @@
   import { getAppRuntime } from "../../app/runtime-context.js";
   import { buildProviderPullRequestRoute } from "../../routes.js";
   import { navigate } from "../../stores/router.svelte.ts";
-  import { resolveToolingStatus } from "../../stores/tooling-status.svelte.ts";
+  import { readErrorMessage } from "../../stores/sync.svelte.js";
+  import { githubAccount, resolveToolingStatus } from "../../stores/tooling-status.svelte.ts";
   import { recordWorkspaceCreated } from "../../stores/workspace-create-pending.svelte.js";
   import { createDefaultWorkspaceTarget } from "../../stores/workspace-target.svelte.js";
   import { SettingsWorkflow, settingsErrorMessage } from "../../stores/settings-workflow.js";
@@ -60,7 +63,7 @@
     untrack(() => stores.settings.hasConfiguredRepos()) ? "sync" : "repos",
   );
   let hadConfiguredRepos = untrack(() => stores.settings.hasConfiguredRepos());
-  let headingEl: HTMLHeadingElement | undefined;
+  let headingEl = $state<HTMLHeadingElement>();
 
   let repositories = $state.raw<DiscoveredUserRepository[]>([]);
   let repositoryFilter = $state("");
@@ -77,6 +80,8 @@
   let phaseExecution: AppExecution<void, never> | undefined;
   let syncExecution: AppExecution<void, never> | undefined;
   let pullsExecution: AppExecution<void, never> | undefined;
+  let unsubscribeSync: (() => void) | undefined;
+  let lastPullSync = "";
   let workspaceExecution: AppExecution<void, never> | undefined;
   let componentDestroyed = false;
 
@@ -94,6 +99,7 @@
   let workspaceError = $state<string | null>(null);
   const workspaceTarget = createDefaultWorkspaceTarget(
     runtime,
+    (subscriber) => stores.events.subscribeWorkspaceEvents(subscriber),
     () => selectedPull && !selectedPull.workspace?.id
       ? stores.settings.getWorkspaceSettings().default_execution_target ?? ""
       : "",
@@ -103,11 +109,13 @@
   const tooling = $derived(resolveToolingStatus(runtime));
   const gh = $derived(tooling?.gh);
   const hasConfiguredRepos = $derived(stores.settings.hasConfiguredRepos());
-  const ghReady = $derived(
-    hasConfiguredRepos
-      || ghVerified
-      || (gh?.available === true && gh.authenticated === true),
-  );
+  const github = $derived(githubAccount(tooling));
+  const ghReady = $derived(hasConfiguredRepos || ghVerified || github.ready);
+  const githubLabel = $derived.by(() => {
+    const host = gh?.host || "github.com";
+    if (tooling?.github_token?.source) return `${host} · token`;
+    return github.user ? `${host} · @${github.user}` : host;
+  });
   const activeStep = $derived<StepId>(
     hasConfiguredRepos || providerConfirmed ? phase : "auth",
   );
@@ -124,13 +132,6 @@
       selectedRepositories.includes(repository.name_with_owner),
     ),
   );
-
-  const captureHeading: Attachment<HTMLHeadingElement> = (node) => {
-    headingEl = node;
-    return () => {
-      if (headingEl === node) headingEl = undefined;
-    };
-  };
 
   function errorMessage(error: unknown): string {
     return error instanceof Error ? error.message : String(error);
@@ -163,6 +164,7 @@
   }
 
   function moveTo(next: Phase): void {
+    pullsExecution?.interrupt();
     phaseExecution?.interrupt();
     phaseExecution = runtime.runCommand(moveToProgram(next), {
       operation: "move onboarding phase",
@@ -299,26 +301,18 @@
         syncError = null;
       });
       let triggerFailed = false;
-      yield* stores.sync.triggerSyncEffect().pipe(
+      yield* stores.sync.triggerOnboardingSyncEffect().pipe(
         Effect.catch((failure) =>
           Effect.sync(() => {
             triggerFailed = true;
-            syncError = stores.sync.getSyncState()?.last_error || errorMessage(failure);
+            syncError = failure.operation === "wait for sync"
+              ? readErrorMessage(failure, "failed to sync")
+              : stores.sync.getSyncState()?.last_error || errorMessage(failure) || readErrorMessage(failure, "failed to trigger sync");
           }),
         ),
       );
       if (triggerFailed) return;
-      const state = stores.sync.getSyncState();
-      if (!state?.running) {
-        const lastError = state?.last_error;
-        if (lastError) {
-          yield* Effect.sync(() => {
-            syncError = lastError;
-          });
-        } else if (state?.last_run_at) {
-          yield* finishSyncProgram();
-        }
-      }
+      yield* finishSyncProgram();
     });
   }
 
@@ -337,15 +331,18 @@
     startSync();
   }
 
-  function loadAvailablePullsProgram(): Effect.Effect<void, never, AppServices> {
+  function loadAvailablePullsProgram(quiet = false): Effect.Effect<void, never, AppServices> {
     return Effect.sync(() => {
-      pullsLoading = true;
-      pullsError = null;
+      if (!quiet) {
+        pullsLoading = true;
+        pullsError = null;
+      }
     }).pipe(
       Effect.andThen(stores.pulls.loadPullsEffect()),
       Effect.matchEffect({
         onFailure: (failure) =>
           Effect.sync(() => {
+            if (quiet) return;
             pullsError = stores.pulls.getError() ?? errorMessage(failure);
             availablePulls = [];
             selectedPull = null;
@@ -354,21 +351,23 @@
           Effect.sync(() => {
             const loadError = stores.pulls.getError();
             if (loadError) {
+              if (quiet) return;
               pullsError = loadError;
               availablePulls = [];
               selectedPull = null;
               return;
             }
+            pullsError = null;
             availablePulls = stores.pulls
               .getPulls()
               .filter((pull) => pull.State === "open")
               .slice(0, 8);
-            selectedPull = availablePulls[0] ?? null;
+            selectedPull = availablePulls.find((pull) => pull.ID === selectedPull?.ID) ?? availablePulls[0] ?? null;
           }),
       }),
       Effect.ensuring(
         Effect.sync(() => {
-          if (!componentDestroyed) pullsLoading = false;
+          if (!quiet && !componentDestroyed) pullsLoading = false;
         }),
       ),
     );
@@ -376,13 +375,16 @@
 
   function finishSyncProgram(): Effect.Effect<void, never, AppServices> {
     if (syncFinishing) return Effect.void;
+    let syncAtLoad = "";
     return Effect.sync(() => {
       syncFinishing = true;
+      syncAtLoad = stores.sync.getSyncState()?.last_run_at ?? "";
     }).pipe(
       Effect.andThen(loadAvailablePullsProgram()),
       Effect.andThen(
         Effect.sync(() => {
           syncFinishing = false;
+          lastPullSync = syncAtLoad;
         }),
       ),
       Effect.andThen(moveToProgram("pulls")),
@@ -394,19 +396,19 @@
     );
   }
 
-  function finishSync(): void {
+  function retryPullLoad(): void {
     pullsExecution?.interrupt();
-    pullsExecution = runtime.runCommand(finishSyncProgram(), {
-      operation: "finish onboarding sync",
+    pullsExecution = runtime.runCommand(loadAvailablePullsProgram(), {
+      operation: "retry onboarding pull request load",
       safeContext: {},
       onFailure: () => {},
     });
   }
 
-  function retryPullLoad(): void {
+  function reloadPulls(): void {
     pullsExecution?.interrupt();
-    pullsExecution = runtime.runCommand(loadAvailablePullsProgram(), {
-      operation: "retry onboarding pull request load",
+    pullsExecution = runtime.runCommand(loadAvailablePullsProgram(true), {
+      operation: "refresh onboarding pull requests",
       safeContext: {},
       onFailure: () => {},
     });
@@ -558,18 +560,25 @@
 
   onMount(() => {
     onStart();
-    const unsubscribe = stores.sync.subscribeSyncComplete(() => {
-      if (phase !== "sync") return;
-      const state = stores.sync.getSyncState();
-      if (state?.last_error) syncError = state.last_error;
-      else finishSync();
+    unsubscribeSync = stores.sync.subscribeSyncComplete(() => {
+      if (phase !== "pulls") return;
+      lastPullSync = stores.sync.getSyncState()?.last_run_at ?? "";
+      reloadPulls();
     });
     if (phase === "sync") startSync();
-    return unsubscribe;
+  });
+
+  $effect(() => {
+    const lastRun = syncState?.last_run_at ?? "";
+    if (phase === "pulls" && lastRun && Date.parse(lastRun) > (Date.parse(lastPullSync) || 0)) {
+      lastPullSync = lastRun;
+      untrack(reloadPulls);
+    }
   });
 
   onDestroy(() => {
     componentDestroyed = true;
+    unsubscribeSync?.();
     repositoryExecution?.interrupt();
     configureExecution?.interrupt();
     phaseExecution?.interrupt();
@@ -626,7 +635,7 @@
           <CircleCheckIcon size={16} aria-hidden="true" />
           <div>
             <strong>Code forge available</strong>
-            <span>{gh?.host || "github.com"}{gh?.user ? ` · @${gh.user}` : ""}</span>
+            <span>{githubLabel}</span>
           </div>
         {:else}
           <AlertTriangleIcon size={16} aria-hidden="true" />
@@ -638,12 +647,17 @@
       </div>
     </aside>
 
-    <main class="onboarding-main">
+    <main class="onboarding-main" {@attach overlayScrollbars({ axis: "both" })}>
       {#if activeStep === "auth"}
         <div class="step-heading">
-          <p class="step-number">STEP 1 OF 5</p>
-          <h1 {@attach captureHeading} tabindex="-1">Connect a code forge</h1>
-          <p>Choose how Kenn Forge should reach the repositories you maintain. Credentials stay on this host.</p>
+          <PageHeader
+            title="Connect a code forge"
+            description="Choose how Kenn Forge should reach the repositories you maintain. Credentials stay on this host."
+            focusable
+            bind:titleElement={headingEl}
+          >
+            {#snippet before()}<p class="step-number">STEP 1 OF 5</p>{/snippet}
+          </PageHeader>
         </div>
         <ProviderReadinessStep
           {tooling}
@@ -655,9 +669,16 @@
         />
       {:else if phase === "repos"}
         <div class="step-heading">
-          <p class="step-number">STEP 2 OF 5</p>
-          <h1 {@attach captureHeading} tabindex="-1">Choose the repositories you maintain</h1>
-          <p>Kenn Forge found these through your existing <code>gh</code> session. Start small; you can add more later.</p>
+          <PageHeader
+            title="Choose the repositories you maintain"
+            focusable
+            bind:titleElement={headingEl}
+          >
+            {#snippet before()}<p class="step-number">STEP 2 OF 5</p>{/snippet}
+            {#snippet description()}
+              Kenn Forge found these through GitHub. Start small; you can add more later.
+            {/snippet}
+          </PageHeader>
         </div>
 
         <label class="repo-search">
@@ -671,7 +692,7 @@
           />
         </label>
 
-        <div class="repo-list" aria-label="GitHub repositories" aria-busy={repositoriesLoading}>
+        <div class="repo-list" aria-label="GitHub repositories" aria-busy={repositoriesLoading} {@attach overlayScrollbars({ axis: "y" })}>
           {#if repositoriesLoading}
             <div class="center-state" role="status"><Spinner size={16} /> Loading repositories</div>
           {:else if repositoryError}
@@ -688,7 +709,7 @@
                 onchange={(checked) => toggleRepository(repository.name_with_owner, checked)}
               >
                 <span class="repo-copy">
-                  <strong>{repository.name_with_owner}</strong>
+                  <strong>{repository.name_with_owner}<RepoPrivateIcon isPrivate={repository.private} /></strong>
                   <span>{repository.default_branch ? `Default branch: ${repository.default_branch}` : "GitHub repository"}</span>
                 </span>
               </Checkbox>
@@ -696,7 +717,7 @@
             {#if visibleRepositories.length === 0}
               <p class="no-results">
                 {repositories.length === 0
-                  ? "No repositories are available to this gh account."
+                  ? "No repositories are available to this GitHub account."
                   : `No repositories match “${repositoryFilter}”.`}
               </p>
             {/if}
@@ -723,9 +744,14 @@
         </div>
       {:else if phase === "sync"}
         <div class="step-heading compact-heading">
-          <p class="step-number">STEP 3 OF 5</p>
-          <h1 {@attach captureHeading} tabindex="-1">First sync is underway</h1>
-          <p>Open pull requests arrive first. History and activity continue filling in afterward.</p>
+          <PageHeader
+            title="First sync is underway"
+            description="Open pull requests arrive first. History and activity continue filling in afterward."
+            focusable
+            bind:titleElement={headingEl}
+          >
+            {#snippet before()}<p class="step-number">STEP 3 OF 5</p>{/snippet}
+          </PageHeader>
         </div>
 
         <div class="sync-board" aria-live="polite">
@@ -759,9 +785,14 @@
         {/if}
       {:else if phase === "pulls"}
         <div class="step-heading compact-heading">
-          <p class="step-number">STEP 4 OF 5</p>
-          <h1 {@attach captureHeading} tabindex="-1">Open a pull request</h1>
-          <p>Choose one synced item to continue into its isolated workspace.</p>
+          <PageHeader
+            title="Open a pull request"
+            description="Choose one synced item to continue into its isolated workspace."
+            focusable
+            bind:titleElement={headingEl}
+          >
+            {#snippet before()}<p class="step-number">STEP 4 OF 5</p>{/snippet}
+          </PageHeader>
         </div>
 
         <div class="pulls-shell" aria-busy={pullsLoading}>
@@ -794,7 +825,6 @@
               <div class="center-state empty-pulls">
                 <GitPullRequestIcon size={20} aria-hidden="true" />
                 <strong>No open pull requests yet</strong>
-                <span>The repositories are configured and will keep syncing in the background.</span>
               </div>
             {/if}
           {/if}
@@ -811,9 +841,14 @@
         </div>
       {:else}
         <div class="step-heading compact-heading">
-          <p class="step-number">STEP 5 OF 5</p>
-          <h1 {@attach captureHeading} tabindex="-1">Start your first workspace</h1>
-          <p>Kenn Forge creates an isolated worktree and keeps its terminal beside the pull request.</p>
+          <PageHeader
+            title="Start your first workspace"
+            description="Kenn Forge creates an isolated worktree and keeps its terminal beside the pull request."
+            focusable
+            bind:titleElement={headingEl}
+          >
+            {#snippet before()}<p class="step-number">STEP 5 OF 5</p>{/snippet}
+          </PageHeader>
         </div>
 
         {#if selectedPull}
@@ -1016,8 +1051,7 @@
   }
 
   .step-heading {
-    display: grid;
-    gap: var(--space-3);
+    --kit-page-header-title-size: var(--font-size-2xl);
     margin-bottom: var(--space-6);
   }
 
@@ -1025,23 +1059,15 @@
     margin-bottom: var(--space-7);
   }
 
-  .step-heading h1 {
-    margin: 0;
-    color: var(--text-primary);
-    font-size: var(--font-size-2xl);
-    line-height: 1.2;
+  .step-heading :global(h1) {
     letter-spacing: -0.025em;
   }
 
-  .step-heading h1:focus {
+  /* Script moves focus to the step title on every step change so a screen
+     reader announces the new step; the title is not a control, so it draws
+     no focus ring. */
+  .step-heading :global(h1:focus) {
     outline: none;
-  }
-
-  .step-heading p:last-child {
-    max-width: 65ch;
-    margin: 0;
-    color: var(--text-secondary);
-    line-height: 1.55;
   }
 
   code {
@@ -1108,7 +1134,7 @@
     border-bottom: 1px solid var(--border-muted);
   }
 
-  .repo-list :global(.kit-checkbox.repo-row:last-child) {
+  .repo-list :global(.kit-checkbox.repo-row:last-of-type) {
     border-bottom: 0;
   }
 
@@ -1161,11 +1187,6 @@
 
   .empty-pulls strong {
     color: var(--text-primary);
-  }
-
-  .empty-pulls span {
-    max-width: 48ch;
-    font-size: var(--font-size-sm);
   }
 
   .no-results {

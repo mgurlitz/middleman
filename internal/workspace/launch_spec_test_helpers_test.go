@@ -97,7 +97,7 @@ func (r databaseLaunchSpecResolver) ResolveWorkspaceLaunchSpec(
 		if spec.GitHeadRef == "" {
 			spec.GitHeadRef = pull.HeadBranch
 		}
-		headRepo := WorkspaceHeadRepo(
+		headRepo := platform.HeadRepo(
 			repo.Platform, repo.PlatformHost, repo.Owner, repo.Name,
 			pull.HeadRepoCloneURL,
 		)
@@ -151,7 +151,7 @@ func (r databaseLaunchSpecResolver) RefreshWorkspaceLaunchSpec(
 
 func newTestManager(tb testing.TB, database *db.DB, worktreeDir string) *Manager {
 	tb.Helper()
-	manager := NewManager(database, worktreeDir)
+	manager := newWorkspaceTestManager(tb, database, worktreeDir)
 	if database != nil {
 		manager.SetLaunchSpecResolver(databaseLaunchSpecResolver{db: database})
 	}

@@ -1,13 +1,15 @@
 import { Deferred, Effect } from "effect";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 
 import { ProblemCodes, type ProblemBody } from "../api/problems.js";
 import type { PullDetail } from "../api/types.js";
+import type { ProviderRouteRef } from "../api/provider-routes.js";
 import type { OwnedAppRuntime } from "../app/runtime.js";
 import type { GeneratedClient } from "../api/generated-api.js";
 import { GeneratedProblemResponse } from "../api/runtime.js";
 import { makeTestAppRuntime } from "../testing/effect-layers.js";
 import { makeGeneratedClient } from "../testing/generated-client.js";
+import { makeGeneratedClientFromRouteMocks } from "../testing/test/route-mock-client.js";
 import type { ApplySuggestionRequest } from "../utils/markdown-suggestions.js";
 import {
   type ApplySuggestionConflict,
@@ -124,6 +126,79 @@ function pullDetailFor(name: string, number: number, headSHA: string): PullDetai
   return result;
 }
 
+it("cancels a queued merge and refreshes the pending state", async () => {
+  const detail = pullDetail("head-sha");
+  detail.deferred_merge_pending = true;
+  const cancelDeferredMergePull = vi.fn(async () => {
+    detail.deferred_merge_pending = false;
+    return { status: "cancelled" };
+  });
+  const store = createDetailStore({
+    client: makeGeneratedClient({
+      PullRequestsService: {
+        getPull: vi.fn(async () => structuredClone(detail)),
+        cancelDeferredMergePull,
+      },
+    }),
+  });
+  const ref: ProviderRouteRef = {
+    provider: "github",
+    platformHost: "github.com",
+    owner: "acme",
+    name: "widget",
+    repoPath: "acme/widget",
+    repositoryKey: { kind: "id", id: 1001 },
+  };
+  await loadDetail(store, ref.owner, ref.name, 7, { ...ref, sync: false });
+
+  store.cancelDeferredMerge(ref, 7);
+
+  await vi.waitFor(() => expect(store.getDetail()?.deferred_merge_pending).toBe(false));
+  expect(cancelDeferredMergePull).toHaveBeenCalledWith(
+    { provider: "github", owner: "acme", name: "widget", number: 7 },
+    { signal: expect.any(AbortSignal) },
+  );
+});
+
+it("removes a pull request from the merge queue and refreshes the detail", async () => {
+  const detail = pullDetail("head-sha");
+  detail.merge_queue = {
+    position: 1,
+    state: "queued",
+    enqueued_at: "2026-11-04T12:00:00Z",
+    observed_at: "2026-11-04T12:00:00Z",
+  };
+  const dequeuePull = vi.fn(async () => {
+    delete detail.merge_queue;
+    return { status: "dequeued" };
+  });
+  const store = createDetailStore({
+    client: makeGeneratedClient({
+      PullRequestsService: {
+        getPull: vi.fn(async () => structuredClone(detail)),
+        dequeuePull,
+      },
+    }),
+  });
+  const ref: ProviderRouteRef = {
+    provider: "github",
+    platformHost: "github.com",
+    owner: "acme",
+    name: "widget",
+    repoPath: "acme/widget",
+    repositoryKey: { kind: "id", id: 1001 },
+  };
+  await loadDetail(store, ref.owner, ref.name, 7, { ...ref, sync: false });
+
+  store.dequeuePull(ref, 7);
+
+  await vi.waitFor(() => expect(store.getDetail()?.merge_queue).toBeUndefined());
+  expect(dequeuePull).toHaveBeenCalledWith(
+    { provider: "github", owner: "acme", name: "widget", number: 7 },
+    { signal: expect.any(AbortSignal) },
+  );
+});
+
 function deferred<T>(): {
   promise: Promise<T>;
   resolve: (value: T) => void;
@@ -146,7 +221,7 @@ function conflictProblem(reason: string): ProblemBody {
 }
 
 function mockClient(overrides: Partial<GeneratedClient> = {}): GeneratedClient {
-  return {
+  const client = {
     GET: vi.fn(),
     POST: vi.fn(),
     PUT: vi.fn(),
@@ -156,10 +231,56 @@ function mockClient(overrides: Partial<GeneratedClient> = {}): GeneratedClient {
     HEAD: vi.fn(),
     TRACE: vi.fn(),
     ...overrides,
-  } as unknown as GeneratedClient;
+  };
+  const generated = makeGeneratedClientFromRouteMocks(client);
+  return {
+    ...generated,
+    RepositoriesService: { ...generated.RepositoriesService, recordUntrackedRepoOpen: vi.fn(async () => undefined) },
+  };
 }
 
 describe("createDetailStore", () => {
+  it("records the initial detail selection once across refreshes", async () => {
+    const record = vi.fn(async () => undefined);
+    const get = vi.fn(async () => pullDetail("head"));
+    const store = createDetailStore({
+      client: makeGeneratedClient({
+        PullRequestsService: { getPull: get },
+        RepositoriesService: { recordUntrackedRepoOpen: record },
+      }),
+    });
+    const ref = { provider: "github", platformHost: "github.com", repoPath: "acme/widget", sync: false } as const;
+    await loadDetail(store, "acme", "widget", 7, ref);
+    await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(1));
+    await refreshDetail(store, "acme", "widget", 7, ref);
+    expect(record).toHaveBeenCalledTimes(1);
+    await loadDetail(store, "acme", "widget", 7, { ...ref, repositoryKey: { kind: "id", id: 1002 } });
+    expect(record).toHaveBeenCalledTimes(1);
+    store.endDetailVisit();
+    await loadDetail(store, "acme", "widget", 7, ref);
+    await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(2));
+    expect(record).toHaveBeenCalledWith(
+      { provider: "github", host: "github.com", owner: "acme", name: "widget", item_type: "pr", number: 7 },
+      expect.anything(),
+    );
+  });
+
+  it("records a visit even when the detail read fails", async () => {
+    const record = vi.fn(async () => undefined);
+    const problem = { code: "repoNotFound", status: 404, title: "Not found" };
+    const get = vi
+      .fn()
+      .mockRejectedValue(new GeneratedProblemResponse(problem, Response.json(problem, { status: 404 })));
+    const store = createDetailStore({
+      client: makeGeneratedClient({
+        PullRequestsService: { getPull: get },
+        RepositoriesService: { recordUntrackedRepoOpen: record },
+      }),
+    });
+    await loadDetail(store, "acme", "widget", 7, { provider: "github", repoPath: "acme/widget", sync: false });
+    await vi.waitFor(() => expect(record).toHaveBeenCalledTimes(1));
+  });
+
   it("does not install a response from a different repository", async () => {
     const store = createDetailStore({
       client: mockClient({ GET: vi.fn().mockResolvedValue({ data: pullDetail("old-head") }) }),
@@ -682,11 +803,73 @@ describe("createDetailStore", () => {
     const newerTick = store.getDetailEnvelopeTick();
 
     syncPost.resolve({ data: pullDetail("head") });
-    await syncing;
+    await expect(syncing).resolves.toBe(true);
 
     expect(store.getDetail()?.workspace?.id).toBe("ws-1");
     expect(store.getDetailEnvelopeTick()).toBe(newerTick);
   });
+
+  it("reports a successful sync when a newer read has the same action context and older timestamps", async () => {
+    const syncPost = deferred<{ data: PullDetail }>();
+    const post = vi.fn().mockReturnValueOnce(syncPost.promise);
+    const routeRef = {
+      provider: "github",
+      platformHost: "github.com",
+      repoPath: "acme/widget",
+    };
+    const refreshed = pullDetail("fresh-head");
+    refreshed.merge_request.DetailFetchedAt = "2026-01-01T00:00:01Z";
+    refreshed.merge_request.ci_observed_at = "2026-01-01T00:00:01Z";
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce({ data: pullDetail("cached-head") })
+      .mockResolvedValueOnce({ data: refreshed });
+    const store = createDetailStore({
+      client: mockClient({ GET: get, POST: post }),
+    });
+    await loadDetail(store, "acme", "widget", 7, { ...routeRef, sync: false });
+
+    const syncing = syncDetail(store, "acme", "widget", 7, routeRef);
+    await refreshDetail(store, "acme", "widget", 7, routeRef);
+    const synced = pullDetail("fresh-head");
+    synced.merge_request.DetailFetchedAt = "2026-01-01T00:00:02Z";
+    synced.merge_request.ci_observed_at = "2026-01-01T00:00:02Z";
+    syncPost.resolve({ data: synced });
+
+    await expect(syncing).resolves.toBe(true);
+    expect(store.getDetail()?.platform_head_sha).toBe("fresh-head");
+  });
+
+  it.each(["state", "reviewed head", "platform head", "head repository"])(
+    "keeps sync recovery blocked when a newer read disagrees on %s",
+    async (mismatch) => {
+      const syncPost = deferred<{ data: PullDetail }>();
+      const routeRef = { provider: "github", platformHost: "github.com", repoPath: "acme/widget" };
+      const displayed = pullDetail("head");
+      if (mismatch === "platform head") displayed.reviewed_head_sha = "";
+      const store = createDetailStore({
+        client: mockClient({
+          GET: vi.fn().mockResolvedValue({ data: displayed }),
+          POST: vi.fn().mockReturnValueOnce(syncPost.promise),
+        }),
+      });
+      await loadDetail(store, "acme", "widget", 7, { ...routeRef, sync: false });
+      const syncing = syncDetail(store, "acme", "widget", 7, routeRef);
+      await refreshDetail(store, "acme", "widget", 7, routeRef);
+      const synced = pullDetail("head");
+      if (mismatch === "state") synced.merge_request.State = "closed";
+      if (mismatch === "reviewed head") synced.reviewed_head_sha = "";
+      if (mismatch === "platform head") {
+        synced.reviewed_head_sha = "";
+        synced.platform_head_sha = "other-head";
+        synced.merge_request.platform_head_sha = "other-head";
+      }
+      if (mismatch === "head repository") synced.merge_request.HeadRepoCloneURL = "https://github.com/acme/fork.git";
+      syncPost.resolve({ data: synced });
+
+      await expect(syncing).resolves.toBe(false);
+    },
+  );
 
   it("applies a pending initial load when a newer refresh fails for the same selection", async () => {
     const initialLoad = deferred<{ data?: PullDetail; error?: ProblemBody }>();
@@ -806,46 +989,6 @@ describe("createDetailStore", () => {
     store.stopDetailPolling();
   });
 
-  it("flashes failed optimistic state changes without poisoning detail load state", async () => {
-    const optimisticKanbanUpdate = vi.fn();
-    const store = createDetailStore({
-      client: mockClient({
-        GET: vi.fn().mockResolvedValue({ data: pullDetail("head") }),
-        PUT: vi.fn().mockResolvedValue({ error: { detail: "permission denied" } }),
-      }),
-      getPage: () => "pulls",
-      pulls: {
-        loadPulls: vi.fn().mockResolvedValue(undefined),
-        getPullKanbanStatus: vi.fn(() => "new"),
-        optimisticKanbanUpdate,
-      },
-    });
-    await loadDetail(store, "acme", "widget", 7, {
-      provider: "github",
-      platformHost: "github.com",
-      repoPath: "acme/widget",
-      sync: false,
-    });
-
-    const result = store.updateKanbanState(
-      {
-        provider: "github",
-        platformHost: "github.com",
-        owner: "acme",
-        name: "widget",
-        repoPath: "acme/widget",
-      },
-      7,
-      "reviewing",
-    );
-    expect(result).toBeUndefined();
-    await vi.waitFor(() => expect(getFlash()?.message).toBe("permission denied"));
-
-    expect(getFlash()).toMatchObject({ message: "permission denied", tone: "danger" });
-    expect(store.getDetailError()).toBeNull();
-    expect(optimisticKanbanUpdate).toHaveBeenLastCalledWith(expect.anything(), 7, "new");
-  });
-
   it("launches pull content updates synchronously and settles from the canonical response", async () => {
     const initial = pullDetail("head");
     initial.merge_request.Title = "Old title";
@@ -921,26 +1064,21 @@ describe("createDetailStore", () => {
     expect(store.getDetail()?.merge_request.Starred).toBe(false);
   });
 
-  it("rebases pending content, kanban, and star mutations over a refreshed envelope", async () => {
+  it("rebases pending content and star mutations over a refreshed envelope", async () => {
     const initial = pullDetail("head");
     initial.merge_request.Title = "Old title";
     initial.merge_request.Body = "Old body";
-    initial.merge_request.KanbanStatus = "new";
     initial.merge_request.Starred = false;
     const refreshed = pullDetail("head");
     refreshed.merge_request.Title = "Server title";
     refreshed.merge_request.Body = "Server body";
-    refreshed.merge_request.KanbanStatus = "new";
     refreshed.merge_request.Starred = false;
     const contentCommit = deferred<{ data: PullDetail; error: undefined }>();
-    const kanbanCommit = deferred<{ data: undefined; error: undefined }>();
     const starCommit = deferred<{ data: undefined; error: undefined }>();
     const get = vi.fn().mockResolvedValueOnce({ data: initial }).mockResolvedValue({ data: refreshed });
-    const put = vi.fn((path: string) => (path === "/starred" ? starCommit.promise : kanbanCommit.promise));
+    const put = vi.fn(() => starCommit.promise);
     const pulls = {
       loadPulls: vi.fn(),
-      getPullKanbanStatus: vi.fn(() => "new" as const),
-      optimisticKanbanUpdate: vi.fn(),
     };
     const store = createDetailStore({
       client: mockClient({ GET: get, PATCH: vi.fn(() => contentCommit.promise), PUT: put }),
@@ -956,22 +1094,18 @@ describe("createDetailStore", () => {
     await loadDetail(store, "acme", "widget", 7, { ...routeRef, sync: false });
 
     store.updatePRContent(routeRef, 7, { title: "Draft title" });
-    store.updateKanbanState(routeRef, 7, "reviewing");
     store.toggleDetailPRStar(routeRef, 7, false);
     await vi.waitFor(() => expect(store.getDetail()?.merge_request.Title).toBe("Draft title"));
-    await vi.waitFor(() => expect(store.getDetail()?.merge_request.KanbanStatus).toBe("reviewing"));
     await vi.waitFor(() => expect(store.getDetail()?.merge_request.Starred).toBe(true));
 
     await refreshDetail(store, "acme", "widget", 7, routeRef);
 
     expect(store.getDetail()?.merge_request.Title).toBe("Draft title");
-    expect(store.getDetail()?.merge_request.KanbanStatus).toBe("reviewing");
     expect(store.getDetail()?.merge_request.Starred).toBe(true);
     const confirmedContent = pullDetail("head");
     confirmedContent.merge_request.Title = "Draft title";
     confirmedContent.merge_request.Body = "Old body";
     contentCommit.resolve({ data: confirmedContent, error: undefined });
-    kanbanCommit.resolve({ data: undefined, error: undefined });
     starCommit.resolve({ data: undefined, error: undefined });
   });
 
@@ -1087,7 +1221,7 @@ describe("createDetailStore", () => {
 
     expect(refreshed).toBe(true);
     expect(store.getDetail()?.platform_head_sha).toBe("fresh-head");
-    expect(pulls.loadPulls).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(pulls.loadPulls).toHaveBeenCalledTimes(1));
   });
 
   it("reconciles visible lists after the initial detail read exposes persisted activity", async () => {
@@ -1108,6 +1242,35 @@ describe("createDetailStore", () => {
     });
 
     expect(loadPulls).toHaveBeenCalledOnce();
+    expect(onDetailSynchronized).toHaveBeenCalledOnce();
+  });
+
+  it("reloads visible lists only after the initial detail is shown and the browser is idle", async () => {
+    const idleCallbacks: Array<() => void> = [];
+    onTestFinished(() => vi.unstubAllGlobals());
+    vi.stubGlobal("requestIdleCallback", (callback: () => void) => idleCallbacks.push(callback));
+    vi.stubGlobal("cancelIdleCallback", () => {});
+    const loadPulls = vi.fn();
+    const onDetailSynchronized = vi.fn();
+    const store = createDetailStore({
+      client: mockClient({ GET: vi.fn().mockResolvedValue({ data: pullDetail("persisted-head") }) }),
+      getPage: () => "pulls",
+      pulls: { loadPulls },
+      onDetailSynchronized,
+    });
+
+    store.loadDetail("acme", "widget", 7, {
+      provider: "github",
+      platformHost: "github.com",
+      repoPath: "acme/widget",
+      sync: false,
+    });
+    await vi.waitFor(() => expect(store.getDetail()?.platform_head_sha).toBe("persisted-head"));
+    expect(loadPulls).not.toHaveBeenCalled();
+    expect(onDetailSynchronized).not.toHaveBeenCalled();
+
+    for (const callback of idleCallbacks.splice(0)) callback();
+    await vi.waitFor(() => expect(loadPulls).toHaveBeenCalledOnce());
     expect(onDetailSynchronized).toHaveBeenCalledOnce();
   });
 
@@ -1263,7 +1426,7 @@ describe("createDetailStore", () => {
     syncPost.resolve({ data: pullDetail("fresh-head"), error: undefined });
 
     await expect(syncing).resolves.toBe(false);
-    expect(loadPulls).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(loadPulls).toHaveBeenCalledOnce());
     expect(onDetailSynchronized).toHaveBeenCalledOnce();
     expect(store.getDetail()).toBeNull();
   });

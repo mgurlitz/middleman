@@ -1,17 +1,25 @@
+import { dismissFlash, getFlash } from "../../stores/flash.svelte.js";
+import { startTestTelemetry } from "../../testing/telemetry.js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { makeAppRuntime, type OwnedAppRuntime } from "../../app/runtime.js";
 import { GeneratedProblemResponse } from "../../api/runtime.js";
 import { makeGeneratedClient } from "../../testing/generated-client.js";
-import { navigate } from "../../stores/router.svelte.js";
+import { buildMobileWorkspaceRoute, navigate } from "../../stores/router.svelte.js";
 import { getInlineWorkspaceController, resetWorkspaceHostForTest } from "../../stores/workspace-host.svelte.js";
 
+const coreActions = vi.hoisted(() => vi.fn(async (_body: unknown, _options?: unknown) => ({ status: "queued" })));
+
 const mocks = vi.hoisted(() => ({
+  quickActions: [] as QuickAction[],
   runtimeClient: {
     getWorkspace: vi.fn(),
     getWorkspaceRuntime: vi.fn(),
     launchWorkspaceRuntimeSession: vi.fn(),
+    launchWorkspaceAgentHandoff: vi.fn(),
+    retryWorkspace: vi.fn(),
+    deleteWorkspace: vi.fn(),
     getFleetWorkspace: vi.fn(),
     getFleetWorkspaceRuntime: vi.fn(),
     launchFleetWorkspaceRuntimeSession: vi.fn(),
@@ -29,6 +37,7 @@ vi.mock("../../context.js", async (importOriginal) => {
     getStores: () => ({
       events,
       settings: {
+        getQuickActions: () => mocks.quickActions,
         getTerminalSettings: () => ({
           font_family: "",
           font_size: 14,
@@ -43,14 +52,24 @@ vi.mock("../../context.js", async (importOriginal) => {
   };
 });
 
+import {
+  runWorkspaceQuickAction,
+  quickActionWorkspaces,
+  quickActionLaunches,
+} from "../../stores/workspace-quick-actions.js";
+import type { QuickAction, RuntimeSession } from "../../api/types.js";
 import MobileWorkspaceTerminal from "./MobileWorkspaceTerminal.svelte";
+import MobileWorkspaceTerminalTestHarness from "./MobileWorkspaceTerminalTestHarness.svelte";
 import type { WorkspaceEventsNotification } from "../../stores/events.svelte.js";
 import {
   markWorkspaceIdDeleted,
+  beginWorkspaceDeletion,
+  endWorkspaceDeletion,
+  pendingWorkspaceLaunch,
   queueWorkspaceLaunch,
   resetWorkspaceCreatePendingForTest,
 } from "../../stores/workspace-create-pending.svelte.js";
-import { resetSessionHostForTest } from "../../stores/session-host.svelte.js";
+import { registerSessionPrompt, resetSessionHostForTest, sessionHostKey } from "../../stores/session-host.svelte.js";
 
 const workspace = {
   id: "ws-a",
@@ -85,7 +104,9 @@ const identity = {
 const workspaceRef = { id: "ws-a", status: "ready" };
 
 describe("MobileWorkspaceTerminal", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
+    coreActions.mockClear();
+    mocks.quickActions = [];
     for (const mock of Object.values(mocks.runtimeClient)) mock.mockReset();
     mocks.runtimeClient.getWorkspace.mockResolvedValue(workspace);
     mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue(runtime);
@@ -99,6 +120,9 @@ describe("MobileWorkspaceTerminal", () => {
       }),
     );
     localStorage.clear();
+    await startTestTelemetry(runtimeState.appRuntime, coreActions).ready;
+    quickActionWorkspaces.clear();
+    quickActionLaunches.clear();
     resetWorkspaceHostForTest();
     resetWorkspaceCreatePendingForTest();
     resetSessionHostForTest();
@@ -107,11 +131,438 @@ describe("MobileWorkspaceTerminal", () => {
 
   afterEach(async () => {
     cleanup();
+    dismissFlash();
     if (runtimeState.appRuntime) await Effect.runPromise(runtimeState.appRuntime.disposeEffect);
     resetWorkspaceHostForTest();
     resetWorkspaceCreatePendingForTest();
     resetSessionHostForTest();
+    vi.useRealTimers();
   });
+
+  it.each(["ready", "error", "creating", "pending", "deleted", "deleting", "deletion_failed"] as const)(
+    "reports mobile workspace use only when usable: %s",
+    async (state) => {
+      if (state === "pending") beginWorkspaceDeletion("ws-a", undefined);
+      if (state === "deleted") markWorkspaceIdDeleted("ws-a");
+      mocks.runtimeClient.getWorkspace.mockResolvedValue({
+        ...workspace,
+        status: state === "pending" || state === "deleted" ? "ready" : state,
+      });
+      render(MobileWorkspaceTerminalTestHarness, { props });
+      if (state === "pending" || state === "deleted" || state === "deleting" || state === "deletion_failed") {
+        await screen.findByTitle("acme/widgets · feature/test");
+        expect(coreActions).not.toHaveBeenCalled();
+        if (state !== "pending") return;
+        endWorkspaceDeletion("ws-a", undefined);
+      }
+      await waitFor(() =>
+        expect(
+          coreActions.mock.calls.find(([event]) => (event as { event: string }).event === "workspace_opened")?.[0],
+        ).toMatchObject({
+          event: "workspace_opened",
+          properties: { item_type: "pull_request" },
+        }),
+      );
+      expect(
+        coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "workspace_opened"),
+      ).toHaveLength(1);
+    },
+  );
+
+  it("reports a hidden failed open when shown and counts a failed retry", async () => {
+    mocks.runtimeClient.getWorkspace.mockRejectedValue(
+      new GeneratedProblemResponse({ title: "Read denied", status: 403 }, new Response(null, { status: 403 })),
+    );
+    render(MobileWorkspaceTerminalTestHarness, { props: { ...props, initialVisible: false } });
+    await screen.findByText("Read denied");
+    expect(coreActions).not.toHaveBeenCalled();
+    await fireEvent.click(screen.getByRole("button", { name: "Toggle terminal visibility" }));
+    await waitFor(() =>
+      expect(coreActions).toHaveBeenCalledExactlyOnceWith(
+        { event: "error_shown", properties: { surface: "web", kind: "workspace_opened" } },
+        {},
+      ),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Retry", exact: true }));
+    await screen.findByText("Read denied");
+    await waitFor(() => expect(coreActions).toHaveBeenCalledTimes(2));
+  });
+
+  it("reports runtime reads that block a queued launch, including reconnect failures", async () => {
+    mocks.runtimeClient.getWorkspaceRuntime.mockRejectedValue(
+      new GeneratedProblemResponse({ title: "Runtime denied", status: 403 }, new Response(null, { status: 403 })),
+    );
+    queueWorkspaceLaunch("ws-a", "helper", undefined);
+    render(MobileWorkspaceTerminal, { props });
+    await screen.findByText("Runtime denied");
+    await waitFor(() =>
+      expect(
+        coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown"),
+      ).toHaveLength(1),
+    );
+    expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).not.toHaveBeenCalled();
+    const retry = Promise.withResolvers<never>();
+    mocks.runtimeClient.getWorkspaceRuntime.mockReturnValueOnce(retry.promise);
+    const reads = mocks.runtimeClient.getWorkspaceRuntime.mock.calls.length;
+    await fireEvent.click(screen.getByRole("button", { name: "Retry runtime sessions" }));
+    await waitFor(() => expect(mocks.runtimeClient.getWorkspaceRuntime).toHaveBeenCalledTimes(reads + 1));
+    expect(screen.getByText("Runtime denied")).toBeTruthy();
+    expect(
+      coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown"),
+    ).toHaveLength(1);
+    retry.reject(
+      new GeneratedProblemResponse({ title: "Runtime denied", status: 403 }, new Response(null, { status: 403 })),
+    );
+    await screen.findByText("Runtime denied");
+    await waitFor(() =>
+      expect(
+        coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown"),
+      ).toHaveLength(2),
+    );
+  });
+
+  it.each(["creating", "error"])("counts another setup failure after retry returns %s", async (status) => {
+    let notify: ((event: WorkspaceEventsNotification) => void) | undefined;
+    events.subscribeWorkspaceEvents.mockImplementation((subscriber: (event: WorkspaceEventsNotification) => void) => {
+      notify = subscriber;
+      return () => {};
+    });
+    mocks.runtimeClient.getWorkspace.mockResolvedValue({ ...workspace, status: "error" });
+    mocks.runtimeClient.retryWorkspace.mockResolvedValue({ ...workspace, status });
+    render(MobileWorkspaceTerminal, { props });
+    await screen.findByText("Workspace setup failed");
+    await waitFor(() =>
+      expect(
+        coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown"),
+      ).toHaveLength(1),
+    );
+    await fireEvent.click(screen.getByRole("button", { name: "Retry", exact: true }));
+    if (status === "creating") {
+      await screen.findByText("Setting up workspace…");
+      notify?.({ type: "workspace_status", payload: { id: "ws-a", status: "error" } });
+    }
+    await screen.findByText("Workspace setup failed");
+    await waitFor(() =>
+      expect(
+        coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown"),
+      ).toHaveLength(2),
+    );
+  });
+
+  it.each(["failed", "unavailable"])("reports one shown mobile launch error: %s", async (failure) => {
+    if (failure === "unavailable") {
+      mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, launch_targets: [] });
+    } else {
+      mocks.runtimeClient.launchWorkspaceRuntimeSession.mockRejectedValue(
+        new GeneratedProblemResponse({ title: "Launch refused", status: 400 }, new Response(null, { status: 400 })),
+      );
+    }
+    queueWorkspaceLaunch("ws-a", "helper", undefined);
+    render(MobileWorkspaceTerminal, { props });
+    await waitFor(() =>
+      expect(coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown")).toEqual([
+        [{ event: "error_shown", properties: { surface: "web", kind: "workspace_opened" } }, {}],
+      ]),
+    );
+    if (failure === "unavailable") expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).not.toHaveBeenCalled();
+    else expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["create", 0],
+    ["existing", 1],
+  ] as const)(
+    "starts a queued %s launch in a workspace that already has sessions %i times",
+    async (origin, launches) => {
+      const session: RuntimeSession = {
+        key: "helper-session",
+        workspace_id: "ws-a",
+        target_key: "helper",
+        label: "Helper",
+        kind: "agent",
+        display_region: "workflow",
+        status: "running",
+        created_at: workspace.created_at,
+      };
+      mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [session] });
+      mocks.runtimeClient.launchWorkspaceRuntimeSession.mockResolvedValue({ ...session, key: "helper-session-2" });
+      queueWorkspaceLaunch("ws-a", "helper", undefined, origin);
+      render(MobileWorkspaceTerminal, { props });
+      if (launches === 0) {
+        await waitFor(() => expect(pendingWorkspaceLaunch("ws-a", undefined)).toBeNull());
+      } else {
+        await waitFor(() => expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).toHaveBeenCalledOnce());
+      }
+      expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).toHaveBeenCalledTimes(launches);
+    },
+  );
+
+  it("reports one launch error when an accepted mobile session expires", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    mocks.runtimeClient.launchWorkspaceRuntimeSession.mockResolvedValue({
+      key: "helper-session",
+      workspace_id: "ws-a",
+      target_key: "helper",
+      label: "Helper",
+      kind: "agent",
+      display_region: "workflow",
+      status: "running",
+      created_at: workspace.created_at,
+    });
+    queueWorkspaceLaunch("ws-a", "helper", undefined);
+    render(MobileWorkspaceTerminal, { props });
+    await waitFor(() => expect(pendingWorkspaceLaunch("ws-a", undefined)?.phase).toBe("awaiting_session"));
+    await vi.advanceTimersByTimeAsync(15_000);
+    await waitFor(() =>
+      expect(coreActions.mock.calls.filter(([event]) => (event as { event: string }).event === "error_shown")).toEqual([
+        [{ event: "error_shown", properties: { surface: "web", kind: "workspace_opened" } }, {}],
+      ]),
+    );
+  });
+
+  it("reports mobile workspace use again when the tab returns after the UTC day changes", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-17T23:59:59Z"));
+    const visibility = vi.spyOn(document, "visibilityState", "get");
+    const setVisibility = (state: DocumentVisibilityState) => {
+      visibility.mockReturnValue(state);
+      document.dispatchEvent(new Event("visibilitychange"));
+    };
+    try {
+      render(MobileWorkspaceTerminalTestHarness, { props });
+      await waitFor(() => expect(coreActions).toHaveBeenCalledTimes(1));
+
+      setVisibility("hidden");
+      vi.setSystemTime(new Date("2026-10-18T00:00:01Z"));
+      setVisibility("visible");
+      await waitFor(() => expect(coreActions).toHaveBeenCalledTimes(2));
+      expect(coreActions.mock.calls[1]?.[0]).toEqual({
+        event: "workspace_opened",
+        properties: { item_type: "pull_request", surface: "web" },
+      });
+    } finally {
+      visibility.mockRestore();
+    }
+  });
+
+  it.each([
+    [{ mr_state: "open" }, "var(--accent-green)"],
+    [{ mr_state: "merged" }, "var(--accent-purple)"],
+    [{ mr_state: "closed" }, "var(--accent-red)"],
+    [{ mr_state: "open", mr_is_draft: true }, "var(--accent-amber)"],
+    // An issue workspace's mr_state is the issue's state, not the PR's.
+    [{ item_type: "issue", associated_pr_number: 7, mr_state: "closed" }, "var(--text-muted)"],
+  ])("colors the linked PR pill by lifecycle state for %o", async (fields, accent) => {
+    mocks.runtimeClient.getWorkspace.mockResolvedValue({ ...workspace, ...fields });
+    render(MobileWorkspaceTerminal, { props });
+    const pill = await screen.findByRole("button", { name: "Open linked PR #7" });
+    expect(pill.style.getPropertyValue("--item-accent")).toBe(accent);
+  });
+
+  it("recolors the linked PR pill when synced PR data changes", async () => {
+    let notify: ((event: WorkspaceEventsNotification) => void) | undefined;
+    events.subscribeWorkspaceEvents.mockImplementation((subscriber: (event: WorkspaceEventsNotification) => void) => {
+      notify = subscriber;
+      return () => {};
+    });
+    mocks.runtimeClient.getWorkspace.mockResolvedValue({ ...workspace, mr_state: "open" });
+    render(MobileWorkspaceTerminal, { props });
+    const pill = await screen.findByRole("button", { name: "Open linked PR #7" });
+    expect(pill.style.getPropertyValue("--item-accent")).toBe("var(--accent-green)");
+
+    mocks.runtimeClient.getWorkspace.mockResolvedValue({ ...workspace, mr_state: "merged" });
+    await waitFor(() => expect(notify).toBeTypeOf("function"));
+    notify?.({ type: "data_changed" });
+
+    await waitFor(() => expect(pill.style.getPropertyValue("--item-accent")).toBe("var(--accent-purple)"));
+  });
+
+  it("recolors the linked PR pill for item changes that arrived while the terminal was hidden", async () => {
+    let notify: ((event: WorkspaceEventsNotification) => void) | undefined;
+    events.subscribeWorkspaceEvents.mockImplementation((subscriber: (event: WorkspaceEventsNotification) => void) => {
+      notify = subscriber;
+      return () => {};
+    });
+    mocks.runtimeClient.getWorkspace.mockResolvedValue({ ...workspace, mr_state: "open" });
+    render(MobileWorkspaceTerminalTestHarness, { props });
+    const pill = await screen.findByRole("button", { name: "Open linked PR #7" });
+    expect(pill.style.getPropertyValue("--item-accent")).toBe("var(--accent-green)");
+    await waitFor(() => expect(notify).toBeTypeOf("function"));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Toggle terminal visibility" }));
+    mocks.runtimeClient.getWorkspace.mockResolvedValue({ ...workspace, mr_state: "open", mr_is_draft: true });
+    const loadsBeforeHiddenChange = mocks.runtimeClient.getWorkspace.mock.calls.length;
+    notify?.({ type: "data_changed" });
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(mocks.runtimeClient.getWorkspace).toHaveBeenCalledTimes(loadsBeforeHiddenChange);
+    await fireEvent.click(screen.getByRole("button", { name: "Toggle terminal visibility" }));
+
+    await waitFor(() => expect(pill.style.getPropertyValue("--item-accent")).toBe("var(--accent-amber)"));
+    // A visibility change keeps the retained terminal's lifecycle running.
+    expect(events.subscribeWorkspaceEvents).toHaveBeenCalledOnce();
+  });
+
+  it("cancels the reload on return when the terminal unmounts", async () => {
+    const onMissing = vi.fn();
+    const view = render(MobileWorkspaceTerminalTestHarness, { props: { ...props, onMissing } });
+    await screen.findByRole("button", { name: "Open linked PR #7" });
+    const reload = Promise.withResolvers<never>();
+    mocks.runtimeClient.getWorkspace.mockReturnValue(reload.promise);
+    const loadsBefore = mocks.runtimeClient.getWorkspace.mock.calls.length;
+
+    await fireEvent.click(screen.getByRole("button", { name: "Toggle terminal visibility" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Toggle terminal visibility" }));
+    await waitFor(() => expect(mocks.runtimeClient.getWorkspace).toHaveBeenCalledTimes(loadsBefore + 1));
+    view.unmount();
+    reload.reject(
+      new GeneratedProblemResponse(
+        { type: "about:blank", title: "Not found", status: 404, code: "workspaceNotFound" },
+        new Response(null, { status: 404 }),
+      ),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+
+    expect(onMissing).not.toHaveBeenCalled();
+  });
+
+  it("keeps a loaded terminal when a background item reload fails", async () => {
+    let notify: ((event: WorkspaceEventsNotification) => void) | undefined;
+    events.subscribeWorkspaceEvents.mockImplementation((subscriber: (event: WorkspaceEventsNotification) => void) => {
+      notify = subscriber;
+      return () => {};
+    });
+    render(MobileWorkspaceTerminal, { props });
+    await screen.findByRole("button", { name: "Open linked PR #7" });
+    await waitFor(() => expect(notify).toBeTypeOf("function"));
+    const loadsBefore = mocks.runtimeClient.getWorkspace.mock.calls.length;
+    mocks.runtimeClient.getWorkspace.mockRejectedValue(
+      new GeneratedProblemResponse(
+        { type: "about:blank", title: "Bad gateway", status: 502 },
+        new Response(null, { status: 502 }),
+      ),
+    );
+
+    notify?.({ type: "data_changed" });
+
+    await waitFor(() => expect(mocks.runtimeClient.getWorkspace.mock.calls.length).toBeGreaterThan(loadsBefore));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(screen.queryByText("Workspace unavailable")).toBeNull();
+    expect(screen.getByRole("button", { name: "Open linked PR #7" })).toBeTruthy();
+  });
+
+  it("waits for a directly launched ACP session without showing the base terminal", async () => {
+    const session: RuntimeSession = {
+      key: "chat-a",
+      workspace_id: "ws-a",
+      target_key: "chat",
+      label: "Chat agent",
+      kind: "acp",
+      display_region: "workflow",
+      status: "running",
+      created_at: workspace.created_at,
+    };
+    const launch = Promise.withResolvers<RuntimeSession>();
+    let notify: ((event: WorkspaceEventsNotification) => void) | undefined;
+    events.subscribeWorkspaceEvents.mockImplementation((subscriber: (event: WorkspaceEventsNotification) => void) => {
+      notify = subscriber;
+      return () => {};
+    });
+    mocks.runtimeClient.getWorkspace
+      .mockResolvedValueOnce({ ...workspace, status: "creating" })
+      .mockResolvedValue(workspace);
+    mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({
+      launch_targets: [{ key: "chat", label: "Chat agent", kind: "acp", available: true }],
+      sessions: [],
+    });
+    mocks.runtimeClient.launchWorkspaceRuntimeSession.mockReturnValue(launch.promise);
+    queueWorkspaceLaunch("ws-a", "chat", undefined);
+    render(MobileWorkspaceTerminal, { props });
+    await screen.findByText("Preparing worktree…");
+    expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).not.toHaveBeenCalled();
+    await waitFor(() => expect(notify).toBeTypeOf("function"));
+    notify?.({ type: "workspace_status", payload: { id: "ws-a", status: "ready" } });
+    await waitFor(() => expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).toHaveBeenCalledOnce());
+    expect(screen.getByText("Starting Chat agent…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open terminal composer" })).toBeNull();
+    mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ launch_targets: [], sessions: [session] });
+    launch.resolve(session);
+    expect(await screen.findByRole("button", { name: "Chat options" })).toBeTruthy();
+    expect(screen.queryByText("Starting Chat agent…")).toBeNull();
+  });
+
+  it("selects the quick action's ACP session after an empty runtime selected the base terminal", async () => {
+    const session: RuntimeSession = {
+      key: "chat-a",
+      workspace_id: "ws-a",
+      target_key: "chat",
+      label: "Chat agent",
+      kind: "acp",
+      display_region: "workflow",
+      status: "running",
+      created_at: workspace.created_at,
+    };
+    const handoff = Promise.withResolvers<{ session: RuntimeSession; initial_message: { state: string } }>();
+    mocks.runtimeClient.launchWorkspaceAgentHandoff.mockReturnValue(handoff.promise);
+    const appRuntime = runtimeState.appRuntime;
+    if (!appRuntime) throw new Error("Missing test runtime");
+    runWorkspaceQuickAction(appRuntime, "ws-a", "pull_request", {
+      label: "Review",
+      agent: "chat",
+      prompt: "Review this change",
+    });
+    render(MobileWorkspaceTerminal, { props });
+    await waitFor(() => expect(mocks.runtimeClient.getWorkspaceRuntime).toHaveBeenCalledOnce());
+    expect(screen.getByText("Starting chat…")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open terminal composer" })).toBeNull();
+    mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [session] });
+    handoff.resolve({ session, initial_message: { state: "delivered" } });
+    expect(await screen.findByRole("button", { name: "Chat options" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Open terminal composer" })).toBeNull();
+  });
+
+  it.each(["pending", "rejected"])(
+    "opens an acknowledged quick-action chat when the initial runtime read is %s",
+    async (state) => {
+      const session: RuntimeSession = {
+        key: "chat-a",
+        workspace_id: "ws-a",
+        target_key: "chat",
+        label: "Chat agent",
+        kind: "acp",
+        display_region: "workflow",
+        status: "running",
+        created_at: workspace.created_at,
+      };
+      const initialRead = Promise.withResolvers<typeof runtime>();
+      const handoff = Promise.withResolvers<{ session: RuntimeSession; initial_message: { state: string } }>();
+      mocks.runtimeClient.getWorkspaceRuntime.mockReturnValueOnce(initialRead.promise);
+      mocks.runtimeClient.launchWorkspaceAgentHandoff.mockReturnValue(handoff.promise);
+      const appRuntime = runtimeState.appRuntime;
+      if (!appRuntime) throw new Error("Missing test runtime");
+      runWorkspaceQuickAction(appRuntime, "ws-a", "pull_request", {
+        label: "Review",
+        agent: "chat",
+        prompt: "Review this change",
+      });
+      render(MobileWorkspaceTerminal, { props });
+      await waitFor(() => expect(mocks.runtimeClient.getWorkspaceRuntime).toHaveBeenCalledOnce());
+      if (state === "rejected") {
+        initialRead.reject(
+          new GeneratedProblemResponse(
+            { type: "about:blank", title: "Runtime unavailable", status: 500 },
+            new Response(null, { status: 500 }),
+          ),
+        );
+        await screen.findByRole("button", { name: "Retry runtime sessions" });
+      }
+      const refresh = Promise.withResolvers<typeof runtime>();
+      mocks.runtimeClient.getWorkspaceRuntime.mockReturnValue(refresh.promise);
+      handoff.resolve({ session, initial_message: { state: "delivered" } });
+      expect(await screen.findByRole("button", { name: "Chat options" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Open terminal composer" })).toBeNull();
+      await waitFor(() => expect(mocks.runtimeClient.getWorkspaceRuntime).toHaveBeenCalledTimes(2));
+    },
+  );
 
   it.each([true, false])("shows only available launch choices (available: %s)", async (available) => {
     mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({
@@ -146,6 +597,17 @@ describe("MobileWorkspaceTerminal", () => {
       expect(sheet.queryByRole("button", { name: /Helper/ })).toBeNull();
       expect(sheet.getByText("No launch targets are available for this workspace.")).toBeTruthy();
     }
+  });
+
+  it("tells the host it is viewing only while the page is shown", async () => {
+    const view = render(MobileWorkspaceTerminal, { props: { ...props, visible: false } });
+    await waitFor(() => expect(mocks.runtimeClient.getWorkspaceRuntime).toHaveBeenCalledOnce());
+    expect(mocks.runtimeClient.getWorkspaceRuntime.mock.calls[0]?.[1]).toEqual({});
+    view.unmount();
+    mocks.runtimeClient.getWorkspaceRuntime.mockClear();
+    render(MobileWorkspaceTerminal, { props });
+    await waitFor(() => expect(mocks.runtimeClient.getWorkspaceRuntime).toHaveBeenCalledOnce());
+    expect(mocks.runtimeClient.getWorkspaceRuntime.mock.calls[0]?.[1]).toEqual({ viewing: true });
   });
 
   it("starts runtime discovery while workspace details are held", async () => {
@@ -363,6 +825,59 @@ describe("MobileWorkspaceTerminal", () => {
     expect(screen.getByRole("button", { name: "Terminal options" }).hasAttribute("disabled")).toBe(true);
   });
 
+  it("opens an acknowledged chat after switching workspaces while the runtime read is held", async () => {
+    const view = render(MobileWorkspaceTerminal, { props });
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Terminal options" }).hasAttribute("disabled")).toBe(false),
+    );
+    const held = Promise.withResolvers<typeof runtime>();
+    mocks.runtimeClient.getWorkspace.mockResolvedValue({ ...workspace, id: "ws-b" });
+    mocks.runtimeClient.getWorkspaceRuntime.mockReturnValue(held.promise);
+    const session: RuntimeSession = {
+      key: "chat-b",
+      workspace_id: "ws-b",
+      target_key: "chat",
+      label: "Chat agent",
+      kind: "acp",
+      display_region: "workflow",
+      status: "running",
+      created_at: workspace.created_at,
+    };
+    quickActionLaunches.set("ws-b", { targetKey: "chat", session });
+    await view.rerender({ ...props, workspaceId: "ws-b" });
+    expect(await screen.findByRole("button", { name: "Chat options" })).toBeTruthy();
+  });
+
+  it("keeps the next workspace terminal accessible while the previous workspace launch settles", async () => {
+    const session: RuntimeSession = {
+      key: "helper-a",
+      workspace_id: "ws-a",
+      target_key: "helper",
+      label: "Helper",
+      kind: "agent",
+      display_region: "workflow",
+      status: "running",
+      created_at: workspace.created_at,
+    };
+    const launch = Promise.withResolvers<RuntimeSession>();
+    mocks.runtimeClient.launchWorkspaceRuntimeSession.mockReturnValue(launch.promise);
+    queueWorkspaceLaunch("ws-a", "helper", undefined);
+    const view = render(MobileWorkspaceTerminal, { props });
+    await screen.findByText("Starting Helper…");
+    await waitFor(() => expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).toHaveBeenCalledOnce());
+
+    mocks.runtimeClient.getWorkspace.mockResolvedValue({ ...workspace, id: "ws-b" });
+    await view.rerender({ ...props, workspaceId: "ws-b" });
+    expect(await screen.findByRole("button", { name: "Open terminal composer" })).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Terminal options" }));
+    expect(screen.getByRole("button", { name: /^New terminal/ }).hasAttribute("disabled")).toBe(false);
+
+    launch.resolve(session);
+    await waitFor(() => expect(pendingWorkspaceLaunch("ws-a", undefined)?.phase).toBe("awaiting_session"));
+    expect(screen.getByRole("button", { name: "Open terminal composer" })).toBeTruthy();
+    expect(screen.queryByText("Starting Helper…")).toBeNull();
+  });
+
   it("rechecks runtime for queued intent after returning to the same workspace", async () => {
     const view = render(MobileWorkspaceTerminal, { props });
     await waitFor(() =>
@@ -383,6 +898,68 @@ describe("MobileWorkspaceTerminal", () => {
     expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).not.toHaveBeenCalled();
     held.resolve(runtime);
     await waitFor(() => expect(mocks.runtimeClient.launchWorkspaceRuntimeSession).toHaveBeenCalledOnce());
+  });
+
+  async function confirmDeleteFromOptions(dialogName: string, confirmLabel: string): Promise<void> {
+    const dialog = await screen.findByRole("dialog", { name: dialogName });
+    await fireEvent.click(within(dialog).getByRole("button", { name: confirmLabel }));
+  }
+
+  it("deletes the open workspace from the options tray and returns to the list", async () => {
+    mocks.runtimeClient.deleteWorkspace.mockResolvedValue(undefined);
+    navigate(buildMobileWorkspaceRoute("ws-a"));
+    render(MobileWorkspaceTerminal, { props });
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Terminal options" }));
+    const options = await screen.findByRole("dialog", { name: "Terminal options" });
+    await fireEvent.click(within(options).getByRole("button", { name: "Delete workspace…" }));
+    expect(mocks.runtimeClient.deleteWorkspace).not.toHaveBeenCalled();
+    await confirmDeleteFromOptions("Delete workspace?", "Delete workspace");
+
+    await waitFor(() => expect(window.location.pathname).toBe("/m/workspaces"));
+    expect(mocks.runtimeClient.deleteWorkspace).toHaveBeenCalledExactlyOnceWith({ id: "ws-a" }, undefined, {
+      signal: expect.any(AbortSignal),
+    });
+  });
+
+  it("asks again before force deleting a dirty workspace from the options tray", async () => {
+    mocks.runtimeClient.deleteWorkspace
+      .mockRejectedValueOnce(
+        new GeneratedProblemResponse(
+          {
+            type: "about:blank",
+            title: "Conflict",
+            status: 409,
+            detail: "worktree has uncommitted changes; retry with force",
+            code: "worktreeDirty",
+          },
+          new Response(null, { status: 409 }),
+        ),
+      )
+      .mockResolvedValueOnce(undefined);
+    navigate(buildMobileWorkspaceRoute("ws-a"));
+    render(MobileWorkspaceTerminal, { props });
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Terminal options" }));
+    await fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Terminal options" })).getByRole("button", {
+        name: "Delete workspace…",
+      }),
+    );
+    await confirmDeleteFromOptions("Delete workspace?", "Delete workspace");
+
+    const forceConfirmation = await screen.findByRole("dialog", { name: "Force delete workspace?" });
+    expect(forceConfirmation.textContent).toContain("discards uncommitted changes");
+    expect(window.location.pathname).toBe(buildMobileWorkspaceRoute("ws-a"));
+    await fireEvent.click(within(forceConfirmation).getByRole("button", { name: "Force delete workspace" }));
+
+    await waitFor(() => expect(window.location.pathname).toBe("/m/workspaces"));
+    expect(mocks.runtimeClient.deleteWorkspace).toHaveBeenNthCalledWith(
+      2,
+      { id: "ws-a" },
+      { force: true },
+      { signal: expect.any(AbortSignal) },
+    );
   });
 
   it("returns to the workspace list without treating a lookup miss as deletion", async () => {
@@ -414,5 +991,254 @@ describe("MobileWorkspaceTerminal", () => {
 
     await waitFor(() => expect(onMissing).toHaveBeenCalledOnce());
     expect(controller.effectiveWorkspaceRef(identity, workspaceRef)).toEqual(workspaceRef);
+  });
+
+  describe("quick actions", () => {
+    const acpSession: RuntimeSession = {
+      key: "chat-a",
+      workspace_id: "ws-a",
+      target_key: "chat",
+      label: "Chat agent",
+      kind: "acp",
+      display_region: "workflow",
+      status: "running",
+      created_at: workspace.created_at,
+    };
+
+    const terminalAgentSession: RuntimeSession = {
+      key: "helper-a",
+      workspace_id: "ws-a",
+      target_key: "helper",
+      label: "Helper",
+      kind: "agent",
+      display_region: "workflow",
+      status: "running",
+      created_at: workspace.created_at,
+    };
+
+    it("hides Quick actions in options when none are configured", async () => {
+      mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [acpSession] });
+      render(MobileWorkspaceTerminal, { props });
+
+      await fireEvent.click(await screen.findByRole("button", { name: "Chat options" }));
+      const options = await screen.findByRole("dialog", { name: "Chat options" });
+      expect(within(options).queryByRole("button", { name: /Quick actions/ })).toBeNull();
+    });
+
+    it.each(["running", "parked"] as const)(
+      "sends a quick action prompt to an open %s ACP chat even when its configured agent is unavailable",
+      async (status) => {
+        const session = { ...acpSession, status };
+        mocks.quickActions = [
+          { label: "Review", agent: "missing", prompt: "\nReview this change\nCheck edge cases." },
+          { label: "Fix CI", agent: "helper", prompt: "Inspect failing checks." },
+        ];
+        mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [session] });
+        const sendPrompt = vi.fn(() => true);
+        const unregister = registerSessionPrompt(
+          sessionHostKey("ws-a", undefined, session.key, session.created_at),
+          sendPrompt,
+        );
+        try {
+          render(MobileWorkspaceTerminal, { props });
+          await fireEvent.click(await screen.findByRole("button", { name: "Chat options" }));
+          await fireEvent.click(
+            within(await screen.findByRole("dialog", { name: "Chat options" })).getByRole("button", {
+              name: /Quick actions/,
+            }),
+          );
+
+          const sheet = within(await screen.findByRole("dialog", { name: "Quick actions" }));
+          const sendButtons = sheet.getAllByRole("button", { name: /^Send / });
+          expect(sendButtons.map((button) => button.getAttribute("aria-label"))).toEqual([
+            "Send Fix CI to Chat agent",
+            "Send Review to Chat agent",
+          ]);
+          expect(sheet.getByText("Review this change")).toBeTruthy();
+          expect(sheet.getByRole("button", { name: "Launch Fix CI in new Helper session" })).toBeTruthy();
+          expect(sheet.queryByRole("button", { name: /Launch Review/ })).toBeNull();
+
+          await fireEvent.click(sheet.getByRole("button", { name: "Send Review to Chat agent" }));
+          expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("\nReview this change\nCheck edge cases.");
+          expect(screen.queryByRole("dialog", { name: "Quick actions" })).toBeNull();
+          expect(mocks.runtimeClient.launchWorkspaceAgentHandoff).not.toHaveBeenCalled();
+        } finally {
+          unregister();
+        }
+      },
+    );
+
+    it("reports an error flash when the open ACP chat is not connected", async () => {
+      mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+      mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [acpSession] });
+      render(MobileWorkspaceTerminal, { props });
+
+      await fireEvent.click(await screen.findByRole("button", { name: "Chat options" }));
+      await fireEvent.click(
+        within(await screen.findByRole("dialog", { name: "Chat options" })).getByRole("button", {
+          name: /Quick actions/,
+        }),
+      );
+      await fireEvent.click(
+        within(await screen.findByRole("dialog", { name: "Quick actions" })).getByRole("button", {
+          name: "Send Review to Chat agent",
+        }),
+      );
+
+      expect(getFlash()?.message).toBe('"Review" was not sent: Chat agent is not connected.');
+    });
+
+    it("launches a quick action in a new session while an ACP chat is open and switches to it", async () => {
+      const launched: RuntimeSession = {
+        ...terminalAgentSession,
+        key: "helper-new",
+        label: "Helper",
+      };
+      mocks.quickActions = [{ label: "Fix CI", agent: "helper", prompt: "Inspect failing checks." }];
+      mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [acpSession] });
+      mocks.runtimeClient.launchWorkspaceAgentHandoff.mockResolvedValue({
+        session: launched,
+        initial_message: { state: "delivered", target_key: "helper", message_bytes: 23 },
+      });
+      render(MobileWorkspaceTerminal, { props });
+
+      await fireEvent.click(await screen.findByRole("button", { name: "Chat options" }));
+      await fireEvent.click(
+        within(await screen.findByRole("dialog", { name: "Chat options" })).getByRole("button", {
+          name: /Quick actions/,
+        }),
+      );
+      mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [acpSession, launched] });
+      await fireEvent.click(
+        within(await screen.findByRole("dialog", { name: "Quick actions" })).getByRole("button", {
+          name: "Launch Fix CI in new Helper session",
+        }),
+      );
+
+      await waitFor(() =>
+        expect(mocks.runtimeClient.launchWorkspaceAgentHandoff).toHaveBeenCalledExactlyOnceWith(
+          { id: "ws-a" },
+          { target_key: "helper", message: "Inspect failing checks." },
+          expect.anything(),
+        ),
+      );
+      expect(await screen.findByRole("button", { name: "Terminal options" })).toBeTruthy();
+    });
+
+    it("keeps sending to the open ACP chat available while another quick action launch is in flight", async () => {
+      mocks.quickActions = [{ label: "Fix CI", agent: "helper", prompt: "Inspect failing checks." }];
+      mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [acpSession] });
+      quickActionLaunches.set("ws-a", { targetKey: "helper" });
+      const sendPrompt = vi.fn(() => true);
+      const unregister = registerSessionPrompt(
+        sessionHostKey("ws-a", undefined, acpSession.key, acpSession.created_at),
+        sendPrompt,
+      );
+      try {
+        render(MobileWorkspaceTerminal, { props });
+        await fireEvent.click(await screen.findByRole("button", { name: "Chat options" }));
+        const options = within(await screen.findByRole("dialog", { name: "Chat options" }));
+        const quickButton = options.getByRole("button", { name: /Quick actions/ });
+        expect(quickButton.hasAttribute("disabled")).toBe(false);
+        await fireEvent.click(quickButton);
+
+        const sheet = within(await screen.findByRole("dialog", { name: "Quick actions" }));
+        expect(
+          sheet.getByRole("button", { name: "Launch Fix CI in new Helper session" }).hasAttribute("disabled"),
+        ).toBe(true);
+        await fireEvent.click(sheet.getByRole("button", { name: "Send Fix CI to Chat agent" }));
+        expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("Inspect failing checks.");
+      } finally {
+        unregister();
+      }
+    });
+
+    it("sends to a Fleet peer ACP chat without offering handoff launches", async () => {
+      const fleetSession: RuntimeSession = { ...acpSession, key: "fleet-chat", label: "Fleet Chat" };
+      mocks.quickActions = [{ label: "Review", agent: "helper", prompt: "Review this change" }];
+      mocks.runtimeClient.getFleetWorkspace.mockResolvedValue({ ...workspace, fleet_host_key: "peer-one" });
+      mocks.runtimeClient.getFleetWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [fleetSession] });
+      const sendPrompt = vi.fn(() => true);
+      const unregister = registerSessionPrompt(
+        sessionHostKey("ws-a", "peer-one", fleetSession.key, fleetSession.created_at),
+        sendPrompt,
+      );
+      try {
+        render(MobileWorkspaceTerminal, { props: { ...props, hostKey: "peer-one" } });
+        await fireEvent.click(await screen.findByRole("button", { name: "Chat options" }));
+        await fireEvent.click(
+          within(await screen.findByRole("dialog", { name: "Chat options" })).getByRole("button", {
+            name: /Quick actions/,
+          }),
+        );
+        const sheet = within(await screen.findByRole("dialog", { name: "Quick actions" }));
+        expect(sheet.queryByRole("button", { name: /^Launch / })).toBeNull();
+        await fireEvent.click(sheet.getByRole("button", { name: "Send Review to Fleet Chat" }));
+        expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("Review this change");
+      } finally {
+        unregister();
+      }
+    });
+
+    it("sends a quick action prompt to a running terminal agent through the handoff endpoint", async () => {
+      mocks.quickActions = [{ label: "Review", agent: "other", prompt: "Review this change" }];
+      mocks.runtimeClient.getWorkspaceRuntime.mockResolvedValue({ ...runtime, sessions: [terminalAgentSession] });
+      mocks.runtimeClient.launchWorkspaceAgentHandoff.mockResolvedValue({
+        session: terminalAgentSession,
+        initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+      });
+      render(MobileWorkspaceTerminal, { props });
+
+      await fireEvent.click(await screen.findByRole("button", { name: "Terminal options" }));
+      await fireEvent.click(
+        within(await screen.findByRole("dialog", { name: "Terminal options" })).getByRole("button", {
+          name: /Quick actions/,
+        }),
+      );
+      await fireEvent.click(
+        within(await screen.findByRole("dialog", { name: "Quick actions" })).getByRole("button", {
+          name: "Send Review to Helper",
+        }),
+      );
+
+      await waitFor(() =>
+        expect(mocks.runtimeClient.launchWorkspaceAgentHandoff).toHaveBeenCalledExactlyOnceWith(
+          { id: "ws-a" },
+          { session_key: "helper-a", message: "Review this change" },
+          expect.anything(),
+        ),
+      );
+    });
+
+    it("offers only launchable quick actions on the base shell and never sends prompts to the shell", async () => {
+      mocks.quickActions = [
+        { label: "Review", agent: "helper", prompt: "Review this change" },
+        { label: "Ghost", agent: "missing", prompt: "Unavailable agent prompt" },
+      ];
+      mocks.runtimeClient.launchWorkspaceAgentHandoff.mockResolvedValue({
+        session: terminalAgentSession,
+        initial_message: { state: "delivered", target_key: "helper", message_bytes: 18 },
+      });
+      render(MobileWorkspaceTerminal, { props });
+
+      await fireEvent.click(await screen.findByRole("button", { name: "Terminal options" }));
+      await fireEvent.click(
+        within(await screen.findByRole("dialog", { name: "Terminal options" })).getByRole("button", {
+          name: /Quick actions/,
+        }),
+      );
+      const sheet = within(await screen.findByRole("dialog", { name: "Quick actions" }));
+      expect(sheet.queryByRole("button", { name: /^Send / })).toBeNull();
+      expect(sheet.queryByRole("button", { name: "Ghost" })).toBeNull();
+      await fireEvent.click(sheet.getByRole("button", { name: "Review" }));
+
+      await waitFor(() =>
+        expect(mocks.runtimeClient.launchWorkspaceAgentHandoff).toHaveBeenCalledExactlyOnceWith(
+          { id: "ws-a" },
+          { target_key: "helper", message: "Review this change" },
+          expect.anything(),
+        ),
+      );
+    });
   });
 });

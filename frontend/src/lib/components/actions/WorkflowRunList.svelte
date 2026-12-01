@@ -1,6 +1,8 @@
 <script lang="ts">
   import {
     Button,
+    ListEnd,
+    type ListEndState,
     Chip,
     Table,
     TableHeaderCell,
@@ -18,7 +20,7 @@
 
   type Run = WorkflowRunResponse;
   type Job = WorkflowRunJobResponse;
-  type SortKey = "run" | "branch" | "actor" | "status" | "started";
+  type SortKey = "run" | "branch" | "actor" | "status" | "started" | "commit";
 
   interface Props {
     runs: readonly Run[];
@@ -26,11 +28,16 @@
     jobErrors: Readonly<Record<string, WorkflowActionsError | undefined>>;
     loadingJobs: readonly string[];
     onexpand: (runId: string) => void;
+    rows: ListEndState;
+    more: boolean;
+    idle: boolean;
+    onmore: () => void;
+    onsort: () => void;
   }
 
   const COLUMN_COUNT = 7;
 
-  let { runs, jobs, jobErrors, loadingJobs, onexpand }: Props = $props();
+  let { runs, jobs, jobErrors, loadingJobs, onexpand, rows, more, idle, onmore, onsort }: Props = $props();
   let expandedRuns = $state<Record<string, boolean>>({});
   let expandedJobs = $state<Record<string, boolean>>({});
   // null keeps the provider's order (newest first).
@@ -56,10 +63,13 @@
           - workflowStatusPresentation(b.status, b.conclusion).rank;
       case "started":
         return (a.created_at ?? "").localeCompare(b.created_at ?? "");
+      case "commit":
+        return a.head_sha.localeCompare(b.head_sha);
     }
   }
 
   function sortBy(key: SortKey): void {
+    onsort();
     const initial: SortDirection = key === "run" || key === "started" ? "desc" : "asc";
     if (sort?.key !== key) {
       sort = { key, direction: initial };
@@ -101,14 +111,14 @@
 {/snippet}
 
 <div class="workflow-runs">
-  <Table ariaLabel="Workflow runs" zebra={false} class="workflow-runs__table">
+  <Table ariaLabel="Workflow runs" scroll="page" zebra={false} class="workflow-runs__table">
     {#snippet header()}
       <TableHeaderCell label="Run" sortable sortDirection={directionFor("run")} onsort={() => sortBy("run")} />
       <TableHeaderCell label="Branch" class="runs-col-branch" sortable sortDirection={directionFor("branch")} onsort={() => sortBy("branch")} />
       <TableHeaderCell label="Actor" class="runs-col-actor" sortable sortDirection={directionFor("actor")} onsort={() => sortBy("actor")} />
       <TableHeaderCell label="Status" class="runs-col-status" sortable sortDirection={directionFor("status")} onsort={() => sortBy("status")} />
       <TableHeaderCell label="Started" class="runs-col-started" sortable sortDirection={directionFor("started")} onsort={() => sortBy("started")} />
-      <TableHeaderCell label="Commit" class="runs-col-commit" />
+      <TableHeaderCell label="Commit" class="runs-col-commit" sortable sortDirection={directionFor("commit")} onsort={() => sortBy("commit")} />
       <TableHeaderCell class="runs-col-link"><span class="kit-sr-only">Provider link</span></TableHeaderCell>
     {/snippet}
     {#each sortedRuns as run (run.id)}
@@ -188,15 +198,13 @@
         </tr>
       {/if}
     {/each}
+    <ListEnd {rows} {more} {idle} {onmore} columns={COLUMN_COUNT} label="runs" />
   </Table>
 </div>
 
 <style>
   .workflow-runs { container-type: inline-size; min-width: 0; }
 
-  /* The pane's ScrollBox owns scrolling, so the sticky header must resolve
-   * against it rather than the table's own wrapper. */
-  .workflow-runs :global(.workflow-runs__table) { overflow: visible; }
   .workflow-runs :global(.kit-table) { table-layout: fixed; }
 
   .workflow-runs :global(.runs-col-branch) { width: 20%; }

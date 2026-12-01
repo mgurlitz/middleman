@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -17,7 +18,7 @@ import (
 	"go.kenn.io/forge/internal/platformdb"
 
 	"github.com/danielgtaylor/huma/v2"
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	gitlabapi "gitlab.com/gitlab-org/api/client-go/v3"
 
 	"go.kenn.io/forge/internal/db"
@@ -27,7 +28,6 @@ import (
 	"go.kenn.io/forge/internal/providerplane"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
-	"go.kenn.io/forge/internal/workspace"
 	"go.kenn.io/forge/platform"
 	"go.kenn.io/forge/platform/gitealike"
 )
@@ -40,17 +40,23 @@ const (
 )
 
 type listPullsInput struct {
-	Attributes string `query:"attributes" doc:"Comma-separated PR inclusion filters: approved, draft, ready, merge_conflicts, failed_ci. Matches any selected inclusion filter, including involves_me and unassigned, before pagination."`
-	Label      string `query:"label" doc:"Exact case-sensitive label name; applied before pagination."`
-	Repo       string `query:"repo" doc:"Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories."`
-	State      string `query:"state"`
-	Kanban     string `query:"kanban"`
-	Starred    bool   `query:"starred"`
-	InvolvesMe bool   `query:"involves_me" doc:"Only include pull requests involving the authenticated viewer."`
-	Unassigned bool   `query:"unassigned" doc:"Only include pull requests with no assignees."`
-	Q          string `query:"q"`
-	Limit      int    `query:"limit"`
-	Offset     int    `query:"offset"`
+	Numbers       []int64  `query:"numbers" doc:"Item numbers in every repo unless repo is set; before pagination."`
+	Attributes    string   `query:"attributes" doc:"Comma-separated PR inclusion filters: approved, not_approved, draft, not_draft, ready, merge_conflicts, no_merge_conflicts, failed_ci, passed_ci, merge_queue (in a merge queue, or removed from one and not queued again), merge_queued and not_merge_queued (open and in a merge queue or set to merge after CI, or not), has_workspace and no_workspace (with a workspace on this server, or not), fork and not_fork (the head branch lives in a fork, or not; an unknown head repository is not a fork), roborev_findings and roborev_clean (the newest roborev comment reviewing the current head reports findings, or none; see roborev_verdict). Mutually exclusive filters match either: draft, not_draft, or ready, failed_ci or passed_ci, approved or not_approved, merge_conflicts or no_merge_conflicts, merge_queued or not_merge_queued, has_workspace or no_workspace, fork or not_fork, and roborev_findings or roborev_clean. Every other selected filter, including involves_me and unassigned, must also match before pagination."`
+	Label         string   `query:"label" doc:"Exact case-sensitive label name; applied before pagination."`
+	Labels        []string `query:"labels,explode" doc:"Only include pull requests carrying every named label. Names match without case across repositories; applied before pagination."`
+	ExcludeLabels []string `query:"exclude_labels,explode" doc:"Drop pull requests carrying any named label. Names match without case across repositories; applied before pagination."`
+	Repo          string   `query:"repo" doc:"Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories."`
+	State         string   `query:"state" doc:"open (default), closed (including merged), merged, closed_unmerged, or all."`
+	Starred       bool     `query:"starred"`
+	InvolvesMe    bool     `query:"involves_me" doc:"Only include pull requests involving the authenticated viewer."`
+	Unassigned    bool     `query:"unassigned" doc:"Only include pull requests with no assignees."`
+	Q             string   `query:"q"`
+	Semantic      bool     `query:"semantic" doc:"Rank titles, descriptions, and comments by meaning. Requires q and semantic search on the Forge that syncs providers."`
+	Limit         int      `query:"limit"`
+	Offset        int      `query:"offset"`
+	// The opposites of involves_me and unassigned.
+	NotInvolvesMe bool `query:"not_involves_me" doc:"Only include pull requests that do not involve the authenticated viewer. With involves_me, neither filter applies."`
+	Assigned      bool `query:"assigned" doc:"Drop pull requests with no assignees; a pull request whose assignees never synchronized stays. With unassigned, neither filter applies."`
 }
 
 type listPullsOutput = httpapi.BodyOutput[[]MergeRequestResponse]
@@ -66,17 +72,6 @@ type repoNumberInput struct {
 type getPullOutput = httpapi.BodyOutput[MergeRequestDetailResponse]
 
 type getMRImportMetadataOutput = httpapi.BodyOutput[mrImportMetadataResponse]
-
-type setKanbanStateInput struct {
-	Provider     string `path:"provider"`
-	PlatformHost string
-	Owner        string `path:"owner"`
-	Name         string `path:"name"`
-	Number       int    `path:"number"`
-	Body         struct {
-		Status string `json:"status"`
-	}
-}
 
 type statusOnlyOutput = httpapi.OKStatusOutput
 
@@ -307,11 +302,18 @@ type mergePRInputBody struct {
 	// mismatched reviewed-head assertions before provider mutation.
 	ExpectedHeadSHA   string `json:"expected_head_sha,omitempty"`
 	DeleteWorkspaceID string `json:"delete_workspace_id,omitempty"`
-	workspaceHostKey  string
+	// BypassRules records the user's consent to merge over branch protection
+	// or repository rules. GitHub merges over them only with it, and a
+	// deferred merge without it fails while they still block the merge.
+	BypassRules      bool `json:"bypass_rules,omitempty"`
+	workspaceHostKey string
 }
 
 type mergePRBody struct {
-	Merged                  bool   `json:"merged"`
+	Merged bool `json:"merged"`
+	// Queued reports that the pull request was added to its base branch's
+	// merge queue instead of merging; the queue merges it later.
+	Queued                  bool   `json:"queued,omitempty"`
 	SHA                     string `json:"sha"`
 	Message                 string `json:"message"`
 	WorkspaceCleanupPending bool   `json:"workspace_cleanup_pending,omitempty"`
@@ -364,9 +366,12 @@ type getStackForPROutput = httpapi.BodyOutput[stackContextResponse]
 
 func (s *Handler) listPulls(ctx context.Context, input *listPullsInput) (*listPullsOutput, error) {
 	query := ListQuery{
-		Repo: input.Repo, State: input.State, Kanban: input.Kanban,
-		Starred: input.Starred, InvolvesMe: input.InvolvesMe, Unassigned: input.Unassigned, Text: input.Q,
-		Label: input.Label, Attributes: input.Attributes, Limit: input.Limit, Offset: input.Offset,
+		Numbers: input.Numbers,
+		Repo:    input.Repo, State: input.State,
+		Starred: input.Starred, InvolvesMe: input.InvolvesMe, Unassigned: input.Unassigned,
+		NotInvolvesMe: input.NotInvolvesMe, Assigned: input.Assigned, Text: input.Q, Semantic: input.Semantic,
+		Label: input.Label, Labels: input.Labels, ExcludeLabels: input.ExcludeLabels,
+		Attributes: input.Attributes, Limit: input.Limit, Offset: input.Offset,
 	}
 	var rows []MergeRequestResponse
 	var err error
@@ -381,16 +386,21 @@ func (s *Handler) listPulls(ctx context.Context, input *listPullsInput) (*listPu
 	return &listPullsOutput{Body: rows}, nil
 }
 
-func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput) (*listPullsOutput, error) {
+func (s *Handler) listPullsRouteCore(
+	ctx context.Context, input *listPullsInput, items []db.RepoItemNumber,
+) (*listPullsOutput, error) {
+	if input.Semantic {
+		return s.listPullsByMeaning(ctx, input, items)
+	}
 	if input.State != "" {
 		valid := map[string]bool{
-			"open": true, "closed": true, "all": true,
+			"open": true, "closed": true, "merged": true, "closed_unmerged": true, "all": true,
 		}
 		if !valid[input.State] {
 			return nil, httpapi.Validation(
 				"query.state",
-				"state must be one of: open, closed, all",
-				"open", "closed", "all",
+				"state must be one of: open, closed, merged, closed_unmerged, all",
+				"open", "closed", "merged", "closed_unmerged", "all",
 			)
 		}
 	}
@@ -400,12 +410,16 @@ func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput)
 
 	var attributes []string
 	if input.Attributes != "" {
-		attributes = strings.Split(input.Attributes, ",")
-		for _, attribute := range attributes {
+		for attribute := range strings.SplitSeq(input.Attributes, ",") {
 			switch attribute {
-			case "approved", "draft", "ready", "merge_conflicts", "failed_ci":
+			case "approved", "not_approved", "draft", "not_draft", "ready", "merge_conflicts", "no_merge_conflicts",
+				"failed_ci", "passed_ci", "merge_queue", "merge_queued", "not_merge_queued",
+				"has_workspace", "no_workspace", "fork", "not_fork", "roborev_findings", "roborev_clean":
 			default:
 				return nil, httpapi.Validation("query.attributes", "unknown PR inclusion filter")
+			}
+			if !slices.Contains(attributes, attribute) {
+				attributes = append(attributes, attribute)
 			}
 		}
 	}
@@ -432,19 +446,40 @@ func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput)
 			}
 		}
 	}
+	repoByID, err := s.lookupRepoMap(ctx)
+	if err != nil {
+		return nil, httpapi.Internal("repo lookup failed")
+	}
+	allowedRepoIDs := make([]int64, 0, len(repoByID))
+	for id := range repoByID {
+		allowedRepoIDs = append(allowedRepoIDs, id)
+	}
 	opts := db.ListMergeRequestsOpts{
+		Attributes:        attributes,
+		Numbers:           input.Numbers,
+		AllowedRepoIDs:    allowedRepoIDs,
 		State:             input.State,
-		KanbanState:       input.Kanban,
 		Starred:           input.Starred,
-		Unassigned:        input.Unassigned,
+		Unassigned:        input.Unassigned && !input.Assigned,
+		Assigned:          input.Assigned && !input.Unassigned,
 		Search:            input.Q,
 		Label:             input.Label,
+		Labels:            httpapi.LabelNames(input.Labels),
+		ExcludeLabels:     httpapi.LabelNames(input.ExcludeLabels),
 		Limit:             input.Limit,
 		Offset:            input.Offset,
 		RepoFilters:       parseRepoFilters(input.Repo),
 		WorkspaceActivity: overrides,
+		Items:             items,
 	}
-	if input.InvolvesMe {
+	if slices.Contains(attributes, "merge_queued") || slices.Contains(attributes, "not_merge_queued") {
+		opts.DeferredMergeItems = s.DeferredMergeItems()
+	}
+	if slices.Contains(attributes, "has_workspace") || slices.Contains(attributes, "no_workspace") {
+		opts.WorkspaceItems = snapshot.PullRequestItems()
+	}
+	if input.InvolvesMe != input.NotInvolvesMe {
+		opts.ViewerUninvolved = input.NotInvolvesMe
 		if s.viewerLogins == nil {
 			return nil, httpapi.Internal("authenticated viewer lookup unavailable")
 		}
@@ -454,29 +489,9 @@ func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput)
 		}
 	}
 
-	visibilityMatches := make(map[int64]bool)
-	if len(attributes) > 0 {
-		opts.Limit, opts.Offset = 0, 0
-		if opts.ViewerLogins != nil || opts.Unassigned {
-			matches, err := s.db.ListMergeRequests(ctx, opts)
-			if err != nil {
-				return nil, httpapi.Internal("list pulls failed")
-			}
-			for _, mr := range matches {
-				visibilityMatches[mr.ID] = true
-			}
-		}
-		opts.ViewerLogins, opts.Unassigned = nil, false
-	}
-
 	mrs, err := s.db.ListMergeRequests(ctx, opts)
 	if err != nil {
 		return nil, httpapi.Internal("list pulls failed")
-	}
-
-	repoByID, err := s.lookupRepoMap(ctx)
-	if err != nil {
-		return nil, httpapi.Internal("repo lookup failed")
 	}
 
 	mrIDs := make([]int64, len(mrs))
@@ -491,6 +506,18 @@ func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput)
 	if err != nil {
 		return nil, httpapi.Internal("load stack placements failed")
 	}
+	mergeQueueStates, err := s.db.ListMergeQueueStatesForMRs(ctx, mrIDs)
+	if err != nil {
+		return nil, httpapi.Internal("load merge queue states failed")
+	}
+	roborevVerdicts, err := s.db.ListRoborevVerdictsForMRs(ctx, mrIDs)
+	if err != nil {
+		return nil, httpapi.Internal("load roborev verdicts failed")
+	}
+	lineKinds, err := s.db.ListLineKindsForMRs(ctx, mrIDs)
+	if err != nil {
+		return nil, httpapi.Internal("load line kinds failed")
+	}
 	links, err := s.db.GetWorktreeLinksForMRs(ctx, mrIDs)
 	if err != nil {
 		return nil, httpapi.Internal("load worktree links failed")
@@ -498,10 +525,7 @@ func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput)
 	linksByMR := indexWorktreeLinksByMR(links, s.selfFleetKey(""))
 	out := make([]MergeRequestResponse, 0, len(mrs))
 	for _, mr := range mrs {
-		rp, ok := repoByID[mr.RepoID]
-		if !ok {
-			continue
-		}
+		rp := repoByID[mr.RepoID]
 		wl := linksByMR[mr.ID]
 		if wl == nil {
 			wl = []worktreeLinkResponse{}
@@ -510,9 +534,10 @@ func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput)
 		if stackConflictBlocked[mr.ID] {
 			overrideMergeableStateForStackConflict(&responseMR)
 		}
-		responseMR = mergeRequestResponseModel(responseMR)
-		if len(attributes) > 0 && !visibilityMatches[mr.ID] && !matchesPullAttributes(responseMR, attributes) {
-			continue
+		var queueEntry *MergeQueueEntryResponse
+		var queueRemoval *MergeQueueRemovalResponse
+		if state, ok := mergeQueueStates[mr.ID]; ok {
+			queueEntry, queueRemoval = mergeQueueStateResponses(state)
 		}
 		key := db.WorkspaceSubjectKey{RepoID: mr.RepoID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: mr.Number}
 		var workspaceRef *workspaceapi.WorkspaceRef
@@ -526,10 +551,16 @@ func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput)
 			RepoOwner:     rp.Owner,
 			RepoName:      rp.Name,
 			PlatformHost:  rp.PlatformHost,
+			HeadRepoKind:  classifyHeadRepoKind(rp, mr),
 			WorktreeLinks: wl,
 			Workspace:     workspaceRef,
 			DetailLoaded:  mr.DetailFetchedAt != nil,
 		}
+		resp.RoborevVerdict = roborevVerdicts[mr.ID]
+		if kinds, ok := lineKinds[mr.ID]; ok {
+			resp.LineKinds = &kinds
+		}
+		resp.WorkflowApproval = s.workflowApprovalState(ctx, rp.Owner, rp.Name, &mr)
 		if activity, ok := snapshot.Subjects[key]; ok && activity.ActivityAt != nil {
 			resp.LastWorkspaceActivityAt = formatUTCRFC3339(*activity.ActivityAt)
 		}
@@ -539,15 +570,11 @@ func (s *Handler) listPullsRouteCore(ctx context.Context, input *listPullsInput)
 		if placement, ok := stackPlacements[mr.ID]; ok && placement.Size > 1 {
 			resp.Stack = &StackPlacementResponse{StackID: placement.StackID, Position: placement.Position, Size: placement.Size}
 		}
+		resp.MergeQueue, resp.MergeQueueRemoval = queueEntry, queueRemoval
+		resp.DeferredMergePending = s.DeferredMergeInFlight(rp, mr.Number) || providerAutoMergePending(&mr)
 		out = append(out, resp)
 	}
 
-	if len(attributes) > 0 {
-		out = out[min(max(input.Offset, 0), len(out)):]
-		if input.Limit > 0 {
-			out = out[:min(input.Limit, len(out))]
-		}
-	}
 	return &listPullsOutput{Body: out}, nil
 }
 
@@ -588,12 +615,7 @@ func (s *Handler) getPullRouteCore(ctx context.Context, input *repoNumberInput) 
 	if err != nil {
 		return nil, err
 	}
-	if err := s.db.RecordHotMergeRequestView(ctx, mr.ID, s.now().UTC()); err != nil {
-		slog.Warn("record hot pull request view",
-			"merge_request_id", mr.ID,
-			"err", err,
-		)
-	}
+	s.recordHotView(mr.ID, s.now().UTC())
 
 	return &getPullOutput{Body: body}, nil
 }
@@ -642,7 +664,7 @@ func (s *Handler) buildPullDetailResponse(
 		WorkflowApproval:     s.workflowApprovalState(ctx, repo.Owner, repo.Name, mr),
 		Warnings:             s.diffWarnings(mr),
 		DetailLoaded:         mr.DetailFetchedAt != nil,
-		DeferredMergePending: s.isDeferredMergePending(*repo, mr.Number),
+		DeferredMergePending: s.DeferredMergeInFlight(*repo, mr.Number) || providerAutoMergePending(mr),
 	}
 	if mr.DetailFetchedAt != nil {
 		resp.DetailFetchedAt = formatUTCRFC3339(*mr.DetailFetchedAt)
@@ -656,6 +678,23 @@ func (s *Handler) buildPullDetailResponse(
 		stackContext := stackContextForPR(mr.Number, stack, members)
 		resp.Stack = &stackContext
 	}
+	mergeQueueState, err := s.db.GetMergeQueueState(ctx, mr.RepoID, mr.Number)
+	if err != nil {
+		return MergeRequestDetailResponse{}, httpapi.Internal("load merge queue state failed")
+	}
+	if mergeQueueState != nil {
+		resp.MergeQueue, resp.MergeQueueRemoval = mergeQueueStateResponses(*mergeQueueState)
+	}
+	queueTarget, err := s.mergeQueueTarget(ctx, *repo, mr, stack, members)
+	if err != nil {
+		return MergeRequestDetailResponse{}, err
+	}
+	if queueTarget != nil {
+		resp.MergeQueueTarget = &MergeQueueTargetResponse{
+			Branch:      queueTarget.BaseBranch,
+			MergeMethod: queueTarget.MergeMethod,
+		}
+	}
 	responseMR := *mr
 	if stack != nil {
 		blockedBy := computeConflictBlockedBy(members)
@@ -663,7 +702,6 @@ func (s *Handler) buildPullDetailResponse(
 			overrideMergeableStateForStackConflict(&responseMR)
 		}
 	}
-	responseMR = mergeRequestResponseModel(responseMR)
 	resp.MergeRequest = &responseMR
 
 	checks, err := decodeCIChecks(mr.CIChecksJSON)
@@ -697,20 +735,13 @@ func (s *Handler) buildPullDetailResponse(
 }
 
 func classifyHeadRepoKind(repo db.Repo, mr db.MergeRequest) HeadRepoKind {
-	headRepo := workspace.WorkspaceHeadRepo(
-		string(httpapi.ProviderKind(repo)),
-		httpapi.ProviderHost(repo),
-		repo.Owner,
-		repo.Name,
-		mr.HeadRepoCloneURL,
-	)
-	if headRepo == nil {
-		return HeadRepoKindSameRepo
-	}
-	if *headRepo == "" {
-		return HeadRepoKindUnknown
-	}
-	return HeadRepoKindFork
+	return ClassifyHeadRepoKind(repo, mr.HeadRepoCloneURL)
+}
+
+// ClassifyHeadRepoKind reports whether a pull request's head clone URL names its base
+// repository, a fork, or a repository it cannot identify.
+func ClassifyHeadRepoKind(repo db.Repo, headRepoCloneURL string) HeadRepoKind {
+	return HeadRepoKind(platform.ClassifyHeadRepo(repo.Platform, repo.PlatformHost, repo.Owner, repo.Name, headRepoCloneURL))
 }
 
 // BuildDetail assembles the canonical Pull detail response for adjacent HTTP
@@ -732,23 +763,6 @@ func overrideMergeableStateForStackConflict(mr *db.MergeRequest) {
 	}
 	mr.MergeableState = "dirty"
 	mr.MergeableStateObservedAt = nil
-}
-
-func mergeRequestResponseModel(mr db.MergeRequest) db.MergeRequest {
-	mr.KanbanStatus = mergeRequestResponseKanbanStatus(mr)
-	return mr
-}
-
-func mergeRequestResponseKanbanStatus(mr db.MergeRequest) db.KanbanStatus {
-	switch mr.KanbanStatus {
-	case db.KanbanStatusNew, db.KanbanStatusReviewing, db.KanbanStatusWaiting, db.KanbanStatusAwaitingMerge:
-		return mr.KanbanStatus
-	case "":
-		return db.KanbanStatusNew
-	default:
-		slog.Warn("normalizing unexpected kanban status in merge request response", "merge_request_id", mr.ID, "status", mr.KanbanStatus)
-		return db.KanbanStatusNew
-	}
 }
 
 func verifiedReviewedHeadSHA(mr *db.MergeRequest) string {
@@ -934,39 +948,6 @@ func (s *Handler) getMRImportMetadata(
 			Title:            mr.Title,
 		},
 	}, nil
-}
-
-func (s *Handler) setKanbanState(ctx context.Context, input *setKanbanStateInput) (*statusOnlyOutput, error) {
-	if !validKanbanStates[input.Body.Status] {
-		return nil, httpapi.Validation(
-			"body.status",
-			"status must be one of: new, reviewing, waiting, awaiting_merge",
-			"new", "reviewing", "waiting", "awaiting_merge",
-		)
-	}
-
-	repo, err := s.lookupRepoByProviderRoute(
-		ctx, input.Provider, input.PlatformHost, input.Owner, input.Name,
-	)
-	if err != nil {
-		return nil, providerRouteLookupError(err)
-	}
-	ref := repoNumberPathRef{
-		repoID:       repo.ID,
-		owner:        repo.Owner,
-		name:         repo.Name,
-		number:       input.Number,
-		platformHost: repo.PlatformHost,
-	}
-	mrID, err := s.lookupMRID(ctx, ref)
-	if err != nil {
-		return nil, httpapi.NotFound(httpapi.CodePullNotFound, err.Error(), nil)
-	}
-	if err := s.db.SetKanbanState(ctx, mrID, input.Body.Status); err != nil {
-		return nil, httpapi.Internal("set kanban state failed")
-	}
-
-	return &statusOnlyOutput{Status: http.StatusOK}, nil
 }
 
 func (s *Handler) editPRContent(
@@ -1473,14 +1454,7 @@ func (s *Handler) approvePR(ctx context.Context, input *approvePRInput) (*action
 
 	event := platformdb.DBMREvent(mr.ID, platformEvent)
 	_ = s.db.UpsertMREvents(ctx, []db.MREvent{event})
-
-	if syncErr := s.syncer.SyncMROnProvider(
-		ctx,
-		repoProviderKind(repo.Repo), repoProviderHost(repo.Repo),
-		repo.Owner, repo.Name, input.Number,
-	); syncErr != nil {
-		slog.Warn("sync after approval", "err", syncErr)
-	}
+	s.syncAfterProviderMutation(repo.Repo, input.Number, "approve", nil)
 
 	return &actionStatusOutput{Body: ActionStatusBody{Status: "approved"}}, nil
 }
@@ -1538,13 +1512,7 @@ func (s *Handler) requestChangesPR(ctx context.Context, input *requestChangesPRI
 		)
 	}
 
-	if syncErr := s.syncer.SyncMROnProvider(
-		ctx,
-		repoProviderKind(repo.Repo), repoProviderHost(repo.Repo),
-		repo.Owner, repo.Name, input.Number,
-	); syncErr != nil {
-		slog.Warn("sync after requesting changes", "err", syncErr)
-	}
+	s.syncAfterProviderMutation(repo.Repo, input.Number, "request_changes", nil)
 	return &actionStatusOutput{Body: ActionStatusBody{Status: "changes_requested"}}, nil
 }
 
@@ -1642,13 +1610,7 @@ func (s *Handler) approveWorkflows(ctx context.Context, input *repoNumberInput) 
 			ctx, platformRepoRefFromDB(repo.Repo), strconv.FormatInt(run.GetID(), 10),
 		); err != nil {
 			if approvedCount > 0 {
-				if syncErr := s.syncer.SyncMROnProvider(
-					context.WithoutCancel(ctx),
-					repoProviderKind(repo.Repo), repoProviderHost(repo.Repo),
-					repo.Owner, repo.Name, input.Number,
-				); syncErr != nil {
-					slog.Warn("sync after workflow approval failure", "err", syncErr)
-				}
+				s.syncAfterProviderMutation(repo.Repo, input.Number, "approve_workflows", nil)
 			}
 			return nil, httpapi.ProviderCallProblemWithDetail(
 				err,
@@ -1659,22 +1621,31 @@ func (s *Handler) approveWorkflows(ctx context.Context, input *repoNumberInput) 
 		approvedCount++
 	}
 
-	if syncErr := s.syncer.SyncMROnProvider(
-		context.WithoutCancel(ctx),
-		repoProviderKind(repo.Repo), repoProviderHost(repo.Repo),
-		repo.Owner, repo.Name, input.Number,
-	); syncErr != nil {
-		slog.Warn("sync after workflow approval", "err", syncErr)
+	clearApprovalState := func(ctx context.Context) {
+		if err := s.db.UpdateMRWorkflowApproval(
+			ctx, repo.ID, input.Number, s.now().UTC(), headSHA, false, 0,
+		); err != nil {
+			slog.Warn("clear workflow approval state after approval",
+				"repo", repo.Owner+"/"+repo.Name,
+				"number", input.Number,
+				"err", err,
+			)
+		}
 	}
-	if err := s.db.UpdateMRWorkflowApproval(
-		ctx, repo.ID, input.Number, s.now().UTC(), headSHA, false, 0,
-	); err != nil {
-		slog.Warn("clear workflow approval state after approval",
-			"repo", repo.Owner+"/"+repo.Name,
-			"number", input.Number,
-			"err", err,
-		)
-	}
+	// Clear now so the detail reload after this response hides the button,
+	// and again after the background sync: GitHub can still list an approved
+	// run as action_required for a moment, and the sync would otherwise
+	// restore the flag. A push during the sync gives the pull request a new
+	// head whose runs this approval did not cover, so the second clear
+	// leaves that head's state alone.
+	clearApprovalState(ctx)
+	s.syncAfterProviderMutation(repo.Repo, input.Number, "approve_workflows", func(ctx context.Context) {
+		current, err := s.db.GetMergeRequestByRepoIDAndNumber(ctx, repo.ID, input.Number)
+		if err != nil || current == nil || current.PlatformHeadSHA != headSHA {
+			return
+		}
+		clearApprovalState(ctx)
+	})
 
 	return &actionStatusOutput{Body: ActionStatusBody{
 		Status:        "approved_workflows",
@@ -1764,11 +1735,7 @@ func (s *Handler) readyForReview(ctx context.Context, input *repoNumberInput) (*
 	// The mutation response cannot represent sync-derived review and CI
 	// state; carry them so marking a PR ready does not erase them.
 	ghclient.CarryMergeRequestDerivedFields(normalized, stored)
-	if mrID, _, accepted, upsertErr := s.syncer.CommitMergeRequestParentSnapshot(
-		ctx, mergeRequestRepoRef(repo.Repo), normalized,
-	); upsertErr == nil && accepted {
-		_ = s.db.EnsureKanbanState(ctx, mrID)
-	}
+	_, _, _, _ = s.syncer.CommitMergeRequestParentSnapshot(ctx, mergeRequestRepoRef(repo.Repo), normalized)
 
 	return &actionStatusOutput{Body: ActionStatusBody{Status: "ready_for_review"}}, nil
 }
@@ -1790,6 +1757,28 @@ func (s *Handler) mergePRWithBody(
 	number int,
 	body mergePRInputBody,
 ) (mergePRBody, error) {
+	return s.mergePRWithBodyAdmitted(ctx, provider, platformHost, owner, name, number, body, nil)
+}
+
+// errMergeNotAdmitted reports that admit declined the provider mutation.
+var errMergeNotAdmitted = errors.New("merge was not admitted")
+
+// mergePRWithBodyAdmitted merges or enqueues while holding the pull request's
+// merge lock. admit, when set, runs under that lock immediately before the
+// provider mutation and learns whether it adds to a merge queue; an error
+// aborts the mutation with that error. A deferred worker uses it to check
+// supersession without racing an immediate merge or enqueue of the same pull
+// request, and to refuse a direct merge it counted on a queue for.
+func (s *Handler) mergePRWithBodyAdmitted(
+	ctx context.Context,
+	provider string,
+	platformHost string,
+	owner string,
+	name string,
+	number int,
+	body mergePRInputBody,
+	admit func(toQueue bool) error,
+) (mergePRBody, error) {
 	body.bindWorkspaceHost(ctx)
 	repo, err := s.requireRepoRouteCapability(
 		ctx,
@@ -1808,6 +1797,8 @@ func (s *Handler) mergePRWithBody(
 	if err != nil {
 		return mergePRBody{}, unsupportedCapabilityProblem(repo.Repo, capabilityMergeMutation)
 	}
+	release := s.mergeLocks.Lock(deferredMergeKey(repo.Repo, number))
+	defer release()
 
 	mr, err := s.visibleMergeRequest(ctx, repo.ID, number)
 	if err != nil {
@@ -1824,15 +1815,73 @@ func (s *Handler) mergePRWithBody(
 		return mergePRBody{}, err
 	}
 
-	result, err := mutator.MergeMergeRequest(
-		ctx,
-		platformRepoRefFromDB(repo.Repo),
-		number,
-		body.CommitTitle,
-		body.CommitMessage,
-		body.Method,
-		expectedHeadSHA,
-	)
+	queueMutator, err := s.mergeQueueMutatorFor(ctx, repo.Repo, mr)
+	if err != nil {
+		return mergePRBody{}, err
+	}
+	var syncMutator platform.SynchronousMergeMutator
+	if queueMutator == nil {
+		// Choosing the endpoint reads GitHub, so it runs before admit, which
+		// must stay immediately before the provider mutation.
+		syncMutator, err = s.synchronousMergeMutatorFor(ctx, repo.Repo, mutator, mr, body.BypassRules)
+		if err != nil {
+			return mergePRBody{}, err
+		}
+	}
+	if admit != nil {
+		if err := admit(queueMutator != nil); err != nil {
+			return mergePRBody{}, err
+		}
+	}
+	// Queue reads made from here on reflect this merge, so they may drop a
+	// workspace cleanup it keeps for the merge queue.
+	requestedAt := s.now().UTC()
+	var result platform.MergeResult
+	enqueue := func(queueMutator platform.MergeQueueMutator) (platform.MergeResult, error) {
+		return queueMutator.EnqueueMergeRequest(
+			ctx, platformRepoRefFromDB(repo.Repo), number, expectedHeadSHA,
+		)
+	}
+	switch {
+	case queueMutator != nil:
+		result, err = enqueue(queueMutator)
+	case syncMutator != nil:
+		result, err = syncMutator.MergeMergeRequestSync(
+			ctx,
+			platformRepoRefFromDB(repo.Repo),
+			number,
+			body.CommitTitle,
+			body.CommitMessage,
+			body.Method,
+			expectedHeadSHA,
+		)
+	default:
+		result, err = mutator.MergeMergeRequest(
+			ctx,
+			platformRepoRefFromDB(repo.Repo),
+			number,
+			body.CommitTitle,
+			body.CommitMessage,
+			body.Method,
+			expectedHeadSHA,
+			body.BypassRules,
+		)
+	}
+	if queueMutator == nil {
+		// Forge may not know the branch requires a merge queue: reading the
+		// queue can be forbidden to the sync credential while the merge
+		// credential may still enqueue. The provider's refusal is the
+		// authoritative signal, so add the pull request to the queue instead.
+		if errors.Is(err, platform.ErrMergeQueueRequired) {
+			if fallback, mutatorErr := s.syncer.MergeQueueMutator(
+				repoProviderKind(repo.Repo), repoProviderHost(repo.Repo),
+			); mutatorErr == nil {
+				slog.Info("branch requires the merge queue; adding pull request to it",
+					"owner", owner, "repo", name, "number", number)
+				result, err = enqueue(fallback)
+			}
+		}
+	}
 	if err != nil {
 		if status, message, ok := mergeHTTPErrorStatus(err); ok {
 			slog.Error("provider merge failed",
@@ -1889,6 +1938,15 @@ func (s *Handler) mergePRWithBody(
 	}
 
 	workspaceCleanup := workspaceCleanupResult{}
+	if result.Merged || result.Queued {
+		// This merge's own deletion choice replaces one kept by an earlier
+		// auto-merge or enqueue, before the sync below can act on it: a merge
+		// without deletion must keep the workspace.
+		if err := s.db.CancelMergeWorkspaceCleanup(context.WithoutCancel(ctx), repo.ID, number); err != nil {
+			slog.Error("drop earlier merge workspace cleanup failed",
+				"repo_id", repo.ID, "number", number, "err", err)
+		}
+	}
 	if result.Merged {
 		// Record the transition through the same close-detection flow the
 		// periodic sync uses rather than an eager local state write. The sync
@@ -1920,8 +1978,34 @@ func (s *Handler) mergePRWithBody(
 		)
 	}
 
+	if result.Queued {
+		// The queue now owns this merge, so a waiting "merge after CI"
+		// worker must not later enqueue again or report a failure.
+		s.supersedeDeferredMerge(deferredMergeKey(repo.Repo, number))
+		// The workspace outlives the enqueue: it is deleted once sync records
+		// the queue's merge. The provider already accepted the enqueue, so
+		// keep the request even if the call that made it was cancelled.
+		if body.DeleteWorkspaceID != "" {
+			if err := s.db.SaveMergeWorkspaceCleanup(context.WithoutCancel(ctx), db.MergeWorkspaceCleanup{
+				RepoID: repo.ID, Number: number,
+				WorkspaceID: body.DeleteWorkspaceID, HostKey: body.workspaceHostKey,
+				RequestedAt: requestedAt,
+			}); err != nil {
+				slog.Error("keep workspace cleanup for merge queue failed",
+					"repo_id", repo.ID, "number", number,
+					"workspace_id", body.DeleteWorkspaceID, "err", err)
+			}
+		}
+		// Record the pull request's queue state now so the detail refresh
+		// that follows this response shows it queued.
+		s.syncer.RecordPullRequestEnqueued(
+			ctx, mergeRequestRepoRef(repo.Repo), repo.ID, number, mr.BaseBranch,
+		)
+	}
+
 	return mergePRBody{
 		Merged:                  result.Merged,
+		Queued:                  result.Queued,
 		SHA:                     result.SHA,
 		Message:                 result.Message,
 		WorkspaceCleanupPending: workspaceCleanup.Pending,
@@ -1938,24 +2022,15 @@ func (s *Handler) requireMidStackMergeAllowed(ctx context.Context, repoID int64,
 	if err != nil {
 		return httpapi.Internal("get stack for pull request failed")
 	}
-	if stack == nil {
-		return nil
-	}
-
-	for _, member := range members {
-		if member.Number == number {
-			return nil
-		}
-		if member.State != string(db.MergeRequestStateMerged) {
-			return httpapi.Conflict(
-				httpapi.CodeConflict,
-				"mid-stack merges are disabled; merge the bottom unmerged branch first",
-				map[string]any{
-					"reason":          "mid_stack_merge_disallowed",
-					"blocking_number": member.Number,
-				},
-			)
-		}
+	if blocker, ok := midStackBlocker(stack, members, number); ok {
+		return httpapi.Conflict(
+			httpapi.CodeConflict,
+			"mid-stack merges are disabled; merge the bottom unmerged branch first",
+			map[string]any{
+				"reason":          "mid_stack_merge_disallowed",
+				"blocking_number": blocker.Number,
+			},
+		)
 	}
 	return nil
 }
@@ -2919,14 +2994,19 @@ func stackContextForPR(number int, stack *db.Stack, members []db.StackMemberWith
 		}
 	}
 
-	return stackContextResponse{
+	response := stackContextResponse{
 		StackID:   stack.ID,
 		StackName: stack.Name,
 		Position:  position,
 		Size:      len(members),
 		Health:    computeStackHealth(members),
+		Native:    stack.Native,
 		Members:   toStackMemberResponses(members),
 	}
+	if blocker, ok := midStackBlocker(stack, members, number); ok {
+		response.MidStackBlocker = blocker.Number
+	}
+	return response
 }
 
 func (s *Handler) getStackForPR(ctx context.Context, input *repoNumberInput) (*getStackForPROutput, error) {
@@ -2958,4 +3038,117 @@ func (s *Handler) getStackForPRRouteCore(ctx context.Context, input *repoNumberI
 	return &getStackForPROutput{
 		Body: stackContextForPR(input.Number, stack, members),
 	}, nil
+}
+
+// mergeQueueStateResponses converts stored queue state into the queued entry
+// or the removal a reader shows, whichever applies.
+func mergeQueueStateResponses(
+	state db.MergeQueueState,
+) (*MergeQueueEntryResponse, *MergeQueueRemovalResponse) {
+	if state.Queued {
+		entry := &MergeQueueEntryResponse{
+			Branch:     state.BaseBranch,
+			Position:   state.Position,
+			State:      strings.ToLower(state.State),
+			ObservedAt: formatUTCRFC3339(state.ObservedAt),
+		}
+		if state.EnqueuedAt != nil {
+			entry.EnqueuedAt = formatUTCRFC3339(*state.EnqueuedAt)
+		} else {
+			entry.EnqueuedAt = formatUTCRFC3339(state.ObservedAt)
+		}
+		if state.EstimatedTimeToMerge != nil {
+			entry.EstimatedTimeToMergeSeconds = new(int64(state.EstimatedTimeToMerge.Seconds()))
+		}
+		return entry, nil
+	}
+	if state.RemovalReason != "" && state.RemovedAt != nil {
+		removal := &MergeQueueRemovalResponse{
+			Branch:    state.BaseBranch,
+			RemovedAt: formatUTCRFC3339(*state.RemovedAt),
+			Reason:    state.RemovalReason,
+		}
+		for _, check := range state.RemovalFailedChecks {
+			removal.FailedChecks = append(removal.FailedChecks, MergeQueueFailedCheckResponse(check))
+		}
+		return nil, removal
+	}
+	return nil, nil
+}
+
+// synchronousMergeMutatorFor returns the mutator for a merge that can use the
+// provider's synchronous merge endpoint, or nil when it needs the
+// asynchronous one. A pending asynchronous operation refuses every later
+// asynchronous request for the pull request with 409. The synchronous
+// endpoint cannot merge a native stack, takes no bypass choice, and may not
+// enforce a merge queue, so a merge uses it only without a bypass, outside
+// any stack, when Forge read the base branch without a queue, and when
+// both the stored merge state and a fresh read as the merge credential show
+// nothing blocking the merge. The fresh read matters because a credential
+// allowed to bypass rules merges over them on this endpoint, and a dismissed
+// review or an advanced base leaves the head, and so preflight's head
+// binding, unchanged. It allows only the statuses the stored state allows:
+// BEHIND can mean the branch must be brought up to date first.
+// A branch-inferred stack counts too: with the native stack preview off,
+// Forge records a GitHub native stack as one.
+func (s *Handler) synchronousMergeMutatorFor(
+	ctx context.Context, repo db.Repo, mutator platform.MergeMutator,
+	mr *db.MergeRequest, bypassRules bool,
+) (platform.SynchronousMergeMutator, error) {
+	syncMutator, ok := mutator.(platform.SynchronousMergeMutator)
+	if !ok || bypassRules {
+		return nil, nil
+	}
+	switch mr.MergeableState {
+	case "clean", "unstable", "has_hooks":
+	case "blocked":
+		if mr.MergeRules != ghclient.MergeRulesClear {
+			return nil, nil
+		}
+	default:
+		return nil, nil
+	}
+	stack, _, err := s.db.GetStackForPRByRepoID(ctx, repo.ID, mr.Number)
+	if err != nil {
+		return nil, httpapi.Internal("get stack for pull request failed")
+	}
+	if stack != nil {
+		return nil, nil
+	}
+	queue, err := s.db.GetMergeQueueState(ctx, repo.ID, mr.Number)
+	if err != nil {
+		return nil, httpapi.Internal("load merge queue state failed")
+	}
+	if queue == nil || queue.Enabled || queue.BaseBranch != mr.BaseBranch {
+		return nil, nil
+	}
+	status, _ := s.syncer.ReadMergeStateStatus(ctx, mergeRequestRepoRef(repo), mr.Number)
+	switch status {
+	case "CLEAN", "UNSTABLE", "HAS_HOOKS":
+		return syncMutator, nil
+	default:
+		return nil, nil
+	}
+}
+
+// mergeQueueMutatorFor returns the provider's merge queue mutator when sync
+// last saw mr's base branch with a merge queue, so merging adds it to the
+// queue. It returns nil for a direct merge; a direct merge GitHub refuses
+// because the branch requires the queue still enqueues.
+func (s *Handler) mergeQueueMutatorFor(
+	ctx context.Context, repo db.Repo, mr *db.MergeRequest,
+) (platform.MergeQueueMutator, error) {
+	stack, members, err := s.db.GetStackForPRByRepoID(ctx, repo.ID, mr.Number)
+	if err != nil {
+		return nil, httpapi.Internal("get stack for pull request failed")
+	}
+	state, err := s.mergeQueueTarget(ctx, repo, mr, stack, members)
+	if err != nil || state == nil {
+		return nil, err
+	}
+	mutator, err := s.syncer.MergeQueueMutator(repoProviderKind(repo), repoProviderHost(repo))
+	if err != nil {
+		return nil, unsupportedCapabilityProblem(repo, capabilityMergeQueueMutation)
+	}
+	return mutator, nil
 }

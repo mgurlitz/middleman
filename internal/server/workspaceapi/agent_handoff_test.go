@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -19,7 +21,7 @@ import (
 	"go.kenn.io/forge/internal/ptyowner"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/testutil/dbtest"
-	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 )
 
@@ -50,7 +52,7 @@ func newAgentHandoffFixture(t *testing.T, status string) agentHandoffFixture {
 	})
 	t.Cleanup(runtime.Shutdown)
 	handler := New(Deps{
-		DB: database, Workspaces: workspace.NewManager(database, filepath.Join(dir, "worktrees")),
+		DB: database, Workspaces: workspacetest.NewManager(t, database, filepath.Join(dir, "worktrees")),
 		Runtime: runtime,
 	})
 	handler.agentHandoffPollInterval = 10 * time.Millisecond
@@ -66,7 +68,7 @@ func newAgentHandoffFixture(t *testing.T, status string) agentHandoffFixture {
 	return agentHandoffFixture{handler: handler, database: database, owner: owner, mux: mux}
 }
 
-func (f agentHandoffFixture) request(t *testing.T, body map[string]string) *http.Request {
+func (f agentHandoffFixture) request(t *testing.T, body map[string]any) *http.Request {
 	t.Helper()
 	encoded, err := json.Marshal(body)
 	require.NoError(t, err)
@@ -84,9 +86,16 @@ func (f agentHandoffFixture) serve(request *http.Request) *httptest.ResponseReco
 	return recorder
 }
 
-func (f agentHandoffFixture) post(t *testing.T, body map[string]string) *httptest.ResponseRecorder {
+func (f agentHandoffFixture) post(t *testing.T, body map[string]any) *httptest.ResponseRecorder {
 	t.Helper()
 	return f.serve(f.request(t, body))
+}
+
+// latestPTY is the terminal of the runtime launched last.
+func (f agentHandoffFixture) latestPTY() *initialMessagePTY {
+	f.owner.mu.Lock()
+	defer f.owner.mu.Unlock()
+	return f.owner.pty
 }
 
 func TestAgentHandoffLaunchesAndDeliversPrompt(t *testing.T) {
@@ -95,7 +104,7 @@ func TestAgentHandoffLaunchesAndDeliversPrompt(t *testing.T) {
 	require := require.New(t)
 	fixture := newAgentHandoffFixture(t, "ready")
 
-	response := fixture.post(t, map[string]string{
+	response := fixture.post(t, map[string]any{
 		"target_key": "CoDeX", "message": "rebase this pull request\r\nonto main",
 	})
 	require.Equal(http.StatusOK, response.Code, response.Body.String())
@@ -131,6 +140,109 @@ func TestAgentHandoffLaunchesAndDeliversPrompt(t *testing.T) {
 	assert.Equal(body.Session.Key, sessions[0].Key)
 }
 
+func TestAgentHandoffDeliversToLiveSessionWithoutLaunching(t *testing.T) { //nolint:tparallel // subtests share the live agent and shell PTYs checked by the parent after every rejected request.
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	fixture := newAgentHandoffFixture(t, "ready")
+	worktree := t.TempDir()
+	agent, err := fixture.handler.runtime.Launch(t.Context(), "ws-runtime-token", worktree, "codex")
+	require.NoError(err)
+	agentPTY := fixture.latestPTY()
+	shell, err := fixture.handler.runtime.Launch(t.Context(), "ws-runtime-token", worktree, "shell")
+	require.NoError(err)
+	shellPTY := fixture.latestPTY()
+	require.NotSame(agentPTY, shellPTY)
+
+	// target_key names a different, unknown agent: the live session decides.
+	// The runtime reads the agent's bracketed-paste announcement on its own
+	// goroutine, and a live-session handoff does not wait for it.
+	var response *httptest.ResponseRecorder
+	require.Eventually(func() bool {
+		response = fixture.post(t, map[string]any{
+			"session_key": agent.Key, "target_key": "missing", "message": "rebase this\r\nonto main",
+		})
+		return response.Code != http.StatusBadRequest
+	}, 2*time.Second, 5*time.Millisecond)
+	require.Equal(http.StatusOK, response.Code, response.Body.String())
+	var body struct {
+		Session struct {
+			Key string `json:"key"`
+		} `json:"session"`
+		InitialMessage struct {
+			TargetKey    string `json:"target_key"`
+			State        string `json:"state"`
+			MessageBytes int    `json:"message_bytes"`
+		} `json:"initial_message"`
+	}
+	require.NoError(json.NewDecoder(response.Body).Decode(&body))
+	assert.Equal(agent.Key, body.Session.Key)
+	assert.Equal("codex", body.InitialMessage.TargetKey)
+	assert.Equal(initialMessageDelivered, body.InitialMessage.State)
+	assert.Equal(len("rebase this\nonto main"), body.InitialMessage.MessageBytes)
+	assert.Equal("\x1b[200~rebase this\nonto main\x1b[201~\r", string(agentPTY.written()))
+
+	// A quick action can run again in the same session.
+	response = fixture.post(t, map[string]any{"session_key": agent.Key, "message": "rebase this\nonto main"})
+	require.Equal(http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(
+		"\x1b[200~rebase this\nonto main\x1b[201~\r\x1b[200~rebase this\nonto main\x1b[201~\r",
+		string(agentPTY.written()),
+	)
+
+	refused := []struct {
+		name string
+		body map[string]any
+		code int
+		want string
+	}{
+		{
+			name: "shell session", body: map[string]any{"session_key": shell.Key, "message": "rm -rf build"},
+			code: http.StatusConflict, want: "agent runtime session is not live",
+		},
+		{
+			name: "unknown session", body: map[string]any{"session_key": "nope", "message": "hi"},
+			code: http.StatusConflict, want: "agent runtime session is not live",
+		},
+		{
+			name: "blank message", body: map[string]any{"session_key": agent.Key, "message": " \n"},
+			code: http.StatusBadRequest, want: "must not be blank",
+		},
+		{
+			name: "ACP options",
+			body: map[string]any{"session_key": agent.Key, "message": "hi", "acp_options": map[string]string{"model": "deep"}},
+			code: http.StatusBadRequest, want: "acp_options apply only to a newly launched chat",
+		},
+	}
+	written := string(agentPTY.written())
+	for _, tc := range refused {
+		t.Run(tc.name, func(t *testing.T) {
+			response := fixture.post(t, tc.body)
+			assert.Equal(tc.code, response.Code, response.Body.String())
+			assert.Contains(response.Body.String(), tc.want)
+		})
+	}
+	assert.Equal(written, string(agentPTY.written()))
+	assert.Empty(shellPTY.written())
+	assert.Len(fixture.handler.runtime.ListSessions("ws-runtime-token"), 2)
+}
+
+func TestAgentHandoffToLiveSessionRefusesWhenInputModeIsNotReady(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	fixture := newAgentHandoffFixture(t, "ready")
+	fixture.owner.setEmitBracketedPaste(false)
+	agent, err := fixture.handler.runtime.Launch(t.Context(), "ws-runtime-token", t.TempDir(), "codex")
+	require.NoError(err)
+
+	// A wait for the mode would end in the fixture's handoff timeout instead.
+	response := fixture.post(t, map[string]any{"session_key": agent.Key, "message": "triage this"})
+	assert.Equal(http.StatusBadRequest, response.Code, response.Body.String())
+	assert.Contains(response.Body.String(), "input mode is not ready")
+	assert.Empty(fixture.latestPTY().written())
+}
+
 func TestClaudeHandoffProvidesPromptAtLaunchWithoutTypingIntoStartupDialogs(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
@@ -158,13 +270,128 @@ func TestClaudeHandoffProvidesPromptAtLaunchWithoutTypingIntoStartupDialogs(t *t
 	assert.Empty(fixture.owner.pty.written())
 }
 
+func TestAgyHandoffProvidesPromptAndRespectsForkTrustBoundary(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	dir := t.TempDir()
+	worktreesRoot := filepath.Join(dir, "worktrees")
+	if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+		worktreesRoot = filepath.Join(resolved, "worktrees")
+	}
+	home := t.TempDir()
+	repoDir := filepath.Join(worktreesRoot, "github", "github.com", "acme", "widget")
+	deletedSibling := filepath.Join(repoDir, "pr-1")
+	sameRepoWT := filepath.Join(repoDir, "pr-2")
+	forkWT := filepath.Join(repoDir, "pr-3")
+	unknownHeadWT := filepath.Join(repoDir, "pr-4")
+	require.NoError(os.MkdirAll(sameRepoWT, 0o755))
+	require.NoError(os.MkdirAll(forkWT, 0o755))
+	require.NoError(os.MkdirAll(unknownHeadWT, 0o755))
+
+	cfgDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	require.NoError(os.MkdirAll(cfgDir, 0o700))
+	// Include ancestor directories alongside the deleted sibling to verify that
+	// trusted parents never bypass the fork or unknown-head PR trust boundary.
+	settingsBytes, err := json.Marshal(map[string]any{
+		"trustedWorkspaces": []string{worktreesRoot, repoDir, deletedSibling},
+	})
+	require.NoError(err)
+	require.NoError(os.WriteFile(filepath.Join(cfgDir, "settings.json"), settingsBytes, 0o600))
+
+	homeKey := "HOME"
+	if runtime.GOOS == "windows" {
+		homeKey = "USERPROFILE"
+	}
+	database := dbtest.Open(t)
+	owner := newInitialMessagePTYOwner()
+	owner.setEmitBracketedPaste(false)
+	rt := localruntime.NewManager(localruntime.Options{
+		WorktreeRoots: []string{worktreesRoot},
+		Targets: []localruntime.LaunchTarget{{
+			Key: "agy", Kind: localruntime.LaunchTargetAgent, Available: true,
+			Command: []string{"agy", "--model", "model-a"},
+			Env:     map[string]string{homeKey: home},
+		}},
+		PtyOwnerRuntime: owner,
+	})
+	t.Cleanup(rt.Shutdown)
+	handler := New(Deps{
+		DB: database, Workspaces: workspacetest.NewManager(t, database, worktreesRoot),
+		Runtime: rt,
+	})
+	handler.agentHandoffPollInterval = 10 * time.Millisecond
+	handler.agentHandoffTimeout = 2 * time.Second
+
+	require.NoError(database.InsertWorkspace(t.Context(), &db.Workspace{
+		ID: "ws-same-repo", Platform: "github", PlatformHost: "github.com",
+		RepoOwner: "acme", RepoName: "widget",
+		ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 2, ItemKey: "pr:2",
+		GitHeadRef: "feature", WorkspaceBranch: "feature", WorktreePath: sameRepoWT, Status: "ready",
+	}))
+	forkURL := "https://github.com/contributor/widget.git"
+	require.NoError(database.InsertWorkspace(t.Context(), &db.Workspace{
+		ID: "ws-fork", Platform: "github", PlatformHost: "github.com",
+		RepoOwner: "acme", RepoName: "widget",
+		ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 3, ItemKey: "pr:3",
+		GitHeadRef: "fork-branch", MRHeadRepo: &forkURL,
+		WorkspaceBranch: "fork-branch", WorktreePath: forkWT, Status: "ready",
+	}))
+	unknownHead := ""
+	require.NoError(database.InsertWorkspace(t.Context(), &db.Workspace{
+		ID: "ws-unknown-head", Platform: "github", PlatformHost: "github.com",
+		RepoOwner: "acme", RepoName: "widget",
+		ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 4, ItemKey: "pr:4",
+		GitHeadRef: "unknown-branch", MRHeadRepo: &unknownHead,
+		WorkspaceBranch: "unknown-branch", WorktreePath: unknownHeadWT, Status: "ready",
+	}))
+
+	const message = "--review this PR\nDon't skip edge cases."
+	sameResult, err := handler.LaunchWorkspaceAgentHandoffService(t.Context(), WorkspaceAgentHandoffRequest{
+		WorkspaceID: "ws-same-repo", TargetKey: "agy", Message: message,
+	})
+	require.NoError(err)
+	wantSettings, err := json.Marshal(struct {
+		TrustedWorkspaces []string `json:"trustedWorkspaces"`
+	}{TrustedWorkspaces: []string{sameRepoWT}})
+	require.NoError(err)
+	assert.Equal([]string{
+		"agy", "--model", "model-a", "--prompt-interactive=" + message, "--settings", string(wantSettings),
+	}, owner.command)
+	assert.Empty(owner.pty.written())
+	assert.Equal(initialMessageDelivered, sameResult.InitialMessage.State)
+	repeated, err := handler.SubmitInitialMessageService(t.Context(), InitialMessageRequest{
+		WorkspaceID: "ws-same-repo", RuntimeSessionKey: sameResult.Session.Key,
+		TargetKey: "agy", Message: message,
+	})
+	require.NoError(err)
+	assert.Equal(sameResult.InitialMessage, repeated)
+	assert.Empty(owner.pty.written())
+
+	forkResult, err := handler.LaunchWorkspaceAgentHandoffService(t.Context(), WorkspaceAgentHandoffRequest{
+		WorkspaceID: "ws-fork", TargetKey: "agy", Message: message,
+	})
+	require.NoError(err)
+	assert.Equal([]string{"agy", "--model", "model-a", "--prompt-interactive=" + message}, owner.command,
+		"fork PR must keep native prompt delivery without inheriting sibling or parent trust")
+	assert.Equal(initialMessageDelivered, forkResult.InitialMessage.State)
+
+	unknownResult, err := handler.LaunchWorkspaceAgentHandoffService(t.Context(), WorkspaceAgentHandoffRequest{
+		WorkspaceID: "ws-unknown-head", TargetKey: "agy", Message: message,
+	})
+	require.NoError(err)
+	assert.Equal([]string{"agy", "--model", "model-a", "--prompt-interactive=" + message}, owner.command,
+		"unknown-head PR must keep native prompt delivery without inheriting sibling or parent trust")
+	assert.Equal(initialMessageDelivered, unknownResult.InitialMessage.State)
+}
+
 func TestAgentHandoffReportsOversizedCommandAsBadRequest(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
 	fixture := newAgentHandoffFixture(t, "ready")
 	// The Windows launch boundary returns this typed error before starting a process.
 	fixture.owner.startErr = fmt.Errorf("start pty owner: %w", ptyowner.ErrCommandLineTooLong)
-	response := fixture.post(t, map[string]string{
+	response := fixture.post(t, map[string]any{
 		"target_key": "codex", "message": "review this PR",
 	})
 	require.Equal(http.StatusBadRequest, response.Code, response.Body.String())
@@ -187,7 +414,7 @@ func TestAgentHandoffRetriesUntilAgentInputModeIsReady(t *testing.T) {
 	// must keep retrying without writing until the mode arrives.
 	fixture.owner.setEmitBracketedPaste(false)
 
-	request := fixture.request(t, map[string]string{"target_key": "codex", "message": "triage this"})
+	request := fixture.request(t, map[string]any{"target_key": "codex", "message": "triage this"})
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
 		done <- fixture.serve(request)
@@ -200,7 +427,11 @@ func TestAgentHandoffRetriesUntilAgentInputModeIsReady(t *testing.T) {
 		fixture.owner.mu.Unlock()
 		return pty != nil && len(fixture.handler.runtime.ListSessions("ws-runtime-token")) == 1
 	}, time.Second, 5*time.Millisecond)
-	time.Sleep(50 * time.Millisecond) //nolint:kennlint // waits for subprocess/HTTP fixture for tmux/e2e waits
+	select {
+	case response := <-done:
+		require.FailNow("handoff completed before input mode became ready", response.Body.String())
+	case <-time.After(50 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; handoff must wait for bracketed-paste readiness
+	}
 	assert.Empty(pty.written())
 	pty.output <- []byte("\x1b[?2004h")
 
@@ -214,27 +445,37 @@ func TestAgentHandoffRetriesUntilAgentInputModeIsReady(t *testing.T) {
 	assert.Equal("\x1b[200~triage this\x1b[201~\r", string(pty.written()))
 }
 
-func TestAgentHandoffRejectsInvalidInputBeforeWaiting(t *testing.T) {
+func TestAgentHandoffRejectsInvalidInputBeforeWaiting(t *testing.T) { //nolint:tparallel // subtests share the pending-workspace runtime checked by the parent after all rejected requests.
 	t.Parallel()
 	assert := assert.New(t)
 	fixture := newAgentHandoffFixture(t, "creating")
 
 	tests := []struct {
 		name string
-		body map[string]string
+		body map[string]any
 		want string
 	}{
 		{
-			name: "non-agent target", body: map[string]string{"target_key": "shell", "message": "hi"},
+			name: "non-agent target", body: map[string]any{"target_key": "shell", "message": "hi"},
 			want: "not an available agent launch target",
 		},
 		{
-			name: "unknown target", body: map[string]string{"target_key": "nope", "message": "hi"},
+			name: "unknown target", body: map[string]any{"target_key": "nope", "message": "hi"},
 			want: "not an available agent launch target",
 		},
 		{
-			name: "blank message", body: map[string]string{"target_key": "codex", "message": "  \n"},
+			name: "blank message", body: map[string]any{"target_key": "codex", "message": "  \n"},
 			want: "must not be blank",
+		},
+		{
+			name: "ACP options for a terminal agent",
+			body: map[string]any{"target_key": "codex", "message": "hi", "acp_options": map[string]string{"model": "deep"}},
+			want: "acp_options apply only to ACP agent targets",
+		},
+		{
+			name: "blank ACP option value",
+			body: map[string]any{"target_key": "codex", "message": "hi", "acp_options": map[string]string{"model": " "}},
+			want: `option \"model\" needs a value`,
 		},
 	}
 	for _, tc := range tests {
@@ -256,19 +497,42 @@ func TestAgentHandoffReportsWorkspaceSetupFailure(t *testing.T) {
 	failure := "clone failed"
 	require.NoError(t, fixture.database.UpdateWorkspaceStatus(t.Context(), "ws-runtime-token", "error", &failure))
 
-	response := fixture.post(t, map[string]string{"target_key": "codex", "message": "hi"})
+	response := fixture.post(t, map[string]any{"target_key": "codex", "message": "hi"})
 	assert.Equal(http.StatusConflict, response.Code, response.Body.String())
 	assert.Contains(response.Body.String(), "workspace setup failed: clone failed")
 	assert.Empty(fixture.handler.runtime.ListSessions("ws-runtime-token"))
+}
+
+func TestAgentHandoffRefusesWorkspaceBeingDeleted(t *testing.T) {
+	t.Parallel()
+	for _, status := range []string{"deleting", "deletion_failed"} {
+		t.Run(status, func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
+			fixture := newAgentHandoffFixture(t, status)
+			want := "workspace is being deleted"
+			if status == "deletion_failed" {
+				failure := "cleanup failed"
+				require.NoError(t, fixture.database.UpdateWorkspaceStatus(t.Context(), "ws-runtime-token", status, &failure))
+				want = "workspace deletion failed: cleanup failed. Retry deletion from Workspaces"
+			}
+
+			response := fixture.post(t, map[string]any{"target_key": "codex", "message": "hi"})
+			assert.Equal(http.StatusConflict, response.Code, response.Body.String())
+			assert.Contains(response.Body.String(), string(httpapi.CodeWorkspaceDeletionInProgress))
+			assert.Contains(response.Body.String(), want)
+			assert.Empty(fixture.handler.runtime.ListSessions("ws-runtime-token"))
+		})
+	}
 }
 
 func TestAgentHandoffTimesOutWhileWorkspaceNeverBecomesReady(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)
 	fixture := newAgentHandoffFixture(t, "creating")
-	fixture.handler.agentHandoffTimeout = 50 * time.Millisecond
+	fixture.handler.agentHandoffTimeout = 50 * time.Millisecond //nolint:kennlint // deadlinetest: the creating workspace never becomes ready, so the handoff must expire
 
-	response := fixture.post(t, map[string]string{"target_key": "codex", "message": "hi"})
+	response := fixture.post(t, map[string]any{"target_key": "codex", "message": "hi"})
 	assert.Equal(http.StatusServiceUnavailable, response.Code, response.Body.String())
 	assert.Contains(response.Body.String(), "timed out waiting for workspace to become ready")
 	assert.Empty(fixture.handler.runtime.ListSessions("ws-runtime-token"))
@@ -284,7 +548,7 @@ func TestAgentHandoffSurvivesClientCancellationWhileWaiting(t *testing.T) {
 	// accepted handoff must still launch the agent and deliver the prompt.
 	requestCtx, cancelRequest := context.WithCancel(t.Context())
 	t.Cleanup(cancelRequest)
-	request := fixture.request(t, map[string]string{"target_key": "codex", "message": "rebase this"}).
+	request := fixture.request(t, map[string]any{"target_key": "codex", "message": "rebase this"}).
 		WithContext(requestCtx)
 	done := make(chan *httptest.ResponseRecorder, 1)
 	go func() {
@@ -311,51 +575,59 @@ func TestAgentHandoffSurvivesClientCancellationWhileWaiting(t *testing.T) {
 	assert.Len(fixture.handler.runtime.ListSessions("ws-runtime-token"), 1)
 }
 
-func TestAgentHandoffCancelsPromptlyOnShutdown(t *testing.T) {
+func TestAgentHandoffCancelsOnShutdown(t *testing.T) {
 	t.Parallel()
-	assert := assert.New(t)
-	require := require.New(t)
-	fixture := newAgentHandoffFixture(t, "creating")
-	fixture.handler.agentHandoffTimeout = time.Minute
-
-	request := fixture.request(t, map[string]string{"target_key": "codex", "message": "hi"})
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		done <- fixture.serve(request)
-	}()
-	time.Sleep(40 * time.Millisecond) //nolint:kennlint // waits for subprocess/HTTP fixture for tmux/e2e waits
-	started := time.Now()
-	fixture.handler.CancelAgentHandoffs()
-
-	var response *httptest.ResponseRecorder
-	select {
-	case response = <-done:
-	case <-time.After(2 * time.Second):
-		require.FailNow("handoff kept waiting after shutdown cancellation")
+	for _, tc := range []struct {
+		name                string
+		cancelBeforeRequest bool
+	}{
+		{name: "while waiting"},
+		{name: "before request", cancelBeforeRequest: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
+			require := require.New(t)
+			fixture := newAgentHandoffFixture(t, "creating")
+			fixture.handler.agentHandoffTimeout = time.Minute
+			pending := make(chan struct{}, 1)
+			if !tc.cancelBeforeRequest {
+				fixture.handler.onAgentHandoffPending = func() {
+					select {
+					case pending <- struct{}{}:
+					default:
+					}
+				}
+			}
+			if tc.cancelBeforeRequest {
+				// Cancellation before shared-context creation must prevent a fresh wait.
+				fixture.handler.CancelAgentHandoffs()
+			}
+			request := fixture.request(t, map[string]any{"target_key": "codex", "message": "hi"})
+			done := make(chan *httptest.ResponseRecorder, 1)
+			started := time.Now()
+			go func() { done <- fixture.serve(request) }()
+			if !tc.cancelBeforeRequest {
+				select {
+				case <-pending:
+				case <-time.After(3 * time.Second):
+					require.FailNow("handoff did not observe the pending workspace")
+				}
+				started = time.Now()
+				fixture.handler.CancelAgentHandoffs()
+			}
+			var response *httptest.ResponseRecorder
+			select {
+			case response = <-done:
+			case <-time.After(2 * time.Second):
+				require.FailNow("handoff kept waiting after shutdown cancellation")
+			}
+			assert.Less(time.Since(started), time.Second)
+			assert.Equal(http.StatusServiceUnavailable, response.Code, response.Body.String())
+			assert.Contains(response.Body.String(), "agent handoff canceled by shutdown while waiting for workspace to become ready")
+			assert.Empty(fixture.handler.runtime.ListSessions("ws-runtime-token"))
+		})
 	}
-	assert.Less(time.Since(started), time.Second)
-	assert.Equal(http.StatusServiceUnavailable, response.Code, response.Body.String())
-	assert.Contains(response.Body.String(), "canceled by shutdown")
-	assert.Empty(fixture.handler.runtime.ListSessions("ws-runtime-token"))
-}
-
-func TestAgentHandoffRefusesToWaitAfterShutdownCancellation(t *testing.T) {
-	t.Parallel()
-	// Shutdown may cancel before any handoff has created the shared
-	// context. A request arriving after that must not start a fresh wait
-	// that only the later workspace shutdown could end.
-	assert := assert.New(t)
-	fixture := newAgentHandoffFixture(t, "creating")
-	fixture.handler.agentHandoffTimeout = time.Minute
-	fixture.handler.CancelAgentHandoffs()
-
-	started := time.Now()
-	response := fixture.post(t, map[string]string{"target_key": "codex", "message": "hi"})
-
-	assert.Less(time.Since(started), time.Second)
-	assert.Equal(http.StatusServiceUnavailable, response.Code, response.Body.String())
-	assert.Contains(response.Body.String(), "canceled by shutdown")
-	assert.Empty(fixture.handler.runtime.ListSessions("ws-runtime-token"))
 }
 
 func TestAgentHandoffReportsLaunchedSessionWhenPromptDeliveryTimesOut(t *testing.T) {
@@ -369,7 +641,7 @@ func TestAgentHandoffReportsLaunchedSessionWhenPromptDeliveryTimesOut(t *testing
 	// The agent never enables bracketed paste, so nothing is ever written.
 	fixture.owner.setEmitBracketedPaste(false)
 
-	response := fixture.post(t, map[string]string{"target_key": "codex", "message": "hi"})
+	response := fixture.post(t, map[string]any{"target_key": "codex", "message": "hi"})
 	require.Equal(http.StatusServiceUnavailable, response.Code, response.Body.String())
 	var problem struct {
 		Detail  string         `json:"detail"`
@@ -391,6 +663,7 @@ func TestAgentHandoffDeliveryPreservesCancellationCause(t *testing.T) {
 	t.Parallel()
 	for _, cause := range []error{context.DeadlineExceeded, context.Canceled} {
 		t.Run(cause.Error(), func(t *testing.T) {
+			t.Parallel()
 			fixture := newAgentHandoffFixture(t, "ready")
 			ctx, cancel := context.WithCancelCause(t.Context())
 			cancel(cause)

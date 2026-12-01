@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json/v2"
+	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -122,6 +123,7 @@ func (s *Server) registerDevboxAPI(api huma.API) {
 	}, httpapi.DocumentOperation("reconnect-devbox", "Refresh an assigned worker credential and verify identity", "Devboxes"))
 	huma.Post(api, "/devboxes/{connection_id}/workspaces", s.createDevboxWorkspace,
 		httpapi.DocumentOperation("create-devbox-workspace", "Create a workspace on a connected devbox", "Devboxes"))
+	s.registerDevboxTargetAPI(api)
 	for _, route := range devboxapi.DevboxProxyRoutes {
 		s.registerDevboxProxy(api, route)
 	}
@@ -236,8 +238,8 @@ func (s *Server) registerDevboxProxy(api huma.API, route devboxapi.DevboxProxyRo
 		if r.URL.RawQuery != "" {
 			path += "?" + r.URL.RawQuery
 		}
-		refreshContext := r.Method == "POST" && (strings.HasSuffix(route.Path, "/retry") || strings.HasSuffix(route.Path, "/refresh") || strings.HasSuffix(route.Path, "/runtime/agent-handoffs"))
-		if r.Method == "POST" && strings.HasSuffix(route.Path, "/runtime/sessions") {
+		refreshContext := r.Method == http.MethodPost && (strings.HasSuffix(route.Path, "/retry") || strings.HasSuffix(route.Path, "/refresh") || strings.HasSuffix(route.Path, "/runtime/agent-handoffs"))
+		if r.Method == http.MethodPost && strings.HasSuffix(route.Path, "/runtime/sessions") {
 			var input workspaceapi.LaunchWorkspaceRuntimeSessionInput
 			body, err := io.ReadAll(r.Body)
 			if err == nil {
@@ -252,8 +254,30 @@ func (s *Server) registerDevboxProxy(api huma.API, route devboxapi.DevboxProxyRo
 			// These reserved system targets launch shells; configured targets are agents.
 			refreshContext = target != string(localruntime.LaunchTargetShell) && target != string(localruntime.LaunchTargetPlainShell)
 		}
+		if r.Method == http.MethodPost && strings.HasSuffix(route.Path, "/runtime/agent-handoffs") {
+			var handoff struct {
+				SessionKey string `json:"session_key"`
+			}
+			body, err := io.ReadAll(r.Body)
+			if err == nil {
+				err = json.Unmarshal(body, &handoff)
+			}
+			if err != nil {
+				routepolicy.WriteProblemResponse(w, httpapi.NewProblem(http.StatusBadRequest, httpapi.CodeBadRequest, "invalid agent handoff request", nil))
+				return
+			}
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			// A handoff to a live session launches nothing, so it needs no fresh launch context.
+			refreshContext = strings.TrimSpace(handoff.SessionKey) == ""
+		}
 		if refreshContext {
 			if err := s.refreshDevboxContext(r.Context(), connections, r.PathValue("connection_id"), r.PathValue("id")); err != nil {
+				// The worker no longer has the workspace. Callers drop their link to a
+				// deleted workspace on this answer, which a conflict would hide.
+				if problem, ok := errors.AsType[*httpapi.ProblemError](err); ok && problem.Code == httpapi.CodeWorkspaceNotFound {
+					routepolicy.WriteProblemResponse(w, problem)
+					return
+				}
 				routepolicy.WriteProblemResponse(w, httpapi.NewProblem(409, httpapi.CodeConflict, "Workspace context needs refresh: "+err.Error(), nil))
 				return
 			}
@@ -320,6 +344,20 @@ func (s *Server) refreshDevboxContext(ctx context.Context, connections *devbox.C
 		return err
 	}
 	defer response.Body.Close()
+	if response.StatusCode == http.StatusNotFound {
+		// Keep the worker's answer that the workspace is gone; any other 404 is
+		// reported like other failed reads.
+		var problem httpapi.ProblemError
+		_ = json.UnmarshalRead(io.LimitReader(response.Body, 64<<10), &problem)
+		code := httpapi.CodeUpstreamError
+		if problem.Code == httpapi.CodeWorkspaceNotFound {
+			code = httpapi.CodeWorkspaceNotFound
+		}
+		if problem.Detail == "" {
+			problem.Detail = http.StatusText(response.StatusCode)
+		}
+		return httpapi.NewProblem(response.StatusCode, code, problem.Detail, nil)
+	}
 	if response.StatusCode != http.StatusOK {
 		return devboxapi.DevboxResponseProblem(response)
 	}
@@ -386,8 +424,11 @@ func (s *Server) registerDevboxTerminalAPI(api huma.API) {
 			transport := &http.Transport{Proxy: nil, ResponseHeaderTimeout: 30 * time.Second}
 			defer transport.CloseIdleConnections()
 			client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-			peer, _, err := terminalwebsocket.Dial(r.Context(), endpoint, http.Header{"Authorization": {"Bearer " + token}}, client)
+			peer, response, err := terminalwebsocket.Dial(r.Context(), endpoint, http.Header{"Authorization": {"Bearer " + token}}, client)
 			if err != nil {
+				if response != nil && response.Body != nil {
+					_ = response.Body.Close()
+				}
 				http.Error(w, "devbox terminal unavailable; reconnect and retry attachment", http.StatusBadGateway)
 				return
 			}
@@ -432,7 +473,7 @@ func (s *Server) devboxSnapshots(ctx context.Context, timeout time.Duration) []f
 				return
 			}
 			defer response.Body.Close()
-			if response.StatusCode != 200 {
+			if response.StatusCode != http.StatusOK {
 				result.Err = new("devbox needs reconnect or setup: " + response.Status)
 				return
 			}

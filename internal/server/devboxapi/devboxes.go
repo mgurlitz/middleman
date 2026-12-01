@@ -47,7 +47,6 @@ type DevboxProxyRoute struct{ Method, Path, Operation string }
 var DevboxProxyRoutes = []DevboxProxyRoute{
 	{"GET", "/workspaces", "list-devbox-workspaces"},
 	{"GET", "/workspaces/{id}", "get-devbox-workspace"},
-	{"GET", "/workspaces/{id}/targets", "list-devbox-workspace-targets"},
 	{"GET", "/workspaces/{id}/view-state", "get-devbox-workspace-view-state"},
 	{"PUT", "/workspaces/{id}/view-state", "update-devbox-workspace-view-state"},
 	{"GET", "/workspaces/{id}/agent-sessions", "list-devbox-agent-sessions"},
@@ -62,6 +61,7 @@ var DevboxProxyRoutes = []DevboxProxyRoute{
 	{"POST", "/workspaces/{id}/pull", "pull-devbox-workspace"},
 	{"DELETE", "/workspaces/{id}", "delete-devbox-workspace"},
 	{"GET", "/workspaces/{id}/runtime", "get-devbox-runtime"},
+	{"GET", "/workspaces/{id}/runtime/acp-sessions", "list-devbox-acp-sessions"},
 	{"POST", "/workspaces/{id}/runtime/sessions", "launch-devbox-session"},
 	{"DELETE", "/workspaces/{id}/runtime/sessions/{session_key}", "stop-devbox-session"},
 	{"PATCH", "/workspaces/{id}/runtime/sessions/{session_key}", "rename-devbox-session"},

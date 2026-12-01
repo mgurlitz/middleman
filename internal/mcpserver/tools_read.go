@@ -11,17 +11,35 @@ import (
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"go.kenn.io/forge/internal/db"
 )
 
+type resultHint struct {
+	Code      string         `json:"code"`
+	Message   string         `json:"message"`
+	RetryWith map[string]any `json:"retry_with,omitempty"`
+}
+
+func clampLimitHint(field string, requested, def, maximum int) (int, []resultHint) {
+	if requested <= 0 {
+		return def, nil
+	}
+	if requested > maximum {
+		return maximum, []resultHint{{Code: "limit_lowered", Message: fmt.Sprintf("Requested %s %d was lowered to %d", field, requested, maximum)}}
+	}
+	return requested, nil
+}
+
 type listReposInput struct {
-	Limit int `json:"limit,omitempty" jsonschema:"maximum repositories to return"`
+	Limit int `json:"limit,omitempty"`
 }
 
 type repoRow struct {
 	Provider                string `json:"provider"`
 	PlatformHost            string `json:"platform_host"`
 	PlatformRepoID          int64  `json:"platform_repo_id"`
-	BitbucketRepositoryUUID string `json:"bitbucket_repository_uuid,omitempty" jsonschema:"Bitbucket Cloud repository UUID; set instead of a nonzero platform_repo_id for Bitbucket Cloud repositories"`
+	BitbucketRepositoryUUID string `json:"bitbucket_repository_uuid,omitempty"`
 	Owner                   string `json:"owner"`
 	Name                    string `json:"name"`
 	RepoPath                string `json:"repo_path"`
@@ -36,12 +54,12 @@ type listReposOutput struct {
 }
 
 type listActivityInput struct {
-	Since  string          `json:"since,omitempty" jsonschema:"RFC3339 timestamp or duration such as 24h; default 24h"`
+	Since  string          `json:"since,omitempty" jsonschema:"RFC3339 or duration; default 24h"`
 	Repo   repoFilterInput `json:"repo,omitzero"`
 	Types  []string        `json:"types,omitempty"`
 	Search string          `json:"search,omitempty"`
 	Limit  int             `json:"limit,omitempty"`
-	After  string          `json:"after,omitempty" jsonschema:"opaque Forge activity cursor"`
+	After  string          `json:"after,omitempty"`
 }
 
 type activityRow struct {
@@ -51,6 +69,7 @@ type activityRow struct {
 	Item         itemRef       `json:"item"`
 	Workspace    *WorkspaceRef `json:"workspace,omitempty"`
 	Author       string        `json:"author"`
+	CommitAuthor string        `json:"commit_author,omitempty"`
 	ItemAuthor   string        `json:"item_author,omitempty"`
 	CreatedAt    string        `json:"created_at"`
 	BodyPreview  string        `json:"body_preview,omitempty"`
@@ -58,50 +77,53 @@ type activityRow struct {
 }
 
 type listActivityOutput struct {
+	Hints  []resultHint  `json:"hints,omitempty"`
 	Items  []activityRow `json:"items"`
 	Capped bool          `json:"capped"`
 }
 
 type searchItemsInput struct {
 	Query     string          `json:"query"`
-	ItemTypes []string        `json:"item_types,omitempty" jsonschema:"item types to include: pr, issue"`
+	ItemTypes []string        `json:"item_types,omitempty" jsonschema:"pr, issue"`
 	Repo      repoFilterInput `json:"repo,omitzero"`
-	State     string          `json:"state,omitempty" jsonschema:"open, closed, merged, or all; default open"`
+	State     string          `json:"state,omitempty" jsonschema:"open, closed, merged or all; default open"`
+	Semantic  bool            `json:"semantic,omitempty" jsonschema:"rank by meaning across titles, descriptions, and comments instead of matching text; enable semantic search with kenn-forge embeddings local"`
 	Limit     int             `json:"limit,omitempty"`
 }
 
 type searchResult struct {
-	Item           itemRef `json:"item"`
-	WorkflowStatus string  `json:"workflow_status"`
-	LastActivityAt string  `json:"last_activity_at"`
+	Item           itemRef  `json:"item"`
+	LastActivityAt string   `json:"last_activity_at"`
+	Score          *float32 `json:"score,omitempty" jsonschema:"similarity to the query when semantic is set; compare only within one response"`
 	// key orders results; it is not part of the tool output.
 	key candidateKey
 }
 
 type searchItemsOutput struct {
+	Hints   []resultHint   `json:"hints,omitempty"`
 	Results []searchResult `json:"results"`
 	Capped  bool           `json:"capped"`
 }
 
 func (s *Server) registerReadTools() {
-	mcp.AddTool(s.mcp, &mcp.Tool{
-		Name: "kenn_forge_list_repos",
-		Description: "List repositories tracked by the running Kenn Forge daemon. " +
-			"Call this first to discover valid repo filters and sync freshness.",
+	addTool(s.mcp, &mcp.Tool{
+		Name:        "kenn_forge_list_repos",
+		Description: "List tracked repositories and their sync freshness.",
 	}, wrapTool(s.listRepos))
-	mcp.AddTool(s.mcp, &mcp.Tool{
-		Name: "kenn_forge_list_activity",
-		Description: "Return compact recent cached activity rows from kenn-forge. " +
-			"Use this for feed inspection; it does not force provider refreshes.",
+	addTool(s.mcp, &mcp.Tool{
+		Name:        "kenn_forge_list_activity",
+		Description: "List recent cached activity.",
 	}, wrapTool(s.listActivity))
-	mcp.AddTool(s.mcp, &mcp.Tool{
-		Name: "kenn_forge_search_items",
-		Description: "Search cached PRs and issues by text, including quiet items absent from recent activity. " +
-			"Call kenn_forge_list_repos first to discover valid repo filters and sync freshness.",
+	addTool(s.mcp, &mcp.Tool{
+		Name:        "kenn_forge_search_items",
+		Description: "Search cached PRs and issues by text, including quiet ones. Set semantic to rank by meaning instead, best match first.",
 	}, wrapTool(s.searchItems))
 }
 
 const toolErrorMetaKey = "io.kenn.forge/error"
+
+// ignoredArgumentsMetaKey lists argument fields a tool accepted but did not use.
+const ignoredArgumentsMetaKey = "io.kenn.forge/ignored_arguments"
 
 type toolErrorEvidence struct {
 	Kind      string         `json:"kind"`
@@ -180,8 +202,8 @@ func (s *Server) listRepos(ctx context.Context, in listReposInput) (listReposOut
 }
 
 func (s *Server) listActivity(ctx context.Context, in listActivityInput) (listActivityOutput, error) {
-	limit := clampLimit(in.Limit, 50, 200)
-	repo, err := in.Repo.repositoryIdentity()
+	limit, hints := clampLimitHint("limit", in.Limit, 50, 200)
+	repo, err := s.repositoryFilter(ctx, in.Repo, "repo.")
 	if err != nil {
 		return listActivityOutput{}, err
 	}
@@ -197,7 +219,7 @@ func (s *Server) listActivity(ctx context.Context, in listActivityInput) (listAc
 	if len(resp.Items) > limit {
 		resp.Items = resp.Items[:limit]
 	}
-	out := listActivityOutput{Items: make([]activityRow, 0, len(resp.Items)), Capped: capped}
+	out := listActivityOutput{Items: make([]activityRow, 0, len(resp.Items)), Capped: capped, Hints: hints}
 	for _, item := range resp.Items {
 		out.Items = append(out.Items, activityRow{
 			ID:           item.ID,
@@ -206,6 +228,7 @@ func (s *Server) listActivity(ctx context.Context, in listActivityInput) (listAc
 			Item:         item.itemRef(),
 			Workspace:    item.Workspace,
 			Author:       item.Author,
+			CommitAuthor: item.CommitAuthor,
 			ItemAuthor:   item.ItemAuthor,
 			CreatedAt:    item.CreatedAt,
 			BodyPreview:  item.BodyPreview,
@@ -226,8 +249,8 @@ func (s *Server) searchItems(ctx context.Context, in searchItemsInput) (searchIt
 	if state != "open" && state != "closed" && state != "merged" && state != "all" {
 		return searchItemsOutput{}, errors.New("state must be open, closed, merged, or all")
 	}
-	limit := clampLimit(in.Limit, 25, 100)
-	repo, err := in.Repo.repositoryIdentity()
+	limit, hints := clampLimitHint("limit", in.Limit, 25, 100)
+	repo, err := s.repositoryFilter(ctx, in.Repo, "repo.")
 	if err != nil {
 		return searchItemsOutput{}, err
 	}
@@ -239,7 +262,7 @@ func (s *Server) searchItems(ctx context.Context, in searchItemsInput) (searchIt
 	results := make([]searchResult, 0, limit)
 	sourceCapped := false
 	if includePR {
-		pulls, capped, err := s.searchPulls(ctx, in.Query, state, repo, limit)
+		pulls, capped, err := s.searchPulls(ctx, in.Query, in.Semantic, state, repo, limit)
 		if err != nil {
 			return searchItemsOutput{}, err
 		}
@@ -247,87 +270,52 @@ func (s *Server) searchItems(ctx context.Context, in searchItemsInput) (searchIt
 		results = append(results, pulls...)
 	}
 	if includeIssue && state != "merged" {
-		issues, capped, err := s.searchIssues(ctx, in.Query, state, repo, limit)
+		issues, capped, err := s.searchIssues(ctx, in.Query, in.Semantic, state, repo, limit)
 		if err != nil {
 			return searchItemsOutput{}, err
 		}
 		sourceCapped = sourceCapped || capped
 		results = append(results, issues...)
 	}
-	sortSearchResults(results)
+	sortSearchResults(results, in.Semantic)
 	capped := sourceCapped || len(results) > limit
-	if capped {
-		results = results[:limit]
+	results = results[:min(limit, len(results))]
+	out := searchItemsOutput{Results: results, Capped: capped}
+	if len(results) == 0 {
+		var hidden bool
+		if strings.TrimSpace(in.State) == "" {
+			probe := in
+			probe.State, probe.Limit = "all", 1
+			found, probeErr := s.searchItems(ctx, probe)
+			hidden = probeErr == nil && len(found.Results) > 0
+		}
+		if hidden {
+			out.Hints = append(out.Hints, resultHint{Code: "excluded_default_state", Message: "The default state is open; closed, merged, or locked items match", RetryWith: map[string]any{"state": "all"}})
+		}
+		if !hidden && len(db.ParseSearchQuery(in.Query).Include) > 1 {
+			out.Hints = append(out.Hints, resultHint{Code: "every_word_required", Message: "Every included search term must match; try fewer terms"})
+		}
 	}
-	return searchItemsOutput{Results: results, Capped: capped}, nil
+	out.Hints = append(out.Hints, hints...)
+	return out, nil
 }
 
+// searchPulls asks the list for the exact state, so the provider owner
+// filters before it ranks or pages. The tool's closed excludes merged pull
+// requests, which the list calls closed_unmerged.
 func (s *Server) searchPulls(
 	ctx context.Context,
 	text string,
+	semantic bool,
 	state string,
 	repo RepositoryIdentity,
 	limit int,
 ) ([]searchResult, bool, error) {
-	pageSize := limit + 1
-	offset := 0
-	out := make([]searchResult, 0, pageSize)
-	for len(out) <= limit {
-		rows, err := s.fetchPullSearchPage(ctx, text, state, repo, pageSize, offset)
-		if err != nil {
-			return nil, false, err
-		}
-		for _, row := range rows {
-			if state == "merged" && row.State != "merged" {
-				continue
-			}
-			if state == "closed" && row.State != "closed" {
-				continue
-			}
-			out = append(out, searchResult{
-				Item:           row.itemRef(),
-				WorkflowStatus: workflowStatusOrNew(row.WorkflowStatus),
-				LastActivityAt: formatMCPTime(row.LastActivityAt),
-				key:            row.itemKey(),
-			})
-			if len(out) > limit {
-				return out, true, nil
-			}
-		}
-		if len(rows) < pageSize {
-			return out, false, nil
-		}
-		offset += len(rows)
+	if state == "closed" {
+		state = "closed_unmerged"
 	}
-	return out, len(out) > limit, nil
-}
-
-func (s *Server) fetchPullSearchPage(
-	ctx context.Context,
-	text string,
-	state string,
-	repo RepositoryIdentity,
-	limit int,
-	offset int,
-) ([]Pull, error) {
-	queryState := state
-	if state == "merged" {
-		queryState = "all"
-	}
-	return s.backend.ListPulls(ctx, ItemListQuery{
-		Repository: repo, State: queryState, Text: text, Limit: limit, Offset: offset,
-	})
-}
-
-func (s *Server) searchIssues(
-	ctx context.Context,
-	text string,
-	state string,
-	repo RepositoryIdentity,
-	limit int,
-) ([]searchResult, bool, error) {
-	rows, err := s.backend.ListIssues(ctx, ItemListQuery{
-		Repository: repo, State: state, Text: text, Limit: limit + 1,
+	rows, err := s.backend.ListPulls(ctx, ItemListQuery{
+		Repository: repo, State: state, Text: text, Semantic: semantic, Limit: limit + 1,
 	})
 	if err != nil {
 		return nil, false, err
@@ -336,8 +324,34 @@ func (s *Server) searchIssues(
 	for _, row := range rows {
 		out = append(out, searchResult{
 			Item:           row.itemRef(),
-			WorkflowStatus: workflowStatusOrNew(row.WorkflowStatus),
 			LastActivityAt: formatMCPTime(row.LastActivityAt),
+			Score:          row.SearchScore,
+			key:            row.itemKey(),
+		})
+	}
+	return out, len(out) > limit, nil
+}
+
+func (s *Server) searchIssues(
+	ctx context.Context,
+	text string,
+	semantic bool,
+	state string,
+	repo RepositoryIdentity,
+	limit int,
+) ([]searchResult, bool, error) {
+	rows, err := s.backend.ListIssues(ctx, ItemListQuery{
+		Repository: repo, State: state, Text: text, Semantic: semantic, Limit: limit + 1,
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	out := make([]searchResult, 0, len(rows))
+	for _, row := range rows {
+		out = append(out, searchResult{
+			Item:           row.itemRef(),
+			LastActivityAt: formatMCPTime(row.LastActivityAt),
+			Score:          row.SearchScore,
 			key:            row.itemKey(),
 		})
 	}
@@ -362,8 +376,13 @@ func itemTypeSelection(values []string) (bool, bool, error) {
 	return includePR, includeIssue, nil
 }
 
-func sortSearchResults(results []searchResult) {
-	sort.Slice(results, func(i, j int) bool {
+// sortSearchResults orders text matches by recent activity and semantic
+// matches by score, best first.
+func sortSearchResults(results []searchResult, semantic bool) {
+	sort.SliceStable(results, func(i, j int) bool {
+		if semantic {
+			return scoreOf(results[i]) > scoreOf(results[j])
+		}
 		leftTime, leftErr := time.Parse(time.RFC3339, results[i].LastActivityAt)
 		rightTime, rightErr := time.Parse(time.RFC3339, results[j].LastActivityAt)
 		if leftErr == nil && rightErr == nil && !leftTime.Equal(rightTime) {
@@ -376,21 +395,18 @@ func sortSearchResults(results []searchResult) {
 	})
 }
 
+func scoreOf(result searchResult) float32 {
+	if result.Score == nil {
+		return 0
+	}
+	return *result.Score
+}
+
 func sinceToRFC3339(raw string) string {
 	if d, err := time.ParseDuration(raw); err == nil {
 		return time.Now().UTC().Add(-d).Format(time.RFC3339)
 	}
 	return raw
-}
-
-func clampLimit(value int, def int, limit int) int {
-	if value <= 0 {
-		return def
-	}
-	if value > limit {
-		return limit
-	}
-	return value
 }
 
 func firstNonEmpty(values ...string) string {

@@ -2,6 +2,7 @@ package db
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,27 +25,6 @@ func insertTestMRWithBranches(
 	return insertTestMRWithOptions(t, d, testMR(repoID, number, allOpts...))
 }
 
-func TestListPRsForStackDetection(t *testing.T) {
-	t.Parallel()
-
-	assert := assert.New(t)
-	d := openTestDB(t)
-	repoID := insertTestRepo(t, d, "org", "repo")
-
-	// open PR — included
-	insertTestMRWithBranches(t, d, repoID, 1, "feature/a", "main", MergeRequestStateOpen)
-	// merged PR — included
-	insertTestMRWithBranches(t, d, repoID, 2, "feature/b", "feature/a", MergeRequestStateMerged)
-	// closed PR — excluded
-	insertTestMRWithBranches(t, d, repoID, 3, "feature/c", "main", MergeRequestStateClosed)
-
-	prs, err := d.ListPRsForStackDetection(t.Context(), repoID)
-	require.NoError(t, err)
-	assert.Len(prs, 2)
-	numbers := []int{prs[0].Number, prs[1].Number}
-	assert.ElementsMatch([]int{1, 2}, numbers)
-}
-
 func TestUpsertStackAndReplaceMembers(t *testing.T) {
 	t.Parallel()
 
@@ -58,12 +38,12 @@ func TestUpsertStackAndReplaceMembers(t *testing.T) {
 	mrID2 := insertTestMRWithBranches(t, d, repoID, 2, "feature/b", "feature/a", "open")
 
 	// Create stack (keyed by repo_id + base_number)
-	stackID, err := d.UpsertStack(ctx, repoID, 1, "feature")
+	stackID, err := d.UpsertStack(ctx, repoID, 1, "feature", false)
 	require.NoError(err)
 	assert.Positive(stackID)
 
 	// Idempotent upsert returns same ID
-	stackID2, err := d.UpsertStack(ctx, repoID, 1, "feature")
+	stackID2, err := d.UpsertStack(ctx, repoID, 1, "feature", false)
 	require.NoError(err)
 	assert.Equal(stackID, stackID2)
 
@@ -101,6 +81,7 @@ func TestStackMembersRenumberAfterRemovedMembersAreFiltered(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			require := require.New(t)
 			d := openTestDB(t)
 			ctx := t.Context()
@@ -113,7 +94,7 @@ func TestStackMembersRenumberAfterRemovedMembersAreFiltered(t *testing.T) {
 					fmt.Sprintf("feature/%d", number), "main", MergeRequestStateOpen,
 				))
 			}
-			stackID, err := d.UpsertStack(ctx, repoID, 1, "feature")
+			stackID, err := d.UpsertStack(ctx, repoID, 1, "feature", false)
 			require.NoError(err)
 			require.NoError(d.ReplaceStackMembers(ctx, stackID, []StackMember{
 				{MergeRequestID: memberIDs[0], Position: 1},
@@ -167,7 +148,7 @@ func TestStackMembersIncludeMergeableState(t *testing.T) {
 		t, d, repoID, 1, "feature/a", "main", "open", withMRMergeableState("dirty"),
 	)
 	mrID2 := insertTestMRWithBranches(t, d, repoID, 2, "feature/b", "feature/a", "open")
-	stackID, err := d.UpsertStack(ctx, repoID, 1, "feature")
+	stackID, err := d.UpsertStack(ctx, repoID, 1, "feature", false)
 	require.NoError(err)
 	err = d.ReplaceStackMembers(ctx, stackID, []StackMember{
 		{StackID: stackID, MergeRequestID: mrID1, Position: 1},
@@ -196,7 +177,7 @@ func TestListMRsBlockedByStackConflicts(t *testing.T) {
 	)
 	mrID2 := insertTestMRWithBranches(t, d, repoID, 2, "feature/b", "feature/a", "open")
 	mrID3 := insertTestMRWithBranches(t, d, repoID, 3, "feature/c", "feature/b", "open")
-	stackID, err := d.UpsertStack(ctx, repoID, 1, "feature")
+	stackID, err := d.UpsertStack(ctx, repoID, 1, "feature", false)
 	require.NoError(err)
 	err = d.ReplaceStackMembers(ctx, stackID, []StackMember{
 		{StackID: stackID, MergeRequestID: mrID1, Position: 1},
@@ -210,6 +191,49 @@ func TestListMRsBlockedByStackConflicts(t *testing.T) {
 	assert.False(blocked[mrID1])
 	assert.True(blocked[mrID2])
 	assert.True(blocked[mrID3])
+
+	large := make([]int64, 0, 70_000)
+	for id := int64(1_000_000); id < 1_070_000; id++ {
+		large = append(large, id)
+	}
+	large = append(large, mrID1, mrID2, mrID3)
+	blocked, err = d.ListMRsBlockedByStackConflicts(ctx, large)
+	require.NoError(err)
+	assert.Len(blocked, 2)
+	assert.True(blocked[mrID2])
+	assert.True(blocked[mrID3])
+
+	_, err = d.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET state = 'closed' WHERE id = ?", mrID2)
+	require.NoError(err)
+	blocked, err = d.ListMRsBlockedByStackConflicts(ctx, []int64{mrID2, mrID3})
+	require.NoError(err)
+	assert.Equal(map[int64]bool{mrID3: true}, blocked)
+	_, err = d.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET state = 'open' WHERE id = ?", mrID2)
+	require.NoError(err)
+
+	_, err = d.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET state = 'merged' WHERE id = ?", mrID1)
+	require.NoError(err)
+	blocked, err = d.ListMRsBlockedByStackConflicts(ctx, []int64{mrID2, mrID3})
+	require.NoError(err)
+	assert.Empty(blocked)
+	_, err = d.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET state = 'open' WHERE id = ?", mrID1)
+	require.NoError(err)
+
+	_, err = d.WriteDB().ExecContext(ctx, `
+		INSERT INTO forge_archive_items (repo_id, item_type, item_number, provider_item_id, provider_created_at, provider_updated_at, lifecycle_state)
+		VALUES (?, 'merge_request', 2, 'pull-2', ?, ?, 'removed_upstream')`, repoID, baseTime(), baseTime())
+	require.NoError(err)
+	blocked, err = d.ListMRsBlockedByStackConflicts(ctx, []int64{mrID2, mrID3})
+	require.NoError(err)
+	assert.Equal(map[int64]bool{mrID3: true}, blocked)
+
+	_, err = d.WriteDB().ExecContext(ctx, `
+		INSERT INTO forge_archive_items (repo_id, item_type, item_number, provider_item_id, provider_created_at, provider_updated_at, lifecycle_state)
+		VALUES (?, 'merge_request', 1, 'pull-1', ?, ?, 'removed_upstream')`, repoID, baseTime(), baseTime())
+	require.NoError(err)
+	blocked, err = d.ListMRsBlockedByStackConflicts(ctx, []int64{mrID2, mrID3})
+	require.NoError(err)
+	assert.Empty(blocked)
 }
 
 func TestListStackPlacementsForMRs(t *testing.T) {
@@ -226,7 +250,7 @@ func TestListStackPlacementsForMRs(t *testing.T) {
 	mrID3 := insertTestMRWithBranches(t, d, repoID, 3, "feature/c", "feature/b", "open")
 	mrID4 := insertTestMRWithBranches(t, d, repoID, 4, "feature/d", "feature/c", "open")
 	soloID := insertTestMRWithBranches(t, d, repoID, 9, "solo", "main", "open")
-	stackID, err := d.UpsertStack(ctx, repoID, 1, "feature")
+	stackID, err := d.UpsertStack(ctx, repoID, 1, "feature", false)
 	require.NoError(err)
 	err = d.ReplaceStackMembers(ctx, stackID, []StackMember{
 		{StackID: stackID, MergeRequestID: mrID1, Position: 1},
@@ -288,9 +312,9 @@ func TestDeleteStaleStacks(t *testing.T) {
 	ctx := t.Context()
 	repoID := insertTestRepo(t, d, "org", "repo")
 
-	id1, err := d.UpsertStack(ctx, repoID, 1, "keep")
+	id1, err := d.UpsertStack(ctx, repoID, 1, "keep", false)
 	require.NoError(err)
-	_, err = d.UpsertStack(ctx, repoID, 2, "delete-me")
+	_, err = d.UpsertStack(ctx, repoID, 2, "delete-me", false)
 	require.NoError(err)
 
 	err = d.DeleteStaleStacks(ctx, repoID, []int64{id1})
@@ -332,7 +356,7 @@ func TestReplaceStackMembersReassignsAcrossStacks(t *testing.T) {
 	mrID := insertTestMRWithBranches(t, d, repoID, 1, "feature/a", "main", "open")
 
 	// Put PR in stackA.
-	stackA, err := d.UpsertStack(ctx, repoID, 1, "stackA")
+	stackA, err := d.UpsertStack(ctx, repoID, 1, "stackA", false)
 	require.NoError(err)
 	err = d.ReplaceStackMembers(ctx, stackA, []StackMember{
 		{StackID: stackA, MergeRequestID: mrID, Position: 1},
@@ -340,7 +364,7 @@ func TestReplaceStackMembersReassignsAcrossStacks(t *testing.T) {
 	require.NoError(err)
 
 	// Reassigning same PR to stackB should succeed by evicting from stackA.
-	stackB, err := d.UpsertStack(ctx, repoID, 2, "stackB")
+	stackB, err := d.UpsertStack(ctx, repoID, 2, "stackB", false)
 	require.NoError(err)
 	err = d.ReplaceStackMembers(ctx, stackB, []StackMember{
 		{StackID: stackB, MergeRequestID: mrID, Position: 1},
@@ -377,7 +401,7 @@ func TestGetStackForPR(t *testing.T) {
 	mrID1 := insertTestMRWithBranches(t, d, repoID, 10, "feature/a", "main", "open")
 	mrID2 := insertTestMRWithBranches(t, d, repoID, 11, "feature/b", "feature/a", "open")
 
-	stackID, err := d.UpsertStack(ctx, repoID, 10, "feature")
+	stackID, err := d.UpsertStack(ctx, repoID, 10, "feature", false)
 	require.NoError(err)
 	err = d.ReplaceStackMembers(ctx, stackID, []StackMember{
 		{StackID: stackID, MergeRequestID: mrID1, Position: 1},
@@ -396,4 +420,145 @@ func TestGetStackForPR(t *testing.T) {
 	stack2, _, err := d.GetStackForPR(ctx, "github", "github.com", "org", "repo", 999)
 	require.NoError(err)
 	assert.Nil(stack2)
+}
+
+func TestStackDetectionReaders(t *testing.T) { //nolint:tparallel // subtests share the seeded stack database with the parent reader checks.
+	t.Parallel()
+	d := openTestDB(t)
+	ctx := t.Context()
+	repoID := insertTestRepo(t, d, "org", "repo")
+	otherID := insertTestRepo(t, d, "org", "other")
+	const clone = "https://github.com/org/repo.git"
+	for _, row := range []struct {
+		repo            int64
+		number          int
+		head, base, url string
+		state           MergeRequestState
+	}{
+		{repoID, 1, "a", "main", clone, MergeRequestStateOpen},
+		{repoID, 2, "a", "main", "https://GitHub.com/org/repo.git", MergeRequestStateMerged},
+		{repoID, 3, "a", "main", clone, MergeRequestStateClosed},
+		{repoID, 4, "a", "main", "https://github.com/fork/repo.git", MergeRequestStateMerged},
+		{repoID, 5, "b", "other", clone, MergeRequestStateMerged},
+		{repoID, 6, "a", "main", clone, MergeRequestStateMerged},
+		{otherID, 7, "a", "main", clone, MergeRequestStateMerged},
+		{repoID, 8, "deleted", "main", "", MergeRequestStateMerged},
+	} {
+		insertTestMRWithBranches(t, d, row.repo, row.number, row.head, row.base, row.state,
+			func(mr *MergeRequest) { mr.HeadRepoCloneURL = row.url })
+	}
+	_, err := d.WriteDB().ExecContext(ctx, `INSERT INTO forge_archive_items (
+		repo_id, item_type, item_number, provider_item_id, provider_created_at, provider_updated_at, lifecycle_state
+	) VALUES (?, 'merge_request', 6, 'pull-6', ?, ?, 'removed_upstream')`, repoID, baseTime(), baseTime())
+	require.NoError(t, err)
+	open, err := d.ListOpenPRsForStackDetection(ctx, repoID)
+	require.NoError(t, err)
+	require.Len(t, open, 1)
+	assert.Equal(t, 1, open[0].Number)
+	for _, tc := range []struct {
+		name           string
+		urls, branches []string
+		want           []int
+	}{
+		{"head group", []string{clone}, []string{"a"}, []int{1, 2}},
+		{"two branches", []string{clone}, []string{"a", "b"}, []int{1, 2, 5}},
+		{"fork", []string{"https://github.com/fork/repo.git"}, []string{"a"}, []int{4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, err := d.ListPRsForStackDetectionByHeads(ctx, repoID, tc.urls, tc.branches)
+			require.NoError(t, err)
+			var numbers []int
+			for _, row := range rows {
+				numbers = append(numbers, row.Number)
+			}
+			assert.Equal(t, tc.want, numbers)
+		})
+	}
+	for _, tc := range []struct {
+		base  string
+		after int
+		want  []int
+	}{
+		{"main", 0, []int{2}},
+		{"main", 2, []int{4}},
+		{"main", 4, nil},
+		{"other", 0, []int{5}},
+		{"missing", 0, nil},
+	} {
+		rows, err := d.ListMergedPRsForStackDetectionByBase(ctx, repoID, tc.base, tc.after)
+		require.NoError(t, err)
+		var numbers []int
+		for _, row := range rows {
+			numbers = append(numbers, row.Number)
+		}
+		assert.Equal(t, tc.want, numbers)
+	}
+}
+
+func TestStackDetectionQueryPlans(t *testing.T) { //nolint:tparallel // subtests inspect the most recently used entry in the shared database statement cache.
+	t.Parallel()
+	for _, optimize := range []bool{false, true} {
+		d := openTestDB(t)
+		repoID := insertTestRepo(t, d, "org", "repo")
+		execPageFixtureNumbers(t, d, 300, `
+			INSERT INTO forge_merge_requests (
+				repo_id, platform_id, number, title, author, state, head_branch, base_branch,
+				head_repo_clone_url, created_at, updated_at, last_activity_at
+			)
+			SELECT ?1, ?2 + n, n, 'PR branch/' || n, 'author', 'open', 'branch/' || n, 'base/' || n,
+			       'https://github.com/org/repo.git', ?3, ?3, ?3 FROM numbers`, repoID, repoID*10000, baseTime())
+		if optimize {
+			require.NoError(t, d.Optimize(t.Context()))
+		}
+		// History can arrive after startup analysis, before statistics refresh.
+		_, err := d.WriteDB().ExecContext(t.Context(), `
+			WITH RECURSIVE history(number) AS (
+				VALUES(301)
+				UNION ALL
+				SELECT number + 1 FROM history WHERE number < 3000
+			)
+			INSERT INTO forge_merge_requests (
+				repo_id, platform_id, number, title, author, state, head_branch, base_branch,
+				created_at, updated_at, last_activity_at
+			)
+			SELECT ?, ? + number, number, 'Merged PR', 'author', 'merged', 'branch/' || number, 'main', ?, ?, ?
+			FROM history`, repoID, repoID*10000, baseTime(), baseTime(), baseTime())
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			name, index, hint string
+			read              func() ([]MergeRequest, error)
+			args              []any
+		}{
+			{"open", "idx_mr_repo_state_created", stackOpenIndexHint, func() ([]MergeRequest, error) {
+				return d.ListOpenPRsForStackDetection(t.Context(), repoID)
+			}, []any{repoID}},
+			{"heads", "idx_mr_repo_head_repo", stackHeadsIndexHint, func() ([]MergeRequest, error) {
+				return d.ListPRsForStackDetectionByHeads(t.Context(), repoID, []string{"https://github.com/org/repo.git"}, []string{"branch/1"})
+			}, []any{repoID, `["https://github.com/org/repo.git"]`, `["branch/1"]`}},
+			{"base", "idx_mr_repo_base_state", "", func() ([]MergeRequest, error) {
+				return d.ListMergedPRsForStackDetectionByBase(t.Context(), repoID, "base/1", 0)
+			}, []any{repoID, "base/1", 0}},
+		} {
+			t.Run(fmt.Sprintf("%s/optimize=%v", tc.name, optimize), func(t *testing.T) {
+				_, err := tc.read()
+				require.NoError(t, err)
+				// Read the SQL prepared by the production reader, including its
+				// hint, ordering, and limit, instead of rebuilding it here.
+				d.roStmts.mu.Lock()
+				query := d.roStmts.lru.Front().Value.(*stmtCacheEntry).query
+				d.roStmts.mu.Unlock()
+				plan := explainQueryPlan(t, d.ReadDB(), query, tc.args...)
+				assert.Contains(t, strings.Join(plan, "\n"), tc.index)
+				if tc.name == "open" {
+					assert.Contains(t, strings.Join(plan, "\n"), "(repo_id=? AND state=?)")
+					assert.NotContains(t, strings.Join(plan, "\n"), "USE TEMP B-TREE")
+				}
+				if optimize && tc.name == "heads" {
+					unhinted := strings.Replace(query, tc.hint, "", 1)
+					plan = explainQueryPlan(t, d.ReadDB(), unhinted, tc.args...)
+					assert.NotContains(t, strings.Join(plan, "\n"), tc.index, "fixture must expose the planner's choice without the hint")
+				}
+			})
+		}
+	}
 }

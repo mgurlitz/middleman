@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/db"
@@ -72,7 +72,7 @@ func TestReviewBackgroundSyncsRecheckRemovedUpstream(t *testing.T) {
 	handler := New(Deps{
 		DB: database, Syncer: syncer,
 		EnqueueDetailSyncOrRerun: func(
-			_ string, _ []any, fn func(context.Context) error,
+			_ string, _ []any, _ db.Repo, _ int, fn func(context.Context) error, _ func(context.Context),
 		) bool {
 			queued = fn
 			return true
@@ -84,7 +84,7 @@ func TestReviewBackgroundSyncsRecheckRemovedUpstream(t *testing.T) {
 		require.NoError(handler.Shutdown(shutdownCtx))
 	})
 
-	handler.syncAfterReviewSuggestionApply(*repo, 7)
+	handler.syncAfterProviderMutation(*repo, 7, "review_suggestion_apply", nil)
 	require.NotNil(queued)
 	require.NoError(queued(ctx))
 	handler.syncAfterReviewDraftPublish(*repo, 7)

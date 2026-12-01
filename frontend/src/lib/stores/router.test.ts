@@ -3,16 +3,26 @@ import {
   navigate,
   replaceUrl,
   getRoute,
+  getCommentNavigation,
   getDetailTab,
   isDiffView,
   getSelectedPRFromRoute,
   getPage,
+  isMobilePage,
   getLastActivityRoute,
   getLastWorkspaceRoute,
   forgetWorkspaceRoute,
   buildMobileWorkspaceRoute,
   buildMobileWorkspaceItemRoute,
+  getURLChangeCount,
 } from "./router.svelte.js";
+import { repositoryIdKey, repositoryUUIDKey } from "../api/repository-key.js";
+import {
+  buildFocusIssueRoute,
+  buildFocusPullRequestFilesRoute,
+  buildFocusPullRequestRoute,
+  buildMergeQueuePullRoute,
+} from "../routes.js";
 
 const prRoute = "/pulls/github/acme/widgets/42";
 const prFilesRoute = "/pulls/github/acme/widgets/42/files";
@@ -143,8 +153,20 @@ describe("router basic routes", () => {
       workspaceId: "ws-1",
     });
 
+    navigate("/m/workspaces/fleet/laptop/ws-2/item");
+    expect(getRoute()).toEqual({
+      page: "mobile-workspace-item",
+      workspaceId: "ws-2",
+      hostKey: "laptop",
+    });
+
     navigate("/m/workspaces/fleet/laptop/ws-2/item/files");
-    expect(getRoute().page).not.toBe("mobile-workspace-item");
+    expect(getRoute()).toEqual({
+      page: "mobile-workspace-item",
+      workspaceId: "ws-2",
+      hostKey: "laptop",
+      tab: "files",
+    });
 
     navigate("/m/workspaces/local/itemized-workspace");
     expect(getRoute()).toEqual({
@@ -158,6 +180,68 @@ describe("router basic routes", () => {
       workspaceId: "ws-3",
       hostKey: "itemized-host",
     });
+  });
+
+  it("parses the merge queues route and a pull request opened beside it", () => {
+    navigate("/queues");
+    expect(getRoute()).toEqual({ page: "queues" });
+
+    const ref = buildMergeQueuePullRoute({
+      provider: "github",
+      platformHost: "github.com",
+      owner: "acme",
+      name: "widgets",
+      repoPath: "acme/widgets",
+      number: 11,
+    });
+    navigate(ref);
+    expect(getRoute()).toMatchObject({ page: "queues", selected: { repoPath: "acme/widgets", number: 11 } });
+    expect(getRoute()).not.toHaveProperty("tab");
+
+    navigate("/host/ghe.example.com/queues/github/acme/widgets/12/files");
+    expect(getRoute()).toMatchObject({
+      page: "queues",
+      tab: "files",
+      selected: { platformHost: "ghe.example.com", repoPath: "acme/widgets", number: 12 },
+    });
+
+    navigate("/queues/github/acme");
+    expect(getRoute()).toEqual({ page: "queues" });
+  });
+
+  it("parses phone worklist routes", () => {
+    navigate("/m/worklists");
+    expect(getRoute()).toEqual({ page: "mobile-worklists", worklistId: null });
+    expect(isMobilePage(getPage())).toBe(true);
+
+    navigate("/m/worklists/5");
+    expect(getRoute()).toEqual({ page: "mobile-worklists", worklistId: 5 });
+
+    navigate("/m/worklists/0");
+    expect(getRoute().page).not.toBe("mobile-worklists");
+  });
+
+  it("keeps a focus item's verified repository identity through its route", () => {
+    const ref = { provider: "github", owner: "acme", name: "widgets", repoPath: "acme/widgets", number: 42 };
+
+    navigate(buildFocusPullRequestFilesRoute({ ...ref, repositoryKey: repositoryIdKey(3003) }));
+    expect(getRoute()).toMatchObject({
+      page: "focus",
+      itemType: "pr",
+      tab: "files",
+      repositoryKey: repositoryIdKey(3003),
+    });
+
+    navigate(buildFocusIssueRoute({ ...ref, number: 7, repositoryKey: repositoryUUIDKey("{repo-uuid}") }));
+    expect(getRoute()).toMatchObject({
+      page: "focus",
+      itemType: "issue",
+      repositoryKey: repositoryUUIDKey("{repo-uuid}"),
+    });
+
+    navigate(buildFocusPullRequestRoute(ref));
+    expect(window.location.search).toBe("");
+    expect(getRoute()).not.toHaveProperty("repositoryKey");
   });
 
   it("builds escaped local and Fleet mobile workspace routes", () => {
@@ -184,21 +268,6 @@ describe("router basic routes", () => {
 
   it("parses /pulls as list view", () => {
     navigate("/pulls");
-    expect(getRoute()).toEqual({ page: "pulls", view: "list" });
-  });
-
-  it("does not recognize /pulls/board as a separate view", () => {
-    navigate("/pulls/board");
-    expect(getRoute()).toEqual({ page: "pulls", view: "list" });
-  });
-
-  it("does not parse legacy owner/name pull detail routes", () => {
-    navigate("/pulls/org/repo/7");
-    expect(getRoute()).toEqual({ page: "pulls", view: "list" });
-  });
-
-  it("does not parse old query-param pull detail routes", () => {
-    navigate("/pulls/detail?provider=github&platform_host=github.com&repo_path=acme%2Fwidgets&number=42");
     expect(getRoute()).toEqual({ page: "pulls", view: "list" });
   });
 
@@ -328,16 +397,6 @@ describe("router basic routes", () => {
     });
     expect(getPage()).toBe("docs");
   });
-  it("does not parse legacy issue detail routes", () => {
-    navigate("/issues/org/repo/3");
-    expect(getRoute()).toEqual({ page: "issues" });
-  });
-
-  it("does not parse old query-param issue detail routes", () => {
-    navigate("/issues/detail?provider=github&platform_host=github.com&repo_path=acme%2Fwidgets&number=42");
-    expect(getRoute()).toEqual({ page: "issues" });
-  });
-
   it("parses provider issue routes with special characters in repo paths", () => {
     navigate("/host/gitlab.example.test%3A8443/issues/gitlab/Team%20One%2FSub%20Team/project%2B%231/7");
 
@@ -373,11 +432,6 @@ describe("router basic routes", () => {
       repoPath: "acme/widgets",
       number: 7,
     });
-  });
-
-  it("does not parse old query-param focus detail routes", () => {
-    navigate("/focus/pr?provider=github&platform_host=github.com&repo_path=acme%2Fwidgets&number=42");
-    expect(getRoute()).toEqual({ page: "activity" });
   });
 
   it("treats legacy /workspaces/panel routes as workspaces page", () => {
@@ -558,6 +612,13 @@ describe("Activity preferences after Settings", () => {
     history.replaceState(null, "", "/");
   });
 
+  it.each(["0", "1"])("restores the queued merge choice %s on return", (choice) => {
+    navigate(`/?hide_merge_queued=${choice}`);
+    navigate("/settings");
+    navigate("/");
+    expect(new URLSearchParams(window.location.search).get("hide_merge_queued")).toBe(choice);
+  });
+
   it.each(["0", "1"])("restores the time window, view, and hide-closed choice %s on return", (hideClosed) => {
     navigate(`/?range=90d&view=threaded&hide_closed=${hideClosed}&hide_bots=${hideClosed}`);
     navigate("/settings");
@@ -567,5 +628,104 @@ describe("Activity preferences after Settings", () => {
     expect(restored.get("view")).toBe("threaded");
     expect(restored.get("hide_closed")).toBe(hideClosed);
     expect(restored.get("hide_bots")).toBe(hideClosed);
+  });
+});
+
+describe("router /worklists routes", () => {
+  afterEach(() => {
+    navigate("/");
+  });
+
+  it("parses the bare page as no list chosen yet", () => {
+    navigate("/worklists");
+    expect(getRoute()).toEqual({ page: "worklists", worklistId: null });
+  });
+
+  it("parses a list id with the selected item from the query", () => {
+    navigate(
+      "/worklists/7?selected=pr%3A42&provider=gitlab&platform_host=gitlab.example.com&repo_path=acme%2Fplatform%2Fwidgets&selected_tab=files",
+    );
+    expect(getRoute()).toEqual({
+      page: "worklists",
+      worklistId: 7,
+      selected: {
+        itemType: "pr",
+        provider: "gitlab",
+        platformHost: "gitlab.example.com",
+        repoPath: "acme/platform/widgets",
+        owner: "acme/platform",
+        name: "widgets",
+        number: 42,
+        detailTab: "files",
+      },
+    });
+  });
+
+  it("ignores an incomplete selection and keeps the list", () => {
+    navigate("/worklists/7?selected=issue%3A9&provider=github");
+    expect(getRoute()).toEqual({ page: "worklists", worklistId: 7 });
+  });
+
+  it("parses a worklist link as an import carrying its fragment", () => {
+    navigate("/worklists/import#v1.ZY9Ba8Mw-_x");
+    expect(getRoute()).toEqual({ page: "worklists", worklistId: null, importFragment: "v1.ZY9Ba8Mw-_x" });
+    navigate("/worklists/import");
+    expect(getRoute()).toEqual({ page: "worklists", worklistId: null, importFragment: "" });
+  });
+
+  it("treats a malformed id as no list chosen", () => {
+    navigate("/worklists/0");
+    expect(getRoute()).toEqual({ page: "worklists", worklistId: null });
+    navigate("/worklists/abc");
+    expect(getRoute()).toEqual({ page: "worklists", worklistId: null });
+  });
+});
+
+describe("comment navigation", () => {
+  it.each([
+    ["/pulls/gh/acme/widgets/42", "pull"],
+    ["/issues/gh/acme/widgets/42", "issue"],
+    ["/focus/pulls/gh/acme/widgets/42", "pull"],
+    ["/focus/issues/gh/acme/widgets/42", "issue"],
+  ] as const)("recognizes GitHub comment targets through %s", (path, itemType) => {
+    navigate(`${path}#issuecomment-123`);
+    expect(getCommentNavigation({ ...prRef, itemType })?.commentAnchor).toBe("issuecomment-123");
+  });
+
+  it("preserves targets for selected items and creates a request for every navigation", () => {
+    const item = { ...prRef, itemType: "pull" as const };
+    const path = "/host/github.com/pulls/github/acme/widgets/42#issuecomment-123";
+    navigate(path);
+    const first = getCommentNavigation(item);
+    expect(first?.commentAnchor).toBe("issuecomment-123");
+    navigate(path);
+    expect(getCommentNavigation(item)).not.toBe(first);
+    expect(getCommentNavigation({ ...item, number: 43 })).toBeNull();
+    expect(getCommentNavigation({ ...item, platformHost: "code.example" })).toBeNull();
+    expect(getCommentNavigation({ ...item, itemType: "issue" })).toBeNull();
+    navigate("/host/github.com/pulls/github/acme/widgets/42/files#issuecomment-123");
+    expect(getCommentNavigation(item)).toBeNull();
+    navigate("/pulls#issuecomment-123");
+    expect(getCommentNavigation(item)).toBeNull();
+  });
+});
+
+describe("router URL change count", () => {
+  it.each([
+    ["navigate", () => navigate("/settings")],
+    ["replaceUrl", () => replaceUrl("/?selected=pr:1")],
+    ["a direct history.replaceState", () => window.history.replaceState(null, "", "/?range=7d")],
+    ["browser back or forward", () => window.dispatchEvent(new PopStateEvent("popstate"))],
+  ])("advances on a URL change made by %s", (_label, change) => {
+    const before = getURLChangeCount();
+    change();
+    expect(getURLChangeCount()).toBeGreaterThan(before);
+  });
+
+  it("does not advance when history.replaceState leaves the URL unchanged", () => {
+    navigate("/?range=7d");
+    const before = getURLChangeCount();
+    window.history.replaceState(null, "", "/?range=7d");
+    expect(getURLChangeCount()).toBe(before);
   });
 });

@@ -16,9 +16,12 @@ import (
 
 func (s *Handler) listIssues(ctx context.Context, input *listIssuesInput) (*listIssuesOutput, error) {
 	query := ListQuery{
-		Repo: input.Repo, State: input.State, Starred: input.Starred,
+		Numbers: input.Numbers,
+		Repo:    input.Repo, State: input.State, Starred: input.Starred,
 		InvolvesMe: input.InvolvesMe, Unassigned: input.Unassigned, ReferencedByPR: input.ReferencedByPR,
-		Text: input.Q, Assignee: input.Assignee, Limit: input.Limit, Offset: input.Offset,
+		NotInvolvesMe: input.NotInvolvesMe, Assigned: input.Assigned, NotReferencedByPR: input.NotReferencedByPR,
+		Labels: input.Labels, ExcludeLabels: input.ExcludeLabels, HideBots: input.HideBots,
+		Text: input.Q, Semantic: input.Semantic, Assignee: input.Assignee, Limit: input.Limit, Offset: input.Offset,
 	}
 	var rows []IssueResponse
 	var err error
@@ -33,7 +36,12 @@ func (s *Handler) listIssues(ctx context.Context, input *listIssuesInput) (*list
 	return &listIssuesOutput{Body: rows}, nil
 }
 
-func (s *Handler) listIssuesRouteCore(ctx context.Context, input *listIssuesInput) (*listIssuesOutput, error) {
+func (s *Handler) listIssuesRouteCore(
+	ctx context.Context, input *listIssuesInput, items []db.RepoItemNumber,
+) (*listIssuesOutput, error) {
+	if input.Semantic {
+		return s.listIssuesByMeaning(ctx, input, items)
+	}
 	if input.State != "" && input.State != "open" && input.State != "closed" && input.State != "all" {
 		return nil, httpapi.Validation("query.state", "state must be one of: open, closed, all", "open", "closed", "all")
 	}
@@ -62,14 +70,31 @@ func (s *Handler) listIssuesRouteCore(ctx context.Context, input *listIssuesInpu
 			}
 		}
 	}
+	repos, err := s.lookupRepoMap(ctx)
+	if err != nil {
+		return nil, httpapi.Internal("repo lookup failed")
+	}
+	allowedRepoIDs := make([]int64, 0, len(repos))
+	for id := range repos {
+		allowedRepoIDs = append(allowedRepoIDs, id)
+	}
 	opts := db.ListIssuesOpts{
-		State: input.State, Search: input.Q, Starred: input.Starred,
-		Unassigned: input.Unassigned, Assignee: input.Assignee, Limit: input.Limit, Offset: input.Offset,
+		Numbers:        input.Numbers,
+		AllowedRepoIDs: allowedRepoIDs,
+		State:          input.State, Search: input.Q, Starred: input.Starred,
+		Unassigned: input.Unassigned && !input.Assigned, Assigned: input.Assigned && !input.Unassigned,
+		Assignee: input.Assignee, Limit: input.Limit, Offset: input.Offset,
 		RepoFilters:       parseRepoFilters(input.Repo),
 		WorkspaceActivity: overrides,
-		ReferencedByPR:    input.ReferencedByPR,
+		ReferencedByPR:    input.ReferencedByPR && !input.NotReferencedByPR,
+		NotReferencedByPR: input.NotReferencedByPR && !input.ReferencedByPR,
+		Labels:            httpapi.LabelNames(input.Labels),
+		ExcludeLabels:     httpapi.LabelNames(input.ExcludeLabels),
+		HideBots:          input.HideBots,
+		Items:             items,
 	}
-	if input.InvolvesMe {
+	if input.InvolvesMe != input.NotInvolvesMe {
+		opts.ViewerUninvolved = input.NotInvolvesMe
 		if s.viewerLogins == nil {
 			return nil, httpapi.Internal("authenticated viewer lookup unavailable")
 		}
@@ -82,16 +107,9 @@ func (s *Handler) listIssuesRouteCore(ctx context.Context, input *listIssuesInpu
 	if err != nil {
 		return nil, httpapi.Internal("list issues failed")
 	}
-	repos, err := s.lookupRepoMap(ctx)
-	if err != nil {
-		return nil, httpapi.Internal("repo lookup failed")
-	}
 	out := make([]IssueResponse, 0, len(issues))
 	for _, issue := range issues {
-		repo, ok := repos[issue.RepoID]
-		if !ok {
-			continue
-		}
+		repo := repos[issue.RepoID]
 		key := db.WorkspaceSubjectKey{RepoID: issue.RepoID, ItemType: db.WorkspaceItemTypeIssue, ItemNumber: issue.Number}
 		var workspaceRef *workspaceapi.WorkspaceRef
 		if ref, ok := snapshot.OwnReferences[key]; ok {
@@ -99,7 +117,7 @@ func (s *Handler) listIssuesRouteCore(ctx context.Context, input *listIssuesInpu
 			workspaceRef = &refCopy
 		}
 		response := IssueResponse{
-			Issue: issueResponseModel(issue), Repo: s.resolver.Ref(repo),
+			Issue: issue, Repo: s.resolver.Ref(repo),
 			PlatformHost: repo.PlatformHost, RepoOwner: repo.Owner, RepoName: repo.Name,
 			Workspace:    workspaceRef,
 			DetailLoaded: issue.DetailFetchedAt != nil,
@@ -151,7 +169,7 @@ func (s *Handler) createIssue(ctx context.Context, input *createIssueInput) (*cr
 	}
 	saved.ID = issueID
 	response := IssueResponse{
-		Issue: issueResponseModel(*saved), Repo: s.resolver.Ref(repo.Repo),
+		Issue: *saved, Repo: s.resolver.Ref(repo.Repo),
 		PlatformHost: repo.PlatformHost, RepoOwner: repo.Owner, RepoName: repo.Name,
 		DetailLoaded: saved.DetailFetchedAt != nil,
 	}
@@ -214,18 +232,14 @@ func (s *Handler) BuildDetail(ctx context.Context, repo *db.Repo, issue *db.Issu
 	if events == nil {
 		events = []db.IssueEvent{}
 	}
-	workflow, err := s.issueWorkflowMetaResponse(ctx, repo.ID, issue.Number)
-	if err != nil {
-		return IssueDetailResponse{}, err
-	}
-	model := issueResponseModel(*issue)
+	model := *issue
 	ref := s.resolver.Ref(*repo)
 	operations := s.operations(*repo)
 	ref.Operations = &operations
 	response := IssueDetailResponse{
 		Issue: &model, Events: events, Repo: ref,
 		PlatformHost: repo.PlatformHost, RepoOwner: repo.Owner, RepoName: repo.Name,
-		DetailLoaded: issue.DetailFetchedAt != nil, Workflow: workflow,
+		DetailLoaded: issue.DetailFetchedAt != nil,
 	}
 	if issue.DetailFetchedAt != nil {
 		response.DetailFetchedAt = formatUTCRFC3339(*issue.DetailFetchedAt)
@@ -247,21 +261,6 @@ func (s *Handler) BuildDetail(ctx context.Context, repo *db.Repo, issue *db.Issu
 		}
 	}
 	return response, nil
-}
-
-func (s *Handler) issueWorkflowMetaResponse(ctx context.Context, repoID int64, number int) (*WorkflowStateMetaResponse, error) {
-	row, err := s.db.GetItemWorkflowState(ctx, repoID, db.ItemTypeIssue, number)
-	if err != nil {
-		return nil, httpapi.Internal("read issue workflow state failed")
-	}
-	if row == nil {
-		return &WorkflowStateMetaResponse{Status: db.KanbanStatusNew}, nil
-	}
-	return &WorkflowStateMetaResponse{
-		Status:    normalizeWorkflowStatus(row.Status, "repo_id", repoID, "item_type", db.ItemTypeIssue, "item_number", number),
-		UpdatedAt: formatUTCRFC3339(row.UpdatedAt), UpdatedSource: row.UpdatedSource,
-		UpdatedActor: row.UpdatedActor, UpdatedReason: row.UpdatedReason,
-	}, nil
 }
 
 func (s *Handler) editIssueContent(ctx context.Context, input *editIssueContentInput) (*editIssueContentOutput, error) {

@@ -1,28 +1,37 @@
 <script lang="ts">
   import QuerySearchInput from "../shared/QuerySearchInput.svelte";
-  import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import { Effect } from "effect";
   import { pollWhileVisible } from "../../effect/poll-while-visible.js";
   import { onDestroy, untrack } from "svelte";
   import { getAppRuntime } from "../../app/runtime-context.js";
   import type { AppExecution } from "../../app/runtime.js";
   import { getStores, getNavigate, getSidebar, getHostState } from "../../context.js";
-  import { groupByWorkflow } from "../../stores/workflow.svelte.js";
   import {
-    Chip,
     FilterDropdown,
+    overlayScrollbars,
     ScrollBox,
+    showListTop,
     SidebarToggle,
     StatusDot,
   } from "@kenn-io/kit-ui";
   import DiffSidebar from "../diff/DiffSidebar.svelte";
   import GroupedSidebarSection from "../shared/GroupedSidebarSection.svelte";
-  import PullItem from "./PullItem.svelte";
-  import type { KanbanStatus, PullRequest } from "../../api/types.js";
+  import PullRows from "./PullRows.svelte";
+  import ItemTableHeaders, { itemTableColumns } from "../shared/ItemTableHeaders.svelte";
+  import ListEndItem from "./ListEndItem.svelte";
+  import ListCountChip from "./ListCountChip.svelte";
+  import LabelFilterMenu from "../shared/LabelFilterMenu.svelte";
+  import ItemActionsMenu from "./ItemActionsMenu.svelte";
+  import type { MenuAnchorPoint } from "@kenn-io/kit-ui";
+  import type { ListItemTarget } from "../../stores/item-actions.js";
+  import { createRangeSelection, isSelectAllShortcut } from "../../utils/range-selection.svelte.js";
+  import type { PullRequest } from "../../api/types.js";
   import type { PullSidebarRow } from "../../utils/pull-stack-tree.js";
-  import type { GroupingMode } from "../../stores/grouping.svelte.js";
-  import type { PullAttributeFilter } from "../../stores/pulls.svelte.js";
+  import { pullListFilterMenu } from "../shared/list-filter-menus.js";
+  import { repoGroups, repoItemLabel, type RepoGroup } from "../shared/repo-groups.js";
   import { createRepoLabelFormatter } from "../../utils/repo-label.js";
+  import { rememberedLabelChoices } from "../../utils/label-filter.js";
+  import { getGlobalRepo } from "../../stores/filter.svelte.js";
   import {
     INITIAL_RENDER_BUDGET,
     RENDER_BUDGET_STEP,
@@ -36,7 +45,7 @@
     type PullRequestRouteRef,
   } from "../../routes.js";
 
-  const { pulls, sync, grouping, collapsedRepos, settings, activity } = getStores();
+  const { pulls, sync, grouping, collapsedRepos, settings, detail } = getStores();
   const runtime = getAppRuntime();
   const navigate = getNavigate();
   const hostState = getHostState();
@@ -48,43 +57,21 @@
   const groupingMode = $derived(
     grouping.getGroupingMode(),
   );
-  const workflowGroups = $derived(
-    groupByWorkflow(pulls.getFilteredPulls(), activity.getUseWorkspaceActivityForRecency()),
-  );
-  const pullStateOptions = ["open", "closed", "all"] as const;
-  const attributeFilterOptions: {
-    value: PullAttributeFilter;
-    label: string;
-  }[] = [
-    { value: "approved", label: "Approved" },
-    { value: "draft", label: "Draft" },
-    { value: "ready", label: "Ready for review" },
-    { value: "merge_conflicts", label: "Merge conflicts" },
-    { value: "failed_ci", label: "Failed CI" },
-  ];
-  const kanbanFilterOptions: {
-    value: KanbanStatus;
-    label: string;
-  }[] = [
-    { value: "new", label: "New" },
-    { value: "reviewing", label: "Reviewing" },
-    { value: "waiting", label: "Waiting" },
-    { value: "awaiting_merge", label: "Awaiting merge" },
-  ];
-  const groupingOptions: {
-    value: GroupingMode;
-    label: string;
-  }[] = [
-    { value: "byRepo", label: "Repo" },
-    { value: "byWorkflow", label: "Status" },
-    { value: "flat", label: "All" },
-  ];
   // Playwright-measured with the local PR filter icon and sidebar toggle:
   // the full PR filter row needs 423px, so collapse with a small buffer.
   const COMPACT_FILTER_MAX_WIDTH = 430;
   // Keep the full filter groups visible at medium widths, but collapse the
   // local PR filter trigger label before it crowds the sidebar toggle.
   const LOCAL_FILTER_ICON_ONLY_MAX_WIDTH = 520;
+  // Table rows stay on one line down to this width; narrower sidebars use two-line rows.
+  const TABLE_MIN_WIDTH = 340;
+  // At or below this width the table drops When to leave room for titles.
+  const NARROW_TABLE_MAX_WIDTH = 560;
+  // The item cell's minimum: half the row in a narrow table, and otherwise room for any one
+  // status indicator, never more than half the row so large text cannot push the table past
+  // its sidebar. Repo and Author shrink to leave it.
+  const NARROW_TABLE_TITLE_MIN = "50%";
+  const TABLE_TITLE_MIN = "min(10rem, 50%)";
 
   interface Props {
     getDetailTab?: () => string;
@@ -100,6 +87,8 @@
   let searchInput = $state(pulls.getSearchQuery() ?? "");
   let searchExecution: AppExecution<void, never> | null = null;
   const visiblePulls = $derived(pulls.getFilteredPulls());
+  const tableLayout = $derived(pulls.getListLayout() === "table" && sidebarWidth >= TABLE_MIN_WIDTH);
+  const narrowTable = $derived(sidebarWidth <= NARROW_TABLE_MAX_WIDTH);
   const repoLabelFormatter = $derived(
     createRepoLabelFormatter(
       visiblePulls.map((pr) => ({
@@ -118,7 +107,7 @@
       pollWhileVisible(Effect.sync(pulls.loadPulls), "15 seconds", { immediate: true }),
       { operation: "poll pull request sidebar", safeContext: {}, onFailure: () => {} },
     ));
-    const unsubscribeSync = sync.subscribeSyncComplete(pulls.loadPulls);
+    const unsubscribeSync = sync.subscribeSyncCompleteWithoutLiveUpdates(pulls.loadPulls);
 
     return () => {
       execution.interrupt();
@@ -128,161 +117,36 @@
 
   onDestroy(() => searchExecution?.interrupt());
 
+  function applySearch(value: string, submitted = false): void {
+    if (submitted) searchExecution?.interrupt();
+    pulls.setSearchQuery(value.trim() === "" ? undefined : value.trim());
+    pulls.loadPulls(undefined, { submitted: submitted && value.trim() !== "" });
+  }
+
   function onSearchInput(value: string): void {
     searchInput = value;
-
+    pulls.searchTextChanged();
     searchExecution?.interrupt();
     searchExecution = runtime.runCommand(
       Effect.sleep("300 millis").pipe(
         Effect.andThen(Effect.sync(() => {
-          pulls.setSearchQuery(value.trim() === "" ? undefined : value.trim());
-          pulls.loadPulls();
+          applySearch(value);
         })),
       ),
       { operation: "debounce pull request sidebar search", safeContext: {}, onFailure: () => {} },
     );
   }
 
-  function pullStateLabel(state: string): string {
-    if (state === "open") return "Open";
-    if (state === "closed") return "Closed";
-    return "All";
-  }
-
-  function pullStateDropdownLabel(state: string): string {
-    if (state === "all") return "All states";
-    return pullStateLabel(state);
-  }
-
-  function groupingDropdownLabel(mode: GroupingMode): string {
-    if (mode === "byRepo") return "By repo";
-    if (mode === "byWorkflow") return "By status";
-    return "Flat list";
-  }
-
-  function setPullState(state: string): void {
-    pulls.setFilterState(state);
-    pulls.loadPulls();
-  }
-
-  function resetCompactView(): void {
-    pulls.clearLocalFilters();
-    grouping.setGroupingMode("byRepo");
-    pulls.setStackTree(false);
-    grouping.setHideOrgName(false);
-    if (pulls.getFilterState() !== "open") {
-      pulls.setFilterState("open");
-    }
-    pulls.loadPulls();
-  }
-
-  function clearLocalViewFilters(): void {
-    pulls.clearLocalFilters();
-    pulls.setStackTree(false);
-    pulls.loadPulls();
-    grouping.setHideOrgName(false);
-  }
-
-  const toolbarFilterSections = $derived.by(() => [
-    {
-      title: "State",
-      items: pullStateOptions.map((state) => ({
-        id: `state-${state}`,
-        label: pullStateDropdownLabel(state),
-        active: pulls.getFilterState() === state,
-        onSelect: () => setPullState(state),
-      })),
-    },
-    {
-      title: "Group",
-      items: groupingOptions.map((option) => ({
-        id: `group-${option.value}`,
-        label: groupingDropdownLabel(option.value),
-        active: groupingMode === option.value,
-        onSelect: () => grouping.setGroupingMode(option.value),
-      })),
-    },
-  ]);
-
-  const localFilterSections = $derived.by(() => [
-    {
-      title: "PR",
-      items: [
-        {
-          id: "involves-me",
-          label: "Involves me",
-          active: pulls.getInvolvesMe(),
-          onSelect: () => {
-            pulls.setInvolvesMe(!pulls.getInvolvesMe());
-            pulls.loadPulls();
-          },
-        },
-        {
-          id: "unassigned",
-          label: "Unassigned",
-          active: pulls.getUnassigned(),
-          onSelect: () => {
-            pulls.setUnassigned(!pulls.getUnassigned());
-            pulls.loadPulls();
-          },
-        },
-        ...attributeFilterOptions.map((option) => ({
-          id: `pr-${option.value}`,
-          label: option.label,
-          active: pulls.getAttributeFilters().includes(option.value),
-          onSelect: () => pulls.toggleAttributeFilter(option.value),
-        })),
-      ],
-    },
-    {
-      title: "Status",
-      items: [
-        ...kanbanFilterOptions.map((option) => ({
-          id: `kanban-${option.value}`,
-          label: option.label,
-          active: pulls.getKanbanStatusFilters().includes(option.value),
-          onSelect: () => pulls.toggleKanbanStatusFilter(option.value),
-        })),
-        {
-          id: "has-workspace",
-          label: "Has workspace",
-          active: pulls.getAttributeFilters().includes("has_workspace"),
-          onSelect: () => pulls.toggleAttributeFilter("has_workspace"),
-        },
-      ],
-    },
-    {
-      title: "View",
-      items: [
-        {
-          id: "stack-tree",
-          label: "Stack tree",
-          active: pulls.getStackTree(),
-          onSelect: () => pulls.setStackTree(!pulls.getStackTree()),
-        },
-        {
-          id: "hide-org-name",
-          label: "Hide org name",
-          active: grouping.getHideOrgName(),
-          onSelect: () => grouping.setHideOrgName(!grouping.getHideOrgName()),
-        },
-      ],
-    },
-  ]);
-  const compactFilterSections = $derived.by(() => [
-    ...toolbarFilterSections,
-    ...localFilterSections,
-  ]);
-  const hasCompactFilterChanges = $derived(
-    pulls.getFilterState() !== "open"
-      || groupingMode !== "byRepo"
-      || pulls.getLocalFilterCount() > 0
-      || grouping.getHideOrgName()
-      || pulls.getStackTree(),
+  const pullLabelChoices = rememberedLabelChoices(pulls.getPulls, pulls.getLabelFilters, () =>
+    JSON.stringify([pulls.getFilterState(), pulls.getSearchQuery(), getGlobalRepo()]),
   );
-  const localViewFilterCount = $derived(
-    pulls.getLocalFilterCount() + Number(grouping.getHideOrgName()),
-  );
+  const labelChoices = $derived(pullLabelChoices());
+  const filterMenu = $derived(pullListFilterMenu({
+    pulls,
+    grouping,
+    labelMenu: labelFilterMenu,
+    reload: () => pulls.loadPulls(),
+  }));
   const useCompactFilters = $derived(
     sidebarWidth <= COMPACT_FILTER_MAX_WIDTH,
   );
@@ -290,41 +154,9 @@
     sidebarWidth <= LOCAL_FILTER_ICON_ONLY_MAX_WIDTH,
   );
 
-  interface PullGroup {
-    key: string;
-    collapseKey: string;
-    label: string;
-    showRepo: boolean;
-    items: PullRequest[];
-  }
-
-  const groupedPulls = $derived.by((): PullGroup[] | null => {
-    if (groupingMode === "byRepo") {
-      return [...pulls.pullsByRepo().entries()].map(([repo, prs]) => ({
-        key: `repo:${repo}`,
-        collapseKey: repo,
-        label: prs[0] ? repoLabelFormatter.format({
-          provider: prs[0].repo.provider,
-          platformHost: prs[0].repo.platform_host,
-          owner: prs[0].repo.owner,
-          name: prs[0].repo.name,
-          repoPath: prs[0].repo.repo_path,
-        }) : repo,
-        showRepo: false,
-        items: prs,
-      }));
-    }
-    if (groupingMode === "byWorkflow") {
-      return workflowGroups.map((wg) => ({
-        key: `status:${wg.group}`,
-        collapseKey: `status:${wg.group}`,
-        label: wg.label,
-        showRepo: true,
-        items: wg.items,
-      }));
-    }
-    return null;
-  });
+  const groupedPulls = $derived(
+    groupingMode === "byRepo" ? repoGroups(pulls.pullsByRepo(), repoLabelFormatter) : null,
+  );
 
   function routeRefForPull(pr: PullRequest): PullRequestRouteRef {
     return {
@@ -424,22 +256,29 @@
   // otherwise block the main thread for seconds on every filter change.
   // The budget resets whenever the query or grouping changes.
   const renderViewKey = $derived(JSON.stringify([
+    getGlobalRepo(),
     pulls.getFilterState(),
     pulls.getSearchQuery(),
     pulls.getFilterStarred(),
     pulls.getInvolvesMe(),
     pulls.getUnassigned(),
     pulls.getAttributeFilters(),
-    pulls.getKanbanStatusFilters(),
+    // A Map serializes as {}, so list its entries.
+    [...pulls.getLabelFilters()],
     groupingMode,
     pulls.getStackTree(),
   ]));
+  let listViewport = $state<HTMLDivElement>();
+  $effect(() => {
+    void renderViewKey;
+    if (listViewport) showListTop(listViewport);
+  });
   let renderBudget = $derived.by(() => {
     void renderViewKey;
     return INITIAL_RENDER_BUDGET;
   });
 
-  function isGroupCollapsed(group: PullGroup): boolean {
+  function isGroupCollapsed(group: RepoGroup<PullRequest>): boolean {
     const hasSelectedPR = keepSelectedGroupExpanded && selectedPRGroup?.key === group.key;
     return collapsedRepos.isCollapsed("pulls", group.collapseKey) && !hasSelectedPR;
   }
@@ -468,6 +307,12 @@
   const renderedGroups = $derived(
     displayGroups === null ? null : applyGroupRenderBudget(displayGroups, mountBudget),
   );
+  // Grouping by repository names the repo in the group heading, so its column goes.
+  const tableColumns = $derived({
+    repo: renderedGroups === null && pulls.isTablePartShown("repo"),
+    author: pulls.isTablePartShown("author"),
+    when: !narrowTable && pulls.isTablePartShown("when"),
+  });
   const renderedFlatRows = $derived(flatRows.slice(0, mountBudget));
   const hasUnmountedRows = $derived(
     renderedGroups === null ? flatRows.length > mountBudget : renderedGroups.truncated,
@@ -475,6 +320,69 @@
 
   function revealMoreRows(): void {
     renderBudget = mountBudget + RENDER_BUDGET_STEP;
+  }
+
+  // On-screen order: rows in collapsed groups or not yet mounted are not
+  // selectable, so a range never reaches PRs the user cannot see.
+  const renderedPulls = $derived(
+    renderedGroups === null
+      ? renderedFlatRows.map((row) => row.pr)
+      : renderedGroups.groups.flatMap((group) => (group.collapsed ? [] : group.items.map((row) => row.pr))),
+  );
+  const pullSelection = createRangeSelection<PullRequest>({
+    rows: () => renderedPulls,
+    key: (pr) => String(pr.ID),
+    openedKey: () => {
+      const opened = renderedPulls.find((pr) => isSelected(routeRefForPull(pr)));
+      return opened ? String(opened.ID) : null;
+    },
+  });
+  let contextMenu = $state.raw<{
+    targets: ListItemTarget[];
+    anchor: MenuAnchorPoint;
+    row: HTMLElement | undefined;
+  } | null>(null);
+  let contextMenuOpen = $state(false);
+
+  function handleRowClick(event: MouseEvent, pr: PullRequest): void {
+    if (pullSelection.activate(event, pr)) handleSelect(routeRefForPull(pr));
+  }
+
+  function openContextMenu(event: MouseEvent, pr: PullRequest): void {
+    event.preventDefault();
+    // Right-clicking outside the selection acts on that PR alone.
+    const multi = pullSelection.selected.length > 1 && pullSelection.has(pr);
+    if (!multi) pullSelection.clear();
+    contextMenu = {
+      targets: (multi ? pullSelection.selected : [pr]).map((item) => ({ kind: "pull", item })),
+      anchor: { x: event.clientX, y: event.clientY },
+      row: event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined,
+    };
+    contextMenuOpen = true;
+  }
+
+  // Menu actions change items on the provider; the open PR reloads too, in
+  // case it was one of them.
+  function reloadAfterItemAction(): void {
+    pulls.loadPulls();
+    const sel = pulls.getSelectedPR();
+    if (sel) {
+      detail.refreshDetailOnly(sel.owner, sel.name, sel.number, {
+        provider: sel.provider,
+        platformHost: sel.platformHost,
+        repoPath: sel.repoPath,
+      });
+    }
+  }
+
+  function handleSelectionKeys(event: KeyboardEvent): void {
+    if (event.key === "Escape" && pullSelection.active) {
+      event.preventDefault();
+      pullSelection.clear();
+    } else if (isSelectAllShortcut(event)) {
+      event.preventDefault();
+      pullSelection.selectAll();
+    }
   }
 
   const isSelectedActiveWorktree = $derived.by(() => {
@@ -485,97 +393,77 @@
   });
 </script>
 
-{#snippet pullRows(rows: PullSidebarRow[], showRepo: boolean)}
-  {#each rows as row (row.pr.ID)}
-    {@const pr = row.pr}
-    {@const prRef = routeRefForPull(pr)}
-    {@const prSelected = isSelected(prRef)}
-    <div
-      class="stack-row"
-      class:stack-row--member={row.depth > 0}
-      class:stack-row--root={row.memberCount > 0}
-    >
-      <div class="stack-row-content">
-        {#if row.memberCount > 0 && pr.stack && (pr.stack.position > 1 || row.memberCount < pr.stack.size)}
-          <span class="stack-context">{row.memberCount} of {pr.stack.size} PRs in this view{pr.stack.position > 1 ? ` · starts at ${pr.stack.position}/${pr.stack.size}` : ""}</span>
-        {/if}
-        <PullItem
-          {pr}
-          repoLabel={repoLabelFormatter.format({
-            provider: pr.repo.provider,
-            platformHost: pr.repo.platform_host,
-            owner: pr.repo.owner,
-            name: pr.repo.name,
-            repoPath: pr.repo.repo_path,
-          })}
-          {showRepo}
-          selected={prSelected}
-          onclick={() => handleSelect(prRef)}
-        />
-        {#if showSelectedDiffSidebar && prSelected && _getDetailTab() === "files"}
-          <div class="diff-files-wrap">
-            <DiffSidebar showCommits={false} />
-          </div>
-        {/if}
-      </div>
-      {#if row.memberCount > 0}
-        {@const countLabel = row.memberCount === pr.stack?.size
-          ? `${row.memberCount} PRs in stack`
-          : `${row.memberCount} of ${pr.stack?.size} PRs in this view`}
-        <div class="stack-control">
-          {#if row.memberCount > 1}
-            <button
-              type="button"
-              class="stack-toggle"
-              aria-expanded={row.expanded}
-              aria-label={`${row.expanded ? "Collapse" : "Expand"} stack at #${pr.Number}: ${countLabel}`}
-              title={countLabel}
-              onclick={() => pulls.toggleStack(row.stackKey, row.expanded)}
-            >
-              <span>{row.memberCount}</span>
-              <ChevronDownIcon size={12} class={row.expanded ? "" : "stack-chevron--collapsed"} aria-hidden="true" />
-            </button>
-          {:else}
-            <span class="stack-partial" title={countLabel} aria-label={countLabel}>1/{pr.stack?.size}</span>
-          {/if}
-        </div>
-      {/if}
-    </div>
-  {/each}
+{#snippet labelFilterMenu()}
+  <LabelFilterMenu
+    choices={labelChoices}
+    oncycle={(name) => pulls.cycleLabelFilter(name)}
+    emptyText="No labels on loaded pull requests"
+  />
 {/snippet}
 
-<div class="pull-list">
+{#snippet selectedDiffFiles(_pr: PullRequest, prSelected: boolean)}
+  {#if showSelectedDiffSidebar && prSelected && _getDetailTab() === "files"}
+    <div class="diff-files-wrap" {@attach overlayScrollbars({ axis: "y" })}>
+      <DiffSidebar showCommits={false} />
+    </div>
+  {/if}
+{/snippet}
+
+{#snippet listRows()}
+  {#if renderedGroups !== null}
+    {#each renderedGroups.groups as group (group.key)}
+      <GroupedSidebarSection
+        label={group.label}
+        isPrivate={group.isPrivate}
+        count={pulls.isListCapped() ? `${group.count}+` : group.count}
+        collapsed={group.collapsed}
+        onclick={() => collapsedRepos.toggle("pulls", group.collapseKey)}
+      >
+        {@render pullRows(group.items, false)}
+      </GroupedSidebarSection>
+    {/each}
+  {:else}
+    {@render pullRows(renderedFlatRows, true)}
+  {/if}
+{/snippet}
+
+{#snippet pullRows(rows: PullSidebarRow[], showRepo: boolean)}
+  <PullRows
+    {rows}
+    {showRepo}
+    table={tableLayout}
+    repoLabel={(pr) => repoItemLabel(pr, repoLabelFormatter)}
+    isSelected={(pr) => isSelected(routeRefForPull(pr))}
+    isMultiSelected={(pr) => pullSelection.has(pr)}
+    onclick={handleRowClick}
+    oncontextmenu={openContextMenu}
+    below={selectedDiffFiles}
+  />
+{/snippet}
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="pull-list" onkeydown={handleSelectionKeys}>
   <div class="filter-bar" class:filter-bar--compact={useCompactFilters}>
-    <Chip size="xs" tone="muted" uppercase={false} class="list-count-chip">
-      {visiblePulls.length} PRs
-    </Chip>
+    <ListCountChip count={visiblePulls.length} capped={pulls.isListCapped()} noun="PRs" />
     <div class="state-toggle">
-      {#each pullStateOptions as s (s)}
-        <button
-          class="state-btn"
-          class:state-btn--active={pulls.getFilterState() === s}
-          onclick={() => setPullState(s)}
-        >{pullStateLabel(s)}</button>
+      {#each filterMenu.state.items as item (item.id)}
+        <button class="state-btn" class:state-btn--active={item.active} onclick={item.onSelect}>{item.shortLabel}</button>
       {/each}
     </div>
     <div class="group-toggle">
-      {#each groupingOptions as option (option.value)}
-        <button
-          class="group-btn"
-          class:group-btn--active={groupingMode === option.value}
-          onclick={() => grouping.setGroupingMode(option.value)}
-        >{option.label}</button>
+      {#each filterMenu.group.items as item (item.id)}
+        <button class="group-btn" class:group-btn--active={item.active} onclick={item.onSelect}>{item.shortLabel}</button>
       {/each}
     </div>
     <div class="compact-filter-menu">
       <FilterDropdown
         label="Filters"
         title="Filters"
-        active={hasCompactFilterChanges}
-        badgeCount={localViewFilterCount}
-        sections={compactFilterSections}
+        active={filterMenu.changed}
+        badgeCount={filterMenu.filterCount}
+        sections={filterMenu.sections}
         resetLabel="Reset view"
-        onReset={resetCompactView}
+        onReset={filterMenu.reset}
         minWidth="190px"
       />
     </div>
@@ -586,11 +474,11 @@
       <FilterDropdown
         label="PR filters"
         title="PR filters"
-        active={localViewFilterCount > 0 || pulls.getStackTree()}
-        badgeCount={localViewFilterCount}
-        sections={localFilterSections}
+        active={filterMenu.filterCount > 0}
+        badgeCount={filterMenu.filterCount}
+        sections={filterMenu.filterSections}
         resetLabel="Clear filters"
-        onReset={clearLocalViewFilters}
+        onReset={filterMenu.clearFilters}
         minWidth="190px"
       />
     </div>
@@ -610,15 +498,16 @@
         placeholder="Search PRs..."
         ariaLabel="Search PRs"
         oninput={onSearchInput}
+        onsubmit={(value) => applySearch(value, true)}
       />
     </div>
     <button
       class="star-filter-btn"
-      class:star-filter-btn--active={pulls.getFilterStarred()}
-      onclick={() => { pulls.setFilterStarred(!pulls.getFilterStarred()); pulls.loadPulls(); }}
-      title={pulls.getFilterStarred() ? "Show all" : "Show starred only"}
+      class:star-filter-btn--active={filterMenu.starred.active}
+      onclick={filterMenu.starred.onSelect}
+      title={filterMenu.starred.active ? "Show all" : "Show starred only"}
     >
-      {#if pulls.getFilterStarred()}
+      {#if filterMenu.starred.active}
         <svg width="12" height="12" viewBox="0 0 16 16" fill="currentColor">
           <path d="M8 .25a.75.75 0 01.673.418l1.882 3.815 4.21.612a.75.75 0 01.416 1.279l-3.046 2.97.719 4.192a.75.75 0 01-1.088.791L8 12.347l-3.766 1.98a.75.75 0 01-1.088-.79l.72-4.194L.818 6.374a.75.75 0 01.416-1.28l4.21-.611L7.327.668A.75.75 0 018 .25z"/>
         </svg>
@@ -634,6 +523,7 @@
     <p class="state-note">Showing items closed after kenn-forge began tracking them</p>
   {/if}
   <ScrollBox
+    bind:viewport={listViewport}
     dataTest="pr-list"
     label="Pull requests"
     class={[
@@ -658,34 +548,40 @@
       </div>
     {:else if visiblePulls.length === 0 && !sync.getSyncState()?.last_run_at && pulls.getPulls().length === 0}
       <p class="state-message">Waiting for first sync…</p>
-    {:else if visiblePulls.length === 0 && pulls.getLocalFilterCount() > 0}
+    {:else if visiblePulls.length === 0 && filterMenu.filterCount > 0}
       <p class="state-message">No pull requests match these filters.</p>
     {:else if visiblePulls.length === 0}
       <p class="state-message">No pull requests found.</p>
     {:else}
-      {#if renderedGroups !== null}
-        {#each renderedGroups.groups as group (group.key)}
-          <GroupedSidebarSection
-            label={group.label}
-            count={group.count}
-            collapsed={group.collapsed}
-            onclick={() => collapsedRepos.toggle("pulls", group.collapseKey)}
-          >
-            {@render pullRows(group.items, group.showRepo)}
-          </GroupedSidebarSection>
-        {/each}
-      {:else}
-        {@render pullRows(renderedFlatRows, true)}
-      {/if}
+      <!-- One wrapper for both layouts: crossing the table width restyles the rows in place,
+           so a focused row keeps focus and the list keeps its scroll position. -->
+      <div
+        class={[
+          tableLayout && "pull-table",
+          tableLayout && renderedGroups !== null && "pull-table--grouped",
+          tableLayout && narrowTable && "pull-table--narrow",
+        ]}
+        style:grid-template-columns={tableLayout
+          ? itemTableColumns({ ...tableColumns, titleMin: narrowTable ? NARROW_TABLE_TITLE_MIN : TABLE_TITLE_MIN })
+          : undefined}
+      >
+        {#if tableLayout}
+          <ItemTableHeaders {...tableColumns} />
+        {/if}
+        {@render listRows()}
+      </div>
       {#if hasUnmountedRows}
         {#key mountBudget}
           <div class="render-sentinel" aria-hidden="true" {@attach revealWhenNear(revealMoreRows)}></div>
         {/key}
       {/if}
     {/if}
+    {#if !hasUnmountedRows && pulls.isListCapped()}
+      <ListEndItem rows={pulls.getMoreRows()} more={true} idle={!pulls.isLoading()} label="pull requests" onmore={pulls.loadMorePulls} />
+    {/if}
   </ScrollBox>
   {#if needsFallbackFileList}
-    <div class="diff-files-wrap">
+    <div class="diff-files-wrap" {@attach overlayScrollbars({ axis: "y" })}>
                   <DiffSidebar showCommits={false} />
                 </div>
   {/if}
@@ -698,79 +594,50 @@
   </div>
 </div>
 
+<ItemActionsMenu
+  bind:open={contextMenuOpen}
+  anchor={contextMenu?.anchor}
+  returnFocus={contextMenu?.row}
+  targets={contextMenu?.targets ?? []}
+  onChanged={reloadAfterItemAction}
+  selectionActive={pullSelection.active}
+  onClearSelection={() => pullSelection.clear()}
+/>
+
 <style>
-  .stack-row {
-    display: flex;
-    min-width: 0;
+  /* The grid every table row shares. The header padding matches a row's 3px
+     selection border and side padding so the headers sit over the columns.
+     Repo and Author take the caps of Activity's sidebar table, so one long
+     name, such as a bot's, cannot widen its column for every row. */
+  .pull-table {
+    display: grid;
+    column-gap: 6px;
+    align-content: start;
+    --item-table-repo-max: 140px;
+    --item-table-author-max: 96px;
+    --item-table-header-padding: 6px 10px 4px 13px;
+    --item-table-header-bg: var(--bg-surface);
   }
 
-  .stack-row-content {
-    flex: 1;
-    min-width: 0;
+  /* Repository headings stick instead, so the column headers scroll away. */
+  .pull-table--grouped {
+    --item-table-header-position: static;
   }
 
-  .stack-row--root,
-  .stack-row--member {
-    --sidebar-row-bg: color-mix(in srgb, var(--accent-blue) 6%, var(--bg-surface));
-    background: var(--sidebar-row-bg);
+  /* A narrow table has no When track, so its cells leave the grid. */
+  .pull-table--narrow :global(.col-when) {
+    display: none;
   }
 
-  .stack-row--root {
-    margin-top: var(--space-1);
-    border-top: 1px solid var(--sidebar-list-border-muted, var(--border-muted));
+  /* Sections pass the table's tracks through to their rows. */
+  .pull-table :global(.sidebar-list-group) {
+    display: grid;
+    grid-template-columns: subgrid;
+    grid-column: 1 / -1;
   }
 
-  .stack-row--member {
-    padding-left: var(--space-4);
-  }
-
-  .stack-control {
-    display: flex;
-    align-items: flex-start;
-    justify-content: center;
-    width: 44px;
-    flex-shrink: 0;
-    padding-top: var(--space-1);
-  }
-
-  .stack-toggle {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: var(--space-1);
-    width: 40px;
-    min-height: 40px;
-    color: var(--text-secondary);
-    font-size: var(--font-size-2xs);
-    font-variant-numeric: tabular-nums;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-  }
-
-  .stack-toggle:hover {
-    background: var(--bg-surface-hover);
-    color: var(--text-primary);
-  }
-
-  .stack-toggle:focus-visible {
-    outline: 2px solid var(--accent-blue);
-    outline-offset: -2px;
-  }
-
-  .stack-toggle :global(.stack-chevron--collapsed) {
-    transform: rotate(-90deg);
-  }
-
-  .stack-partial {
-    color: var(--text-muted);
-    font-size: var(--font-size-2xs);
-  }
-
-  .stack-context {
-    display: block;
-    padding: 6px 12px 0;
-    color: var(--text-muted);
-    font-size: var(--font-size-2xs);
+  .pull-table :global(.sidebar-group-heading) {
+    grid-column: 1 / -1;
   }
 
   .pull-list {
@@ -828,10 +695,6 @@
     color: var(--accent-amber);
   }
 
-  :global(.list-count-chip) {
-    flex-shrink: 0;
-  }
-
   /* Diff focus: combine typographic mute on siblings + a continuous
      accent rail that extends from the selected card through the inline
      file list, binding them as one visual unit. */
@@ -850,6 +713,8 @@
   }
 
   .pull-list :global(.list-body--diff-focus .diff-files-wrap) {
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
     border-left: 3px solid var(--accent-blue);
   }
 
@@ -1056,6 +921,7 @@
   }
 
   .diff-files-wrap {
+    grid-column: 1 / -1;
     max-height: 40vh;
     overflow-y: auto;
   }

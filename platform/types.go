@@ -58,9 +58,10 @@ type RepositoryFeatures struct {
 }
 
 type Repository struct {
-	Ref            RepoRef
-	Description    string
-	Private        bool
+	Ref         RepoRef
+	Description string
+	// Private is nil when the provider did not report privacy.
+	Private        *bool
 	Archived       bool
 	Features       RepositoryFeatures
 	MergeSettings  *RepositoryMergeSettings
@@ -102,6 +103,7 @@ type MergeRequest struct {
 	URL                string
 	Title              string
 	Author             string
+	AuthorAccountType  *string
 	AuthorAssociation  *string
 	AuthorDisplayName  string
 	State              string
@@ -146,6 +148,10 @@ type MergeRequest struct {
 	// responses never wipe synced data.
 	Assignees          []string
 	RequestedReviewers []string
+
+	// AutoMergeEnabled reports that the provider will merge the pull request
+	// itself once its requirements pass (GitHub auto-merge).
+	AutoMergeEnabled bool
 }
 
 type Issue struct {
@@ -279,12 +285,31 @@ type CICheck struct {
 	App                string
 	StartedAt          *time.Time
 	CompletedAt        *time.Time
+	// Required reports that the base branch's rules require this check.
+	Required bool
+	// Origin is set on an entry the commit's own checks do not contain.
+	Origin string
 }
 
+const (
+	// CICheckStatusExpected is a required check that has not reported yet.
+	CICheckStatusExpected = "expected"
+	// CICheckOriginRequiredRule marks a requirement with nothing reported for it.
+	CICheckOriginRequiredRule = "required_rule"
+	// CICheckOriginWorkflowRun marks a failed workflow run that created no check.
+	CICheckOriginWorkflowRun = "workflow_run"
+)
+
 type MergeResult struct {
-	Merged  bool
-	SHA     string
-	Message string
+	Merged bool
+	// Queued reports that the provider accepted the merge request into its
+	// merge queue instead of merging it; the queue merges it later.
+	Queued bool
+	// AlreadyQueued reports that the merge request was already in the merge
+	// queue, so the request started no new queue attempt.
+	AlreadyQueued bool
+	SHA           string
+	Message       string
 }
 
 type ReviewAction string
@@ -617,8 +642,10 @@ type Capabilities struct {
 	ReadCI                bool
 	ReadLabels            bool
 	ReadMarkdownImages    bool
+	ReadMarkdownMedia     bool
 	ReadAuthenticatedUser bool
 	ReadNotifications     bool
+	ReadSecurityAlerts    bool
 	ReadWorkflows         bool
 	ReadWorkflowRuns      bool
 	CommentMutation       bool
@@ -629,8 +656,17 @@ type Capabilities struct {
 	// provider that could change state but not content (or vice
 	// versa) must split this capability rather than half-implement
 	// it.
-	StateMutation               bool
-	MergeMutation               bool
+	StateMutation bool
+	UpdateBranch  bool
+	MergeMutation bool
+	// MergeQueueMutation means the provider implements MergeQueueMutator.
+	MergeQueueMutation bool
+	// MergeCredentialRules means the provider answers, for the credential
+	// that merges, whether its rules block the merge, and never merges over
+	// those rules without an explicit bypass. Its synced blocked state then
+	// does not decide merges: that state is the sync credential's, and
+	// GitHub refuses a merge its rules block.
+	MergeCredentialRules        bool
 	ReviewMutation              bool
 	WorkflowApproval            bool
 	WorkflowDispatch            bool

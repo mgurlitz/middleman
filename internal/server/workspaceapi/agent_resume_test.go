@@ -23,8 +23,10 @@ import (
 	ptyownerruntime "go.kenn.io/forge/internal/ptyowner/runtime"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 	"go.kenn.io/forge/internal/testutil/gitfixture"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace"
 	"go.kenn.io/forge/internal/workspace/localruntime"
+	"go.kenn.io/kit/stacktest"
 )
 
 // TestResumeAgentHelper records the arguments a resume appended, in the agent's
@@ -34,15 +36,19 @@ func TestResumeAgentHelper(t *testing.T) { //nolint:paralleltest // subprocess e
 		return
 	}
 	args := os.Args[slices.Index(os.Args, "--")+1:]
-	if os.WriteFile("args.tmp", []byte(strings.Join(args, "\n")), 0o600) != nil || os.Rename("args.tmp", "args") != nil {
-		os.Exit(2)
-	}
-	time.Sleep(time.Hour)
+	key := os.Getenv(agentactivity.RuntimeSessionKeyEnv)
+	require.NotEmpty(t, key)
+	path := "args-" + key
+	// Pollers wait for complete contents; writing in place permits concurrent Windows readers.
+	require.NoError(t, os.WriteFile(path, []byte(strings.Join(args, "\n")), 0o600))
+	time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the resumed agent subprocess alive until runtime cleanup
 }
 
 func TestRestoreRuntimeSessionsResumesSavedConversationAfterPtyOwnerLoss(t *testing.T) { //nolint:paralleltest // t.Setenv writes KENN_FORGE_RESUME_AGENT_HELPER
 	t.Setenv("KENN_FORGE_RESUME_AGENT_HELPER", "1")
-	for _, name := range []string{"no owner state", "stale owner state", "no saved conversation"} {
+	// "saved before upgrade" has only the activity report an agent wrote
+	// before runtime rows saved conversations, and no later hook.
+	for _, name := range []string{"no owner state", "stale owner state", "no saved conversation", "saved before upgrade"} {
 		t.Run(name, func(t *testing.T) {
 			require := require.New(t)
 			assert := assert.New(t)
@@ -64,6 +70,10 @@ func TestRestoreRuntimeSessionsResumesSavedConversationAfterPtyOwnerLoss(t *test
 				require.NoError(activity.HandleEvent("claude", agentactivity.HookEvent{
 					SessionID: "saved-conversation", CWD: cwd, HookEventName: "Stop",
 				}, "saved-runtime"))
+			}
+			if name != "no saved conversation" && name != "saved before upgrade" {
+				_, err := database.RecordWorkspaceRuntimeConversation(ctx, "saved-runtime", "claude", "saved-conversation")
+				require.NoError(err)
 			}
 			ownerRoot := t.TempDir()
 			if name == "stale owner state" {
@@ -87,7 +97,7 @@ func TestRestoreRuntimeSessionsResumesSavedConversationAfterPtyOwnerLoss(t *test
 				runtime.StopWorkspace(cleanupCtx, "workspace")
 				runtime.Shutdown()
 			})
-			handler := New(Deps{DB: database, Workspaces: workspace.NewManager(database, t.TempDir()), Runtime: runtime, AgentActivity: activity})
+			handler := New(Deps{DB: database, Workspaces: workspacetest.NewManager(t, database, t.TempDir()), Runtime: runtime, AgentActivity: activity})
 
 			require.NoError(handler.RestoreRuntimeSessions(ctx))
 
@@ -98,11 +108,15 @@ func TestRestoreRuntimeSessionsResumesSavedConversationAfterPtyOwnerLoss(t *test
 				assert.Empty(runtime.ListSessions("workspace"))
 				return
 			}
-			require.Eventually(func() bool { _, err := os.Stat(filepath.Join(cwd, "args")); return err == nil }, 10*time.Second, 10*time.Millisecond)
-			args, err := os.ReadFile(filepath.Join(cwd, "args"))
-			require.NoError(err)
-			assert.Equal("--resume\nsaved-conversation", string(args))
+			if !assert.Eventually(func() bool {
+				args, err := os.ReadFile(filepath.Join(cwd, "args-saved-runtime"))
+				return err == nil && string(args) == "--resume\nsaved-conversation"
+			}, 10*time.Second, 10*time.Millisecond) {
+				stacktest.Dump(t)
+				require.FailNow("resumed agent did not record its conversation")
+			}
 			require.Len(stored, 1)
+			assert.Equal("saved-conversation", stored[0].ConversationID, "the row holds the conversation")
 			sessions := runtime.ListSessions("workspace")
 			require.Len(sessions, 1)
 			assert.Equal("saved-runtime", sessions[0].Key)
@@ -114,6 +128,7 @@ func TestRestoreRuntimeSessionsResumesSavedConversationAfterTmuxLoss(t *testing.
 	t.Parallel()
 	for _, status := range []string{"ready", "creating", "error", "unavailable", "fairness", "stopped", "identity-email", "identity-helper"} {
 		t.Run(status, func(t *testing.T) {
+			t.Parallel()
 			require := require.New(t)
 			assert := assert.New(t)
 			ctx := t.Context()
@@ -139,13 +154,16 @@ func TestRestoreRuntimeSessionsResumesSavedConversationAfterTmuxLoss(t *testing.
 			require.NoError(activity.HandleEvent("claude", agentactivity.HookEvent{
 				SessionID: "saved-conversation", CWD: cwd, HookEventName: "Stop",
 			}, "saved-runtime"))
+			_, err := database.RecordWorkspaceRuntimeConversation(ctx, "saved-runtime", "claude", "saved-conversation")
+			require.NoError(err)
 			dir := t.TempDir()
 			if privateTmuxOwner == nil {
 				t.Skip("private tmux tests unsupported")
 			}
 			tmuxPath, err := exec.LookPath("tmux")
 			require.NoError(err)
-			tmux := privateTmuxOwner.Command(t, tmuxPath)
+			fixture := workspacetest.NewTmuxRuntimeFixture(t, privateTmuxOwner, tmuxPath)
+			tmux := fixture.ServerCommand
 			blocked := filepath.Join(dir, "blocked")
 			if status == "fairness" {
 				wrapper := filepath.Join(dir, "tmux-wrapper")
@@ -158,20 +176,11 @@ func TestRestoreRuntimeSessionsResumesSavedConversationAfterTmuxLoss(t *testing.
 printf '%s\n' "$@" > args.tmp && mv args.tmp args
 exec sleep 60
 `), 0o755))
-			runtime := localruntime.NewManager(localruntime.Options{
-				TmuxCommand:             tmux,
-				WrapAgentSessionsInTmux: true,
-				PtyOwnerRuntime:         ptyownerruntime.New(&ptyowner.Client{Root: t.TempDir(), InProcess: true}, nil),
-				TmuxOwnerMarker:         "kenn-forge:test-resume",
-				Targets:                 []localruntime.LaunchTarget{{Key: "custom-worker", Kind: localruntime.LaunchTargetAgent, Available: true, Command: []string{agent, "--model", "model-a"}}, {Key: "shell", Kind: localruntime.LaunchTargetShell, Available: true, Command: tmux}},
+			runtime := fixture.NewAgentManager(tmux, localruntime.Options{
+				TmuxOwnerMarker: "kenn-forge:test-resume",
+				Targets:         []localruntime.LaunchTarget{{Key: "custom-worker", Kind: localruntime.LaunchTargetAgent, Available: true, Command: []string{agent, "--model", "model-a"}}, {Key: "shell", Kind: localruntime.LaunchTargetShell, Available: true, Command: tmux}},
 			})
-			t.Cleanup(func() {
-				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
-				defer cancel()
-				runtime.StopWorkspace(cleanupCtx, "workspace")
-				runtime.Shutdown()
-			})
-			workspaces := workspace.NewManager(database, t.TempDir())
+			workspaces := workspacetest.NewManager(t, database, t.TempDir())
 			workspaces.SetTmuxCommand(tmux)
 			handler := New(Deps{DB: database, Workspaces: workspaces, Runtime: runtime, AgentActivity: activity})
 			if strings.HasPrefix(status, "identity-") {
@@ -208,11 +217,15 @@ exec sleep 60
 				defer cancel()
 				attempt := make(chan error, 1)
 				go func() { attempt <- handler.restoreRuntimeSessions(attemptCtx, true) }()
-				require.Eventually(func() bool { _, err := os.Stat(blocked); return err == nil }, 5*time.Second, 10*time.Millisecond)
+				if !assert.Eventually(func() bool { _, err := os.Stat(blocked); return err == nil }, 5*time.Second, 10*time.Millisecond) {
+					stacktest.Dump(t)
+					require.FailNow("recovery did not reach the blocked session")
+				}
 				cancel()
 				select {
 				case <-attempt:
 				case <-time.After(5 * time.Second):
+					stacktest.Dump(t)
 					require.FailNow("blocked recovery did not honor cancellation")
 				}
 				handler.runWorkspaceTmuxPrune(ctx)
@@ -261,7 +274,10 @@ exec sleep 60
 			} else {
 				require.NoError(handler.RestoreRuntimeSessions(ctx))
 			}
-			require.Eventually(func() bool { _, err := os.Stat(filepath.Join(cwd, "args")); return err == nil }, 5*time.Second, 10*time.Millisecond)
+			if !assert.Eventually(func() bool { _, err := os.Stat(filepath.Join(cwd, "args")); return err == nil }, 5*time.Second, 10*time.Millisecond) {
+				stacktest.Dump(t)
+				require.FailNow("resumed agent did not record its arguments")
+			}
 			args, err := os.ReadFile(filepath.Join(cwd, "args"))
 			require.NoError(err)
 			assert.Equal("--model\nmodel-a\n--resume\nsaved-conversation\n", string(args))
@@ -301,7 +317,7 @@ func TestRestoreRuntimeSessionsLeavesPtyOwnerBaseTerminalToAttach(t *testing.T) 
 	client := &ptyowner.Client{Root: t.TempDir(), InProcess: true}
 	runtime := localruntime.NewManager(localruntime.Options{PtyOwnerRuntime: ptyownerruntime.New(client, nil)})
 	t.Cleanup(runtime.Shutdown)
-	workspaces := workspace.NewManager(database, t.TempDir())
+	workspaces := workspacetest.NewManager(t, database, t.TempDir())
 	workspaces.SetPtyOwnerClient(client)
 	handler := New(Deps{DB: database, Workspaces: workspaces, Runtime: runtime})
 

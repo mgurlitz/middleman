@@ -1,13 +1,19 @@
 package fleetapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +25,7 @@ import (
 	"go.kenn.io/forge/internal/federation"
 	"go.kenn.io/forge/internal/federationauth"
 	"go.kenn.io/forge/internal/fleet"
+	"go.kenn.io/forge/internal/fleettunnel"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 )
@@ -280,10 +287,10 @@ func TestSpokeProjectionConsumesHubAggregateAndRefreshesSelf(t *testing.T) {
 		workspaceIDs[workspace.ID] = true
 	}
 	assert.True(workspaceIDs["ws-fresh-self"])
-	assert.False(workspaceIDs["ws-hub"])
-	assert.False(workspaceIDs["ws-sibling"])
+	assert.True(workspaceIDs["ws-hub"], "a spoke lists the whole fleet's workspaces")
+	assert.True(workspaceIDs["ws-sibling"])
 	assert.False(workspaceIDs["ws-stale-self"])
-	assert.Len(snapshot.Hosts, 3, "the Forge selector still needs the full host directory")
+	assert.Len(snapshot.Hosts, 3)
 	for _, host := range snapshot.Hosts {
 		assert.Equal(host.ConfigKey, host.NodeID)
 		if host.ConfigKey == testMemberNodeID {
@@ -294,9 +301,10 @@ func TestSpokeProjectionConsumesHubAggregateAndRefreshesSelf(t *testing.T) {
 			assert.Equal(fleet.RoleHub, host.FederationRole)
 			assert.Equal("https://hub.example", host.BaseURL)
 			availability := host.OperationAvailability[fleet.OpWorkspaceWrite]
-			assert.False(availability.Available)
-			require.NotNil(availability.UnavailableReason)
-			assert.Equal(fleet.ReasonSummaryOnly, *availability.UnavailableReason)
+			if availability.UnavailableReason != nil {
+				assert.NotEqual(fleet.ReasonSummaryOnly, *availability.UnavailableReason,
+					"a spoke routes hub workspace operations through the hub")
+			}
 			return
 		}
 	}
@@ -342,6 +350,8 @@ func newProviderStateSpoke(
 }
 
 func serveHubAggregate(t *testing.T, aggregate fleet.NeutralSnapshot) http.HandlerFunc {
+	t.Helper()
+
 	return func(writer http.ResponseWriter, _ *http.Request) {
 		writer.Header().Set("Content-Type", "application/json")
 		assert.NoError(t, json.NewEncoder(writer).Encode(aggregate))
@@ -438,13 +448,18 @@ func TestSpokeAggregateAllowsHubMemberFanoutToReachItsOwnDeadline(t *testing.T) 
 			NodeID: fleet.NodeID(testHubNodeID), Reachable: true,
 		}},
 	}
-	hub := httptest.NewTLSServer(http.HandlerFunc(func(
-		writer http.ResponseWriter, _ *http.Request,
-	) {
-		time.Sleep(40 * time.Millisecond) //nolint:kennlint // waits for subprocess/HTTP fixture for tmux/e2e waits
-		assert.NoError(t, json.NewEncoder(writer).Encode(aggregate))
-	}))
-	defer hub.Close()
+	body, err := json.Marshal(aggregate)
+	require.NoError(err)
+	var remaining time.Duration
+	client := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		deadline, ok := request.Context().Deadline()
+		require.True(ok)
+		remaining = time.Until(deadline)
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(bytes.NewReader(body)),
+		}, nil
+	})}
 	credentials, err := federationauth.Open(filepath.Join(t.TempDir(), "credentials.json"))
 	require.NoError(err)
 	require.NoError(credentials.StoreOutbound(
@@ -453,17 +468,19 @@ func TestSpokeAggregateAllowsHubMemberFanoutToReachItsOwnDeadline(t *testing.T) 
 	))
 	server := New(Deps{
 		DB: dbtest.Open(t), NodeID: testMemberNodeID, FederationActive: true,
-		Credentials: credentials, FederationHTTPClient: testTLSClient(t, hub),
+		Credentials: credentials, FederationHTTPClient: client,
 		Config: ConfigSnapshot{Fleet: config.Fleet{
-			Enabled: true, Role: config.FleetRoleSpoke, PeerTimeout: "30ms",
+			Enabled: true, Role: config.FleetRoleSpoke, PeerTimeout: "1s",
 			Hub: &config.FleetHub{
-				NodeID: testHubNodeID, BaseURL: hub.URL,
+				NodeID: testHubNodeID, BaseURL: "https://hub.example",
 			},
 		}},
 	})
 
 	snapshot, err := server.buildFleetSnapshot(t.Context(), true)
 	require.NoError(err)
+	assert.Greater(t, remaining, time.Second)
+	assert.LessOrEqual(t, remaining, 2*time.Second)
 	require.True(slices.ContainsFunc(snapshot.Hosts, func(host fleet.HostSummary) bool {
 		return host.ConfigKey == testHubNodeID && host.Reachable
 	}))
@@ -594,7 +611,9 @@ func TestOutboundDisabledSpokeIsNotContactedOrReportedOffline(t *testing.T) {
 	local := fleet.RawSnapshot{NodeID: fleet.NodeID(testMemberNodeID)}
 	hub, err := srv.buildLocalRaw(t.Context())
 	require.NoError(err)
-	aggregate, err := srv.buildHubAggregate(t.Context(), hub, true, time.Second)
+	aggregate, err := srv.buildHubAggregate(
+		t.Context(), hub, srv.fetchPeerResults(t.Context(), srv.configSnapshot().Fleet, time.Second),
+	)
 	require.NoError(err)
 	view := fleet.ProjectForObserver(aggregate, local, fleet.Observer{NodeID: local.NodeID, Role: fleet.RoleSpoke})
 	require.Len(view.Hosts, 2)
@@ -617,4 +636,111 @@ func TestOutboundDisabledSpokeIsNotContactedOrReportedOffline(t *testing.T) {
 	_, err = srv.revokeEnrollment(t.Context(), &revokeEnrollmentInput{EnrollmentID: enrollment.ID})
 	require.NoError(err)
 	assert.Equal(int32(1), calls.Load(), "revocation must not contact an outbound-disabled spoke")
+}
+
+func TestManualRevocationOfUnreachableDeclaredSpokeKeepsItsNotice(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	srv := New(Deps{DB: dbtest.Open(t), Tunnels: fleettunnel.NewRegistry()})
+	configureTestMembers(t, srv, http.DefaultClient, config.FleetMember{
+		NodeID: testMemberNodeID, BaseURL: "https://spoke.example", OutboundDisabled: true,
+	})
+	enrollment, ok := srv.enrollments.EnrollmentForSpoke(testMemberNodeID)
+	require.True(ok)
+	require.NoError(srv.enrollments.MarkDeclared(t.Context(), enrollment.ID))
+	spokeToHub, err := srv.credentials.MintInbound(testMemberNodeID, federationauth.SpokeToHubScopes())
+	require.NoError(err)
+
+	// The spoke's tunnel is down, so the hub cannot tell it. The operator
+	// revokes again to finish cleanup.
+	for range 2 {
+		_, err = srv.revokeEnrollment(t.Context(), &revokeEnrollmentInput{EnrollmentID: enrollment.ID})
+		require.NoError(err)
+	}
+	kept, ok := srv.credentials.Authenticate(spokeToHub)
+	require.True(ok, "the spoke keeps a credential that reaches the route reporting the revocation")
+	assert.Equal([]federationauth.Scope{federationauth.ScopeEnrollmentActivate}, slices.Collect(maps.Keys(kept.Scopes)))
+}
+
+func TestRepeatedRevocationLeavesTheNodesNewerEnrollment(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	srv := New(Deps{DB: dbtest.Open(t), Tunnels: fleettunnel.NewRegistry()})
+	configureTestMembers(t, srv, http.DefaultClient, config.FleetMember{
+		NodeID: testMemberNodeID, BaseURL: "https://spoke.example", OutboundDisabled: true,
+	})
+	old, ok := srv.enrollments.EnrollmentForSpoke(testMemberNodeID)
+	require.True(ok)
+	_, err := srv.revokeEnrollment(t.Context(), &revokeEnrollmentInput{EnrollmentID: old.ID})
+	require.NoError(err)
+
+	// The same spoke enrolls again.
+	token, err := srv.enrollments.CreateOneTimeToken(federation.Identity{
+		NodeID: testHubNodeID, BaseURL: "https://hub.example",
+	}, time.Now().Add(time.Hour))
+	require.NoError(err)
+	rejoined, err := srv.enrollments.Begin(t.Context(), token.Token, federation.JoinRequest{
+		EnrollmentID: "cccccccccccccccccccccccccccccccc", NodeID: testMemberNodeID,
+		Platform: "linux", BaseURL: "https://spoke.example",
+		ProtocolVersion: federation.ProtocolVersion, HubCredential: strings.Repeat("d", 48),
+	})
+	require.NoError(err)
+	require.NoError(srv.enrollments.Activate(t.Context(), rejoined.ID, time.Now().Add(time.Hour)))
+	spokeToHub, err := srv.credentials.MintInbound(testMemberNodeID, federationauth.SpokeToHubScopes())
+	require.NoError(err)
+
+	_, err = srv.revokeEnrollment(t.Context(), &revokeEnrollmentInput{EnrollmentID: old.ID})
+	require.NoError(err)
+	kept, ok := srv.credentials.Authenticate(spokeToHub)
+	require.True(ok, "revoking the old enrollment again leaves the new one's credential")
+	assert.Contains(kept.Scopes, federationauth.ScopeProviderRead)
+}
+
+func TestOutboundDisabledSpokeIsReachedThroughItsTunnel(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	var direct atomic.Int32
+	unreachable := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		direct.Add(1)
+		http.Error(w, "the hub cannot reach this spoke", http.StatusBadGateway)
+	}))
+	t.Cleanup(unreachable.Close)
+	var tunneled sync.Map
+	spoke := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tunneled.Store(r.Method+" "+r.URL.Path, true)
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"protocolVersion":` + strconv.Itoa(federation.ProtocolVersion) + `,"nodeID":"` + testMemberNodeID + `","host":{"hostname":"spoke"}}`))
+	})
+	tunnels := fleettunnel.NewRegistry()
+	hubEnd, spokeEnd := net.Pipe()
+	go func() { _ = fleettunnel.Serve(t.Context(), spokeEnd, spoke) }()
+	go func() { _ = tunnels.Serve(t.Context(), testMemberNodeID, hubEnd) }()
+	require.Eventually(func() bool { return tunnels.Connected(testMemberNodeID) },
+		5*time.Second, 5*time.Millisecond)
+
+	srv := New(Deps{DB: dbtest.Open(t), Tunnels: tunnels})
+	configureTestMembers(t, srv, testTLSClient(t, unreachable), config.FleetMember{
+		NodeID: testMemberNodeID, BaseURL: unreachable.URL, OutboundDisabled: true,
+	})
+
+	snapshot, err := srv.buildFleetSnapshot(t.Context(), true)
+	require.NoError(err)
+	require.Len(snapshot.Hosts, 2)
+	assert.True(snapshot.Hosts[1].Reachable)
+	_, reachable := srv.resolveFleetHostTarget(testMemberNodeID)
+	assert.True(reachable, "remote operations may target the tunneled spoke")
+
+	enrollment, ok := srv.enrollments.EnrollmentForSpoke(testMemberNodeID)
+	require.True(ok)
+	_, err = srv.revokeEnrollment(t.Context(), &revokeEnrollmentInput{EnrollmentID: enrollment.ID})
+	require.NoError(err)
+	_, revoked := tunneled.Load(http.MethodDelete + " /api/v1/fleet/enrollments/" + enrollment.ID)
+	assert.True(revoked, "revocation reaches the spoke through its tunnel")
+	_, snapshotRead := tunneled.Load(http.MethodGet + " /api/v1/snapshot/raw")
+	assert.True(snapshotRead)
+	assert.Zero(direct.Load(), "an outbound-disabled spoke is never dialed directly")
 }

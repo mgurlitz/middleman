@@ -1,6 +1,7 @@
 package server
 
 import (
+	roborevclient "go.kenn.io/forge/internal/apiclient/roborev"
 	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/forge/internal/server/activityapi"
 	"go.kenn.io/forge/internal/server/archiveapi"
@@ -113,22 +114,31 @@ func (s *Server) wireHandlers() {
 		Now:                                     &s.now,
 		ProviderDescriptorBeforeSnapshotForTest: &s.providerDescriptorBeforeSnapshotForTest,
 		RepoResolver:                            s.repoResolver,
+		StreamStop:                              s.streamCtx,
 		Syncer:                                  &s.syncer,
 		WorkspaceAPI:                            &s.workspaceAPI,
 	}
 	s.repoapi = &repoapi.Handlers{
-		Cfg:           &s.cfg,
-		CfgMu:         &s.cfgMu,
-		CfgPath:       &s.cfgPath,
-		Db:            s.db,
-		Now:           &s.now,
-		RepoResolver:  s.repoResolver,
-		Syncer:        &s.syncer,
-		ToolingRun:    &s.toolingRun,
-		ToolingStatus: &s.toolingStatus,
+		Cfg:             &s.cfg,
+		CfgMu:           &s.cfgMu,
+		CfgPath:         &s.cfgPath,
+		Db:              s.db,
+		Now:             &s.now,
+		RepoResolver:    s.repoResolver,
+		Syncer:          &s.syncer,
+		ToolingRun:      &s.toolingRun,
+		ToolingStatus:   &s.toolingStatus,
+		TokenSources:    &s.tokenSources,
+		NewGitHubClient: &s.newGitHubClient,
 	}
+	roborevConfig := s.cfg
+	if roborevConfig == nil {
+		roborevConfig = &config.Config{}
+	}
+	roborevEndpoint := roborevConfig.RoborevEndpoint()
 	s.roborevapi = &roborevapi.Handlers{
-		Cfg:                 &s.cfg,
+		Endpoint:            roborevEndpoint,
+		Client:              roborevclient.NewHTTPClient(roborevEndpoint, roborevConfig.RoborevAuthKey()),
 		RoborevRepositories: &s.roborevRepositories,
 	}
 	s.routepolicy = &routepolicy.Handlers{
@@ -210,7 +220,8 @@ func (s *Server) wireHandlers() {
 		WorkspaceAPI:          &s.workspaceAPI,
 	}
 	s.telemetryapi = &telemetryapi.Handlers{
-		Telemetry: s.telemetry,
+		Telemetry:  s.telemetry,
+		TraceRelay: s.traceRelay,
 	}
 	s.activityapi.DefaultPlatformHost = s.settingsapi.DefaultPlatformHost
 	s.activityapi.EnqueueDetailSync = s.syncevents.EnqueueDetailSync
@@ -239,6 +250,7 @@ func (s *Server) wireHandlers() {
 	s.configreload.ReconcileOrphanedRepoVisibility = s.settingsapi.ReconcileOrphanedRepoVisibility
 	s.configreload.RefreshRuntimeTargetsLocked = s.settingsapi.RefreshRuntimeTargetsLocked
 	s.configreload.RunBackground = s.streamapi.RunBackground
+	s.configreload.ReconcileDeclaredSpokes = s.ReconcileDeclaredSpokes
 	s.configreload.SwapGitHubNativeStackPreferenceLocked = s.syncevents.SwapGitHubNativeStackPreferenceLocked
 	s.configreload.UpdateExternalContext = func(sources []config.ExternalContextSource) {
 		if s.externalContext != nil {
@@ -253,6 +265,7 @@ func (s *Server) wireHandlers() {
 	s.operationapi.MergeRequestAuthoredByViewer = s.MergeRequestAuthoredByViewer
 	s.operationapi.MutationRateLimitedReason = s.MutationRateLimitedReason
 	s.operationapi.OperationRateLimitBuckets = s.OperationRateLimitBuckets
+	s.operationapi.ProviderHostOutage = s.ProviderHostOutage
 	s.operationapi.WriteCredentialGateForRepo = s.WriteCredentialGateForRepo
 	s.providerapi.EnqueueIssueSync = s.activityapi.EnqueueIssueSync
 	s.providerapi.EnqueuePRSync = s.activityapi.EnqueuePRSync
@@ -261,6 +274,7 @@ func (s *Server) wireHandlers() {
 	s.providerapi.GetRepoCommitDiff = s.activityapi.GetRepoCommitDiff
 	s.providerapi.GetRepoCommitDiffOnHost = s.activityapi.GetRepoCommitDiffOnHost
 	s.providerapi.ListRepoLabels = s.itemapi.ListRepoLabels
+	s.providerapi.ListRepoSecurityAlerts = s.itemapi.ListRepoSecurityAlerts
 	s.providerapi.ResolveItem = s.itemapi.ResolveItem
 	s.providerapi.SyncIssue = s.activityapi.SyncIssue
 	s.providerapi.SyncPR = s.itemapi.SyncPR

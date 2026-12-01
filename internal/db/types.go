@@ -34,19 +34,21 @@ type LabelCatalogFreshness struct {
 }
 
 type Repo struct {
-	ID                    int64
-	Platform              string
-	PlatformHost          string
-	Key                   platform.RepositoryKey `json:"-"`
-	Owner                 string
-	Name                  string
-	RepoPath              string `json:"-"`
-	OwnerKey              string `json:"-"`
-	NameKey               string `json:"-"`
-	RepoPathKey           string `json:"-"`
-	WebURL                string `json:"-"`
-	CloneURL              string `json:"-"`
-	DefaultBranch         string `json:"-"`
+	ID            int64
+	Platform      string
+	PlatformHost  string
+	Key           platform.RepositoryKey `json:"-"`
+	Owner         string
+	Name          string
+	RepoPath      string `json:"-"`
+	OwnerKey      string `json:"-"`
+	NameKey       string `json:"-"`
+	RepoPathKey   string `json:"-"`
+	WebURL        string `json:"-"`
+	CloneURL      string `json:"-"`
+	DefaultBranch string `json:"-"`
+	// Private is nil until the provider reports the repository's privacy.
+	Private               *bool `json:"-"`
 	LastSyncStartedAt     *time.Time
 	LastSyncCompletedAt   *time.Time
 	LastSyncError         string
@@ -125,6 +127,7 @@ type RepoProviderMetadata struct {
 	WebURL        string
 	CloneURL      string
 	DefaultBranch string
+	Private       *bool
 }
 
 type RepoMergeSettings struct {
@@ -399,6 +402,7 @@ type ArchiveRepoState struct {
 	MaintenanceMergeRequests ArchiveScanState
 	InitialStartedAt         *time.Time
 	InitialCompletedAt       *time.Time
+	LastProgressAt           *time.Time
 	MaintenanceWatermark     *time.Time
 	MaintenanceSucceededAt   *time.Time
 	PromptScanStartedAt      *time.Time
@@ -549,6 +553,61 @@ type RepoSummary struct {
 	Overview             RepoOverview
 	ActiveAuthors        []RepoActivityAuthor
 	RecentIssues         []RepoIssueHeadline
+	Security             RepoSecuritySummary
+}
+
+type RepoSecurityScan struct {
+	RepoID          int64
+	ScannerID       string
+	ScannerName     string
+	ScannerKind     string
+	ScannerSource   string
+	Status          string
+	StatusReason    string
+	OpenCount       int
+	LastSyncedAt    *time.Time
+	LastAttemptedAt time.Time
+}
+
+type RepoSecurityAlert struct {
+	RepoID                 int64
+	ScannerID              string
+	ScannerName            string
+	ExternalID             string
+	Kind                   string
+	State                  string
+	Severity               string
+	Title                  string
+	CVEID                  string
+	AdvisoryID             string
+	Identifiers            []platform.SecurityAlertIdentifier
+	PackageName            string
+	PackageEcosystem       string
+	ManifestPath           string
+	VulnerableVersionRange string
+	PatchedVersion         string
+	FixAvailable           bool
+	WebURL                 string
+	CreatedAt              *time.Time
+	UpdatedAt              *time.Time
+}
+
+type RepoSecuritySummary struct {
+	Status            string
+	StatusReason      string
+	Stale             bool
+	Partial           bool
+	OpenCount         int
+	CriticalCount     int
+	HighCount         int
+	MediumCount       int
+	LowCount          int
+	UnknownCount      int
+	HighestSeverity   string
+	DistinctCVECount  int
+	FixAvailableCount int
+	LastSyncedAt      *time.Time
+	Scanners          []RepoSecurityScan
 }
 
 type RepoOverview struct {
@@ -633,6 +692,7 @@ type MergeRequest struct {
 	URL                string
 	Title              string
 	Author             string
+	AuthorAccountType  *string `json:"-"`
 	AuthorAssociation  *string `json:"-"`
 	AuthorDisplayName  string
 	State              MergeRequestState `enum:"open,closed,merged"`
@@ -644,7 +704,7 @@ type MergeRequest struct {
 	// PlatformHeadSHA is exposed so clients can echo the head they
 	// rendered back as expected_head_sha on head-bound mutations.
 	PlatformHeadSHA  string `json:"platform_head_sha,omitempty"`
-	PlatformBaseSHA  string `json:"-"`
+	PlatformBaseSHA  string `json:"platform_base_sha,omitempty"`
 	DiffHeadSHA      string `json:"-"`
 	DiffBaseSHA      string `json:"-"`
 	MergeBaseSHA     string `json:"-"`
@@ -661,7 +721,9 @@ type MergeRequest struct {
 	Additions             int
 	AdditionsKnown        bool `json:"-"`
 	Deletions             int
-	DeletionsKnown        bool `json:"-"`
+	DeletionsKnown        bool              `json:"-"`
+	DiffSizeHistory       []PRDiffSizePoint `json:"diff_size_history,omitempty"`
+	DiffSizeHistoryJSON   string            `json:"-"`
 	FilesChanged          *int
 	MergeCommitSHA        string
 	CommentCount          int
@@ -683,17 +745,23 @@ type MergeRequest struct {
 	MergeableStateObservedAt *time.Time `json:"mergeable_state_observed_at,omitzero"`
 	DetailFetchedAt          *time.Time
 	CIHadPending             bool
+	// MergeRules records how branch protection and repository rules treat the
+	// merge credential's merge: "clear", "blocked", "blocked_bypassable", or
+	// "" when unknown. Only GitHub reports it.
+	MergeRules string `json:"merge_rules"`
+	// AutoMergeEnabled reports that the provider will merge the pull request
+	// itself once its requirements pass (GitHub auto-merge).
+	AutoMergeEnabled bool `json:"-"`
 	// WorkflowApprovalCheckedAt is when kenn-forge last reconciled the
 	// workflow-approval state for this merge request. Nil means never
 	// checked; the GET path treats persisted state as authoritative
 	// only when WorkflowApprovalHeadSHA matches PlatformHeadSHA. Only
 	// providers that surface a workflow-approval concept populate
 	// these columns; others leave them zero.
-	WorkflowApprovalCheckedAt *time.Time   `json:"-"`
-	WorkflowApprovalHeadSHA   string       `json:"-"`
-	WorkflowApprovalRequired  bool         `json:"-"`
-	WorkflowApprovalCount     int          `json:"-"`
-	KanbanStatus              KanbanStatus `enum:"new,reviewing,waiting,awaiting_merge"`
+	WorkflowApprovalCheckedAt *time.Time `json:"-"`
+	WorkflowApprovalHeadSHA   string     `json:"-"`
+	WorkflowApprovalRequired  bool       `json:"-"`
+	WorkflowApprovalCount     int        `json:"-"`
 	Starred                   bool
 	Labels                    []Label `json:"labels,omitempty"`
 	// AssigneesJSON and ReviewersJSON store usernames as JSON arrays.
@@ -713,15 +781,6 @@ const (
 	MergeRequestStateMerged MergeRequestState = "merged"
 )
 
-type KanbanStatus string
-
-const (
-	KanbanStatusNew           KanbanStatus = "new"
-	KanbanStatusReviewing     KanbanStatus = "reviewing"
-	KanbanStatusWaiting       KanbanStatus = "waiting"
-	KanbanStatusAwaitingMerge KanbanStatus = "awaiting_merge"
-)
-
 func (mr MergeRequest) Compare(other MergeRequest) int {
 	return cmp.Compare(mr.Number, other.Number)
 }
@@ -734,6 +793,8 @@ type CICheck struct {
 	URL             string `json:"url"`        // link to the check run details page
 	App             string `json:"app"`        // app name (e.g., "GitHub Actions")
 	DurationSeconds *int64 `json:"duration_seconds,omitempty"`
+	Required        bool   `json:"required,omitzero"` // the base branch's rules require this check
+	Origin          string `json:"origin,omitempty"`  // required_rule or workflow_run on an entry the commit's own checks do not contain
 }
 
 func (c CICheck) Compare(other CICheck) int {
@@ -821,86 +882,31 @@ type MRReviewThread struct {
 	MetadataJSON      string
 }
 
-type KanbanState struct {
-	MergeRequestID int64
-	Status         string
-	UpdatedAt      time.Time
-}
-
-type ItemWorkflowState struct {
-	RepoID        int64
-	ItemType      string
-	ItemNumber    int
-	Status        string
-	UpdatedAt     time.Time
-	UpdatedSource string
-	UpdatedActor  string
-	UpdatedReason string
-}
-
-type SetItemWorkflowStateResult struct {
-	PreviousStatus string
-	State          ItemWorkflowState
-}
-
-// WorkflowStateConflictError reports an expected-status mismatch on a
-// conditional workflow-state write. Current is the effective status at
-// write time; a missing row reads as "new".
-type WorkflowStateConflictError struct {
-	Expected string
-	Current  string
-}
-
-func (e *WorkflowStateConflictError) Error() string {
-	return fmt.Sprintf("workflow state is %q, expected %q", e.Current, e.Expected)
-}
-
-type SetItemWorkflowStateParams struct {
-	RepoID         int64
-	ItemType       string
-	ItemNumber     int
-	Status         string
-	ExpectedStatus string
-	Source         string
-	Actor          string
-	Reason         string
-}
-
-type ListWorkflowStatesOpts struct {
-	RepoFilters            []RepoFilter
-	ItemTypes              []string
-	States                 []string
-	IncludeClosed          bool
-	ExcludeRemovedUpstream bool
-	Limit                  int
-	Cursor                 string
-}
-
-type WorkflowStateListRow struct {
-	Platform       string
-	PlatformHost   string
-	RepoKey        platform.RepositoryKey
-	Owner          string
-	Name           string
-	RepoPath       string
-	ItemType       string
-	Number         int
-	Title          string
-	State          string
-	URL            string
-	Author         string
-	IsDraft        bool
-	LastActivityAt time.Time
-	Status         string
-	HasRow         bool
-	UpdatedAt      *time.Time
-	UpdatedSource  string
-	UpdatedActor   string
-	UpdatedReason  string
-}
-
 type ListMergeRequestsOpts struct {
-	Label             string
+	// Attributes are PR inclusion filters. Mutually exclusive ones (draft and ready, failed_ci and
+	// passed_ci, approved and not_approved, merge_conflicts and no_merge_conflicts, roborev_findings
+	// and roborev_clean) match either;
+	// every other filter, including Unassigned and ViewerLogins, must also match before pagination.
+	// merge_queued matches an open pull request in its provider merge queue, with provider
+	// auto-merge on, or named in DeferredMergeItems; not_merge_queued matches every other one.
+	Attributes []string
+	// DeferredMergeItems are the pull requests this server's own worker holds for a merge after CI.
+	// Only merge_queued and not_merge_queued read them.
+	DeferredMergeItems []RepoItemNumber
+	// WorkspaceItems are the pull requests with a workspace on this server. Only has_workspace
+	// and no_workspace read them.
+	WorkspaceItems []RepoItemNumber
+	// AllowedRepoIDs scopes repositories before pagination. nil is unrestricted; empty matches none.
+	AllowedRepoIDs []int64
+	// Numbers filters item numbers before pagination. nil is unrestricted; empty matches none.
+	Numbers []int64
+	// Items limits results to the named items before pagination. nil is unrestricted; empty matches none.
+	Items []RepoItemNumber
+	// Label is an exact, case-sensitive label name.
+	Label string
+	// Labels must all be present and ExcludeLabels absent, comparing names without case.
+	Labels            []string
+	ExcludeLabels     []string
 	RepoID            int64
 	PlatformHost      string
 	RepoOwner         string
@@ -908,17 +914,33 @@ type ListMergeRequestsOpts struct {
 	RepoPath          string
 	RepoFilters       []RepoFilter
 	State             string
-	KanbanState       string
 	Starred           bool
 	Unassigned        bool
 	Search            string
 	Limit             int
 	Offset            int
 	WorkspaceActivity []ItemActivityOverride
+	// HeadBranch matches the exact head branch; empty matches any branch.
+	HeadBranch string
+	// BaseBranch matches the exact base branch; empty matches any branch.
+	BaseBranch string
+	// ProviderState replaces the State classification: stored merge times count as merged, and locking is ignored.
+	ProviderState bool
+	// ByCreated leads the activity order with newest-created first.
+	ByCreated bool
 	// ViewerLogins limits results to subjects involving the authenticated
 	// viewer in each repository. nil disables the filter; an empty non-nil
 	// slice matches no subjects.
 	ViewerLogins []RepoViewerLogin
+	// ViewerUninvolved inverts ViewerLogins: only subjects that do not involve the viewer.
+	ViewerUninvolved bool
+	// Assigned is the opposite of Unassigned: every pull request Unassigned would drop.
+	Assigned bool
+}
+
+type RepoItemNumber struct {
+	RepoID int64
+	Number int
 }
 
 type ItemActivityOverride struct {
@@ -941,10 +963,14 @@ type WorkspaceSubjectMetadata struct {
 	RepoOwner    string
 	RepoName     string
 	RepoPath     string
+	RepoPrivate  *bool
 	Title        string
 	State        string
 	URL          string
 	Author       string
+	IsDraft      bool
+	// IsMergeQueued: open and in a merge queue, or with provider auto-merge on.
+	IsMergeQueued bool
 }
 
 // RepoViewerLogin binds a provider-authenticated login to the stable local
@@ -985,9 +1011,8 @@ type Issue struct {
 	ClosedAt           *time.Time
 	DetailFetchedAt    *time.Time
 	Starred            bool
-	WorkflowStatus     KanbanStatus `enum:"new,reviewing,waiting,awaiting_merge"`
-	Labels             []Label      `json:"labels,omitempty"`
-	Assignees          []string     `json:"assignees,omitzero"` // Parsed assignees
+	Labels             []Label  `json:"labels,omitempty"`
+	Assignees          []string `json:"assignees,omitzero"` // Parsed assignees
 }
 
 type IssueEvent struct {
@@ -1016,6 +1041,12 @@ type CommentAutocompleteReference struct {
 }
 
 type ListIssuesOpts struct {
+	// AllowedRepoIDs scopes repositories before pagination. nil is unrestricted; empty matches none.
+	AllowedRepoIDs []int64
+	// Numbers filters item numbers before pagination. nil is unrestricted; empty matches none.
+	Numbers []int64
+	// Items limits results to the named items before pagination. nil is unrestricted; empty matches none.
+	Items             []RepoItemNumber
 	PlatformHost      string
 	RepoOwner         string
 	RepoName          string
@@ -1031,6 +1062,16 @@ type ListIssuesOpts struct {
 	WorkspaceActivity []ItemActivityOverride
 	ViewerLogins      []RepoViewerLogin
 	ReferencedByPR    bool
+	// Assigned, ViewerUninvolved, and NotReferencedByPR are the opposites of Unassigned,
+	// ViewerLogins, and ReferencedByPR.
+	Assigned          bool
+	ViewerUninvolved  bool
+	NotReferencedByPR bool
+	// Labels must all be present and ExcludeLabels absent, comparing names without case.
+	Labels        []string
+	ExcludeLabels []string
+	// HideBots drops issues a bot account opened.
+	HideBots bool
 }
 
 type Notification struct {
@@ -1153,6 +1194,7 @@ type ActivityItem struct {
 	RepoOwner    string
 	RepoName     string
 	RepoPath     string
+	RepoPrivate  *bool
 	ItemType     string // pr, issue, or empty for repo-level activity
 	ItemNumber   int
 	ItemTitle    string
@@ -1171,6 +1213,7 @@ type ActivityItem struct {
 	BeforeSHA      string
 	AfterSHA       string
 	AuthorName     string
+	CommitAuthor   string
 	AuthorEmail    string
 	CommitterName  string
 	CommitterEmail string
@@ -1192,6 +1235,7 @@ type ActivityItem struct {
 // ActivitySubject is the authoritative parent projection for one pull request
 // or issue in the Activity time range. It is independent of event visibility.
 type ActivitySubject struct {
+	activityAtRaw       string // Preserves the SQLite sort key for pagination.
 	Subject             WorkspaceSubjectMetadata
 	ActivityAt          time.Time
 	EventLedgerRevision string
@@ -1203,8 +1247,12 @@ type Stack struct {
 	RepoID     int64
 	BaseNumber int
 	Name       string
-	CreatedAt  time.Time
-	UpdatedAt  time.Time
+	// Native is true when the provider's native stack feature owns the
+	// membership; merging a member there also merges every unmerged member
+	// below it.
+	Native    bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
 }
 
 // StackMember links a merge request to a stack with a position.
@@ -1234,6 +1282,12 @@ type StackMemberWithPR struct {
 	IsDraft        bool
 	BaseBranch     string
 	MergeableState string
+	// The head and base commits the provider reports and those of the stored
+	// diff, which together decide the reviewed head a merge must pin.
+	PlatformHeadSHA string
+	PlatformBaseSHA string
+	DiffHeadSHA     string
+	DiffBaseSHA     string
 }
 
 // StackPlacement is a merge request's contiguous position within its stack
@@ -1242,6 +1296,41 @@ type StackPlacement struct {
 	StackID  int64
 	Position int
 	Size     int
+}
+
+// MergeQueueState is a pull request's merge queue state, read from the pull
+// request itself.
+type MergeQueueState struct {
+	Number     int
+	BaseBranch string
+	// Enabled reports whether the base branch has a merge queue, so merging
+	// adds the pull request to it.
+	Enabled bool
+	// MergeMethod is the queue's merge method (merge, squash, or rebase), or
+	// "" when Forge has not read it. A write with "" keeps the stored method
+	// for the same base branch.
+	MergeMethod string
+	// Queued reports that the pull request is in the queue. Position 0 means
+	// the queue has not reported its position yet.
+	Queued               bool
+	Position             int
+	State                string
+	EnqueuedAt           *time.Time
+	EstimatedTimeToMerge *time.Duration
+	// RemovalReason is set when the queue's latest action removed the pull
+	// request without merging it.
+	RemovedAt     *time.Time
+	RemovalReason string
+	// RemovalFailedChecks are the checks that failed on the merge group
+	// commit the queue tested before removing the pull request.
+	RemovalFailedChecks []MergeQueueFailedCheck
+	ObservedAt          time.Time
+}
+
+// MergeQueueFailedCheck is a check that failed on a merge group commit.
+type MergeQueueFailedCheck struct {
+	Name string `json:"name"`
+	URL  string `json:"url,omitempty"`
 }
 
 // GitHubNativeStack is a cached GitHub stack resource. It remains separate
@@ -1350,6 +1439,9 @@ type Workspace struct {
 	ErrorMessage    *string
 	CreatedAt       time.Time
 	KataMetadata    *WorkspaceKataMetadata
+	// ExternalWorktree marks a worktree Forge did not create. Forge never removes
+	// it or its branch.
+	ExternalWorktree bool `json:"-"`
 }
 
 const (
@@ -1408,9 +1500,10 @@ type WorkspaceLaunchPull struct {
 // reuse and worktree placement deliberately does not belong here.
 type WorkspaceLaunchSpec struct {
 	Version            int                       `json:"version"`
+	SourceRevision     string                    `json:"source_revision,omitempty"`
 	Repository         WorkspaceLaunchRepository `json:"repository"`
-	ItemType           string                    `json:"item_type" enum:"pull_request,issue"`
-	ItemNumber         int                       `json:"item_number" minimum:"1"`
+	ItemType           string                    `json:"item_type" enum:"pull_request,issue,adhoc"`
+	ItemNumber         int                       `json:"item_number" minimum:"0"`
 	ItemKey            string                    `json:"item_key"`
 	GitHeadRef         string                    `json:"git_head_ref"`
 	SourceTitle        string                    `json:"source_title"`
@@ -1440,9 +1533,18 @@ func (spec WorkspaceLaunchSpec) Validate() error {
 		return errors.New("workspace launch repository identity is required")
 	}
 	for _, field := range repositoryFields {
-		if strings.TrimSpace(field.value) == "" {
+		if strings.TrimSpace(field.value) == "" && (spec.ItemType != WorkspaceItemTypeAdHoc || field.name != "default_branch") {
 			return fmt.Errorf("workspace launch repository %s is required", field.name)
 		}
+	}
+	if spec.ItemType == WorkspaceItemTypeAdHoc {
+		if !ValidSourceRevision(spec.SourceRevision) || spec.ItemNumber != 0 || spec.ItemKey != AdHocWorkspaceItemKey(spec.GitHeadRef) || spec.GitHeadRef == "" || spec.Pull != nil {
+			return errors.New("pinned ad-hoc context requires a full commit ID and matching branch identity")
+		}
+		return nil
+	}
+	if spec.SourceRevision != "" {
+		return errors.New("source_revision applies only to ad-hoc workspaces")
 	}
 	if spec.ItemType != WorkspaceItemTypePullRequest &&
 		spec.ItemType != WorkspaceItemTypeIssue {
@@ -1498,6 +1600,19 @@ func (spec WorkspaceLaunchSpec) Validate() error {
 	return nil
 }
 
+// ValidSourceRevision accepts only full SHA-1 commit IDs, never symbolic refs or options.
+func ValidSourceRevision(revision string) bool {
+	if len(revision) != 40 {
+		return false
+	}
+	for _, c := range revision {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func (spec WorkspaceLaunchSpec) ValidateWorkspace(workspace Workspace) error {
 	if err := spec.Validate(); err != nil {
 		return err
@@ -1547,8 +1662,9 @@ type UnpreparedWorkspace struct {
 // WorkspaceSummary extends Workspace with joined source-item metadata.
 type WorkspaceSummary struct {
 	Workspace
-	RepoID  int64
-	RepoKey platform.RepositoryKey
+	RepoID      int64
+	RepoKey     platform.RepositoryKey
+	RepoPrivate *bool
 	// SourceItemVisible and AssociatedPRVisible are false only at the public
 	// removed-upstream boundary. Inaccessible and not-yet-synced items remain
 	// visible by number, matching the rest of the public read contract.
@@ -1571,6 +1687,7 @@ type WorkspaceSummary struct {
 	// creation-time GitHeadRef snapshot for push-target context.
 	MRHeadBranch       *string
 	ItemLastActivityAt *time.Time
+	ItemAuthor         *string
 }
 
 type WorkspaceSetupEvent struct {
@@ -1592,6 +1709,24 @@ type WorkspaceRuntimeSession struct {
 	Scope         string
 	TmuxSession   string
 	CreatedAt     time.Time
+	// ConversationAgent and ConversationID name the conversation the agent
+	// last reported through its hooks; recovery resumes it.
+	ConversationAgent string
+	ConversationID    string
+	// ConversationEndReason is the reason that conversation's SessionEnd hook
+	// gave, empty while it runs or when its agent gives none.
+	ConversationEndReason string
+}
+
+// RuntimeConversation is the conversation saved on a runtime row, with the
+// worktree of the workspace that owns the row.
+type RuntimeConversation struct {
+	WorktreePath string
+	// CreatedAt is when the row's current runtime started.
+	CreatedAt time.Time
+	Agent     string
+	ID        string
+	EndReason string
 }
 
 // ListActivityOpts holds filters and pagination for the activity feed.
@@ -1608,9 +1743,13 @@ type ListActivityOpts struct {
 	// Unassigned limits rows to PR and issue subjects with no assignees.
 	// Repository-only rows never match.
 	Unassigned bool
+	// Assigned keeps every row Unassigned would drop, repository-only rows included.
+	Assigned bool
 	// ViewerLogins limits rows to PR and issue subjects involving the
 	// authenticated viewer. Repository-only rows never match.
 	ViewerLogins []RepoViewerLogin
+	// ViewerUninvolved inverts ViewerLogins: every row it would drop, repository-only rows included.
+	ViewerUninvolved bool
 	// ExcludeNotifications drops notification rows from the union before
 	// ordering/limit. Notifications are always enabled in normal operation;
 	// the server only sets this when no config is loaded (nil-config
@@ -1618,11 +1757,29 @@ type ListActivityOpts struct {
 	// caller will not serve.
 	ExcludeNotifications bool
 	HideClosedMerged     bool
-	HideBots             bool
-	HideDefaultBranch    bool
-	ParentRepoID         int64
-	ParentItemType       string
-	ParentItemNumber     int
+	// OnlyClosedMerged keeps only activity HideClosedMerged would hide, and wins over it.
+	OnlyClosedMerged bool
+	HideBots         bool
+	// OnlyBots keeps only bot-authored activity, and wins over HideBots.
+	OnlyBots        bool
+	HideDrafts      bool
+	HideMergeQueued bool
+	// OnlyMergeQueued keeps only activity on pull requests HideMergeQueued would hide: open and
+	// in a merge queue, with provider auto-merge on, or in DeferredMergeItems.
+	OnlyMergeQueued bool
+	// PullAttributes are PR inclusion filters with ListMergeRequestsOpts.Attributes semantics.
+	// They apply only to pull request rows; issue and repository rows always pass.
+	PullAttributes []string
+	ActivityItemFilters
+	// DeferredMergeItems are the pull requests this server's worker holds for a merge after CI.
+	DeferredMergeItems []RepoItemNumber
+	// WorkspaceItems are the pull requests with a workspace on this server, for has_workspace
+	// and no_workspace.
+	WorkspaceItems    []RepoItemNumber
+	HideDefaultBranch bool
+	ParentRepoID      int64
+	ParentItemType    string
+	ParentItemNumber  int
 	// DirectProjectionOnly selects rows that cannot be represented by the
 	// filtered parent projection, including repository/unparented rows and
 	// visible human events whose bot-authored parent is hidden.
@@ -1634,6 +1791,7 @@ type ListActivityOpts struct {
 	NotificationRepoFilters []NotificationRepoFilter
 	Limit                   int        // page size (default 50, max 200)
 	Since                   *time.Time // only return events created at or after this time
+	createdBefore           *time.Time // exclusive upper bound for the older partition
 	// Cursor fields -- decoded from opaque token by the handler.
 	BeforeTime         *time.Time
 	BeforeSource       string
@@ -1647,7 +1805,7 @@ type ListActivityOpts struct {
 }
 
 // ListActivitySubjectsOpts holds parent-level filters for the Activity feed.
-// Event-type filters and cursors do not apply to this authoritative snapshot.
+// Event cursors do not apply to this authoritative snapshot.
 type ListActivitySubjectsOpts struct {
 	Repo           string
 	RepoFilters    []RepoFilter
@@ -1657,16 +1815,36 @@ type ListActivitySubjectsOpts struct {
 	// admitting or reordering otherwise-old parents.
 	ExcludeNotificationRecency bool
 	Search                     string
-	// SearchMatchedSubjectKeys identifies parents whose provider events matched
-	// Search. The parent title and author do not necessarily contain that term.
-	SearchMatchedSubjectKeys []WorkspaceSubjectKey
-	Author                   string
-	Unassigned               bool
-	ViewerLogins             []RepoViewerLogin
-	HideClosedMerged         bool
-	HideBots                 bool
-	Limit                    int
-	Since                    *time.Time
+	SearchEventOpts            *ListActivityOpts
+	Author                     string
+	Unassigned                 bool
+	ViewerLogins               []RepoViewerLogin
+	HideClosedMerged           bool
+	OnlyClosedMerged           bool
+	HideBots                   bool
+	OnlyBots                   bool
+	HideDrafts                 bool
+	HideMergeQueued            bool
+	OnlyMergeQueued            bool
+	PullAttributes             []string
+	ActivityItemFilters
+	DeferredMergeItems []RepoItemNumber
+	WorkspaceItems     []RepoItemNumber
+	Limit              int
+	Since              *time.Time
+	Before             *ActivitySubjectCursor
+	// Keys, when non-nil, restricts subjects to these activity-typed keys.
+	Keys []WorkspaceSubjectKey
+	// Assigned and ViewerUninvolved invert Unassigned and ViewerLogins, as in ListActivityOpts.
+	Assigned         bool
+	ViewerUninvolved bool
+}
+
+type ActivitySubjectCursor struct {
+	ActivityAt string
+	RepoID     int64
+	ItemType   string
+	ItemNumber int
 }
 
 type ActivityProjection struct {
@@ -1677,8 +1855,8 @@ type ActivityProjection struct {
 
 type ListActivityProjectionOpts struct {
 	ListActivityOpts
-	SubjectLimit     int
-	SearchEventLimit int
+	SubjectLimit  int
+	SubjectBefore *ActivitySubjectCursor
 }
 
 // ListActivityAuthorsOpts holds the repository and time scopes used to build
@@ -1691,3 +1869,8 @@ type ListActivityAuthorsOpts struct {
 	NotificationRepoFilters []NotificationRepoFilter
 	Since                   *time.Time
 }
+
+const (
+	ItemTypePR    = "pr"
+	ItemTypeIssue = "issue"
+)

@@ -112,6 +112,7 @@ func TestPromptMaintenanceResumesDurableCursorAfterBudgetDeferral(t *testing.T) 
 		{name: "between streams", denyAfter: 2, wantWork: true, resumeCall: "updated_mrs:"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			assert := assert.New(t)
 			require := require.New(t)
 			database := dbtest.Open(t)
@@ -288,7 +289,8 @@ func archiveMaintenanceService(
 
 func completeArchiveInitial(t *testing.T, service *Service) {
 	t.Helper()
-	for range 4 {
+	// Two inventory pages, then one pass that hydrates both items.
+	for range 3 {
 		require.NoError(t, service.RunEligible(t.Context()))
 	}
 }

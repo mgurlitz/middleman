@@ -40,6 +40,31 @@ describe("external PR context", () => {
     vi.useRealTimers();
   });
 
+  it("shows the recommendation outside Details without adding a merge action", async () => {
+    vi.stubGlobal("fetch", async (request: Request) => {
+      if (request.url.endsWith("/external-context/sources"))
+        return Response.json({ sources: [{ id: "grading", name: "PR grading" }] });
+      return Response.json({
+        card: {
+          status: "neutral",
+          summary: "Importance 8/10",
+          markdown: "Fixes startup on an empty cache.",
+          recommendation: { verdict: "Hold", reason: "CI checks are failing." },
+          actions: [{ id: "reassess:1", label: "Reassess" }],
+        },
+      });
+    });
+    render(ExternalContextCards, { props });
+    const reason = await screen.findByText("CI checks are failing.");
+    expect(screen.getByText("Hold")).toBeTruthy();
+    expect(reason.closest("details")).toBeNull();
+    expect(details().open).toBe(false);
+    expect(screen.getAllByRole("button").map((button) => button.textContent?.trim())).toEqual(["Refresh", "Reassess"]);
+    await fireEvent.click(screen.getByText("Details:", { exact: false }));
+    expect(details().open).toBe(true);
+    expect(screen.getAllByText("CI checks are failing.")).toHaveLength(1);
+  });
+
   it("renders compact cards, their older-commit label, read-only Markdown and a failed source", async () => {
     vi.stubGlobal(
       "fetch",
@@ -195,6 +220,45 @@ describe("external PR context", () => {
     expect(screen.getByText("Run queued")).toBeTruthy();
   });
 
+  it.each([
+    { name: "initial read", initialCard: null, recoveredCard: card },
+    { name: "non-polling refresh", initialCard: card, recoveredCard: null },
+  ])(
+    "recovers a failed $name without manual refresh and stops after success",
+    async ({ initialCard, recoveredCard }) => {
+      let reads = 0;
+      vi.stubGlobal("fetch", async (request: Request) => {
+        if (request.url.endsWith("/external-context/sources"))
+          return Response.json({ sources: [{ id: "checks", name: "Quality checks" }] });
+        expect(request.method).toBe("GET");
+        expect(new URL(request.url).pathname).toBe("/api/v1/pulls/github/example/project/42/external-context/checks");
+        reads++;
+        if (initialCard && reads === 1) return Response.json({ card: initialCard });
+        if (reads === (initialCard ? 2 : 1))
+          return Response.json({ code: "upstreamError", detail: "external context command failed" }, { status: 502 });
+        return Response.json({ card: recoveredCard });
+      });
+      vi.useFakeTimers();
+      render(ExternalContextCards, { props });
+      if (initialCard) {
+        await vi.waitFor(() => expect(screen.getByText("A slower result")).toBeTruthy());
+        await fireEvent.click(screen.getByRole("button", { name: "Refresh Quality checks" }));
+      }
+      await vi.waitFor(() => expect(screen.getByRole("alert").textContent).toBe("external context command failed"));
+      if (initialCard) expect(screen.getByText("A slower result")).toBeTruthy();
+
+      await vi.advanceTimersByTimeAsync(14_000);
+      expect(screen.getByRole("alert")).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(1_000);
+      await vi.waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+      if (recoveredCard) expect(screen.getByText("A slower result")).toBeTruthy();
+      else expect(screen.queryByText("Quality checks")).toBeNull();
+      const completedReads = reads;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(reads).toBe(completedReads);
+    },
+  );
+
   it("shows a failed action with Refresh and never retries the submission", async () => {
     const posts = vi.fn();
     vi.stubGlobal(
@@ -210,14 +274,21 @@ describe("external PR context", () => {
         return Response.json({ card });
       }),
     );
+    vi.useFakeTimers();
     render(ExternalContextCards, { props });
-    await fireEvent.click(await screen.findByRole("button", { name: "Run checks" }));
-    expect((await screen.findByRole("alert")).textContent).toContain(
-      "The action may have been submitted. Refresh to check its status.",
+    await vi.waitFor(() => expect(screen.getByRole("button", { name: "Run checks" })).toBeTruthy());
+    await fireEvent.click(screen.getByRole("button", { name: "Run checks" }));
+    await vi.waitFor(() =>
+      expect(screen.getByRole("alert").textContent).toContain(
+        "The action may have been submitted. Refresh to check its status.",
+      ),
     );
     expect((screen.getByRole("button", { name: "Run checks" }) as HTMLButtonElement).disabled).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect((screen.getByRole("button", { name: "Run checks" }) as HTMLButtonElement).disabled).toBe(true);
     await fireEvent.click(screen.getByRole("button", { name: "Refresh Quality checks" }));
-    await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+    await vi.waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
     expect((screen.getByRole("button", { name: "Run checks" }) as HTMLButtonElement).disabled).toBe(false);
     expect(posts).toHaveBeenCalledTimes(1);
   });
@@ -292,16 +363,19 @@ describe("external PR context", () => {
     expect(textbox().value).toBe("Second note");
   });
 
-  it("reloads sources after configuration invalidation and reads again for a new head", async () => {
+  it("reloads sources only after configuration invalidation and reads again for a new head", async () => {
     let configured = false;
     let reads = 0;
+    let sourceLoads = 0;
     const emptySources = Response.json({ sources: [] });
     vi.stubGlobal(
       "fetch",
       vi.fn(async (request: Request) => {
         const url = request.url;
-        if (url.endsWith("/external-context/sources"))
+        if (url.endsWith("/external-context/sources")) {
+          sourceLoads++;
           return configured ? Response.json({ sources: [{ id: "checks", name: "Quality checks" }] }) : emptySources;
+        }
         reads++;
         return Response.json({ card: { ...card, result_head_sha: "a".repeat(40) } });
       }),
@@ -322,6 +396,10 @@ describe("external PR context", () => {
     await view.rerender({ ...props, headSha: "c".repeat(40) });
     expect(await screen.findByText("Results are for an older commit")).toBeTruthy();
     expect(reads).toBe(2);
+    // Sources come from configuration, so another pull request reuses them.
+    await view.rerender({ ...props, number: 43 });
+    await waitFor(() => expect(reads).toBe(3));
+    expect(sourceLoads).toBe(2);
   });
 
   it("pauses requested polling while hidden and cancels reads on unmount", async () => {

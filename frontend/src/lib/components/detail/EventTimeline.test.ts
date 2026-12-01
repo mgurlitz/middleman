@@ -503,6 +503,13 @@ describe("EventTimeline", () => {
             Summary: "reopened this",
             CreatedAt: "2024-06-01T12:01:00Z",
           }),
+          makeEvent({
+            ID: 4,
+            EventType: "added_to_merge_queue",
+            Author: "queuer",
+            Summary: "added this to the merge queue",
+            CreatedAt: "2024-06-01T12:00:00Z",
+          }),
         ],
       },
     });
@@ -510,16 +517,19 @@ describe("EventTimeline", () => {
     expect(screen.getByText("Merged")).toBeTruthy();
     expect(screen.getByText("Closed")).toBeTruthy();
     expect(screen.getByText("Reopened")).toBeTruthy();
+    expect(screen.getByText("Added to merge queue")).toBeTruthy();
     const authors = Array.from(document.querySelectorAll(".kit-card__title")).map((element) =>
       element.textContent?.replace(/\s+/g, " ").trim(),
     );
     expect(authors).toContain("by merge-admin");
     expect(authors).toContain("by reviewer");
     expect(authors).toContain("by maintainer");
+    expect(authors).toContain("by queuer");
     expect(screen.queryByText("merged this")).toBeNull();
     expect(screen.queryByText("closed this")).toBeNull();
     expect(screen.queryByText("reopened this")).toBeNull();
-    expect(document.querySelectorAll(".event--compact")).toHaveLength(3);
+    expect(screen.queryByText("added this to the merge queue")).toBeNull();
+    expect(document.querySelectorAll(".event--compact")).toHaveLength(4);
   });
 
   it("uses merged status styling for merged lifecycle events", () => {
@@ -545,20 +555,34 @@ describe("EventTimeline", () => {
         activityViewMode: "compact",
         events: [
           makeEvent({
+            ID: 2,
             EventType: "merged",
             Author: "alice",
             Summary: "merged this",
+            CreatedAt: "2024-06-01T12:01:00Z",
+          }),
+          makeEvent({
+            ID: 1,
+            EventType: "added_to_merge_queue",
+            Author: "bob",
+            Summary: "added this to the merge queue",
+            CreatedAt: "2024-06-01T12:00:00Z",
           }),
         ],
       },
     });
 
-    const row = container.querySelector<HTMLElement>(".event-card--compact-row");
-    const rowText = row?.textContent?.replace(/\s+/g, " ").trim() ?? "";
-    expect(rowText).toContain("Merged by alice");
-    expect(rowText).not.toContain("merged this");
-    expect(row?.querySelector(".event-author-prefix")?.textContent).toBe("by");
-    expect(row?.querySelector(".compact-event-summary")?.textContent?.trim()).toBe("");
+    const rows = Array.from(container.querySelectorAll<HTMLElement>(".event-card--compact-row"));
+    const rowTexts = rows.map((row) => row.textContent?.replace(/\s+/g, " ").trim() ?? "");
+    expect(rowTexts).toHaveLength(2);
+    expect(rowTexts[0]).toContain("Merged by alice");
+    expect(rowTexts[0]).not.toContain("merged this");
+    expect(rowTexts[1]).toContain("Added to merge queue by bob");
+    expect(rowTexts[1]).not.toContain("added this to the merge queue");
+    for (const row of rows) {
+      expect(row.querySelector(".event-author-prefix")?.textContent).toBe("by");
+      expect(row.querySelector(".compact-event-summary")?.textContent?.trim()).toBe("");
+    }
   });
 
   it("collapses duplicate merge lifecycle rows into the single authored transition", () => {
@@ -1676,17 +1700,20 @@ describe("EventTimeline", () => {
     expect(toggle?.getAttribute("aria-expanded")).toBe("true");
   });
 
-  it.each(["normal", "compact"] as const)(
-    "shows author and committer for rebased commits in %s view",
-    (activityViewMode) => {
+  it.each([
+    ["normal", "original-author", "rebase-committer", "original-author committed by rebase-committer"],
+    ["compact", "original-author", "rebase-committer", "original-author committed by rebase-committer"],
+  ] as const)(
+    "shows commit attribution in %s view for author %s and committer %s",
+    (activityViewMode, author, committer, attribution) => {
       const { container } = renderTimeline({
         props: {
           activityViewMode,
           events: [
             makeEvent({
               EventType: "commit",
-              Author: "rebase-committer",
-              MetadataJSON: '{"commit_author":"original-author"}',
+              Author: committer,
+              MetadataJSON: JSON.stringify({ commit_author: author }),
               Summary: "abcdef1234567890",
               Body: "feat: rewrite commit",
             }),
@@ -1694,7 +1721,7 @@ describe("EventTimeline", () => {
         },
       });
 
-      expect(container.textContent).toContain("original-author committed by rebase-committer");
+      expect(container.querySelector(".event-author")?.textContent?.trim()).toBe(attribution);
     },
   );
 
@@ -2197,7 +2224,8 @@ describe("EventTimeline", () => {
     expect(groupedText.indexOf("new C3 after rebase")).toBeLessThan(
       groupedText.indexOf("comment between commits and push"),
     );
-    expect(groupedText).toContain("old C3 before rebase");
+    expect(groupedText).toContain("2 commits replaced by a later force push");
+    expect(groupedText).not.toContain("old C3 before rebase");
     cleanup();
 
     const chronological = renderTimeline({
@@ -2248,6 +2276,63 @@ describe("EventTimeline", () => {
     expect(text).not.toContain("commit two obsolete");
     expect(text).not.toContain("commit one obsolete");
     expect(text).toContain("2 commits replaced by a later force push");
+  });
+
+  it("collapses obsolete commits in grouped order so the load-more count covers only visible entries", () => {
+    const oldHead = "5555555555555555555555555555555555555555";
+    const newHead = "8888888888888888888888888888888888888888";
+    const obsoleteCommits = [5, 4, 3, 2, 1].map((n) =>
+      makeEvent({
+        ID: n,
+        EventType: "commit",
+        Summary: String(n).repeat(40),
+        Body: `old commit ${n} before rebase`,
+        CreatedAt: `2024-06-01T10:0${n}:00Z`,
+        MetadataJSON: JSON.stringify({ commit_order_key: n, obsolete: true }),
+      }),
+    );
+    const events = [
+      makeEvent({
+        ID: 9,
+        EventType: "force_push",
+        Author: "alice",
+        Summary: "5555555 -> 8888888",
+        CreatedAt: "2024-06-01T12:00:00Z",
+        MetadataJSON: JSON.stringify({ before_sha: oldHead, after_sha: newHead }),
+      }),
+      makeEvent({
+        ID: 8,
+        EventType: "commit",
+        Summary: newHead,
+        Body: "new commit 8 after rebase",
+        CreatedAt: "2024-06-01T10:08:00Z",
+        MetadataJSON: JSON.stringify({ commit_order_key: 8 }),
+      }),
+      makeEvent({
+        ID: 7,
+        EventType: "commit",
+        Summary: "7777777777777777777777777777777777777777",
+        Body: "new commit 7 after rebase",
+        CreatedAt: "2024-06-01T10:07:00Z",
+        MetadataJSON: JSON.stringify({ commit_order_key: 7 }),
+      }),
+      ...obsoleteCommits,
+    ];
+
+    for (const activityViewMode of ["normal", "compact"] as const) {
+      renderTimeline({
+        props: { events, activityViewMode, initialEntryLimit: 2, itemIdentity: "github:acme/widget#42" },
+      });
+      expect(screen.getByRole("button", { name: "Show 2 more" })).toBeTruthy();
+      cleanup();
+
+      const { container } = renderTimeline({ props: { events, activityViewMode } });
+      const text = container.textContent ?? "";
+      expect(text).toContain("new commit 8 after rebase");
+      expect(text).toContain("5 commits replaced by a later force push");
+      expect(text).not.toContain("old commit 3 before rebase");
+      cleanup();
+    }
   });
 
   it("ignores the obsolete flag outside commit events and non-boolean values", () => {

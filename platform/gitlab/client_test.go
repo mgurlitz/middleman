@@ -104,27 +104,6 @@ func TestClientGetRepositoryWithPinnedIDFetchesProjectByIDAndReturnsRenamedRoute
 	assert.Equal(platform.RepositoryIDKey(1001), repo.Ref.Key)
 }
 
-func TestClientTestHelperDisablesRetries(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	requests := 0
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests++
-		http.Error(w, "rate limited", http.StatusTooManyRequests)
-	}))
-	defer server.Close()
-
-	client := newTestClient(t, server.URL)
-	_, err := client.GetRepository(t.Context(), platform.RepoRef{
-		Platform: platform.KindGitLab,
-		Host:     "gitlab.example.com",
-		RepoPath: "group/project",
-	})
-
-	require.Error(err)
-	assert.Equal(1, requests)
-}
-
 func TestForegroundTimeoutDoesNotApplyToRepositoryReads(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, `{
@@ -136,7 +115,7 @@ func TestForegroundTimeoutDoesNotApplyToRepositoryReads(t *testing.T) {
 	}))
 	defer server.Close()
 
-	client := newTestClient(t, server.URL, WithForegroundTimeoutForTesting(time.Nanosecond))
+	client := newTestClient(t, server.URL, WithForegroundTimeoutForTesting(time.Nanosecond)) //nolint:kennlint // deadlinetest: the foreground budget must expire immediately; repository reads must ignore it
 	_, err := client.GetRepository(t.Context(), platform.RepoRef{RepoPath: "group/project"})
 
 	require.NoError(t, err)
@@ -441,6 +420,7 @@ func TestClientRecordsRateLimitRequests(t *testing.T) {
 	})
 	require.NoError(err)
 
+	rt.Flush()
 	row, err := database.GetPlatformRateLimit("gitlab", "gitlab.example.com", "host", "rest")
 	require.NoError(err)
 	require.NotNil(row)
@@ -548,7 +528,7 @@ func TestClientArchiveAttemptAllowanceCapsProviderRetries(t *testing.T) {
 	ref := platform.RepoRef{
 		Platform: platform.KindGitLab, Host: "gitlab.example.com", RepoPath: "group/project",
 	}
-	ctx := ghsync.WithArchiveAttemptAllowance(ghsync.WithArchiveSyncBudget(t.Context()), 2)
+	ctx := ghsync.WithArchiveAttemptAllowance(ghsync.WithArchiveSyncBudget(t.Context()), 2, 0)
 
 	_, err = client.GetRepository(ctx, ref)
 	require.Error(err)
@@ -752,7 +732,7 @@ func TestPreviewNamespaceHonorsCancellationAndForegroundTimeout(t *testing.T) {
 		}))
 		defer server.Close()
 
-		client := newTestClient(t, server.URL, WithForegroundTimeoutForTesting(time.Nanosecond))
+		client := newTestClient(t, server.URL, WithForegroundTimeoutForTesting(time.Nanosecond)) //nolint:kennlint // deadlinetest: the namespace preview must return the foreground deadline error
 		_, err := client.PreviewNamespace(t.Context(), "kenn-forge", PreviewOptions{})
 
 		require.Error(t, err)
@@ -822,6 +802,7 @@ func TestPreviewNamespaceReturnsPartialMetadataAfterLaterPageFailure(t *testing.
 func TestReadClientFetchesMergeRequestsIssuesEventsReleasesTagsAndPipelines(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
+	var releaseRequests atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.EscapedPath() {
 		case "/api/v4/projects/42/merge_requests":
@@ -854,6 +835,10 @@ func TestReadClientFetchesMergeRequestsIssuesEventsReleasesTagsAndPipelines(t *t
 		case "/api/v4/projects/42/issues/5/related_merge_requests":
 			writeJSON(w, `[{"id":3001,"iid":11,"project_id":77,"title":"Fix issue one","web_url":"https://gitlab.example.com/acme/tools/-/merge_requests/11","references":{"full":"acme/tools!11"},"updated_at":"2026-04-02T11:00:00Z"}]`)
 		case "/api/v4/projects/42/releases":
+			assert.Equal("3", r.URL.Query().Get("per_page"))
+			if releaseRequests.Add(1) == 1 {
+				w.Header().Set("X-Next-Page", "2")
+			}
 			writeJSON(w, `[{"tag_name": "v1.0.0", "name": "One", "released_at": "2026-04-03T10:00:00Z", "created_at": "2026-04-03T09:00:00Z", "commit": {"id": "abc"}}]`)
 		case "/api/v4/projects/42/repository/tags":
 			writeJSON(w, `[{"name": "v1.0.0", "target": "abc", "commit": {"web_url": "https://gitlab.example.com/project/-/commit/abc"}}]`)
@@ -914,6 +899,7 @@ func TestReadClientFetchesMergeRequestsIssuesEventsReleasesTagsAndPipelines(t *t
 
 	releases, err := client.ListReleases(t.Context(), ref)
 	require.NoError(err)
+	assert.Equal(int32(1), releaseRequests.Load())
 	require.Len(releases, 1)
 	assert.Equal("v1.0.0", releases[0].TagName)
 
@@ -1016,13 +1002,6 @@ func TestListCIChecksReturnsEmptyWhenNoPipelineExists(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Empty(t, checks)
-}
-
-func TestSelfHostedBaseURLConstruction(t *testing.T) {
-	client, err := NewClient("gitlab.example.com:8443", testTokenSource("token"), WithTransport(http.DefaultTransport))
-	require.NoError(t, err)
-
-	assert.Equal(t, "https://gitlab.example.com:8443/api/v4", client.baseURL)
 }
 
 func newTestClient(t *testing.T, serverURL string, opts ...ClientOption) *Client {

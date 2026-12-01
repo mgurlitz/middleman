@@ -6,7 +6,7 @@
   import { executeGeneratedApiRequest } from "../../api/generated-api.js";
   import { getStores } from "../../context.js";
   import type { ActivityItem } from "../../api/types.js";
-  import { isActivityItemTypeEnabled } from "../../stores/activity.svelte.js";
+  import { activityItemVisible, activitySubjectVisible } from "../activityFilters.js";
   import { repoIdentityKey } from "../../utils/repo-label.js";
   import BudgetBars from "./BudgetBars.svelte";
   import BudgetPopover from "./BudgetPopover.svelte";
@@ -71,10 +71,10 @@
   }
 
   const openPulls = $derived(
-    (isWorkspacePage(getPage()) ? workspaceItemSearch.getPulls() : pulls.getPulls()).filter((pr) => pr.State === "open"),
+    (isWorkspacePage(getPage()) ? workspaceItemSearch.getPulls() : pulls.getFilteredPulls()).filter((pr) => pr.State === "open"),
   );
   const openIssues = $derived(
-    (isWorkspacePage(getPage()) ? workspaceItemSearch.getIssues() : issues.getIssues()).filter((issue) => issue.State === "open"),
+    (isWorkspacePage(getPage()) ? workspaceItemSearch.getIssues() : issues.getFilteredIssues()).filter((issue) => issue.State === "open"),
   );
 
   interface RepoBackedItem {
@@ -99,12 +99,10 @@
   }
 
   interface StatusCounts {
-    pullRequests: number;
-    issues: number;
-    repos: number;
+    pullRequests: number | string;
+    issues: number | string;
+    repos: number | string;
   }
-
-  const BOT_SUFFIXES = ["[bot]", "-bot", "bot"];
 
   function repoKey(item: RepoBackedItem): string {
     const provider = item.repo?.provider ?? "";
@@ -127,11 +125,6 @@
     return `${repoKey(item)}|${item.item_type}|${item.item_number}`;
   }
 
-  function isBot(author: string): boolean {
-    const lower = author.toLowerCase();
-    return BOT_SUFFIXES.some((suffix) => lower.endsWith(suffix));
-  }
-
   function activityLifecycleState(item: ActivityItem): string {
     if (item.activity_type === "notification") {
       return item.subject_state || item.item_state;
@@ -140,13 +133,15 @@
   }
 
   const globalCounts = $derived.by((): StatusCounts => {
+    const pullsCapped = !isWorkspacePage(getPage()) && pulls.getFilterState() === "all" && pulls.isListCapped();
+    const issuesCapped = !isWorkspacePage(getPage()) && issues.getIssueFilterState() === "all" && issues.isIssueListCapped();
     const repos = new Set<string>();
     for (const pr of openPulls) repos.add(repoKey(pr));
     for (const issue of openIssues) repos.add(repoKey(issue));
     return {
-      pullRequests: openPulls.length,
-      issues: openIssues.length,
-      repos: repos.size,
+      pullRequests: pullsCapped ? `${openPulls.length}+` : openPulls.length,
+      issues: issuesCapped ? `${openIssues.length}+` : openIssues.length,
+      repos: pullsCapped || issuesCapped ? `${repos.size}+` : repos.size,
     };
   });
 
@@ -155,12 +150,10 @@
     const pullRequests = new Set<string>();
     const issueKeys = new Set<string>();
     const repos = new Set<string>();
-    const enabledItemTypes = activity.getEnabledItemTypes();
-    const hideBots = activity.getHideBots();
-
+    // The same row filters the Activity feed applies, so the counts follow its filter menu.
+    // Labels are matched by the server, which sent only matching rows.
     for (const item of activity.getActivityItems()) {
-      if (hideBots && isBot(item.author)) continue;
-      if (!isActivityItemTypeEnabled(item.item_type, enabledItemTypes)) continue;
+      if (!activityItemVisible(activity, item)) continue;
 
       subjects.set(activityItemKey(item), {
         item,
@@ -171,8 +164,7 @@
     // Parent summaries carry the authoritative lifecycle state and replace any
     // event-backed snapshot for the same item.
     for (const subject of activity.getItemActivity()) {
-      if (hideBots && isBot(subject.item_author ?? "")) continue;
-      if (!isActivityItemTypeEnabled(subject.item_type, enabledItemTypes)) continue;
+      if (!activitySubjectVisible(activity, subject)) continue;
       subjects.set(activityItemKey(subject), {
         item: subject,
         lifecycleState: subject.item_state,
@@ -182,8 +174,7 @@
     // Workspace-only subjects are visible threads too, but must not override
     // an authoritative parent or an existing event-backed lifecycle state.
     for (const subject of activity.getWorkspaceActivity()) {
-      if (hideBots && isBot(subject.item_author ?? "")) continue;
-      if (!isActivityItemTypeEnabled(subject.item_type, enabledItemTypes)) continue;
+      if (!activitySubjectVisible(activity, subject)) continue;
       const key = activityItemKey(subject);
       if (!subjects.has(key)) {
         subjects.set(key, {
@@ -208,10 +199,12 @@
       }
     }
 
+    const capped = activity.isItemActivityCapped() ||
+      (getPage() === "activity" && activity.getViewMode() === "flat" && activity.isActivityCapped());
     return {
-      pullRequests: pullRequests.size,
-      issues: issueKeys.size,
-      repos: repos.size,
+      pullRequests: capped ? `${pullRequests.size}+` : pullRequests.size,
+      issues: capped ? `${issueKeys.size}+` : issueKeys.size,
+      repos: capped ? `${repos.size}+` : repos.size,
     };
   });
 
@@ -261,6 +254,13 @@
       resetAt: ceiling.reset_at,
     };
   });
+
+  const repoErrors = $derived(sync.getSyncState()?.repo_errors ?? []);
+
+  function repoErrorsTitle(): string {
+    const lines = repoErrors.map((problem) => `${problem.host}/${problem.repository}: ${problem.error}`);
+    return [...lines, "Open Repository settings"].join("\n");
+  }
 
   function localCeilingFailureText(): string {
     if (localCeilingFailure === null || localCeilingFailure.limit <= 0) {
@@ -333,6 +333,14 @@
         class="status-item status-item--error status-item--local-ceiling"
         title={localCeilingFailureTitle()}
       >{localCeilingFailureText()}</span>
+      <span class="status-sep">&middot;</span>
+    {:else if repoErrors.length > 0}
+      <button
+        type="button"
+        class="status-item status-item--error status-button"
+        title={repoErrorsTitle()}
+        onclick={() => navigate("/settings?section=settings-repositories")}
+      >{repoErrors.length} {repoErrors.length === 1 ? "repo" : "repos"} failing</button>
       <span class="status-sep">&middot;</span>
     {:else if sync.getSyncState()?.last_error}
       <span class="status-item status-item--error" title={sync.getSyncState()?.last_error}>sync error</span>

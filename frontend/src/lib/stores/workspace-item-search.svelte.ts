@@ -1,5 +1,6 @@
 import { Effect, Semaphore } from "effect";
 import { executeGeneratedApiRequest } from "../api/generated-api.js";
+import { isTransientPickerReadFailure, retryIdempotentRead } from "../api/retry-policy.js";
 import type { Issue, PullRequest } from "../api/types.js";
 import type { AppRuntime } from "../app/runtime.js";
 
@@ -34,23 +35,29 @@ function searchTerms(query: string): RegExp[] {
   );
 }
 
+// Loads open PRs and issues on demand: the picker and the workspace pages'
+// status bar read it. Provider events refresh it only while a workspace page
+// shows those counts and otherwise just mark it stale, so the next use
+// refetches and other pages make no background reads for it.
 export function createWorkspaceItemSearchStore(runtime: AppRuntime) {
   let items = $state.raw<{ pulls: PullRequest[]; issues: Issue[] }>();
   let error = $state("");
+  let stale = true;
   const refreshLock = Semaphore.makeUnsafe(1);
 
   const loadEffect = Effect.gen(function* () {
     yield* Effect.sync(() => {
       error = "";
+      stale = false;
     });
     const result = yield* Effect.all(
       {
         pulls: executeGeneratedApiRequest("load open workspace pull requests", (client, signal) =>
           client.PullRequestsService.listPulls({ state: "open" }, { signal }),
-        ),
+        ).pipe((read) => retryIdempotentRead(read, isTransientPickerReadFailure)),
         issues: executeGeneratedApiRequest("load open workspace issues", (client, signal) =>
           client.IssuesService.listIssues({ state: "open" }, { signal }),
-        ),
+        ).pipe((read) => retryIdempotentRead(read, isTransientPickerReadFailure)),
       },
       { concurrency: "unbounded" },
     );
@@ -60,19 +67,23 @@ export function createWorkspaceItemSearchStore(runtime: AppRuntime) {
   }).pipe(
     Effect.tapError(() =>
       Effect.sync(() => {
-        error = "Could not refresh PRs and issues. Type to retry.";
+        error = "Could not refresh PRs and issues.";
       }),
     ),
   );
   const refreshEffect = loadEffect.pipe(refreshLock.withPermits(1));
 
   function ensureLoaded(): void {
-    if (items !== undefined && !error) return;
+    if (items !== undefined && !error && !stale) return;
     runtime.runCommand(loadEffect.pipe(refreshLock.withPermitsIfAvailable(1), Effect.asVoid), {
       operation: "load workspace search items",
       safeContext: {},
       onFailure: () => {},
     });
+  }
+
+  function markStale(): void {
+    stale = true;
   }
 
   function search(query: string): { pulls: PullRequest[]; issues: Issue[] } {
@@ -99,6 +110,7 @@ export function createWorkspaceItemSearchStore(runtime: AppRuntime) {
 
   return {
     ensureLoaded,
+    markStale,
     refreshEffect,
     search,
     getPulls: () => items?.pulls ?? [],

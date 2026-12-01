@@ -2,9 +2,11 @@ package platform
 
 import (
 	"context"
+	"io"
 	"time"
 )
 
+//kit:interfacecheck
 type Provider interface {
 	Platform() Kind
 	Host() string
@@ -56,6 +58,25 @@ type MarkdownImageReader interface {
 	GetMarkdownImage(ctx context.Context, ref RepoRef, sourceURL string) (MarkdownImage, error)
 }
 
+// MarkdownMedia is an open stream of provider-hosted video. Body stays open
+// until the caller closes it or the request context ends.
+type MarkdownMedia struct {
+	Body        io.ReadCloser
+	ContentType string
+	// ContentLength is -1 when the upstream did not declare a length.
+	ContentLength int64
+	ContentRange  string
+	Partial       bool
+}
+
+// MarkdownMediaReader opens provider-hosted video embedded in repository
+// Markdown. Like MarkdownImageReader, providers accept only their own
+// trusted attachment URLs. byteRange is forwarded verbatim as the Range
+// header when non-empty. The caller must close Body.
+type MarkdownMediaReader interface {
+	OpenMarkdownMedia(ctx context.Context, ref RepoRef, sourceURL, byteRange string) (MarkdownMedia, error)
+}
+
 type MergeRequestReader interface {
 	ListOpenMergeRequests(ctx context.Context, ref RepoRef) ([]MergeRequest, error)
 	GetMergeRequest(ctx context.Context, ref RepoRef, number int) (MergeRequest, error)
@@ -68,6 +89,8 @@ type MergeRequestReader interface {
 
 type MergeRequestViewerResolver interface {
 	ViewerAuthoredMergeRequest(ctx context.Context, mr MergeRequest) (bool, error)
+	// MergeRequestAuthoredBy compares the author with a viewer returned by AuthenticatedUser.
+	MergeRequestAuthoredBy(mr MergeRequest, viewer string) bool
 }
 
 // AuthenticatedUserResolver returns the username attached to the provider
@@ -109,6 +132,7 @@ type LabelReader interface {
 	ListLabels(ctx context.Context, ref RepoRef) (LabelCatalog, error)
 }
 
+// ReleaseReader implementations may return a bounded subset; callers must not assume completeness.
 type ReleaseReader interface {
 	ListReleases(ctx context.Context, ref RepoRef) ([]Release, error)
 }
@@ -166,8 +190,28 @@ type MergeMutator interface {
 	// the caller reviewed; providers that support head binding must reject
 	// the merge when the MR head has moved past it. An empty value skips
 	// the check. Providers whose API cannot bind the merge to a head
-	// commit treat it as advisory.
+	// commit treat it as advisory. bypassRules is the user's explicit
+	// consent to merge over rules the merging credential may bypass;
+	// providers whose merges never bypass rules ignore it.
 	MergeMergeRequest(
+		ctx context.Context,
+		ref RepoRef,
+		number int,
+		commitTitle string,
+		commitMessage string,
+		method string,
+		expectedHeadSHA string,
+		bypassRules bool,
+	) (MergeResult, error)
+}
+
+// SynchronousMergeMutator merges through a provider's synchronous merge
+// endpoint. That endpoint takes no bypass choice, so a credential allowed to
+// bypass rules merges over them without asking, and it merges neither stacks
+// nor through a merge queue. Callers use it only when their latest reads show
+// nothing blocking the merge and no merge queue on the target branch.
+type SynchronousMergeMutator interface {
+	MergeMergeRequestSync(
 		ctx context.Context,
 		ref RepoRef,
 		number int,
@@ -178,8 +222,63 @@ type MergeMutator interface {
 	) (MergeResult, error)
 }
 
+// MergeQueueMutator adds a merge request to the provider's merge queue for
+// its target branch. The queue merges it with the queue's configured method
+// once the queue's own checks pass, so no commit title, message, or method
+// applies. expectedHeadSHA binds the request like MergeMergeRequest. A
+// successful result reports Queued unless the provider merged it outright.
+type MergeQueueMutator interface {
+	EnqueueMergeRequest(
+		ctx context.Context,
+		ref RepoRef,
+		number int,
+		expectedHeadSHA string,
+	) (MergeResult, error)
+	// DequeueMergeRequest removes the merge request from the merge queue. A
+	// merge request that is not queued is a refusal (ErrCodeConflict).
+	DequeueMergeRequest(ctx context.Context, ref RepoRef, number int) error
+}
+
+// AutoMergeState is what the provider reports about auto-merge for one
+// merge request.
+type AutoMergeState struct {
+	// RepositoryAllows reports that the repository lets auto-merge be
+	// enabled. A branch with a merge queue accepts it regardless.
+	RepositoryAllows bool
+	// MergeableNow reports that the provider would merge the merge request
+	// at once, so it refuses auto-merge for it.
+	MergeableNow bool
+	// Enabled reports that auto-merge is on for the merge request.
+	Enabled bool
+}
+
+// AutoMergeMutator asks the provider to merge a merge request itself once its
+// requirements pass. The provider keeps the request across Forge restarts and
+// reports it on the merge request as AutoMergeEnabled.
+type AutoMergeMutator interface {
+	AutoMergeState(ctx context.Context, ref RepoRef, number int) (AutoMergeState, error)
+	// EnableAutoMerge turns auto-merge on. expectedHeadSHA binds the request
+	// like MergeMergeRequest.
+	EnableAutoMerge(
+		ctx context.Context,
+		ref RepoRef,
+		number int,
+		commitTitle string,
+		commitMessage string,
+		method string,
+		expectedHeadSHA string,
+	) error
+	DisableAutoMerge(ctx context.Context, ref RepoRef, number int) error
+}
+
 type WorkflowApprovalMutator interface {
 	ApproveWorkflow(ctx context.Context, ref RepoRef, runID string) error
+}
+
+// BranchUpdateMutator queues a merge of the base branch into the pinned head.
+// Success acknowledges acceptance; callers observe completion through normal reads.
+type BranchUpdateMutator interface {
+	UpdateBranch(ctx context.Context, ref RepoRef, number int, expectedHeadSHA string) error
 }
 
 type ReadyForReviewMutator interface {
@@ -358,4 +457,16 @@ type NotificationReader interface {
 // (mark-as-read propagation from the local inbox).
 type NotificationMutator interface {
 	MarkNotificationThreadRead(ctx context.Context, threadID string) error
+}
+
+// SecurityScannerReader exposes one or more provider-native security scanners
+// (for example GitHub Dependabot alerts or code scanning). Each scanner has a
+// stable ID and kind so findings from distinct sources stay distinguishable.
+type SecurityScannerReader interface {
+	SecurityScanners() []SecurityScannerDescriptor
+	ListOpenSecurityAlerts(
+		ctx context.Context,
+		ref RepoRef,
+		scannerID string,
+	) ([]SecurityAlert, error)
 }

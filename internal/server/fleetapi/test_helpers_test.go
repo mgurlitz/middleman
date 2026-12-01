@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"go.kenn.io/forge/internal/testutil/gitsafe"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 
 	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/forge/internal/db"
@@ -33,6 +35,7 @@ import (
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/platform"
 )
 
 const (
@@ -96,7 +99,7 @@ func configureTestMembers(
 		h.federationHTTPClient = client
 	}
 	h.memberClientsMu.Lock()
-	h.memberClients = make(map[string]federationMemberClients)
+	h.memberClients = make(map[memberClientsKey]federationMemberClients)
 	h.memberClientsMu.Unlock()
 	snapshot := h.configSnapshot()
 	snapshot.Fleet = config.Fleet{
@@ -128,7 +131,7 @@ func setupTestServer(t *testing.T) (*Handler, *db.DB) {
 func newTestHandlerWithWorkspaceManager(t *testing.T, database *db.DB) *Handler {
 	t.Helper()
 	h := newTestHandler(t, database, config.Fleet{})
-	manager := workspace.NewManager(database, t.TempDir())
+	manager := workspacetest.NewManager(t, database, t.TempDir())
 	h.workspaceSnapshot = workspaceSnapshotFromManager(manager)
 	return h
 }
@@ -163,8 +166,14 @@ func newTestHandler(t *testing.T, database *db.DB, fleetConfig config.Fleet) *Ha
 		WorkspaceSnapshot:      workspaceAPI.FleetSnapshot,
 		WorkspaceStatsSnapshot: workspaceAPI.FleetStatsSnapshot,
 		RuntimeSnapshot:        workspaceAPI.RuntimeSnapshot,
+		RuntimeExited:          workspaceAPI.RuntimeExited,
 	})
 	apiConfig := huma.DefaultConfig("fleet test", "0.0.0")
+	identityType := reflect.TypeFor[platform.RepositoryIdentity]()
+	identityWire, ok, err := platform.RepositoryKeyWireType(identityType)
+	require.NoError(t, err)
+	require.True(t, ok)
+	apiConfig.Components.Schemas.RegisterTypeAlias(identityType, identityWire)
 	apiConfig.OpenAPIPath = ""
 	apiConfig.DocsPath = ""
 	apiConfig.SchemasPath = ""

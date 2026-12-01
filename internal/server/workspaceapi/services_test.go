@@ -16,6 +16,7 @@ import (
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 	"go.kenn.io/forge/internal/testutil/reposeed"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 	"go.kenn.io/forge/platform"
@@ -24,6 +25,57 @@ import (
 type recordingWorkspaceAutomation struct {
 	requests chan ProviderWorkspaceItemRequest
 	release  <-chan struct{}
+}
+
+func TestWorkspaceResponsesIncludeItemAuthor(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		itemType   string
+		number     int
+		associated *int
+		want       *string
+	}{
+		{"pull", db.WorkspaceItemTypePullRequest, 42, nil, new("alice")},
+		{"issue", db.WorkspaceItemTypeIssue, 42, new(42), new("bob")},
+		{"linked ad hoc", db.WorkspaceItemTypeAdHoc, 0, new(42), new("alice")},
+		{"unlinked ad hoc", db.WorkspaceItemTypeAdHoc, 0, nil, nil},
+		{"unsynced pull", db.WorkspaceItemTypePullRequest, 99, nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			database := dbtest.Open(t)
+			repoID, err := reposeed.Seed(t.Context(), database, db.GitHubRepoIdentity("github.com", "acme", "widget"))
+			require.NoError(err)
+			now := time.Now().UTC()
+			_, err = database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
+				RepoID: repoID, PlatformID: 42, Number: 42, Title: "Improve widget", Author: "alice",
+				State: db.MergeRequestStateOpen, CreatedAt: now, UpdatedAt: now,
+			})
+			require.NoError(err)
+			_, err = database.UpsertIssue(t.Context(), &db.Issue{
+				RepoID: repoID, PlatformID: 42, Number: 42, Title: "Repair widget", Author: "bob",
+				State: "open", CreatedAt: now, UpdatedAt: now,
+			})
+			require.NoError(err)
+			require.NoError(database.InsertWorkspace(t.Context(), &db.Workspace{
+				ID: "ws-author", Platform: "github", PlatformHost: "github.com", RepoID: repoID,
+				RepoOwner: "acme", RepoName: "widget", ItemType: tc.itemType, ItemNumber: tc.number,
+				ItemKey: "author-test", AssociatedPRNumber: tc.associated, GitHeadRef: "feature/widget",
+				WorktreePath: t.TempDir(), Status: "creating",
+			}))
+			handler := New(Deps{DB: database, Workspaces: workspacetest.NewManager(t, database, t.TempDir()), EnrichmentDisabled: true})
+			t.Cleanup(func() { require.NoError(handler.Shutdown(context.WithoutCancel(t.Context()))) })
+			result, err := handler.GetWorkspaceService(t.Context(), "ws-author")
+			require.NoError(err)
+			assert.Equal(t, tc.want, result.Workspace.ItemAuthor)
+			list, err := handler.listWorkspaces(t.Context(), &struct{}{})
+			require.NoError(err)
+			require.Len(list.Body.Workspaces, 1)
+			assert.Equal(t, tc.want, list.Body.Workspaces[0].ItemAuthor)
+		})
+	}
 }
 
 func TestWorkspaceResponsesRetainRepositoryIdentity(t *testing.T) {
@@ -53,7 +105,7 @@ func TestWorkspaceResponsesRetainRepositoryIdentity(t *testing.T) {
 				ws.AssociatedPRNumber = new(42)
 			}
 			require.NoError(database.InsertWorkspace(t.Context(), ws))
-			manager := workspace.NewManager(database, t.TempDir())
+			manager := workspacetest.NewManager(t, database, t.TempDir())
 			handler := New(Deps{
 				DB: database, Workspaces: manager, EnrichmentDisabled: true,
 			})
@@ -89,7 +141,7 @@ func TestCreateAdHocWorkspaceResolvesMissingRepositoryBeforeLocalCreate(t *testi
 	assert := assert.New(t)
 	require := require.New(t)
 	database := dbtest.Open(t)
-	manager := workspace.NewManager(database, t.TempDir())
+	manager := workspacetest.NewManager(t, database, t.TempDir())
 	resolved := false
 	handler := New(Deps{
 		DB: database,
@@ -166,7 +218,7 @@ func TestLaunchSpecCreatePersistsBeforeSetupStarts(t *testing.T) {
 	})
 	require.NoError(err)
 	resolver := stubLaunchSpecResolver{}
-	manager := workspace.NewManager(database, t.TempDir())
+	manager := workspacetest.NewManager(t, database, t.TempDir())
 	manager.SetLaunchSpecResolver(resolver)
 	type setupObservation struct {
 		workspaceID string
@@ -253,7 +305,7 @@ func TestCreatePullWorkspacePreservesDisplacedRouteOwner(t *testing.T) {
 	require.NoError(err)
 
 	resolver := stubLaunchSpecResolver{}
-	manager := workspace.NewManager(database, base)
+	manager := workspacetest.NewManager(t, database, base)
 	manager.SetLaunchSpecResolver(resolver)
 	handler := New(Deps{
 		DB: database, Workspaces: manager,
@@ -315,7 +367,7 @@ func TestCreatePullWorkspaceServiceSuppressesAutoAssign(t *testing.T) {
 	syncer := ghclient.NewSyncerWithRegistry(registry, database, nil, nil, time.Hour, nil, nil)
 	t.Cleanup(syncer.Stop)
 	launchSpecs := stubLaunchSpecResolver{}
-	workspaceManager := workspace.NewManager(database, t.TempDir())
+	workspaceManager := workspacetest.NewManager(t, database, t.TempDir())
 	workspaceManager.SetLaunchSpecResolver(launchSpecs)
 	handler := New(Deps{
 		DB:       database,
@@ -373,6 +425,7 @@ func TestWorkspaceCreationDoesNotWaitForHubAutoAssignment(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
 			assert := assert.New(t)
 			require := require.New(t)
 			database := dbtest.Open(t)
@@ -382,7 +435,7 @@ func TestWorkspaceCreationDoesNotWaitForHubAutoAssignment(t *testing.T) {
 			})
 			require.NoError(err)
 			resolver := stubLaunchSpecResolver{}
-			manager := workspace.NewManager(database, t.TempDir())
+			manager := workspacetest.NewManager(t, database, t.TempDir())
 			manager.SetLaunchSpecResolver(resolver)
 			release := make(chan struct{})
 			defer close(release)
@@ -452,7 +505,7 @@ func TestLaunchWorkspaceRuntimeServiceReturnsSession(t *testing.T) {
 		PtyOwnerRuntime: owner,
 	})
 	t.Cleanup(runtime.Shutdown)
-	workspaceManager := workspace.NewManager(database, t.TempDir())
+	workspaceManager := workspacetest.NewManager(t, database, t.TempDir())
 	handler := New(Deps{
 		DB: database, Workspaces: workspaceManager,
 		Runtime: runtime, EnrichmentDisabled: true,

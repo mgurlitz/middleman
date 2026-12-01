@@ -34,6 +34,10 @@ export function createTestController(
       mode = next;
     }),
     notePaneFocused: vi.fn(),
+    revealWorkspace: vi.fn(),
+    launchSession: vi.fn(),
+    sessionLaunching: () => false,
+    launchTargets: () => null,
     focusTerminal: vi.fn(),
     openInWorkspaces: vi.fn(),
     onIdentityInvalidated: () => () => {},

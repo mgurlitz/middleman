@@ -4,39 +4,58 @@
 import type { ListActivityProjection } from "./listActivityProjection.ts";
 
 export type ListActivityParams = {
-  /**
-   * Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories.
-   */
+  /** Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories. */
   repo?: string;
   types?: string[];
-  /**
-   * Item scopes included before limiting activity results: pr, issue, or repo.
-   */
+  /** Item scopes included before limiting activity results: pr, issue, or repo. */
   item_types?: string[];
   search?: string;
-  /**
-   * Exact, case-insensitive pull request or issue author filter.
-   */
+  /** Exact, case-insensitive pull request or issue author filter. */
   author?: string;
-  /**
-   * Only include activity for pull requests and issues involving the authenticated viewer.
-   */
+  /** Only include activity for pull requests and issues involving the authenticated viewer. */
   involves_me?: boolean;
-  /**
-   * Only include activity for pull requests and issues with no assignees.
-   */
+  /** Only include activity for pull requests and issues with no assignees. */
   unassigned?: boolean;
+  /** Drop activity for pull requests and issues involving the authenticated viewer. With involves_me, neither filter applies. */
+  not_involves_me?: boolean;
+  /** Drop activity for pull requests and issues with no assignees. With unassigned, neither filter applies. */
+  assigned?: boolean;
   after?: string;
   before?: string;
+  subject_before?: string;
   at_or_before?: string;
   since?: string;
   projection?: ListActivityProjection;
   /**
-   * @minimum 10
-   * @maximum 500
+   * @minimum 1
+   * @maximum 5000
    */
   limit?: number;
   hide_closed_merged?: boolean;
+  /** Keep only activity for closed or merged pull requests and issues. Wins over hide_closed_merged. */
+  closed_merged?: boolean;
   hide_bots?: boolean;
+  /** Keep only bot-authored activity. Wins over hide_bots. */
+  bots?: boolean;
+  /** Exclude activity for draft pull requests. */
+  hide_drafts?: boolean;
+  /** Exclude activity for open pull requests in a merge queue or set to merge after CI. */
+  hide_merge_queued?: boolean;
+  /** Keep only activity for open pull requests in a merge queue or set to merge after CI. Wins over hide_merge_queued. */
+  merge_queued?: boolean;
+  /** Comma-separated pull request filters, as on the pull request list: draft, not_draft, approved, not_approved, merge_conflicts, no_merge_conflicts, failed_ci, passed_ci, has_workspace, no_workspace, fork, not_fork, roborev_findings, roborev_clean. They decide only which pull request activity shows; issue and repository activity always passes. draft wins over hide_drafts. */
+  attributes?: string;
   hide_default_branch?: boolean;
+  /** Keep only activity whose pull request or issue carries every named label. Names match without case across repositories; repository activity never matches. */
+  labels?: string[];
+  /** Drop activity whose pull request or issue carries any named label. Names match without case across repositories. */
+  exclude_labels?: string[];
+  /** Drop issue activity on issues a bot account opened. Pull request and repository activity always passes. */
+  hide_bot_authored_issues?: boolean;
+  /** Keep only activity whose pull request or issue is starred. */
+  starred?: boolean;
+  /** Keep only issue activity on issues a pull request references. Pull request and repository activity always passes. */
+  referenced_by_pr?: boolean;
+  /** Keep only issue activity on issues no pull request references. With referenced_by_pr, neither filter applies. */
+  not_referenced_by_pr?: boolean;
 };

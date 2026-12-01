@@ -6,9 +6,24 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	serverfake "go.kenn.io/forge/internal/testutil/serverfake"
 )
+
+func TestOTelTraceableReusesInventory(t *testing.T) {
+	otelTraceable("/")
+	cachedAllocs := testing.AllocsPerRun(100, func() {
+		otelTraceable("/")
+	})
+	var err error
+	freshAllocs := testing.AllocsPerRun(10, func() {
+		_, err = NewTransportInventory()
+	})
+	require.NoError(t, err)
+	// A cached call must cost under 0.5% of one fresh build's allocations.
+	assert.Less(t, cachedAllocs, freshAllocs/200)
+}
 
 func TestOTelTraceableFiltersOnlyLongLivedStreams(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
@@ -24,6 +39,8 @@ func TestOTelTraceableFiltersOnlyLongLivedStreams(t *testing.T) {
 		{name: "server events", basePath: "/", method: http.MethodGet, target: "/api/v1/events", want: false},
 		{name: "prefixed server events", basePath: "/kenn-forge/", method: http.MethodGet, target: "/kenn-forge/api/v1/events", want: false},
 		{name: "telemetry event", basePath: "/", method: http.MethodPost, target: "/api/v1/telemetry/events", want: true},
+		{name: "browser trace export", basePath: "/", method: http.MethodPost, target: "/api/v1/telemetry/traces", want: false},
+		{name: "prefixed browser trace export", basePath: "/kenn-forge/", method: http.MethodPost, target: "/kenn-forge/api/v1/telemetry/traces", want: false},
 		{name: "roborev event stream", method: http.MethodGet, target: "/api/roborev/api/stream/events", want: false},
 		{name: "roborev job output stream", method: http.MethodGet, target: "/api/roborev/api/job/output?job_id=7&stream=1", want: false},
 		{name: "roborev job output snapshot", method: http.MethodGet, target: "/api/roborev/api/job/output?job_id=7", want: true},

@@ -19,7 +19,7 @@ import (
 	"go.kenn.io/forge/internal/ptyowner"
 	ptyownerruntime "go.kenn.io/forge/internal/ptyowner/runtime"
 	"go.kenn.io/forge/internal/testutil/dbtest"
-	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 )
 
@@ -82,7 +82,7 @@ func TestListWorkspaceAgentSessionsProjectsOnlySupportedLiveAgentReports(t *test
 		SessionID: "shared-session", CWD: worktree,
 		HookEventName: "Stop",
 	}, agentRuntime.Key))
-	require.NoError(activity.HandleEvent("opencode", agentactivity.HookEvent{
+	require.NoError(activity.HandleEvent("unsupported-agent", agentactivity.HookEvent{
 		SessionID: "unsupported", CWD: worktree,
 		HookEventName: "UserPromptSubmit",
 	}, agentRuntime.Key))
@@ -105,7 +105,7 @@ func TestListWorkspaceAgentSessionsProjectsOnlySupportedLiveAgentReports(t *test
 		CreatedAt: agentRuntime.CreatedAt,
 	}))
 	handler := New(Deps{
-		DB: database, Workspaces: workspace.NewManager(database, t.TempDir()),
+		DB: database, Workspaces: workspacetest.NewManager(t, database, t.TempDir()),
 		Runtime: runtime, AgentActivity: activity,
 	})
 	_, reserved := handler.reserveInitialMessageAttempt(
@@ -159,11 +159,11 @@ func TestListWorkspaceAgentSessionsProjectsOnlySupportedLiveAgentReports(t *test
 
 	// Item lists use the same aggregate state and live-runtime filtering.
 	summary := &db.WorkspaceSummary{ID: workspaceID, WorktreePath: worktree, Status: "ready"}
-	ref := handler.workspaceReference(summary)
+	ref := handler.workspaceReference(t.Context(), summary)
 	require.NotNil(ref.AgentState)
 	assert.Equal("working", *ref.AgentState)
 	runtime.StopWorkspace(ctx, workspaceID)
-	assert.Nil(handler.workspaceReference(summary).AgentState)
+	assert.Nil(handler.workspaceReference(t.Context(), summary).AgentState)
 }
 
 func TestWorkspaceAgentSessionHelper(t *testing.T) { //nolint:paralleltest // subprocess entry point; owns the helper process's stdio and lifetime
@@ -182,5 +182,5 @@ func TestWorkspaceAgentSessionHelper(t *testing.T) { //nolint:paralleltest // su
 		_, _ = fmt.Fprintln(os.Stderr, "unknown helper mode")
 		os.Exit(2)
 	}
-	time.Sleep(time.Hour)
+	time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the agent subprocess alive until runtime cleanup
 }

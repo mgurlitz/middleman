@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/workspace/agenthandoff"
 	"go.kenn.io/forge/internal/workspace/localruntime"
@@ -22,7 +23,13 @@ const defaultAgentHandoffTimeout = 5 * time.Minute
 type WorkspaceAgentHandoffRequest struct {
 	WorkspaceID string
 	TargetKey   string
-	Message     string
+	// SessionKey names a live agent session that takes the message as a
+	// prompt from its user. Nothing launches, and TargetKey is ignored.
+	SessionKey string
+	Message    string
+	// ACPOptions are ACP session options for the launched chat only, keyed by
+	// option ID; only ACP targets accept them.
+	ACPOptions map[string]string
 }
 
 // WorkspaceAgentHandoffResult is the launched runtime plus the initial message
@@ -35,18 +42,21 @@ type WorkspaceAgentHandoffResult struct {
 type launchWorkspaceAgentHandoffInput struct {
 	ID   string `path:"id"`
 	Body struct {
-		TargetKey string `json:"target_key"`
-		Message   string `json:"message"`
+		TargetKey  string            `json:"target_key,omitempty" doc:"Agent launch target. Required unless session_key is set."`
+		SessionKey string            `json:"session_key,omitempty" doc:"A live agent session that takes the message instead of a newly launched agent. target_key is then ignored."`
+		Message    string            `json:"message"`
+		ACPOptions map[string]string `json:"acp_options,omitempty" doc:"ACP session options for this chat only, keyed by option ID. Only ACP targets accept them."`
 	}
 }
 
-type workspaceAgentHandoffResponse struct {
+// WorkspaceAgentHandoffResponse reports the launched session and its prompt delivery.
+type WorkspaceAgentHandoffResponse struct {
 	Session        localruntime.SessionInfo          `json:"session"`
 	InitialMessage agentInitialMessageStatusResponse `json:"initial_message"`
 }
 
 type workspaceAgentHandoffOutput struct {
-	Body workspaceAgentHandoffResponse
+	Body WorkspaceAgentHandoffResponse
 }
 
 func (s *Handler) launchWorkspaceAgentHandoff(
@@ -55,11 +65,12 @@ func (s *Handler) launchWorkspaceAgentHandoff(
 ) (*workspaceAgentHandoffOutput, error) {
 	result, err := s.LaunchWorkspaceAgentHandoffService(ctx, WorkspaceAgentHandoffRequest{
 		WorkspaceID: input.ID, TargetKey: input.Body.TargetKey, Message: input.Body.Message,
+		SessionKey: input.Body.SessionKey, ACPOptions: input.Body.ACPOptions,
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &workspaceAgentHandoffOutput{Body: workspaceAgentHandoffResponse{
+	return &workspaceAgentHandoffOutput{Body: WorkspaceAgentHandoffResponse{
 		Session:        result.Session,
 		InitialMessage: *initialMessageResultResponse(result.InitialMessage),
 	}}, nil
@@ -78,6 +89,9 @@ func (s *Handler) launchWorkspaceAgentHandoff(
 // can tell "the agent is running without its prompt" apart from "nothing
 // started". The session is left running: it may already hold the prompt when
 // delivery is uncertain, and stopping it would destroy the evidence.
+//
+// A request that names a live session delivers the message there and
+// launches nothing.
 func (s *Handler) LaunchWorkspaceAgentHandoffService(
 	ctx context.Context, req WorkspaceAgentHandoffRequest,
 ) (result WorkspaceAgentHandoffResult, err error) {
@@ -90,6 +104,16 @@ func (s *Handler) LaunchWorkspaceAgentHandoffService(
 	if s.workspaces == nil || s.runtime == nil {
 		return WorkspaceAgentHandoffResult{}, httpapi.ServiceUnavailable("workspace runtime not configured")
 	}
+	if sessionKey := strings.TrimSpace(req.SessionKey); sessionKey != "" {
+		if len(req.ACPOptions) > 0 {
+			return WorkspaceAgentHandoffResult{}, httpapi.Validation(
+				"body.acp_options", "acp_options apply only to a newly launched chat",
+			)
+		}
+		handoffCtx, cancel := context.WithTimeout(s.agentHandoffContext(), s.agentHandoffTimeoutOrDefault())
+		defer cancel()
+		return s.deliverToLiveAgent(handoffCtx, req.WorkspaceID, sessionKey, req.Message)
+	}
 	targetKey := strings.ToLower(strings.TrimSpace(req.TargetKey))
 	if targetKey == "" {
 		return WorkspaceAgentHandoffResult{}, httpapi.Validation("body.target_key", "target_key is required")
@@ -99,9 +123,19 @@ func (s *Handler) LaunchWorkspaceAgentHandoffService(
 			"body.target_key", "target_key is not an available agent launch target",
 		)
 	}
-	message, _, err := normalizeAgentMessage(req.Message, workspaceRuntimeTargetKind(s.runtime, targetKey))
+	kind := workspaceRuntimeTargetKind(s.runtime, targetKey)
+	message, _, err := normalizeAgentMessage(req.Message, kind)
 	if err != nil {
 		return WorkspaceAgentHandoffResult{}, httpapi.Validation("body.message", err.Error())
+	}
+	acpOptions, err := config.NormalizeACPOptions(req.ACPOptions)
+	if err != nil {
+		return WorkspaceAgentHandoffResult{}, httpapi.Validation("body.acp_options", err.Error())
+	}
+	if len(acpOptions) > 0 && kind != localruntime.LaunchTargetACP {
+		return WorkspaceAgentHandoffResult{}, httpapi.Validation(
+			"body.acp_options", "acp_options apply only to ACP agent targets",
+		)
 	}
 	if _, err := s.getRuntimeWorkspace(ctx, req.WorkspaceID); err != nil {
 		return WorkspaceAgentHandoffResult{}, err
@@ -113,7 +147,7 @@ func (s *Handler) LaunchWorkspaceAgentHandoffService(
 	if err := s.waitForWorkspaceReady(handoffCtx, req.WorkspaceID); err != nil {
 		return WorkspaceAgentHandoffResult{}, err
 	}
-	session, err := s.launchWorkspaceRuntimeService(handoffCtx, req.WorkspaceID, targetKey, "workflow", message)
+	session, err := s.launchWorkspaceRuntimeService(handoffCtx, req.WorkspaceID, targetKey, "workflow", message, acpOptions, "")
 	if err != nil {
 		// A launch that failed because the handoff context ended is a
 		// timeout or shutdown, not an internal error.
@@ -134,6 +168,33 @@ func (s *Handler) LaunchWorkspaceAgentHandoffService(
 			postLaunchHandoffProblem(err, session, status)
 	}
 	return WorkspaceAgentHandoffResult{Session: session, InitialMessage: status}, nil
+}
+
+// deliverToLiveAgent sends the message once to an agent that is already
+// running. It does not wait for terminal input to become ready the way a
+// launch does: an agent that has been running without bracketed paste will
+// not turn it on, so the caller gets the refusal at once.
+func (s *Handler) deliverToLiveAgent(
+	ctx context.Context, workspaceID, sessionKey, message string,
+) (WorkspaceAgentHandoffResult, error) {
+	submitted, err := s.submitAgentMessage(ctx, workspaceID, sessionKey, message, messageSender(false), false)
+	if errors.Is(err, ErrInitialMessageInputModeNotReady) {
+		return WorkspaceAgentHandoffResult{}, httpapi.Validation("body.message", err.Error())
+	}
+	if err != nil {
+		return WorkspaceAgentHandoffResult{}, err
+	}
+	result := WorkspaceAgentHandoffResult{InitialMessage: InitialMessageResult{
+		TargetKey: submitted.TargetKey, State: initialMessageDelivered, MessageBytes: submitted.MessageBytes,
+		ReservedAt: submitted.SubmittedAt, DeliveredAt: &submitted.SubmittedAt,
+	}}
+	for _, session := range s.runtime.ListSessions(workspaceID) {
+		if session.Key == sessionKey {
+			result.Session = session
+			break
+		}
+	}
+	return result, nil
 }
 
 // postLaunchHandoffProblem annotates a delivery failure with the runtime that
@@ -189,6 +250,11 @@ func handoffWaitError(err error, waitingFor string) error {
 		return httpapi.ServiceUnavailable("agent handoff canceled by shutdown while waiting for " + waitingFor)
 	case errors.Is(err, agenthandoff.ErrWorkspaceSetupFailed):
 		return httpapi.Conflict(httpapi.CodeConflict, strings.ReplaceAll(err.Error(), "\n", ": "), nil)
+	case errors.Is(err, agenthandoff.ErrWorkspaceDeleting):
+		return httpapi.Conflict(httpapi.CodeWorkspaceDeletionInProgress, err.Error(), nil)
+	case errors.Is(err, agenthandoff.ErrWorkspaceDeletionFailed):
+		detail := strings.TrimSuffix(err.Error(), ".") + ". Retry deletion from Workspaces"
+		return httpapi.Conflict(httpapi.CodeWorkspaceDeletionInProgress, detail, nil)
 	}
 	return err
 }
@@ -203,6 +269,9 @@ func (s *Handler) waitForWorkspaceReady(ctx context.Context, workspaceID string)
 				return agenthandoff.WorkspaceState{}, cause
 			}
 			return agenthandoff.WorkspaceState{}, err
+		}
+		if summary.Status != "ready" && summary.Status != "error" && s.onAgentHandoffPending != nil {
+			s.onAgentHandoffPending()
 		}
 		state := agenthandoff.WorkspaceState{Status: summary.Status}
 		if summary.ErrorMessage != nil {

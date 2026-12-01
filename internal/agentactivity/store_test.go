@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -44,13 +46,54 @@ func TestStoreTracksHookLifecycleByRuntimeSession(t *testing.T) {
 	require.True(ok)
 	assert.Equal(StateInput, snapshot.State)
 
-	reportHook(t, store, "runtime-a", map[string]any{
-		"session_id": "agent-a", "cwd": workspace,
-		"hook_event_name": "Stop",
-	})
-	snapshot, ok = store.SnapshotForWorkspace(workspace, []string{"runtime-a"})
-	require.True(ok)
-	assert.Equal(StateDone, snapshot.State)
+	for _, tc := range []struct {
+		name       string
+		background []any
+		crons      []any
+		pending    bool
+	}{
+		{name: "background task", background: []any{map[string]any{"id": "task-1", "type": "shell", "status": "running"}}, pending: true},
+		{name: "scheduled wakeup", crons: []any{map[string]any{"id": "cron-1", "schedule": "* * * * *", "recurring": true}}, pending: true},
+		{name: "empty arrays", background: []any{}, crons: []any{}},
+		{name: "absent arrays"},
+	} {
+		hook := map[string]any{"session_id": "agent-a", "cwd": workspace, "hook_event_name": "Stop"}
+		if tc.background != nil {
+			hook["background_tasks"] = tc.background
+		}
+		if tc.crons != nil {
+			hook["session_crons"] = tc.crons
+		}
+		reportHook(t, store, "runtime-a", hook)
+		snapshot, ok = store.SnapshotForWorkspace(workspace, []string{"runtime-a"})
+		require.True(ok)
+		assert.Equal(StateDone, snapshot.State, tc.name)
+		reports := store.LiveReportsForWorkspace(workspace, []string{"runtime-a"})
+		require.Len(reports, 1)
+		assert.Equal(tc.pending, reports[0].PendingWork, tc.name)
+		reportHook(t, store, "runtime-a", map[string]any{
+			"session_id": "agent-a", "cwd": workspace,
+			"hook_event_name": "Notification", "notification_type": "idle_prompt",
+		})
+		reports = store.LiveReportsForWorkspace(workspace, []string{"runtime-a"})
+		require.Len(reports, 1)
+		assert.Equal(tc.pending, reports[0].PendingWork, tc.name+" after idle prompt")
+		reportHook(t, store, "runtime-a", map[string]any{
+			"session_id": "agent-a", "cwd": workspace,
+			"hook_event_name": "UserPromptSubmit",
+		})
+		reports = store.LiveReportsForWorkspace(workspace, []string{"runtime-a"})
+		require.Len(reports, 1)
+		assert.Equal(tc.pending, reports[0].PendingWork, tc.name+" after new prompt")
+		reportHook(t, store, "runtime-a", map[string]any{
+			"session_id": "agent-a", "cwd": workspace,
+			"hook_event_name": "PermissionRequest",
+		})
+		reports = store.LiveReportsForWorkspace(workspace, []string{"runtime-a"})
+		require.Len(reports, 1)
+		assert.Equal(StateApproval, reports[0].State, tc.name)
+		assert.Equal(tc.pending, reports[0].PendingWork, tc.name+" while awaiting approval")
+	}
 
 	reportHook(t, store, "runtime-a", map[string]any{
 		"session_id": "agent-a", "cwd": workspace,
@@ -261,6 +304,32 @@ func TestStoreLiveReportsExcludeWrongWorkspaceDeadAndNestedSessions(t *testing.T
 	assert.Equal(StateDone, reports[0].State)
 }
 
+func TestStoreRemovesZeroLengthReportsDuringScan(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	store := NewStore(t.TempDir())
+	cwd := t.TempDir()
+	require.NoError(store.Record("claude", "live", "runtime", cwd, StateWorking))
+	reports := store.LiveReportsForWorkspace(cwd, []string{"runtime"})
+	require.Len(reports, 1)
+	cached := &store.cacheReports[0]
+	path := store.reportPath("claude", "chat", "runtime")
+	require.NoError(os.WriteFile(path, nil, 0o600))
+	assert.Equal(reports, store.LiveReportsForWorkspace(cwd, []string{"runtime"}))
+	assert.NoFileExists(path)
+	assert.Same(cached, &store.cacheReports[0], "an empty report must not invalidate the cached live reports")
+	require.NoError(store.Record("claude", "chat", "runtime", cwd, StateDone))
+	require.Len(store.LiveReportsForWorkspace(cwd, []string{"runtime"}), 2)
+	require.NoError(os.Truncate(path, 0))
+	assert.Equal(reports, store.LiveReportsForWorkspace(cwd, []string{"runtime"}))
+	assert.NoFileExists(path)
+	store = NewStore(store.root)
+	require.NoError(os.WriteFile(path, nil, 0o600))
+	assert.Equal(reports, store.LiveReportsForWorkspace(cwd, []string{"runtime"}))
+	assert.NoFileExists(path)
+}
+
 func TestStoreRemovesLegacyAgentlessReportsDuringScan(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -330,6 +399,31 @@ func TestStoreReadsReportsSavedBeforePerTerminalNames(t *testing.T) {
 	entries, err := os.ReadDir(root)
 	require.NoError(err)
 	assert.Empty(entries)
+}
+
+func TestStoreSessionEndWithInvalidLegacyReport(t *testing.T) {
+	t.Parallel()
+	for _, content := range []string{"", "corrupt", "{}", `{"state":"unknown"}`} {
+		t.Run(content, func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
+			store := NewStore(t.TempDir())
+			cwd := t.TempDir()
+			legacy := store.legacyReportPath("claude", "chat")
+			require.NoError(t, os.WriteFile(legacy, []byte(content), 0o600))
+			require.NoError(t, store.Record("claude", "chat", "runtime", cwd, StateDone))
+			assert.NoError(store.HandleEvent("claude", HookEvent{SessionID: "chat", HookEventName: "SessionEnd"}, "runtime"))
+			assert.NoFileExists(store.reportPath("claude", "chat", "runtime"))
+			if content == "" {
+				assert.NoFileExists(legacy)
+			} else {
+				data, err := os.ReadFile(legacy)
+				require.NoError(t, err)
+				assert.Equal(content, string(data))
+			}
+			assert.Empty(store.LiveReportsForWorkspace(cwd, []string{"runtime"}))
+		})
+	}
 }
 
 func reportHook(t *testing.T, store *Store, runtimeKey string, input map[string]any) {
@@ -452,6 +546,77 @@ func TestStoreIdlePromptKeepsPendingInputAndApproval(t *testing.T) {
 	}
 }
 
+func TestStoreIdlePromptDoesNotFinishAnUnpromptedSession(t *testing.T) {
+	t.Parallel()
+	store := NewStore(t.TempDir())
+	workspace := t.TempDir()
+	idlePrompt := map[string]any{
+		"session_id": "agent-a", "cwd": workspace,
+		"hook_event_name": "Notification", "notification_type": "idle_prompt",
+	}
+
+	// With no recorded turn there is nothing to call done.
+	reportHook(t, store, "runtime-a", idlePrompt)
+	assert.Empty(t, store.LiveReportsForWorkspace(workspace, []string{"runtime-a"}))
+
+	reportHook(t, store, "runtime-a", map[string]any{
+		"session_id": "agent-a", "cwd": workspace,
+		"hook_event_name": "SessionStart", "source": "startup",
+	})
+	reportHook(t, store, "runtime-a", idlePrompt)
+	reports := store.LiveReportsForWorkspace(workspace, []string{"runtime-a"})
+	require.Len(t, reports, 1)
+	assert.Equal(t, StateIdle, reports[0].State, "a session never prompted stays idle")
+	assert.False(t, reports[0].Continued)
+}
+
+func TestStoreConcurrentEventCannotOverwriteStopPendingWork(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		store := NewStore(t.TempDir())
+		workspace := t.TempDir()
+		reportHook(t, store, "runtime-a", map[string]any{
+			"session_id": "agent-a", "cwd": workspace, "hook_event_name": "UserPromptSubmit",
+		})
+
+		// The next report blocks between reading the saved report and writing
+		// its own, until released.
+		release := make(chan struct{})
+		var calls atomic.Int32
+		store.now = func() time.Time {
+			if calls.Add(1) == 1 {
+				<-release
+			}
+			return time.Now()
+		}
+		notified := make(chan error, 1)
+		go func() {
+			notified <- store.HandleEvent("codex", HookEvent{
+				SessionID: "agent-a", CWD: workspace,
+				HookEventName: "Notification", NotificationType: "permission_prompt",
+			}, "runtime-a")
+		}()
+		synctest.Wait()
+		stopped := make(chan error, 1)
+		go func() {
+			stopped <- store.HandleEvent("codex", HookEvent{
+				SessionID: "agent-a", CWD: workspace, HookEventName: "Stop",
+				BackgroundTasks: []any{map[string]any{"id": "task-1"}},
+			}, "runtime-a")
+		}()
+		// Unserialized, Stop finishes here and the notification then overwrites it.
+		synctest.Wait()
+		close(release)
+		require.NoError(t, <-notified)
+		require.NoError(t, <-stopped)
+
+		reports := store.LiveReportsForWorkspace(workspace, []string{"runtime-a"})
+		require.Len(t, reports, 1)
+		assert.Equal(t, StateDone, reports[0].State)
+		assert.True(t, reports[0].PendingWork, "Stop's pending work must survive a concurrent notification")
+	})
+}
+
 func TestStoreRetainRuntimeSessionsRemovesOthers(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -501,4 +666,16 @@ func TestRecordKeepsFirstCompletionAndRemovesSession(t *testing.T) {
 	reports = store.LiveReportsForWorkspace(cwd, []string{"other-runtime"})
 	require.Len(t, reports, 1)
 	assert.Equal(t, StateWorking, reports[0].State)
+}
+
+func TestSessionStartSourceMarksContinuedConversation(t *testing.T) {
+	t.Parallel()
+	for source, continued := range map[string]bool{"resume": true, "fork": true, "compact": false, "startup": false, "clear": false, "": false} {
+		store := NewStore(t.TempDir())
+		worktree := t.TempDir()
+		require.NoError(t, store.HandleEvent("claude", HookEvent{SessionID: "agent-1", CWD: worktree, HookEventName: "SessionStart", Source: source}, "runtime-1"))
+		reports := store.LiveReportsForWorkspace(worktree, []string{"runtime-1"})
+		require.Len(t, reports, 1)
+		assert.Equal(t, continued, reports[0].Continued, "source %q", source)
+	}
 }

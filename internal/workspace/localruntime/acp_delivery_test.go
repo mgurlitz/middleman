@@ -1,10 +1,10 @@
 package localruntime
 
 import (
-	"context"
 	"encoding/json/v2"
-	"io"
+	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	acpsdk "github.com/coder/acp-go-sdk"
@@ -30,32 +30,11 @@ func TestDeliverableTextPrefix(t *testing.T) {
 	}
 }
 
-type discardWriteCloser struct{ io.Writer }
-
-func (discardWriteCloser) Close() error { return nil }
-
 // newDetachedACP is a chat whose agent never answers; tests drive its session
 // updates directly.
 func newDetachedACP(t *testing.T) *ACP {
 	t.Helper()
-	peerReader, peerWriter := io.Pipe()
-	agent := &ACP{
-		stdin: discardWriteCloser{io.Discard}, done: make(chan struct{}), sessionID: "session",
-		permissions:  make(map[string]chan acpsdk.RequestPermissionOutcome),
-		elicitations: make(map[string]chan acpsdk.UnstableCreateElicitationResponse),
-		subscribers:  make(map[chan struct{}]struct{}),
-		state:        ACPState{Connected: true},
-	}
-	agent.client = acpsdk.NewClientSideConnection(agent, agent, peerReader)
-	t.Cleanup(func() {
-		_ = peerWriter.Close()
-		_ = peerReader.Close()
-		select {
-		case <-agent.done:
-		default:
-			close(agent.done)
-		}
-	})
+	agent, _ := newScriptedACP(t)
 	return agent
 }
 
@@ -69,7 +48,7 @@ func acpText(t *testing.T, agent *ACP, text string) {
 	acpUpdate(t, agent, acpsdk.SessionUpdate{AgentMessageChunk: &acpsdk.SessionUpdateAgentMessageChunk{Content: acpsdk.TextBlock(text)}})
 }
 
-func publishedACPState(t *testing.T, agent *ACP) ACPState {
+func publishedACPState(t *testing.T, agent interface{ Snapshot() ([]byte, error) }) ACPState {
 	t.Helper()
 	data, err := agent.Snapshot()
 	require.NoError(t, err)
@@ -85,6 +64,69 @@ func publishedTexts(t *testing.T, agent *ACP) []string {
 		texts = append(texts, message.Text)
 	}
 	return texts
+}
+
+func TestACPDismissErrorPreservesPausedConversation(t *testing.T) {
+	agent := newDetachedACP(t)
+	acpText(t, agent, "Earlier reply.\n\n")
+	require.NoError(t, agent.Command(ACPCommand{Type: "prompt", Mode: "queue", ID: "next", Text: "Queued work"}))
+	completed := make(chan acpTurnResult, 1)
+	completed <- acpTurnResult{err: &acpsdk.RequestError{Code: -32603, Message: "Tool call interrupted", Data: "details"}}
+	agent.finishTurn(completed)
+	before := publishedACPState(t, agent)
+	require.Equal(t, "Tool call interrupted", before.Error)
+
+	require.NoError(t, agent.Command(ACPCommand{Type: "dismiss_error"}))
+	before.Error, before.ErrorCode, before.ErrorData = "", nil, ""
+	after := publishedACPState(t, agent)
+	assert.Equal(t, before, after)
+}
+
+func TestACPReleasedTextUpdatesAfterMetadataPublication(t *testing.T) {
+	agent := newDetachedACP(t)
+	// Streaming occurs during an active turn; queued work must wait for it.
+	agent.mu.Lock()
+	agent.state.Busy = true
+	agent.mu.Unlock()
+	acpText(t, agent, "Published.\n\n")
+	acpText(t, agent, "Held tail")
+	// Queue metadata publishes a snapshot while the unfinished tail is held.
+	require.NoError(t, agent.Command(ACPCommand{Type: "prompt", Mode: "queue", ID: "later", Text: "Next"}))
+	before := publishedACPState(t, agent)
+	require.Equal(t, "Published.\n\n", before.Messages[0].Text)
+	acpUpdate(t, agent, acpsdk.SessionUpdate{ToolCall: &acpsdk.SessionUpdateToolCall{
+		ToolCallId: "large", Title: "Output", RawOutput: strings.Repeat("x", 300_000),
+	}})
+	after := publishedACPState(t, agent)
+	require.Equal(t, 1, after.MessageOffset)
+	changes, err := decodedACPUpdates(t, agent, before.MessageCursor)
+	require.NoError(t, err)
+	require.NotEmpty(t, changes.Messages)
+	assert.Equal(t, "Published.\n\nHeld tail", changes.Messages[0].Text)
+	data, err := agent.History(after.Messages[0].ID, 100)
+	require.NoError(t, err)
+	var frame map[string]ACPHistory
+	require.NoError(t, json.Unmarshal(data, &frame))
+	require.Len(t, frame["history"].Messages, 1)
+	assert.Equal(t, "Published.\n\nHeld tail", frame["history"].Messages[0].Text)
+}
+
+func TestACPPromptReleasesHeldAutonomousText(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		agent, peer := newScriptedACP(t)
+		require.NoError(t, agent.Prompt("question", ACPSender{Kind: ACPSenderUser}))
+		acpText(t, agent, "Reply.")
+		peer.endTurn(acpsdk.StopReasonEndTurn)
+		synctest.Wait()
+		acpUpdate(t, agent, acpChunk("Held autonomous reply.", "held"))
+		held, err := decodedACPUpdates(t, agent, 0)
+		require.NoError(t, err)
+		require.NoError(t, agent.Prompt("next", ACPSender{Kind: ACPSenderUser}))
+		updates, err := decodedACPUpdates(t, agent, held.MessageCursor)
+		require.NoError(t, err)
+		require.Len(t, updates.Messages, 2)
+		assert.Equal(t, "Held autonomous reply.", updates.Messages[0].Text)
+	})
 }
 
 // Streamed text is published in finished markdown blocks, not token by token.
@@ -134,7 +176,7 @@ func TestACPTurnEndCancelsOpenPermissions(t *testing.T) {
 	agent.state.Busy = true
 	outcome := make(chan acpsdk.RequestPermissionResponse, 1)
 	go func() {
-		response, _ := agent.RequestPermission(context.Background(), acpsdk.RequestPermissionRequest{
+		response, _ := agent.RequestPermission(t.Context(), acpsdk.RequestPermissionRequest{
 			ToolCall: acpsdk.ToolCallUpdate{ToolCallId: "edit"},
 			Options:  []acpsdk.PermissionOption{{OptionId: "allow", Name: "Allow", Kind: acpsdk.PermissionOptionKindAllowOnce}},
 		})

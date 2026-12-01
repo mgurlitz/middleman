@@ -14,6 +14,7 @@ import (
 	"go.kenn.io/forge/internal/federation"
 	"go.kenn.io/forge/internal/federationauth"
 	"go.kenn.io/forge/internal/fleet"
+	"go.kenn.io/forge/internal/fleettunnel"
 	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 )
@@ -49,9 +50,13 @@ type Deps struct {
 	WorkspaceStatsSnapshot func(context.Context) (workspaceapi.FleetSnapshot, error)
 	// WorkspaceProviderState asks the hub for the provider state of this
 	// spoke's own workspaces. Nil on hubs, which enrich from their own store.
-	WorkspaceProviderState      func(context.Context, []fleet.RawWorkspace) ([]fleet.RawWorkspace, error)
+	WorkspaceProviderState func(context.Context, []fleet.RawWorkspace) ([]fleet.RawWorkspace, error)
+	// DeferredMergeInFlight reports a pull request the deferred merge worker
+	// is holding for CI.
+	DeferredMergeInFlight       func(db.Repo, int) bool
 	QueueWorkspaceDeletion      func(string) error
 	RuntimeSnapshot             func(string) workspaceapi.RuntimeSnapshot
+	RuntimeExited               func(sessionKey string) bool
 	RevalidateDiffs             func()
 	NodeID                      string
 	FederationActive            bool
@@ -63,6 +68,9 @@ type Deps struct {
 	PersistHubBinding           func(context.Context, config.FleetHub) error
 	RemoveMember                func(context.Context, string) error
 	CancelEventStreams          func(string)
+	// Tunnels holds the tunnels spokes keep open to this hub. Member traffic
+	// uses a spoke's tunnel while it is connected.
+	Tunnels *fleettunnel.Registry
 	// SubscriberCount reports how many event-stream clients are connected.
 	// The fleet background monitors skip their expensive passes while it is
 	// zero and no snapshot was read recently; nil means always run.
@@ -82,8 +90,10 @@ type Handler struct {
 	generation                  func() uint64
 	workspaceSnapshot           func(context.Context) (workspaceapi.FleetSnapshot, error)
 	workspaceProviderState      func(context.Context, []fleet.RawWorkspace) ([]fleet.RawWorkspace, error)
+	deferredMergeInFlight       func(db.Repo, int) bool
 	queueWorkspaceDeletion      func(string) error
 	runtimeSnapshot             func(string) workspaceapi.RuntimeSnapshot
+	runtimeExited               func(string) bool
 	revalidateDiffs             func()
 	nodeID                      string
 	federationActive            bool
@@ -95,9 +105,10 @@ type Handler struct {
 	persistHubBinding           func(context.Context, config.FleetHub) error
 	removeMember                func(context.Context, string) error
 	cancelEventStreams          func(string)
+	tunnels                     *fleettunnel.Registry
 	enrollmentMu                sync.Mutex
 	memberClientsMu             sync.Mutex
-	memberClients               map[string]federationMemberClients
+	memberClients               map[memberClientsKey]federationMemberClients
 
 	configMu sync.RWMutex
 	config   ConfigSnapshot
@@ -141,8 +152,10 @@ func New(deps Deps) *Handler {
 		generation:                  deps.Generation,
 		workspaceSnapshot:           deps.WorkspaceSnapshot,
 		workspaceProviderState:      deps.WorkspaceProviderState,
+		deferredMergeInFlight:       deps.DeferredMergeInFlight,
 		queueWorkspaceDeletion:      deps.QueueWorkspaceDeletion,
 		runtimeSnapshot:             deps.RuntimeSnapshot,
+		runtimeExited:               deps.RuntimeExited,
 		revalidateDiffs:             deps.RevalidateDiffs,
 		nodeID:                      deps.NodeID,
 		federationActive:            deps.FederationActive,
@@ -154,6 +167,7 @@ func New(deps Deps) *Handler {
 		persistHubBinding:           deps.PersistHubBinding,
 		removeMember:                deps.RemoveMember,
 		cancelEventStreams:          deps.CancelEventStreams,
+		tunnels:                     deps.Tunnels,
 		config:                      cloneConfigSnapshot(deps.Config),
 		lifecycleCtx:                ctx,
 		lifecycleCancel:             cancel,
@@ -162,7 +176,7 @@ func New(deps Deps) *Handler {
 	if h.federationHTTPClient == nil {
 		h.federationHTTPClient = newFederationHTTPClient()
 	}
-	h.memberClients = make(map[string]federationMemberClients)
+	h.memberClients = make(map[memberClientsKey]federationMemberClients)
 	var hasSubscribers func() bool
 	if deps.SubscriberCount != nil {
 		hasSubscribers = func() bool {
@@ -189,6 +203,7 @@ func New(deps Deps) *Handler {
 func cloneConfigSnapshot(in ConfigSnapshot) ConfigSnapshot {
 	out := in
 	out.Fleet.Members = slices.Clone(in.Fleet.Members)
+	out.Fleet.DeclaredSpokes = slices.Clone(in.Fleet.DeclaredSpokes)
 	out.TmuxCommand = slices.Clone(in.TmuxCommand)
 	out.PlatformAuthConfig.Repos = slices.Clone(in.PlatformAuthConfig.Repos)
 	out.PlatformAuthConfig.Platforms = slices.Clone(in.PlatformAuthConfig.Platforms)

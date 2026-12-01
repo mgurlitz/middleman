@@ -1,9 +1,9 @@
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import { makeAppRuntime, type OwnedAppRuntime } from "./runtime.js";
+import { makeAppRuntime, type AppServices, type OwnedAppRuntime } from "./runtime.js";
 import { createAppStores } from "../app-stores.svelte.js";
 import type { Issue, IssueDetail, PullDetail, PullRequest } from "../api/types.js";
-import { createMockApiFetch } from "../../test/mockApiFetch.js";
+import { createMockApiFetch, mockLaunchTargets, mockSettings } from "../../test/mockApiFetch.js";
 
 let runtime: OwnedAppRuntime;
 let eventSources: EventSourceStub[];
@@ -40,13 +40,139 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.useRealTimers();
   await Effect.runPromise(runtime.disposeEffect);
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
 
 describe("app store composition", () => {
-  it("applies a sync refresh queued while the search cache is first loading", async () => {
+  it("keeps newer saved targets and refreshes while a page read stalls", async () => {
+    const api = createMockApiFetch();
+    const releasePulls = Promise.withResolvers<void>();
+    const releaseLocal = Promise.withResolvers<Response>();
+    const agent = { key: "saved", label: "Saved agent", command: ["worker"] };
+    const saved = { ...agent, kind: "agent", source: "config", available: true };
+    let pullReads = 0;
+    let localReads = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+      if (url.pathname === "/api/v1/pulls") {
+        pullReads += 1;
+        await releasePulls.promise;
+      }
+      if (url.pathname === "/api/v1/settings/local") {
+        localReads += 1;
+        return localReads === 1
+          ? releaseLocal.promise
+          : Response.json({
+              ...mockSettings,
+              launch_targets: [saved, ...mockLaunchTargets(true)],
+            });
+      }
+      return api.fetch(input, init);
+    });
+    const { stores, listAgentStatusPolling } = createAppStores({ runtime, getPage: () => "pulls" });
+    stores.settings.setWorkspaceSettings({ show_agent_status_in_lists: true });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const polling = runtime.runCommand(listAgentStatusPolling, {
+      operation: "test launch refresh",
+      safeContext: {},
+      onFailure: () => {},
+    });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect([pullReads, localReads]).toEqual([1, 1]);
+      stores.settings.setLaunchTargets([saved, ...mockLaunchTargets(false)]);
+      releaseLocal.resolve(Response.json({ ...mockSettings, launch_targets: mockLaunchTargets(false) }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(stores.settings.getLaunchTargets()).toMatchObject([saved, ...mockLaunchTargets(false)]);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect([pullReads, localReads]).toEqual([1, 2]);
+      expect(stores.settings.getLaunchTargets()).toMatchObject([saved, ...mockLaunchTargets(true)]);
+    } finally {
+      releasePulls.resolve();
+      polling.interrupt();
+      await polling.exit;
+    }
+  });
+
+  it.each(["activity", "mobile-activity"])(
+    "refreshes existing agent badges on %s every five seconds without events or feed reads",
+    async (page) => {
+      const workspace = { id: "workspace-a", status: "ready", agent_state: "working" };
+      const subject = {
+        activity_at: new Date().toISOString(),
+        item_number: 42,
+        item_state: "open",
+        item_title: "Example pull request",
+        item_type: "pr",
+        repo_owner: "acme",
+        repo_name: "widgets",
+        workspace,
+      };
+      let agentState: string | undefined = "working";
+      let failWorkspaceRead = false;
+      const api = createMockApiFetch([
+        ({ url }) => {
+          if (url.pathname === "/api/v1/workspaces") {
+            return failWorkspaceRead
+              ? Response.json({ detail: "Workspace read failed" }, { status: 503 })
+              : Response.json({ workspaces: [{ ...workspace, agent_state: agentState }] });
+          }
+          if (url.pathname === "/api/v1/activity") {
+            return Response.json({
+              items: [{ ...subject, id: 1, activity_type: "comment", created_at: subject.activity_at }],
+              item_activity: [subject],
+              workspace_activity: [subject],
+              capped: false,
+              event_cursor: "cursor",
+            });
+          }
+          return undefined;
+        },
+      ]);
+      vi.stubGlobal("fetch", api.fetch);
+      const { stores, listAgentStatusPolling } = createAppStores({ runtime, getPage: () => page });
+      stores.settings.setWorkspaceSettings({ show_agent_status_in_lists: true });
+      const run = <A, E>(effect: Effect.Effect<A, E, AppServices>) =>
+        runtime.runCommand(effect, { operation: "test Activity polling", safeContext: {}, onFailure: () => {} });
+      await run(stores.activity.reconcileActivityEffect()).exit;
+      const activityReads = () => api.requests.filter(({ url }) => url.pathname === "/api/v1/activity").length;
+      const initialReads = activityReads();
+      const states = () => [
+        stores.activity.getActivityItems()[0]?.workspace?.agent_state,
+        stores.activity.getItemActivity()[0]?.workspace?.agent_state,
+        stores.activity.getWorkspaceActivity()[0]?.workspace?.agent_state,
+      ];
+      expect(states()).toEqual(["working", "working", "working"]);
+
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const polling = run(listAgentStatusPolling);
+      await vi.advanceTimersByTimeAsync(0);
+      for (const state of ["input", "approval", "done"]) {
+        agentState = state;
+        await vi.advanceTimersByTimeAsync(5_000);
+        expect(states()).toEqual([state, state, state]);
+      }
+      failWorkspaceRead = true;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(states()).toEqual(["done", "done", "done"]);
+      failWorkspaceRead = false;
+      agentState = "input";
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(states()).toEqual(["input", "input", "input"]);
+      agentState = undefined;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(states()).toEqual([undefined, undefined, undefined]);
+      expect(activityReads()).toBe(initialReads);
+      expect(eventSources).toHaveLength(0);
+      polling.interrupt();
+      await polling.exit;
+    },
+  );
+
+  it("reloads the search cache marked stale while its first load is in flight", async () => {
     const fixture = createMockApiFetch();
     const firstRead = Promise.withResolvers<void>();
     const releaseFirstRead = Promise.withResolvers<void>();
@@ -63,17 +189,13 @@ describe("app store composition", () => {
     const { stores } = createAppStores({ runtime, getPage: () => "terminal" });
     stores.workspaceItemSearch.ensureLoaded();
     await firstRead.promise;
-    stores.workspaceItemSearch.ensureLoaded();
-    const refreshStarted = Promise.withResolvers<void>();
-    const refresh = runtime.runCommand(
-      Effect.sync(() => refreshStarted.resolve()).pipe(Effect.andThen(stores.workspaceItemSearch.refreshEffect)),
-      { operation: "test overlapping sync refresh", safeContext: {}, onFailure: () => {} },
-    );
-    await refreshStarted.promise;
+    stores.workspaceItemSearch.markStale();
     releaseFirstRead.resolve();
-    await refresh.exit;
-    await vi.waitFor(() => expect(stores.workspaceItemSearch.isLoading()).toBe(false));
-    expect(stores.workspaceItemSearch.search("#55").pulls).toEqual([]);
+    await vi.waitFor(() => expect(stores.workspaceItemSearch.search("#55").pulls).toHaveLength(1));
+    expect(pullReads).toBe(1);
+
+    stores.workspaceItemSearch.ensureLoaded();
+    await vi.waitFor(() => expect(stores.workspaceItemSearch.search("#55").pulls).toEqual([]));
     expect(pullReads).toBe(2);
   });
 
@@ -81,7 +203,7 @@ describe("app store composition", () => {
     ["data_changed", {}],
     ["reconnect.stale", { hub_connected: true }],
     ["hub_connection_changed", { connected: true }],
-  ])("refreshes the search cache on %s while the picker is closed", async (event, payload) => {
+  ])("reads the search cache on %s off workspace pages only once the picker is used", async (event, payload) => {
     const fixture = createMockApiFetch();
     let pulls: PullRequest[] = await (await fixture.fetch("/api/v1/pulls?state=open")).json();
     let issues: Issue[] = await (await fixture.fetch("/api/v1/issues?state=open")).json();
@@ -90,10 +212,13 @@ describe("app store composition", () => {
       ({ url }) => (url.pathname === "/api/v1/issues" ? Response.json(issues) : undefined),
     ]);
     vi.stubGlobal("fetch", api.fetch);
-    const { stores } = createAppStores({ runtime, getPage: () => "terminal" });
+    const listReads = () =>
+      api.requests.filter(({ url }) => url.pathname === "/api/v1/pulls" || url.pathname === "/api/v1/issues").length;
+    const worklistReads = () => api.requests.filter(({ url }) => url.pathname === "/api/v1/worklists").length;
+    const { stores } = createAppStores({ runtime, getPage: () => "settings" });
     stores.workspaceItemSearch.ensureLoaded();
     await vi.waitFor(() => expect(stores.workspaceItemSearch.isLoading()).toBe(false));
-    expect(stores.workspaceItemSearch.search("#55").pulls[0]?.Title).toBe("Refactor theme system");
+    expect(listReads()).toBe(2);
     runtime.runCommand(stores.events.streamEffect, {
       operation: "test search refresh events",
       safeContext: {},
@@ -103,8 +228,16 @@ describe("app store composition", () => {
     pulls = pulls.filter((pull) => pull.Number !== 55);
     issues = [{ ...issues[0]!, Title: "Updated issue title" }];
     emit(eventSources[0]!, event, payload);
+    // The event's other consequences read worklist summaries; once they have,
+    // the event has been handled without reading the search lists.
+    await vi.waitFor(() => expect(worklistReads()).toBeGreaterThan(0));
+    expect(listReads()).toBe(2);
+    expect(stores.workspaceItemSearch.search("#55").pulls[0]?.Title).toBe("Refactor theme system");
+
+    stores.workspaceItemSearch.ensureLoaded();
     await vi.waitFor(() => expect(stores.workspaceItemSearch.search("Updated issue").issues[0]?.Number).toBe(7));
     expect(stores.workspaceItemSearch.search("#55").pulls).toEqual([]);
+    expect(listReads()).toBe(4);
     expect(stores.pulls.getPulls()).toEqual([]);
     expect(stores.issues.getIssues()).toEqual([]);
   });
@@ -225,7 +358,11 @@ describe("app store composition", () => {
 
       stores.issues.setLocalIssueBody("github", "github.com", "acme", "widgets", 7, "Draft still being edited");
       updatedDetail = { ...updatedDetail, events: [{ ...updatedDetail.events[0]!, Body: "Edited upstream comment" }] };
+      // A second hint inside the coalescing interval refreshes once it elapses.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       emit(eventSources[0]!, "data_changed", {});
+      await vi.waitFor(() => expect(vi.getTimerCount()).toBeGreaterThan(0));
+      await vi.advanceTimersByTimeAsync(5_000);
 
       await vi.waitFor(() =>
         expect(stores.issues.getIssueDetail()).toMatchObject({
@@ -233,7 +370,12 @@ describe("app store composition", () => {
           events: [{ Body: "Edited upstream comment" }],
         }),
       );
-      expect(api.requests.every(({ method }) => method === "GET")).toBe(true);
+      expect(
+        api.requests.filter(
+          ({ method, url }) =>
+            method !== "GET" && !(method === "POST" && url.pathname === "/api/v1/repos/untracked-opens"),
+        ),
+      ).toEqual([]);
     },
   );
 
@@ -262,7 +404,29 @@ describe("app store composition", () => {
     ).toEqual([]);
   });
 
-  it("reconciles the visible list and search cache without populating hidden views after reconnect", async () => {
+  it("does not read a hidden Activity feed on data_changed", async () => {
+    const api = createMockApiFetch();
+    vi.stubGlobal("fetch", api.fetch);
+    let page = "activity";
+    const { stores } = createAppStores({ runtime, getPage: () => page });
+    const reads = (path: string) => api.requests.filter(({ url }) => url.pathname === path).length;
+    stores.activity.initializeFromMount();
+    stores.activity.ensureActivityLoaded();
+    await vi.waitFor(() => expect(reads("/api/v1/activity")).toBe(1));
+
+    page = "pulls";
+    runtime.runCommand(stores.events.streamEffect, {
+      operation: "test hidden activity events",
+      safeContext: {},
+      onFailure: () => {},
+    });
+    await vi.waitFor(() => expect(eventSources).toHaveLength(1));
+    emit(eventSources[0]!, "data_changed", {});
+    await vi.waitFor(() => expect(reads("/api/v1/pulls")).toBe(1));
+    expect(reads("/api/v1/activity")).toBe(1);
+  });
+
+  it("reconciles the visible list without populating hidden views or the search cache after reconnect", async () => {
     const api = createMockApiFetch();
     vi.stubGlobal("fetch", api.fetch);
     const { stores } = createAppStores({ runtime, getPage: () => "pulls" });
@@ -276,8 +440,45 @@ describe("app store composition", () => {
     await vi.waitFor(() => expect(api.requests.some(({ url }) => url.pathname === "/api/v1/pulls")).toBe(true));
     await vi.waitFor(() => expect(stores.sync.getProviderAvailable()).toBe(true));
     expect(stores.issues.getIssues()).toEqual([]);
-    expect(stores.workspaceItemSearch.search("").issues[0]?.Number).toBe(7);
+    expect(stores.workspaceItemSearch.search("").issues).toEqual([]);
+    expect(api.requests.some(({ url }) => url.pathname === "/api/v1/issues")).toBe(false);
     expect(api.requests.some(({ url }) => url.pathname === "/api/v1/activity")).toBe(false);
+  });
+
+  it.each([
+    ["reconnect.stale", { hub_connected: true }],
+    ["hub_connection_changed", { connected: true }],
+  ])("keeps a connected hub available while %s reconciles the visible list", async (event, payload) => {
+    const api = createMockApiFetch();
+    let releasePulls = (): void => {};
+    const pullsReleased = new Promise<void>((resolve) => {
+      releasePulls = resolve;
+    });
+    let pullsRequested = false;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), "http://localhost");
+      if (url.pathname === "/api/v1/pulls") {
+        pullsRequested = true;
+        await pullsReleased;
+      }
+      return api.fetch(input, init);
+    });
+    const { stores } = createAppStores({ runtime, getPage: () => "pulls" });
+    runtime.runCommand(stores.events.streamEffect, {
+      operation: "test provider reconnect",
+      safeContext: {},
+      onFailure: () => {},
+    });
+    await vi.waitFor(() => expect(eventSources).toHaveLength(1));
+    expect(stores.sync.getProviderAvailable()).toBe(true);
+
+    emit(eventSources[0]!, event, payload);
+
+    await vi.waitFor(() => expect(pullsRequested).toBe(true));
+    expect(stores.sync.getProviderAvailable()).toBe(true);
+    releasePulls();
+    await vi.waitFor(() => expect(stores.pulls.getPulls().length).toBeGreaterThan(0));
+    expect(stores.sync.getProviderAvailable()).toBe(true);
   });
 
   it("keeps provider data unavailable when reconnect reconciliation fails", async () => {
@@ -309,6 +510,8 @@ describe("app store composition", () => {
       onFailure: () => {},
     });
     await vi.waitFor(() => expect(eventSources).toHaveLength(1));
+    emit(eventSources[0]!, "hub_connection_changed", { connected: false });
+    await vi.waitFor(() => expect(composition.stores.sync.getProviderAvailable()).toBe(false));
 
     emit(eventSources[0]!, "hub_connection_changed", { connected: true });
 
@@ -390,5 +593,130 @@ describe("app store composition", () => {
     emit(eventSources[0]!, "data_changed", {});
 
     await vi.waitFor(() => expect(composition.stores.sync.getProviderAvailable()).toBe(false));
+  });
+
+  describe("after a read times out while the hub stream stays connected", () => {
+    const hubUnavailable = () =>
+      new Response(JSON.stringify({ title: "Hub unavailable", status: 503, code: "hubUnavailable" }), {
+        status: 503,
+        headers: { "content-type": "application/problem+json" },
+      });
+
+    function stubHub(hubAnswers: () => boolean) {
+      const reads: string[] = [];
+      const api = createMockApiFetch();
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+        reads.push(url.pathname);
+        return hubAnswers() ? api.fetch(input, init) : hubUnavailable();
+      });
+      return reads;
+    }
+
+    async function raiseBannerFromTimedOutRead(composition: ReturnType<typeof createAppStores>) {
+      runtime.runCommand(composition.stores.events.streamEffect, {
+        operation: "test provider events",
+        safeContext: {},
+        onFailure: () => {},
+      });
+      await vi.waitFor(() => expect(eventSources).toHaveLength(1));
+      emit(eventSources[0]!, "data_changed", {});
+      await vi.waitFor(() => expect(composition.stores.sync.getProviderAvailable()).toBe(false));
+    }
+
+    it("refreshes the list and clears the banner once the sync status poll reaches the hub", async () => {
+      let hubAnswers = false;
+      const reads = stubHub(() => hubAnswers);
+      const composition = createAppStores({ runtime, getPage: () => "pulls" });
+      await raiseBannerFromTimedOutRead(composition);
+
+      hubAnswers = true;
+      const readsBeforePoll = reads.length;
+      runtime.runCommand(composition.stores.sync.pollingEffect, {
+        operation: "test sync polling",
+        safeContext: {},
+        onFailure: () => {},
+      });
+
+      await vi.waitFor(() => expect(composition.stores.sync.getProviderAvailable()).toBe(true));
+      expect(reads.slice(readsBeforePoll)).toContain("/api/v1/pulls");
+    });
+
+    it("keeps the banner while the sync status poll still cannot reach the hub", async () => {
+      const reads = stubHub(() => false);
+      const composition = createAppStores({ runtime, getPage: () => "pulls" });
+      await raiseBannerFromTimedOutRead(composition);
+
+      const statusReadsBeforePoll = reads.filter((path) => path === "/api/v1/sync/status").length;
+      runtime.runCommand(composition.stores.sync.pollingEffect, {
+        operation: "test sync polling",
+        safeContext: {},
+        onFailure: () => {},
+      });
+
+      await vi.waitFor(() =>
+        expect(reads.filter((path) => path === "/api/v1/sync/status").length).toBeGreaterThan(statusReadsBeforePoll),
+      );
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(composition.stores.sync.getProviderAvailable()).toBe(false);
+    });
+  });
+
+  it("keeps a data change successful when only the worklist summaries read fails", async () => {
+    const failures: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      createMockApiFetch([
+        (request) =>
+          request.url.pathname === "/api/v1/worklists"
+            ? new Response(JSON.stringify({ title: "Not Found", status: 404, code: "notFound" }), {
+                status: 404,
+                headers: { "content-type": "application/problem+json" },
+              })
+            : null,
+      ]).fetch,
+    );
+    const composition = createAppStores({
+      runtime,
+      getPage: () => "pulls",
+      onError: (message) => failures.push(message),
+    });
+    runtime.runCommand(composition.stores.events.streamEffect, {
+      operation: "test provider events",
+      safeContext: {},
+      onFailure: () => {},
+    });
+    await vi.waitFor(() => expect(eventSources).toHaveLength(1));
+
+    emit(eventSources[0]!, "data_changed", {});
+
+    await vi.waitFor(() => expect(composition.stores.worklists.getSummariesError()).not.toBeNull());
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    expect(failures).toEqual([]);
+  });
+
+  it("raises the hub banner when opening a worklist cannot reach the hub", async () => {
+    vi.stubGlobal(
+      "fetch",
+      createMockApiFetch([
+        (request) =>
+          request.url.pathname === "/api/v1/worklists/7"
+            ? new Response(JSON.stringify({ title: "Hub unavailable", status: 503, code: "hubUnavailable" }), {
+                status: 503,
+                headers: { "content-type": "application/problem+json" },
+              })
+            : null,
+      ]).fetch,
+    );
+    const composition = createAppStores({ runtime, getPage: () => "worklists" });
+
+    await runtime.runCommand(composition.stores.worklists.openEffect(7), {
+      operation: "test open worklist",
+      safeContext: {},
+      onFailure: () => {},
+    }).exit;
+
+    expect(composition.stores.sync.getProviderAvailable()).toBe(false);
+    expect(composition.stores.worklists.getDetailError()?.kind).toBe("failed");
   });
 });

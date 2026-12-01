@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/danielgtaylor/huma/v2"
@@ -17,10 +18,12 @@ import (
 	"go.kenn.io/forge/internal/providerplane"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/systemclipboard"
+	"go.kenn.io/forge/internal/terminal"
 	"go.kenn.io/forge/internal/terminalpaste"
 	"go.kenn.io/forge/internal/workspace"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 	"go.kenn.io/forge/platform"
+	"go.kenn.io/kwt/worktree"
 )
 
 // Event is the workspace domain's event-hub-neutral broadcast payload.
@@ -79,6 +82,7 @@ type workspaceDiffEventData struct {
 // the root server package while preserving the shared shutdown and event
 // ordering owned by the composition root.
 type Deps struct {
+	RepositoryWorktrees *worktree.Coordinator
 	ExecutionWorker     config.ExecutionWorker
 	DB                  *db.DB
 	Resolver            *httpapi.RepositoryResolver
@@ -104,7 +108,7 @@ type Deps struct {
 		context.Context, providerplane.RepositoryRoute, platform.RepositoryKey,
 	) (*db.Repo, error)
 	EnqueueDetailSync func(
-		string, []any, func(context.Context) error, func(context.Context),
+		string, []any, db.Repo, int, func(context.Context) error, func(context.Context),
 	) bool
 	ProviderWriteGate           providerplane.WriteAdmitter
 	LaunchSpecResolver          providerplane.WorkspaceLaunchSpecResolver
@@ -117,30 +121,34 @@ type Deps struct {
 // Handler implements both the workspace and local-project services so their
 // Git-heavy tests and process limits remain in one package and test binary.
 type Handler struct {
-	executionWorker config.ExecutionWorker
-	workerBroker    *devbox.BrokerClient
-	db              *db.DB
-	resolver        *httpapi.RepositoryResolver
-	syncer          *ghclient.Syncer
-	configMu        sync.RWMutex
-	config          ConfigSnapshot
-	workspaces      *workspace.Manager
-	runtime         *localruntime.Manager
-	clipboard       systemclipboard.Writer
-	pasteImages     *terminalpaste.Store
-	agentActivity   *agentactivity.Store
-	tmuxCmd         []string
-	now             func() time.Time
-	broadcast       func(Event) uint64
-	subscribe       func(context.Context, bool) (<-chan RecordedEvent, <-chan struct{})
-	generation      func() uint64
+	repositoryWorktrees *worktree.Coordinator
+	executionWorker     config.ExecutionWorker
+	workerBroker        *devbox.BrokerClient
+	db                  *db.DB
+	resolver            *httpapi.RepositoryResolver
+	syncer              *ghclient.Syncer
+	configMu            sync.RWMutex
+	config              ConfigSnapshot
+	workspaces          *workspace.Manager
+	runtime             *localruntime.Manager
+	terminal            *terminal.Handler
+	clipboard           systemclipboard.Writer
+	pasteImages         *terminalpaste.Store
+	agentActivity       *agentactivity.Store
+	externalSessions    externalSessionTracker
+	mirrorDeliveries    mirrorDeliveries
+	tmuxCmd             []string
+	now                 func() time.Time
+	broadcast           func(Event) uint64
+	subscribe           func(context.Context, bool) (<-chan RecordedEvent, <-chan struct{})
+	generation          func() uint64
 
 	recomputeWorktreeLinks         func(context.Context)
 	refreshWorktreeStats           func(context.Context, string, string) error
 	refreshProjectInventory        func(context.Context, string) error
 	lookupRepo                     func(context.Context, string, string, string, string) (*db.ActiveRepo, error)
 	resolveRepository              func(context.Context, providerplane.RepositoryRoute, platform.RepositoryKey) (*db.Repo, error)
-	enqueueDetailSync              func(string, []any, func(context.Context) error, func(context.Context)) bool
+	enqueueDetailSync              func(string, []any, db.Repo, int, func(context.Context) error, func(context.Context)) bool
 	providerWriteGate              providerplane.WriteAdmitter
 	launchSpecResolver             providerplane.WorkspaceLaunchSpecResolver
 	pullCandidates                 workspace.PullCandidateSource
@@ -153,6 +161,8 @@ type Handler struct {
 	workspacePushedHeadObserver    *workspace.PushedHeadObserver
 	workspaceDiffCache             *workspaceDiffCache
 	tmuxActivity                   *tmuxActivityTracker
+	idle                           atomic.Pointer[idleRuntimes] // nil while idle stop is off
+	idleWake                       chan struct{}
 	workspaceEnrichmentMu          sync.Mutex
 	workspaceEnrichmentCache       map[string]workspaceEnrichmentCacheEntry
 	workspaceEnrichmentInFlight    map[string]uint64
@@ -167,29 +177,68 @@ type Handler struct {
 	workspaceSetupMu               sync.Mutex
 	workspaceSetupDone             map[string]chan struct{}
 	workspaceWarmWake              chan struct{}
+	workspaceHeadRefFetchSlots     chan struct{}
 	workspaceDeleting              map[string]*workspaceDeletion
 	initialMessagesMu              sync.Mutex
 	initialMessages                map[initialMessageKey]initialMessageAttempt
 	// Agent handoff pacing; zero values select the package defaults.
 	agentHandoffTimeout        time.Duration
 	agentHandoffPollInterval   time.Duration
+	onAgentHandoffPending      func()
 	agentHandoffCtx            context.Context
 	agentHandoffCancel         context.CancelFunc
 	worktreeShellTransactions  sync.Map
 	workspaceTmuxPrunedAt      time.Time
 	workspaceTmuxPrunePending  bool
 	workspaceTmuxPruneInFlight bool
-	runtimeRecoveryCursor      string
-	runtimeRestoreMu           sync.Mutex
-	runtimeRecoveryMu          sync.Mutex
-	runtimeRecoveryPending     map[string]bool
-	lifecycleMu                sync.Mutex
-	lifecycleCtx               context.Context
-	lifecycleCancel            context.CancelFunc
-	lifecycleWG                sync.WaitGroup
-	lifecycleStarted           bool
-	lifecycleStopping          bool
-	lifecycleDone              chan struct{}
+	// workspaceRuntimeLocks serializes one workspace's runtime restores,
+	// resumes, and explicit stops, so slow work in one workspace never holds
+	// up another's.
+	workspaceRuntimeLocks httpapi.KeyedLocks
+	// runtimeRecoveryPassMu serializes recovery passes with each other. It
+	// guards runtimeRecoveryCursor and keeps the base-terminal bookkeeping a
+	// pass reads and rewrites around its I/O from interleaving.
+	runtimeRecoveryPassMu  sync.Mutex
+	runtimeRecoveryCursor  string
+	runtimeRecoveryMu      sync.Mutex
+	runtimeRecoveryPending map[string]bool
+	// tmuxServerAtLaunch names the tmux server each agent runtime ran on, so
+	// its exit can tell a replaced server from its own session ending.
+	// runtimeRecoveryMu guards it.
+	tmuxServerAtLaunch map[string]string
+	// exitDecisionMu serializes tmux exit classification; exitDecisions caches
+	// each generation's answer so every caller sees the same one.
+	exitDecisionMu sync.Mutex
+	exitDecisions  map[string]exitDecision
+	// baseRestoreRemaining lists workspaces whose base terminal, lost with its
+	// tmux server or not restored at startup, is not restored yet; the
+	// missing-tmux prune waits until it is empty. A true value marks a
+	// workspace startup restored for its retained agents, which later passes
+	// restore whatever its status, as startup would. runtimeRecoveryMu guards
+	// it.
+	baseRestoreRemaining map[string]bool
+	// baseRestoreListPending asks the next pass to restore every workspace's
+	// base terminal, after a loss or a list that could not be read; it holds
+	// the prune like outstanding workspaces.
+	baseRestoreListPending bool
+	// baseRestoreCursor is the last workspace a restore pass reached.
+	baseRestoreCursor string
+	// baseRestoreBudget bounds base-terminal restoration within a recovery
+	// pass, leaving the rest of the pass for pending agents.
+	baseRestoreBudget time.Duration
+	// cannotReloadChats holds chats whose agent refused to reload them; see
+	// setChatCannotReload. runtimeRecoveryMu guards it.
+	cannotReloadChats map[string]bool
+	lifecycleMu       sync.Mutex
+	lifecycleCtx      context.Context
+	// startedAt is when this daemon's handler was built. A hook report older
+	// than it may predate hooks lost while no daemon was listening.
+	startedAt         time.Time
+	lifecycleCancel   context.CancelFunc
+	lifecycleWG       sync.WaitGroup
+	lifecycleStarted  bool
+	lifecycleStopping bool
+	lifecycleDone     chan struct{}
 }
 
 // New creates the workspace and project handler.
@@ -206,6 +255,8 @@ func New(deps Deps) *Handler {
 	}
 	lifecycleCtx, lifecycleCancel := context.WithCancel(context.Background())
 	h := &Handler{
+		startedAt:                      time.Now().UTC(),
+		repositoryWorktrees:            deps.RepositoryWorktrees,
 		executionWorker:                deps.ExecutionWorker,
 		db:                             deps.DB,
 		resolver:                       deps.Resolver,
@@ -244,6 +295,7 @@ func New(deps Deps) *Handler {
 		workspaceEnrichmentDisabled:    deps.EnrichmentDisabled,
 		workspaceSetupDone:             make(map[string]chan struct{}),
 		workspaceWarmWake:              make(chan struct{}, 1),
+		baseRestoreBudget:              10 * time.Second,
 		workspaceDeleting:              make(map[string]*workspaceDeletion),
 		initialMessages:                make(map[initialMessageKey]initialMessageAttempt),
 		tmuxActivity:                   newTmuxActivityTracker(now),
@@ -263,8 +315,13 @@ func New(deps Deps) *Handler {
 		}
 		h.workspacePRMonitor = workspace.NewPRMonitor(deps.DB, monitorOptions)
 		h.workspacePushedHeadObserver = workspace.NewPushedHeadObserver(
-			deps.DB, monitorOptions,
+			deps.DB, deps.Workspaces, monitorOptions,
 		)
+	}
+	h.idleWake = make(chan struct{}, 1)
+	h.workspaceHeadRefFetchSlots = make(chan struct{}, workspaceHeadRefFetchConcurrency)
+	if h.runtime != nil {
+		h.runtime.SetInputObserver(func(workspaceID string) { h.idle.Load().Typed(workspaceID) })
 	}
 	h.workspaceDiffCache = newWorkspaceDiffCache(lifecycleCtx, workspaceDiffCacheDeps{
 		onReady: func(workspaceID string, revision uint64, version string) {
@@ -294,13 +351,14 @@ func (h *Handler) RevalidateSelectedDiffs() {
 func (h *Handler) enqueueDetailSyncWithCompletion(
 	key string,
 	attrs []any,
+	repo db.Repo, number int,
 	run func(context.Context) error,
 	onSuccess func(context.Context),
 ) bool {
 	if h.enqueueDetailSync == nil {
 		return false
 	}
-	return h.enqueueDetailSync(key, attrs, run, onSuccess)
+	return h.enqueueDetailSync(key, attrs, repo, number, run, onSuccess)
 }
 
 // Register registers workspace and local-project REST operations.
@@ -335,12 +393,15 @@ func (s *Handler) RegisterExecution(api huma.API) {
 	huma.Get(api, "/workspaces/{id}", s.getWorkspace,
 		httpapi.DocumentOperation("get-workspace", "Get workspace", "Workspaces"))
 	huma.Get(api, "/workspaces/{id}/targets", s.listWorkspaceTargets, httpapi.DocumentOperation("list-workspace-targets", "List workspace targets", "Workspaces"))
+	huma.Put(api, "/workspaces/{id}/targets", s.updateWorkspaceTarget, httpapi.DocumentOperation("update-workspace-target", "Track or hide a workspace target", "Workspaces"))
 	huma.Get(api, "/workspaces/{id}/view-state", s.getWorkspaceViewState,
 		httpapi.DocumentOperation("get-workspace-view-state", "Get workspace view state", "Workspaces"))
 	huma.Put(api, "/workspaces/{id}/view-state", s.updateWorkspaceViewState,
 		httpapi.DocumentOperation("update-workspace-view-state", "Update workspace view state", "Workspaces"))
 	huma.Get(api, "/workspaces/{id}/agent-sessions", s.listWorkspaceAgentSessions,
 		httpapi.DocumentOperation("list-workspace-agent-sessions", "List live coding sessions", "Workspaces"))
+	huma.Get(api, "/workspaces/{id}/runtime/acp-sessions", s.listWorkspaceACPSessions,
+		httpapi.DocumentOperation("list-workspace-acp-sessions", "List an ACP agent's sessions in the workspace that a chat can resume", "Workspaces"))
 	huma.Get(api, "/workspaces/{id}/commits", s.getWorkspaceCommits,
 		httpapi.DocumentOperation("get-workspace-commits", "Get workspace commits", "Workspaces"))
 	huma.Get(api, "/workspaces/{id}/diff", s.getWorkspaceDiff,
@@ -421,12 +482,34 @@ func (s *Handler) RegisterExecution(api huma.API) {
 		s.getInitialMessageStatus,
 		httpapi.DocumentOperation("get-workspace-runtime-session-initial-message", "Get initial agent message status", "Workspaces"))
 	huma.Register(api, huma.Operation{
+		OperationID: "get-workspace-chat",
+		Method:      http.MethodGet,
+		Path:        "/workspaces/{id}/runtime/sessions/{session_key}/chat",
+		Summary:     "Get workspace chat",
+		Tags:        []string{"Workspaces"},
+	}, s.getWorkspaceChat)
+	huma.Register(api, huma.Operation{
+		OperationID: "run-workspace-chat-command",
+		Method:      http.MethodPost,
+		Path:        "/workspaces/{id}/runtime/sessions/{session_key}/chat/commands",
+		Summary:     "Run workspace chat command",
+		Tags:        []string{"Workspaces"},
+	}, s.runWorkspaceChatCommand)
+	huma.Register(api, huma.Operation{
+		OperationID: "restore-workspace-chat",
+		Method:      http.MethodPost,
+		Path:        "/workspaces/{id}/runtime/sessions/{session_key}/chat/restore",
+		Summary:     "Restore supervised workspace chat",
+		Tags:        []string{"Workspaces"},
+	}, s.restoreWorkspaceChat)
+	huma.Register(api, huma.Operation{
 		OperationID: "launch-workspace-agent-handoff",
 		Method:      http.MethodPost,
 		Path:        "/workspaces/{id}/runtime/agent-handoffs",
 		Summary:     "Launch an agent with an initial message",
 		Description: "Waits for the workspace to become ready, launches the agent target, " +
-			"and delivers the message as its initial prompt.",
+			"and delivers the message as its initial prompt. With session_key, delivers the " +
+			"message to that live agent session and launches nothing.",
 		Tags: []string{"Workspaces"},
 	}, s.launchWorkspaceAgentHandoff)
 	huma.Register(api, huma.Operation{

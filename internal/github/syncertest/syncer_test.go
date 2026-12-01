@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/db"
@@ -23,6 +23,7 @@ import (
 	"go.kenn.io/forge/internal/testutil/reposeed"
 	"go.kenn.io/forge/platform"
 	platformgithub "go.kenn.io/forge/platform/github"
+	"go.kenn.io/kit/stacktest"
 )
 
 func openTestDB(t *testing.T) *db.DB {
@@ -154,6 +155,14 @@ func (m *mockClient) ListCheckRunsForRef(context.Context, string, string, string
 	return nil, nil
 }
 
+func (m *mockClient) ListAllWorkflowRunsForHeadSHA(context.Context, string, string, string) ([]*gh.WorkflowRun, error) {
+	return nil, nil
+}
+
+func (m *mockClient) GetRequiredChecks(context.Context, string, string, string) (platformgithub.RequiredChecks, error) {
+	return platformgithub.RequiredChecks{}, nil
+}
+
 func (m *mockClient) ListWorkflowRunsForHeadSHA(context.Context, string, string, string) ([]*gh.WorkflowRun, error) {
 	return nil, nil
 }
@@ -219,7 +228,11 @@ func (m *mockClient) DismissReview(context.Context, string, string, int, int64, 
 	return nil, nil
 }
 
-func (m *mockClient) MergePullRequest(context.Context, string, string, int, string, string, string, string) (*gh.PullRequestMergeResult, error) {
+func (m *mockClient) MergePullRequestSync(context.Context, string, string, int, string, string, string, string) (*gh.PullRequestMergeResult, error) {
+	return nil, nil
+}
+
+func (m *mockClient) MergePullRequest(context.Context, string, string, int, string, string, string, string, bool) (*gh.PullRequestMergeResult, error) {
 	return nil, nil
 }
 
@@ -312,7 +325,7 @@ func TestSyncerStopWaitsForRunOnce(t *testing.T) {
 	select {
 	case <-stopped:
 		require.Fail(t, "Stop returned while RunOnce was still in flight")
-	case <-time.After(100 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the in-flight RunOnce keeps Stop blocked until blocked closes
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the in-flight RunOnce keeps Stop blocked until blocked closes
 	}
 
 	close(blocked)
@@ -903,6 +916,7 @@ func TestSyncerAcceptedTriggerQueuesBehindInFlightRun(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			require := require.New(t)
 			database := openTestDB(t)
 			ctx := t.Context()
@@ -972,10 +986,15 @@ func TestSyncerAcceptedTriggerQueuesBehindInFlightRun(t *testing.T) {
 				syncer.Stop()
 			})
 
+			// Each wait spans sync-pipeline work: the start of a pass, or the
+			// rest of the first pass plus the start of the queued one. A
+			// dropped trigger never reaches the second snapshot, so the bound
+			// only has to outlast a slow race-mode pass.
 			syncer.TriggerRun(ctx)
 			select {
 			case <-firstSnapshot:
-			case <-time.After(5 * time.Second):
+			case <-time.After(30 * time.Second):
+				stacktest.Dump(t)
 				require.FailNow("initial sync did not reach the provider snapshot")
 			}
 
@@ -985,7 +1004,8 @@ func TestSyncerAcceptedTriggerQueuesBehindInFlightRun(t *testing.T) {
 
 			select {
 			case <-secondSnapshot:
-			case <-time.After(5 * time.Second):
+			case <-time.After(30 * time.Second):
+				stacktest.Dump(t)
 				require.Fail("accepted trigger did not run after the active sync")
 			}
 			syncer.Stop()

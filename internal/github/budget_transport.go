@@ -24,6 +24,8 @@ type (
 // deltas, so SDK and authentication retries cannot outrun live quota headroom.
 type archiveAttemptAllowance struct {
 	remaining atomic.Int64
+	// liveFloor is the local sync budget this request leaves to live work.
+	liveFloor int
 	provider  *archiveProviderAttemptConfig
 }
 
@@ -42,9 +44,11 @@ type archiveProviderAttemptReservation struct {
 // WithArchiveAttemptAllowance attaches a per-request wire-attempt allowance to
 // ctx alongside the archive-budget marker. Admission sets attempts to the
 // admitted archive cost so the ceiling enforced at admission is also enforced
-// atomically at every wire attempt.
-func WithArchiveAttemptAllowance(ctx context.Context, attempts int) context.Context {
-	allowance := &archiveAttemptAllowance{}
+// atomically at every wire attempt. Live sync spends the same local budget
+// while the request runs, so every attempt also leaves liveFloor of that
+// budget unspent.
+func WithArchiveAttemptAllowance(ctx context.Context, attempts, liveFloor int) context.Context {
+	allowance := &archiveAttemptAllowance{liveFloor: liveFloor}
 	allowance.remaining.Store(int64(attempts))
 	return context.WithValue(ctx, archiveAttemptAllowanceKey{}, allowance)
 }
@@ -153,28 +157,21 @@ func reconcileArchiveProviderAttempt(
 	}
 	actualCost := reservation.cost
 	if observed, ok := rateFromQuotaHeaders(header); ok {
-		observedReset := observed.Reset.UTC()
-		if observedReset.After(reservation.before.ResetAt) ||
-			(observedReset.Equal(reservation.before.ResetAt) &&
-				observed.Remaining <= reservation.before.Remaining) {
-			registry.reconcileArchiveReservation(reservation.quota, observedReset)
+		// A response from the window the attempt was reserved against shows
+		// what the attempt cost. One from any other window does not: that
+		// window's spend belongs to every request it has served. Either way
+		// the provider has counted the attempt in the window that answered,
+		// and the registry has seen that count, so the reservation is done.
+		sameWindow := compareQuotaWindow(
+			observed.Reset.UTC(), reservation.before.ResetAt,
+		) == 0
+		if !sameWindow || observed.Remaining <= reservation.before.Remaining {
+			registry.releaseArchiveReservation(reservation.quota)
 		}
-		switch {
-		case observedReset.Equal(reservation.before.ResetAt) &&
-			observed.Remaining < reservation.before.Remaining:
+		if sameWindow && observed.Remaining < reservation.before.Remaining {
 			actualCost = max(
 				actualCost,
 				reservation.before.Remaining-observed.Remaining,
-			)
-		case observedReset.After(reservation.before.ResetAt):
-			actualCost = max(
-				actualCost,
-				observed.Limit-observed.Remaining,
-			)
-			registry.raiseAttemptCost(
-				reservation.quota.key.quotaKey,
-				observedReset,
-				actualCost,
 			)
 		}
 	}
@@ -290,12 +287,17 @@ func (t *budgetTransport) RoundTrip(
 	if archive && archiveAttemptProviderReserved(req.Context()) {
 		counted = false
 	}
+	kind := syncSpendKind(req.Context())
 	var window BudgetWindow
 	if counted {
+		liveFloor := 0
+		if allowance, ok := req.Context().Value(archiveAttemptAllowanceKey{}).(*archiveAttemptAllowance); ok {
+			liveFloor = allowance.liveFloor
+		}
 		var reserved bool
 		var resetAt time.Time
 		window, reserved, resetAt = t.budget.trySpendForTransport(
-			1, archive, IsEssentialSyncBudgetContext(req.Context()),
+			1, kind, IsEssentialSyncBudgetContext(req.Context()), liveFloor,
 		)
 		if !reserved {
 			return nil, newSyncBudgetExhaustedError(resetAt)
@@ -303,11 +305,7 @@ func (t *budgetTransport) RoundTrip(
 	}
 	resp, err := t.base.RoundTrip(req)
 	if counted && resp != nil && resp.StatusCode == http.StatusNotModified {
-		if archive {
-			t.budget.RefundArchive(window, 1)
-		} else {
-			t.budget.Refund(window, 1)
-		}
+		t.budget.refundKind(window, 1, kind)
 	}
 	return resp, err
 }

@@ -1,5 +1,9 @@
 <script lang="ts">
-  import { Modal, SelectDropdown, Spinner, type SelectDropdownOption } from "@kenn-io/kit-ui";
+  import type { WorkspaceTab } from "../../app/tab-title.svelte.js";
+  import ErrorShown from "../shared/ErrorShown.svelte";
+  import { reportWorkspaceOpenError, reportWorkspaceOpened } from "../../app/telemetry.js";
+  import { documentVisible } from "../../browser/document-visible.svelte.js";
+  import { Modal, overlayScrollbars, SelectDropdown, Spinner, type SelectDropdownOption } from "@kenn-io/kit-ui";
   import ArrowDownIcon from "@lucide/svelte/icons/arrow-down";
   import MobileNavMenu from "./MobileNavMenu.svelte";
   import ArrowLeftIcon from "@lucide/svelte/icons/arrow-left";
@@ -12,17 +16,21 @@
   import MoreHorizontalIcon from "@lucide/svelte/icons/ellipsis";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
+  import SendIcon from "@lucide/svelte/icons/send";
   import SpaceIcon from "@lucide/svelte/icons/space";
   import SquareIcon from "@lucide/svelte/icons/square";
+  import Trash2Icon from "@lucide/svelte/icons/trash-2";
+  import ZapIcon from "@lucide/svelte/icons/zap";
   import { Deferred, Effect, Option, Stream } from "effect";
   import { tick, untrack } from "svelte";
-  import type { RuntimeSession, TerminalSettings as TerminalSettingsType } from "../../api/types.js";
+  import type { QuickAction, RuntimeSession, TerminalSettings as TerminalSettingsType } from "../../api/types.js";
   import { apiErrorMessage } from "../../api/runtime.js";
   import { ApiProblemError } from "../../api/effect-errors.js";
   import { ProblemCodes } from "../../api/problems.js";
   import {
     workspaceSessionWebSocketPath,
     workspaceTmuxWebSocketPath,
+    workspaceBaseSessionKey,
     type WorkspaceRuntimeState,
   } from "../../api/workspace-runtime.js";
   import { getAppRuntime } from "../../app/runtime-context.js";
@@ -38,6 +46,14 @@
     pendingWorkspaceLaunch,
     type WorkspaceLaunchClaim,
   } from "../../stores/workspace-create-pending.svelte.js";
+  import {
+    quickActionLaunches,
+    quickActionTarget,
+    quickActionWorkspaceKey,
+    runQuickActionInSession,
+    runWorkspaceQuickAction,
+    sortQuickActionsByLabel,
+  } from "../../stores/workspace-quick-actions.js";
   import { showFlash } from "../../stores/flash.svelte.js";
   import { pushModalFrame } from "../../stores/keyboard/modal-stack.svelte.js";
   import {
@@ -48,6 +64,7 @@
     requestSessionFocus,
     sendSessionKey,
     sendSessionPastedInput,
+    sendSessionPrompt,
     sessionHostKey,
     type SessionHostKey,
   } from "../../stores/session-host.svelte.js";
@@ -70,6 +87,10 @@
     mobileWorkspaceIdentity,
     mobileWorkspaceLinkedItem,
   } from "./mobile-workspace-detail.js";
+  import { deleteMobileWorkspace } from "./mobile-workspace-delete.js";
+  import { mobileWorkspaceDisplayName } from "./mobile-workspace-list.js";
+  import { workspaceItemAccent, workspaceItemState } from "../terminal/workspace-item-state.js";
+  import { sortLaunchTargets } from "../terminal/launchTargets.js";
   import {
     loadMobileWorkspaceSession,
     saveMobileWorkspaceSession,
@@ -77,6 +98,7 @@
   } from "./mobile-workspace-session.js";
 
   interface Props {
+    onWorkspaceTabChange?: (workspace: WorkspaceTab | null) => void;
     workspaceId: string;
     hostKey?: string | undefined;
     visible?: boolean;
@@ -95,7 +117,7 @@
     runtimeSession: RuntimeSession | null;
   }
 
-  let { workspaceId, hostKey = undefined, visible = true, onBack, onMissing, onOpenItem }: Props = $props();
+  let { workspaceId, hostKey = undefined, visible = true, onBack, onMissing, onOpenItem, onWorkspaceTabChange }: Props = $props();
   const appRuntime = getAppRuntime();
   const { events: eventsStore, settings: settingsStore } = getStores();
   const runtimeOwner = makeWorkspaceRuntimeOwner("mobile-workspace");
@@ -103,18 +125,39 @@
   let queuedLaunchRead: symbol | undefined;
 
   let workspace = $state.raw<WorkspaceDetail | null>(null);
+  $effect(() => {
+    onWorkspaceTabChange?.(workspace
+    ? { hostKey: workspace.fleet_host_key, id: workspace.id, name: mobileWorkspaceDisplayName(workspace) } : null);
+    return () => onWorkspaceTabChange?.(null);
+  });
+  const usableWorkspace = $derived(
+    workspace?.id === workspaceId && workspace.fleet_host_key === hostKey &&
+    workspace.status !== "deleting" && workspace.status !== "deletion_failed" &&
+    !isWorkspaceDeletionPending(workspaceId, hostKey) && !(hostKey === undefined && isWorkspaceIdDeleted(workspaceId))
+      ? workspace : null,
+  );
+  $effect(() => {
+    if (visible && documentVisible() && usableWorkspace) {
+      reportWorkspaceOpened(appRuntime, usableWorkspace.item_type);
+    }
+  });
   let workspaceReadinessGeneration = 0;
   let runtime = $state.raw<WorkspaceRuntimeState | null>(null);
   let selectedSessionKey = $state<string | null>(null);
   let provisionalBaseSelection = false;
   let ownedHostKeys: SessionHostKey[] = [];
+  let runtimeErrorAttempt = $state(0);
   let loadError = $state<string | null>(null);
   let runtimeError = $state<string | null>(null);
   let launchingTarget = $state<string | null>(null);
   let stoppingSession = $state<string | null>(null);
   let retryingSetup = $state(false);
   let stopSession = $state.raw<RuntimeSession | null>(null);
+  let deleteConfirmOpen = $state(false);
+  let deleteForce = $state(false);
+  let deletingWorkspace = $state(false);
   let launchSheetOpen = $state(false);
+  let quickActionsSheetOpen = $state(false);
   let terminalOptionsOpen = $state(false);
   let terminalOptionsSaving = $state(false);
   let terminalSettingsDialogOpen = $state(false);
@@ -128,7 +171,7 @@
 
   const sessions = $derived(mobileTerminalSessions(runtime, workspace));
   const launchTargets = $derived(runtime?.launch_targets ?? []);
-  const availableLaunchTargets = $derived(launchTargets.filter((target) => target.available));
+  const availableLaunchTargets = $derived(sortLaunchTargets(launchTargets.filter((target) => target.available)));
   const sessionOptions = $derived<SelectDropdownOption[]>(
     sessions.map((session) => ({ value: session.key, label: session.label })),
   );
@@ -139,7 +182,17 @@
     selectedSession ? pooledHostKey(selectedSession) : null,
   );
   const pendingLaunch = $derived(pendingWorkspaceLaunch(workspaceId, hostKey));
+  const quickActionLaunch = $derived(quickActionLaunches.get(quickActionWorkspaceKey(workspaceId, hostKey)));
+  const quickActionBusy = $derived(quickActionLaunches.has(quickActionWorkspaceKey(workspaceId, hostKey)));
+  const supportsHandoff = $derived(hostKey === undefined || hostKey.startsWith("devbox:"));
+  const sortedQuickActions = $derived(sortQuickActionsByLabel(settingsStore.getQuickActions()));
+  const startingTargetKey = $derived(pendingLaunch?.targetKey ?? quickActionLaunch?.targetKey ?? launchingTarget);
+  const startingTargetLabel = $derived(launchTargets.find((target) => target.key === startingTargetKey)?.label ?? startingTargetKey);
+  let sessionSelectionExplicit = $state(false);
+  const showLaunchProgress = $derived(startingTargetKey !== null && startingTargetKey !== undefined &&
+    !selectedSession?.runtimeSession && !sessionSelectionExplicit);
   const linkedItem = $derived(workspace ? mobileWorkspaceLinkedItem(workspace) : null);
+  const linkedItemAccent = $derived(workspace && linkedItem ? workspaceItemAccent[workspaceItemState(workspace, linkedItem.itemType)] : undefined);
   const workspaceIdentity = $derived(
     workspace
       ? mobileWorkspaceIdentity(workspace, hostKey)
@@ -150,10 +203,6 @@
 
   function target(): WorkspaceRuntimeTarget {
     return { workspaceId, ...(hostKey === undefined ? {} : { hostKey }) };
-  }
-
-  function baseSessionKey(id: string): string {
-    return `${id}:@workspace`;
   }
 
   function mobileTerminalSessions(
@@ -173,7 +222,7 @@
     return [
       ...launched,
       {
-        key: baseSessionKey(detail.id),
+        key: workspaceBaseSessionKey(detail.id),
         label: "Workspace",
         status: "running",
         generation: detail.created_at,
@@ -185,6 +234,30 @@
   }
 
   const selectedChat = $derived(selectedSession?.runtimeSession?.kind === "acp");
+  // Shells never take quick-action prompts as input; an ACP chat (even parked,
+  // since its first message starts its agent) or a running terminal agent does.
+  const quickActionTargetSession = $derived.by((): RuntimeSession | null => {
+    const session = selectedSession?.runtimeSession;
+    if (!session) return null;
+    if (session.kind === "acp") {
+      return session.status === "running" || session.status === "parked" ? session : null;
+    }
+    if (session.kind === "agent" && session.status === "running" && supportsHandoff) {
+      return session;
+    }
+    return null;
+  });
+  const visibleQuickActions = $derived(
+    quickActionTargetSession !== null
+      ? sortedQuickActions
+      : supportsHandoff
+        ? sortedQuickActions.filter((action) => quickActionTarget(action, launchTargets)?.available === true)
+        : [],
+  );
+
+  function quickActionPromptPreview(prompt: string): string {
+    return prompt.split(/\r?\n|\r/).map((line) => line.trim()).find((line) => line !== "") ?? "";
+  }
 
   function pooledHostKey(session: MobileTerminalSession): SessionHostKey {
     return sessionHostKey(workspaceId, hostKey, session.key, session.generation);
@@ -217,6 +290,7 @@
         kind: session.runtimeSession?.kind,
         label: session.label,
         cursorWheelInput: session.cursorWheelInput,
+        reconnectOnExit: session.runtimeSession === null,
       });
     }
     for (const key of ownedHostKeys) {
@@ -301,17 +375,15 @@
       pending?.phase !== "queued" || isWorkspaceDeletionPending(workspaceId, hostKey) ||
       (hostKey === undefined && isWorkspaceIdDeleted(workspaceId))
     ) return;
-    if (next.sessions.length > 0) {
+    if (pending.origin === "create" && next.sessions.length > 0) {
       discardWorkspaceLaunch(workspaceId, hostKey);
       return;
     }
     const launchTarget = next.launch_targets.find((candidate) => candidate.key === pending.targetKey);
     if (!launchTarget || (launchTarget.kind !== "agent" && launchTarget.kind !== "acp") || !launchTarget.available) {
       if (discardWorkspaceLaunch(workspaceId, hostKey) !== null) {
-        showFlash(
-          `Agent "${pending.targetKey}" could not launch: ${launchTarget?.disabled_reason ?? "not available"}`,
-          { tone: "danger" },
-        );
+        showFlash(`Agent "${pending.targetKey}" could not launch: ${launchTarget?.disabled_reason ?? "not available"}`, { tone: "danger" });
+        reportWorkspaceOpenError(appRuntime);
       }
       return;
     }
@@ -324,7 +396,12 @@
     if (session) requestSessionFocus(pooledHostKey(session), { soft: true });
   }
 
-  function readRuntime(force = false) {
+  // The page stays mounted behind other routes, so only a shown page views.
+  function viewingNow(): boolean {
+    return visible && document.visibilityState === "visible";
+  }
+
+  function readRuntime(force = false, viewing = false) {
     const id = workspaceId;
     const activeHostKey = hostKey;
     const admission =
@@ -334,7 +411,7 @@
     return Effect.gen(function* () {
       if (admission !== undefined) queuedLaunchRead = admission;
       const workflow = yield* WorkspaceRuntimeWorkflow;
-      const result = yield* workflow.read(runtimeOwner, id, activeHostKey, { force });
+      const result = yield* workflow.read(runtimeOwner, id, activeHostKey, { force, viewing });
       if (Option.isSome(result) && workspaceId === id && hostKey === activeHostKey) {
         yield* Effect.sync(() => {
           applyRuntime(result.value);
@@ -349,6 +426,7 @@
             handleWorkspaceMissing();
             return;
           }
+          if (force) runtimeErrorAttempt += 1;
           runtimeError = failureMessage(failure, "Runtime unavailable");
         }),
       ),
@@ -358,7 +436,9 @@
     );
   }
 
-  function loadWorkspace() {
+  // Background reloads only refresh metadata for a terminal already on
+  // screen, so a transient failure keeps that terminal instead of replacing it.
+  function loadWorkspace({ background = false }: { background?: boolean } = {}) {
     const id = workspaceId;
     const activeHostKey = hostKey;
     return Effect.gen(function* () {
@@ -380,6 +460,7 @@
             handleWorkspaceMissing();
             return;
           }
+          if (background && workspace?.id === id && workspace.fleet_host_key === activeHostKey) return;
           loadError = failureMessage(failure, hostKey ? "Fleet workspace unavailable" : "Workspace unavailable");
         }),
       ),
@@ -391,7 +472,7 @@
       loadWorkspace(),
       // A queued launch needs its runtime read after setup is ready. That same
       // response supplies admission and the workflow's lost-response baseline.
-      pendingWorkspaceLaunch(workspaceId, hostKey)?.phase === "queued" ? Effect.void : readRuntime(),
+      pendingWorkspaceLaunch(workspaceId, hostKey)?.phase === "queued" ? Effect.void : readRuntime(false, viewingNow()),
     ], { concurrency: "unbounded", discard: true });
   }
 
@@ -461,7 +542,9 @@
     state: Extract<WorkspaceRuntimeMutationState, { kind: "failed" | "uncertain" }>,
     fallback: string,
   ): void {
-    showFlash(failureMessage(state.error, fallback), { tone: "danger" });
+    const message = failureMessage(state.error, fallback);
+    showFlash(message, { tone: "danger" });
+    if (state.operation === "Launch") reportWorkspaceOpenError(appRuntime);
   }
 
   function requestRuntimeRefresh(): void {
@@ -475,7 +558,7 @@
   function refreshWorkspaceState() {
     return Effect.gen(function* () {
       if (workspace?.status !== "ready") yield* loadWorkspace();
-      if (workspace?.status === "ready") yield* readRuntime();
+      if (workspace?.status === "ready") yield* readRuntime(false, viewingNow());
     });
   }
 
@@ -501,11 +584,13 @@
 
   function selectSession(sessionKey: string): void {
     provisionalBaseSelection = false;
+    sessionSelectionExplicit = true;
     selectedSessionKey = sessionKey;
     composedInput = "";
     inputError = null;
     composerOpen = false;
     specialKeysOpen = false;
+    quickActionsSheetOpen = false;
     terminalOptionsOpen = false;
     saveMobileWorkspaceSession(workspaceId, hostKey, selectedSessionKey);
     requestSessionFocusForSelection();
@@ -622,6 +707,7 @@
           launchingTarget = null;
           if (launchClaim) failWorkspaceLaunch(launchClaim);
           showFlash(failureMessage(failure, "Launch failed"), { tone: "danger" });
+          reportWorkspaceOpenError(appRuntime);
         },
       },
     );
@@ -647,6 +733,7 @@
           onExpired: Effect.sync(() => {
             if (workspaceId === launchClaim.workspaceId && hostKey === launchClaim.workspaceHostKey) {
               showFlash(`${label} launched, but its session did not become available`, { tone: "danger" });
+              reportWorkspaceOpenError(appRuntime);
             }
           }),
         });
@@ -678,6 +765,41 @@
     launchSheetOpen = true;
   }
 
+  function openQuickActionsSheet(): void {
+    if (terminalOptionsSaving) return;
+    terminalOptionsOpen = false;
+    quickActionsSheetOpen = true;
+  }
+
+  function sendQuickActionToCurrentSession(action: QuickAction): void {
+    const session = quickActionTargetSession;
+    if (!session || !usableWorkspace || !selectedHostKey) return;
+    quickActionsSheetOpen = false;
+    if (session.kind === "acp") {
+      if (!sendSessionPrompt(selectedHostKey, action.prompt)) {
+        showFlash(`"${action.label}" was not sent: ${session.label} is not connected.`, { tone: "danger" });
+      }
+      return;
+    }
+    const id = workspaceId;
+    const activeHostKey = hostKey;
+    const targetHostKey = selectedHostKey;
+    runQuickActionInSession(appRuntime, id, action, session, activeHostKey, () => {
+      if (workspaceId === id && hostKey === activeHostKey && selectedHostKey === targetHostKey) {
+        requestSessionFocus(targetHostKey, { soft: true });
+      }
+    });
+  }
+
+  function launchQuickAction(action: QuickAction): void {
+    if (
+      !usableWorkspace || !supportsHandoff || quickActionBusy ||
+      launchingTarget !== null || stoppingSession !== null || pendingLaunch !== null
+    ) return;
+    quickActionsSheetOpen = false;
+    runWorkspaceQuickAction(appRuntime, workspaceId, usableWorkspace.item_type, action, hostKey);
+  }
+
   function promptStopSelectedSession(): void {
     if (selectedSession?.runtimeSession && !stoppingSession && !launchingTarget) {
       terminalOptionsOpen = false;
@@ -705,6 +827,57 @@
     );
   }
 
+  function promptDeleteWorkspace(): void {
+    if (!usableWorkspace || deletingWorkspace) return;
+    terminalOptionsOpen = false;
+    deleteForce = false;
+    deleteConfirmOpen = true;
+  }
+
+  function closeDeleteConfirmation(): void {
+    if (deletingWorkspace) return;
+    deleteConfirmOpen = false;
+    deleteForce = false;
+  }
+
+  // A successful delete publishes the deletion, which replaces this route
+  // with the workspace list.
+  function confirmDeleteWorkspace(): void {
+    const current = usableWorkspace;
+    if (!current || deletingWorkspace) return;
+    const force = deleteForce;
+    deletingWorkspace = true;
+    appRuntime.runCommand(
+      deleteMobileWorkspace(current, force).pipe(
+        Effect.tap(() =>
+          Effect.sync(() => {
+            deleteConfirmOpen = false;
+            deleteForce = false;
+          }),
+        ),
+        Effect.ensuring(
+          Effect.sync(() => {
+            deletingWorkspace = false;
+          }),
+        ),
+      ),
+      {
+        operation: "delete mobile workspace",
+        safeContext: { workspaceId: current.id, remote: Boolean(hostKey) },
+        onFailure: (failure) => {
+          const problem = failure instanceof ApiProblemError ? failure.problem : undefined;
+          if (!force && problem?.code === ProblemCodes.worktreeDirty) {
+            deleteForce = true;
+            return;
+          }
+          deleteConfirmOpen = false;
+          deleteForce = false;
+          showFlash(failureMessage(failure, "Delete failed."), { tone: "danger" });
+        },
+      },
+    );
+  }
+
   $effect(() => {
     if (
       workspace?.id !== workspaceId || workspace.fleet_host_key !== hostKey || workspace.status !== "ready" ||
@@ -714,6 +887,39 @@
       (hostKey === undefined && isWorkspaceIdDeleted(workspaceId))) return;
     untrack(() => {
       if (queuedLaunchRead === undefined) requestRuntimeRefresh();
+    });
+  });
+
+  $effect(() => {
+    const session = quickActionLaunch?.session;
+    const current = runtime ?? { launch_targets: [], sessions: [] };
+    if (
+      !session || workspace?.id !== workspaceId || workspace.fleet_host_key !== hostKey || workspace.status !== "ready"
+    ) return;
+    untrack(() => {
+      selectedSessionKey = session.key;
+      provisionalBaseSelection = false;
+      applyRuntime({ ...current, sessions: [...current.sessions.filter((candidate) => candidate.key !== session.key), session] }, false);
+      quickActionLaunches.delete(quickActionWorkspaceKey(workspaceId, hostKey));
+      requestRuntimeRefresh();
+    });
+  });
+
+  // Item changes are skipped while the retained page is hidden.
+  let wasVisible = untrack(() => visible);
+  $effect(() => {
+    const shown = visible && !wasVisible;
+    wasVisible = visible;
+    if (!shown) return;
+    // Cleanup cancels a pending reload so a late reply cannot reclaim
+    // released sessions or navigate away from the next page.
+    return untrack(() => {
+      if (workspace?.id !== workspaceId) return;
+      return appRuntime.runCommand(loadWorkspace({ background: true }), {
+        operation: "reload shown mobile workspace",
+        safeContext: { workspaceId, remote: Boolean(hostKey) },
+        onFailure: () => undefined,
+      }).interrupt;
     });
   });
 
@@ -728,6 +934,11 @@
   });
 
   $effect(() => {
+    if (!quickActionsSheetOpen) return;
+    return untrack(() => pushModalFrame("mobile-workspace-quick-actions", []));
+  });
+
+  $effect(() => {
     const activeWorkspaceId = workspaceId;
     const activeHostKey = hostKey;
     const activeTarget: WorkspaceRuntimeTarget = {
@@ -735,8 +946,10 @@
       ...(activeHostKey === undefined ? {} : { hostKey: activeHostKey }),
     };
     workspaceReadinessGeneration += 1;
+    sessionSelectionExplicit = false;
     workspace = null;
     runtime = null;
+    launchingTarget = null;
     selectedSessionKey = loadMobileWorkspaceSession(activeWorkspaceId, activeHostKey);
     provisionalBaseSelection = false;
     loadError = null;
@@ -746,10 +959,13 @@
     composerOpen = false;
     specialKeysOpen = false;
     launchSheetOpen = false;
+    quickActionsSheetOpen = false;
     terminalOptionsOpen = false;
     terminalOptionsSaving = false;
     terminalSettingsDialogOpen = false;
     retryingSetup = false;
+    deleteConfirmOpen = false;
+    deleteForce = false;
     releaseOwnedSessions();
 
     const execution = untrack(() =>
@@ -794,8 +1010,15 @@
                     }
                   }).pipe(Effect.andThen(loadWorkspace()), Effect.forkChild, Effect.asVoid);
                 }
-                return event._tag === "ReconnectStale"
-                  ? loadWorkspaceAndRuntime().pipe(Effect.forkChild, Effect.asVoid)
+                if (event._tag === "ReconnectStale") {
+                  return loadWorkspaceAndRuntime().pipe(Effect.forkChild, Effect.asVoid);
+                }
+                // The linked-item pill colors by PR state, and the poll skips
+                // detail once ready. A hidden page reloads when shown again.
+                const itemMayHaveChanged = event._tag === "ItemDataChanged" ||
+                  (event._tag === "Associated" && event.workspaceId === activeWorkspaceId);
+                return itemMayHaveChanged && visible
+                  ? loadWorkspace({ background: true }).pipe(Effect.forkChild, Effect.asVoid)
                   : Effect.void;
               })),
               { startImmediately: true },
@@ -860,12 +1083,9 @@
         <button
           type="button"
           class="mobile-workspace-terminal__item"
-          aria-label={hostKey
-            ? `Linked ${linkedItem.itemType === "pr" ? "PR" : "issue"} #${linkedItem.number} unavailable for Fleet workspace`
-            : `Open linked ${linkedItem.itemType === "pr" ? "PR" : "issue"} #${linkedItem.number}`}
+          style:--item-accent={linkedItemAccent}
+          aria-label={`Open linked ${linkedItem.itemType === "pr" ? "PR" : "issue"} #${linkedItem.number}`}
           onclick={onOpenItem}
-          disabled={hostKey !== undefined}
-          title={hostKey ? "Linked item details are not available for Fleet workspaces" : undefined}
         >#{linkedItem.number}</button>
       {/if}
       <button
@@ -883,9 +1103,10 @@
   </header>
 
   {#if loadError}
+    <ErrorShown kind="workspace_opened" scope={quickActionWorkspaceKey(workspaceId, hostKey)} shown={visible} />
     <div class="mobile-workspace-terminal__state error">
       <strong>{hostKey ? `Fleet · ${hostKey}` : "Workspace unavailable"}</strong>
-      <span>{loadError}</span>
+      <span class="mobile-workspace-terminal__detail" {@attach overlayScrollbars({ axis: "y" })}>{loadError}</span>
       <button type="button" onclick={() => {
         loadError = null;
         appRuntime.runCommand(loadWorkspaceAndRuntime(), {
@@ -906,19 +1127,29 @@
           : workspace.status === "deletion_failed"
             ? "Workspace deletion failed"
             : "Workspace setup failed"}</strong>
-      {#if workspace.error_message}<span>{workspace.error_message}</span>{/if}
-      {#if runtimeError}<span>{runtimeError}</span>{/if}
+      {#if workspace.status === "creating" && startingTargetKey}
+        <Spinner size={18} /><span role="status">Preparing worktree…</span>
+      {/if}
+      {#if workspace.error_message}<span class="mobile-workspace-terminal__detail" {@attach overlayScrollbars({ axis: "y" })}>{workspace.error_message}</span>{/if}
+      {#if runtimeError}<span class="mobile-workspace-terminal__detail" {@attach overlayScrollbars({ axis: "y" })}>{runtimeError}</span>{/if}
       {#if workspace.status === "error"}
+        {#if !retryingSetup}<ErrorShown kind="workspace_opened" scope={quickActionWorkspaceKey(workspaceId, hostKey)} shown={visible} />{/if}
         <button type="button" disabled={retryingSetup} onclick={retryWorkspaceSetup}>
           {#if retryingSetup}<Spinner size={16} />{:else}<RefreshCwIcon size="18" aria-hidden="true" />{/if}
           Retry
         </button>
       {/if}
     </div>
+  {:else if showLaunchProgress && !runtimeError}
+    <div class="mobile-workspace-terminal__state" role="status">
+      <Spinner size={18} /><strong>Starting {startingTargetLabel}…</strong>
+      <span>Worktree ready. Waiting for the agent session.</span>
+    </div>
   {:else if !runtime && !runtimeError && !selectedHostKey}
     <div class="mobile-workspace-terminal__state"><Spinner size={18} /><span>Loading terminal sessions…</span></div>
   {:else if runtimeError && !runtime && !selectedHostKey}
     <div class="mobile-workspace-terminal__state error">
+      <ErrorShown kind="workspace_opened" scope={`${quickActionWorkspaceKey(workspaceId, hostKey)}:runtime:${runtimeErrorAttempt}`} shown={visible} />
       <strong>Terminal runtime unavailable</strong><span>{runtimeError}</span>
       <button type="button" onclick={requestRuntimeRefresh}><RefreshCwIcon size="18" aria-hidden="true" />Reconnect</button>
     </div>
@@ -926,6 +1157,7 @@
     <div class="mobile-workspace-terminal__stage" aria-label={`Selected terminal: ${selectedSession?.label ?? "Terminal"}`}>
       {#if runtimeError}
         <div class="mobile-workspace-terminal__runtime-error" role="status">
+          <ErrorShown kind="workspace_opened" scope={`${quickActionWorkspaceKey(workspaceId, hostKey)}:runtime:${runtimeErrorAttempt}`} shown={visible} />
           <span><strong>Runtime sessions unavailable</strong><small>{runtimeError}</small></span>
           <button type="button" aria-label="Retry runtime sessions" onclick={requestRuntimeRefresh}>
             <RefreshCwIcon size="16" aria-hidden="true" />Retry
@@ -954,7 +1186,7 @@
             <ChevronDownIcon size="16" aria-hidden="true" />
           </button>
           {#if specialKeysOpen}
-            <div class="mobile-workspace-terminal__special-keys" role="group" aria-label="Special terminal keys">
+            <div class="mobile-workspace-terminal__special-keys" role="group" aria-label="Special terminal keys" {@attach overlayScrollbars({ axis: "x", visibility: "never" })}>
               <button type="button" aria-label="Escape" onclick={() => sendSpecialKey("Escape")}>Esc</button>
               <button type="button" onclick={() => sendSpecialKey("Tab")}>Tab</button>
               <button type="button" aria-label="Arrow left" onclick={() => sendSpecialKey("ArrowLeft")}>
@@ -1047,6 +1279,24 @@
           <span><PlusIcon size="18" strokeWidth="2" aria-hidden="true" />{selectedChat ? "New session" : "New terminal"}</span>
           <small>Launch a shell or configured agent.</small>
         </button>
+        {#if visibleQuickActions.length > 0}
+          <button
+            type="button"
+            disabled={terminalOptionsSaving || (quickActionTargetSession === null && (quickActionBusy || launchingTarget !== null || stoppingSession !== null || pendingLaunch !== null))}
+            onclick={openQuickActionsSheet}
+          >
+            <span><ZapIcon size="18" strokeWidth="2" aria-hidden="true" />Quick actions</span>
+            <small>
+              {#if quickActionTargetSession && supportsHandoff}
+                Send a prompt to {quickActionTargetSession.label} or launch a new session.
+              {:else if quickActionTargetSession}
+                Send a prompt to {quickActionTargetSession.label}.
+              {:else}
+                Launch an agent with a preset prompt.
+              {/if}
+            </small>
+          </button>
+        {/if}
       </div>
 
       {#if selectedSession?.runtimeSession}
@@ -1061,6 +1311,20 @@
             {selectedChat ? "Stop chat…" : "Stop terminal…"}
           </button>
           <small>Terminates the process running in {selectedSession.runtimeSession.label}.</small>
+        </div>
+      {/if}
+
+      {#if usableWorkspace}
+        <div class="mobile-terminal-options-sheet__danger">
+          <button
+            type="button"
+            disabled={terminalOptionsSaving || deletingWorkspace || stoppingSession !== null || launchingTarget !== null}
+            onclick={promptDeleteWorkspace}
+          >
+            <Trash2Icon size="17" strokeWidth="2" aria-hidden="true" />
+            Delete workspace…
+          </button>
+          <small>Removes the worktree and every session in this workspace.</small>
         </div>
       {/if}
 
@@ -1111,6 +1375,81 @@
   </Modal>
 {/if}
 
+{#if quickActionsSheetOpen}
+  <Modal
+    title="Quick actions"
+    ariaLabel="Quick actions"
+    closeLabel="Close quick actions"
+    width="min(100%, 38rem)"
+    maxWidth="100%"
+    onclose={() => (quickActionsSheetOpen = false)}
+  >
+    <div class="mobile-terminal-sheet">
+      {#if quickActionTargetSession}
+        <p class="mobile-terminal-sheet__hint">
+          {#if supportsHandoff}
+            Send to {quickActionTargetSession.label}, or launch a new session.
+          {:else}
+            Send to {quickActionTargetSession.label}.
+          {/if}
+        </p>
+      {:else}
+        <small class="mobile-terminal-sheet__branch">{workspace?.git_head_ref ?? workspaceId}</small>
+      {/if}
+      <div class="mobile-terminal-sheet__targets">
+        {#each visibleQuickActions as action (action.label)}
+          {@const target = quickActionTarget(action, launchTargets)}
+          {@const preview = quickActionPromptPreview(action.prompt)}
+          {#if quickActionTargetSession}
+            <div class="mobile-terminal-sheet__quick-row">
+              <button
+                type="button"
+                class="mobile-terminal-sheet__quick-send"
+                aria-label={`Send ${action.label} to ${quickActionTargetSession.label}`}
+                disabled={!usableWorkspace}
+                onclick={() => sendQuickActionToCurrentSession(action)}
+              >
+                <strong>
+                  <SendIcon size="15" strokeWidth="2" aria-hidden="true" />
+                  <span>{action.label}</span>
+                </strong>
+                {#if preview}<small>{preview}</small>{/if}
+              </button>
+              {#if supportsHandoff && target?.available}
+                <button
+                  type="button"
+                  class="mobile-terminal-sheet__quick-launch"
+                  aria-label={`Launch ${action.label} in new ${target.label} session`}
+                  title={`Launch new ${target.label} session`}
+                  disabled={!usableWorkspace || quickActionBusy || launchingTarget !== null || stoppingSession !== null || pendingLaunch !== null}
+                  onclick={() => launchQuickAction(action)}
+                >
+                  <PlusIcon size="13" strokeWidth="2.2" aria-hidden="true" />
+                  <LaunchTargetName {target} label={target.label} iconSize={14} fallbackIcon loading={quickActionLaunch?.targetKey === action.agent} />
+                </button>
+              {/if}
+            </div>
+          {:else if target}
+            <button
+              type="button"
+              aria-label={action.label}
+              disabled={!usableWorkspace || quickActionBusy || launchingTarget !== null || stoppingSession !== null || pendingLaunch !== null}
+              onclick={() => launchQuickAction(action)}
+            >
+              <span>
+                <strong><LaunchTargetName {target} label={action.label} iconSize={16} fallbackIcon /></strong>
+                <small>{preview ? `${target.label} · ${preview}` : target.label}</small>
+              </span>
+              {#if quickActionLaunch?.targetKey === action.agent}<Spinner size={16} />{:else}<PlusIcon size="18" aria-hidden="true" />{/if}
+            </button>
+          {/if}
+        {/each}
+        {#if visibleQuickActions.length === 0}<p>No quick actions are available for this workspace.</p>{/if}
+      </div>
+    </div>
+  </Modal>
+{/if}
+
 <ConfirmDialog
   open={stopSession !== null}
   title={selectedChat ? "Stop chat?" : "Stop terminal?"}
@@ -1123,6 +1462,22 @@
   frameId="mobile-workspace-stop-terminal"
   onCancel={() => (stopSession = null)}
   onConfirm={stopSelectedSession}
+/>
+
+<ConfirmDialog
+  open={deleteConfirmOpen}
+  title={deleteForce ? "Force delete workspace?" : "Delete workspace?"}
+  message={workspace ? `Delete workspace "${mobileWorkspaceDisplayName(workspace)}"?` : ""}
+  hint={deleteForce
+    ? "This discards uncommitted changes and removes the managed worktree and runtime sessions."
+    : "This removes its managed worktree and runtime sessions."}
+  confirmLabel={deleteForce ? "Force delete workspace" : "Delete workspace"}
+  pendingLabel="Deleting…"
+  busy={deletingWorkspace}
+  tone="danger"
+  frameId="mobile-workspace-terminal-delete"
+  onCancel={closeDeleteConfirmation}
+  onConfirm={confirmDeleteWorkspace}
 />
 
 <style>
@@ -1140,8 +1495,7 @@
   .mobile-workspace-terminal__identity strong { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .mobile-workspace-terminal__identity strong { color: var(--text-primary); font-size: var(--font-size-md); }
   .mobile-workspace-terminal__actions { display: flex; gap: 0.375rem; }
-  .mobile-workspace-terminal__item { min-width: auto !important; min-height: 2rem !important; color: var(--text-on-accent) !important; border-color: var(--accent-green) !important; background: var(--accent-green) !important; font-family: var(--font-mono) !important; font-weight: 700 !important; }
-  .mobile-workspace-terminal__item:disabled { cursor: not-allowed; opacity: var(--opacity-disabled); }
+  .mobile-workspace-terminal__item { min-width: auto !important; min-height: 2rem !important; color: color-mix(in srgb, var(--item-accent) 25%, var(--bubble-ink)) !important; border-color: color-mix(in srgb, var(--item-accent) 70%, #ffffff) !important; background: color-mix(in srgb, var(--item-accent) 70%, #ffffff) !important; font-family: var(--font-mono) !important; font-weight: 700 !important; }
   .mobile-workspace-terminal__stage { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; background: var(--terminal-bg, var(--bg-primary)); }
   .mobile-workspace-terminal__runtime-error { display: flex; align-items: center; justify-content: space-between; gap: 0.75rem; padding: 0.5rem 0.75rem; color: var(--text-secondary); border-bottom: thin solid var(--border-default); background: var(--bg-surface); font-size: var(--font-size-sm); }
   .mobile-workspace-terminal__runtime-error span { min-width: 0; display: flex; flex-direction: column; }
@@ -1155,8 +1509,7 @@
   .mobile-workspace-terminal__special-keys-toggle { display: inline-flex; align-items: center; justify-content: center; padding: 0; color: var(--text-secondary); background: var(--bg-inset); }
   .mobile-workspace-terminal__special-keys-toggle[aria-expanded="true"] { color: var(--accent-blue); border-color: var(--accent-blue); background: color-mix(in srgb, var(--accent-blue) 12%, var(--bg-inset)); }
   .mobile-workspace-terminal__send { padding: 0 1rem; color: var(--text-on-accent); border-color: var(--accent-blue); background: var(--accent-blue); font-weight: 700; }
-  .mobile-workspace-terminal__special-keys { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(8, minmax(2.75rem, 1fr)); gap: 0.125rem; overflow-x: auto; scrollbar-width: none; }
-  .mobile-workspace-terminal__special-keys::-webkit-scrollbar { display: none; }
+  .mobile-workspace-terminal__special-keys { grid-column: 1 / -1; display: grid; grid-template-columns: repeat(8, minmax(2.75rem, 1fr)); gap: 0.125rem; overflow-x: auto; }
   .mobile-workspace-terminal__special-keys button { min-width: 2.75rem; min-height: 2.75rem; display: inline-flex; align-items: center; justify-content: center; padding: 0; color: var(--text-primary); border: thin solid var(--border-default); border-radius: var(--radius-sm); background: var(--bg-inset); font: inherit; font-family: var(--font-mono); font-size: var(--font-size-sm); font-weight: 650; }
   .mobile-workspace-terminal__special-keys button:active { border-color: var(--accent-blue); background: color-mix(in srgb, var(--accent-blue) 16%, var(--bg-inset)); }
   .mobile-workspace-terminal__composer-handle { grid-column: 1 / -1; width: 100%; min-height: 1.5rem; display: flex; align-items: center; justify-content: center; gap: 0.375rem; padding: 0; color: var(--text-muted); border: 0; background: transparent; touch-action: none; }
@@ -1169,6 +1522,8 @@
   .mobile-workspace-terminal__state strong, .mobile-workspace-terminal__empty strong { color: var(--text-primary); font-size: var(--font-size-xl); }
   .mobile-workspace-terminal__state button { min-height: 2.75rem; display: inline-flex; align-items: center; gap: 0.5rem; padding: 0 1rem; border: thin solid var(--border-default); border-radius: var(--radius-md); color: var(--text-primary); background: var(--bg-surface); font: inherit; font-weight: 650; }
   .mobile-workspace-terminal__state.error span { max-width: 32rem; color: var(--accent-red); }
+  /* Server errors can be any length; scroll them so the actions stay on screen. */
+  .mobile-workspace-terminal__detail { max-width: 32rem; max-height: min(40vh, 16rem); overflow-y: auto; overscroll-behavior: contain; overflow-wrap: anywhere; white-space: pre-line; }
   .mobile-workspace-terminal__empty > div:first-child { display: flex; flex-direction: column; gap: 0.375rem; }
   .mobile-workspace-terminal__launch-grid { width: min(100%, 28rem); display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.625rem; }
   .mobile-workspace-terminal__launch-grid button { min-height: 3rem; display: inline-flex; align-items: center; justify-content: center; gap: 0.5rem; padding: 0 0.75rem; border: thin solid var(--border-default); border-radius: var(--radius-md); color: var(--text-primary); background: var(--bg-surface); font: inherit; font-weight: 650; }
@@ -1176,15 +1531,28 @@
   :global(.kit-modal-panel:has(.mobile-terminal-sheet)), :global(.kit-modal-panel:has(.mobile-terminal-options-sheet)) { max-height: 78vh; border-bottom: 0; border-radius: var(--radius-lg) var(--radius-lg) 0 0; }
   :global(.kit-modal-body:has(> .mobile-terminal-sheet)) { padding: 0 0 max(1rem, env(safe-area-inset-bottom)); }
   .mobile-terminal-sheet__branch { display: block; overflow: hidden; padding: 0.625rem 0.875rem; color: var(--text-muted); border-bottom: thin solid var(--border-muted); font-family: var(--font-mono); font-size: var(--font-size-sm); text-overflow: ellipsis; white-space: nowrap; }
-  .mobile-terminal-sheet__targets { display: grid; padding: 0 0.875rem; }
-  .mobile-terminal-sheet__targets > button { min-height: 4rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; padding: 0.5rem 0; border: 0; border-bottom: thin solid var(--border-muted); color: var(--text-primary); background: transparent; font: inherit; text-align: left; }
-  .mobile-terminal-sheet__targets > button span { min-width: 0; display: flex; flex-direction: column; gap: 0.125rem; }
-  .mobile-terminal-sheet__targets small { color: var(--text-muted); font-size: var(--font-size-sm); }
+  .mobile-terminal-sheet__hint { margin: 0; padding: 0.625rem 0.875rem; color: var(--text-muted); border-bottom: thin solid var(--border-muted); font-size: var(--font-size-sm); }
+  .mobile-terminal-sheet__targets { display: grid; grid-template-columns: minmax(0, 1fr); padding: 0 0.875rem; }
+  .mobile-terminal-sheet__targets > button { width: 100%; min-width: 0; min-height: 4rem; display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: 0.5rem 0; border: 0; border-bottom: thin solid var(--border-muted); color: var(--text-primary); background: transparent; font: inherit; text-align: left; }
+  .mobile-terminal-sheet__targets > button > span { min-width: 0; display: flex; flex-direction: column; gap: 0.125rem; }
+  .mobile-terminal-sheet__targets > button > :global(svg) { flex: 0 0 auto; }
+  .mobile-terminal-sheet__targets > button strong { min-width: 0; max-width: 100%; display: flex; }
+  .mobile-terminal-sheet__targets small { max-width: 100%; overflow: hidden; color: var(--text-muted); font-size: var(--font-size-sm); text-overflow: ellipsis; white-space: nowrap; }
   .mobile-terminal-sheet__targets p { color: var(--text-muted); font-size: var(--font-size-md); }
+  .mobile-terminal-sheet__quick-row { min-width: 0; display: flex; align-items: center; gap: var(--space-3); border-bottom: thin solid var(--border-muted); }
+  .mobile-terminal-sheet__quick-send { flex: 1 1 auto; min-width: 0; min-height: 4rem; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: var(--space-1); padding: 0.5rem 0; border: 0; background: transparent; color: var(--text-primary); font: inherit; text-align: left; }
+  .mobile-terminal-sheet__quick-send strong { max-width: 100%; display: inline-flex; align-items: center; gap: var(--space-2); color: var(--text-primary); font-weight: 650; }
+  .mobile-terminal-sheet__quick-send strong > :global(svg) { flex: 0 0 auto; color: var(--accent-blue); }
+  .mobile-terminal-sheet__quick-send strong > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mobile-terminal-sheet__quick-send small { max-width: 100%; }
+  .mobile-terminal-sheet__quick-launch { --launch-target-gap: var(--space-2); flex: 0 0 auto; max-width: 9rem; min-height: 2.75rem; display: inline-flex; align-items: center; gap: var(--space-1); padding: 0 0.625rem; border: thin solid var(--border-default); border-radius: var(--radius-md); color: var(--text-secondary); background: var(--bg-inset); font: inherit; font-size: var(--font-size-sm); font-weight: 600; }
+  .mobile-terminal-sheet__quick-launch > :global(svg) { flex: 0 0 auto; color: var(--text-muted); }
+  .mobile-terminal-sheet__quick-send:disabled, .mobile-terminal-sheet__quick-launch:disabled, .mobile-terminal-options-sheet__actions > button:disabled { opacity: var(--opacity-disabled); }
   :global(.kit-modal-body:has(> .mobile-terminal-options-sheet)) { padding: 0; }
   .mobile-terminal-options-sheet { display: grid; gap: 0; padding-bottom: max(1rem, env(safe-area-inset-bottom)); }
   .mobile-terminal-options-sheet__actions { padding: 0 0.875rem; border-bottom: thin solid var(--border-muted); }
   .mobile-terminal-options-sheet__actions > button { width: 100%; min-height: 4rem; display: flex; flex-direction: column; align-items: flex-start; justify-content: center; gap: 0.125rem; padding: 0.5rem 0; color: var(--text-primary); border: 0; background: transparent; font: inherit; text-align: left; }
+  .mobile-terminal-options-sheet__actions > button + button { border-top: thin solid var(--border-muted); }
   .mobile-terminal-options-sheet__actions span { display: inline-flex; align-items: center; gap: 0.625rem; font-weight: 650; }
   .mobile-terminal-options-sheet__actions small, .mobile-terminal-options-sheet__danger small { color: var(--text-muted); font-size: var(--font-size-sm); }
   .mobile-terminal-options-sheet__settings { padding: 1rem 0.875rem 0; }

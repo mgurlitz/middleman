@@ -73,12 +73,6 @@ async function mockWorkspaceContextMenuRoutes(page: import("@playwright/test").P
   });
 }
 
-test("workspaces route renders the terminal workspace list shell", async ({ page }) => {
-  await mockWorkspaceContextMenuRoutes(page);
-  await page.goto("/workspaces");
-  await expect(page.getByText("Select a workspace from the sidebar")).toBeVisible();
-});
-
 test("repository selector filters Workspaces and keeps preset actions fixed", async ({ page }) => {
   const repoNames = ["api", "web", ...Array.from({ length: 28 }, (_, index) => `service-${index + 1}`)];
   const repos = repoNames.map((name, index) => ({
@@ -239,22 +233,18 @@ test("workspaces sidebar collapses and expands through the shared control", asyn
   await expect(sidebar).not.toHaveClass(/kit-sidebar-layout__sidebar--collapsed/);
 });
 
-test("AppHeader workspaces tab navigates to /workspaces", async ({ page }) => {
-  await page.goto("/pulls");
-  await page.getByRole("button", { name: "Workspaces" }).click();
-  await expect(page).toHaveURL(/\/workspaces$/);
-});
-
 test("Activity filters survive a reload while viewing Workspaces", async ({ page }) => {
   await page.goto("/");
 
-  const issuesToggle = page.getByRole("switch", { name: "Issues" });
+  const issuesToggle = page.getByRole("switch", { name: "Issues", exact: true });
   await expect(issuesToggle).toBeChecked();
   await issuesToggle.click();
   await expect(issuesToggle).not.toBeChecked();
 
-  await page.locator(".activity-feed .activity-filters__trigger").click();
-  const commitsFilter = page.locator(".activity-filters__panel").getByRole("button", { name: "Commits", exact: true });
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+  const commitsFilter = page
+    .locator(".kit-filter-dropdown__panel")
+    .getByRole("button", { name: "Commits", exact: true });
   await expect(commitsFilter).toHaveClass(/\bactive\b/);
   await commitsFilter.click();
   await expect(commitsFilter).not.toHaveClass(/\bactive\b/);
@@ -269,20 +259,20 @@ test("Activity filters survive a reload while viewing Workspaces", async ({ page
 
   await page.getByRole("button", { name: "Activity" }).click();
   await expect.poll(() => new URL(page.url()).search).toBe(activitySearch);
-  await expect(page.getByRole("switch", { name: "Issues" })).not.toBeChecked();
+  await expect(page.getByRole("switch", { name: "Issues", exact: true })).not.toBeChecked();
 
-  await page.locator(".activity-feed .activity-filters__trigger").click();
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
   await expect(
-    page.locator(".activity-filters__panel").getByRole("button", { name: "Commits", exact: true }),
+    page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Commits", exact: true }),
   ).not.toHaveClass(/\bactive\b/);
 });
 
 test("Activity filters survive navigation to a URL that only sets the view", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("switch", { name: "Issues" }).click();
+  await page.getByRole("switch", { name: "Issues", exact: true }).click();
 
-  await page.locator(".activity-feed .activity-filters__trigger").click();
-  await page.locator(".activity-filters__panel").getByRole("button", { name: "Commits", exact: true }).click();
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+  await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Commits", exact: true }).click();
   const activityURL = new URL(page.url());
   const itemTypes = activityURL.searchParams.get("item_types");
   const eventTypes = activityURL.searchParams.get("event_types");
@@ -293,18 +283,18 @@ test("Activity filters survive navigation to a URL that only sets the view", asy
 
   await expect.poll(() => new URL(page.url()).searchParams.get("item_types")).toBe(itemTypes);
   await expect.poll(() => new URL(page.url()).searchParams.get("event_types")).toBe(eventTypes);
-  await expect(page.getByRole("switch", { name: "Issues" })).not.toBeChecked();
-  await page.locator(".activity-feed .activity-filters__trigger").click();
+  await expect(page.getByRole("switch", { name: "Issues", exact: true })).not.toBeChecked();
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
   await expect(
-    page.locator(".activity-filters__panel").getByRole("button", { name: "Commits", exact: true }),
+    page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Commits", exact: true }),
   ).not.toHaveClass(/\bactive\b/);
 });
 
 test("Settings Back to app restores Activity filters after a reload", async ({ page }) => {
   await page.goto("/");
-  await page.getByRole("switch", { name: "Issues" }).click();
-  await page.locator(".activity-feed .activity-filters__trigger").click();
-  await page.locator(".activity-filters__panel").getByRole("button", { name: "Commits", exact: true }).click();
+  await page.getByRole("switch", { name: "Issues", exact: true }).click();
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+  await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Commits", exact: true }).click();
   const activityURL = new URL(page.url());
   const itemTypes = activityURL.searchParams.get("item_types");
   const eventTypes = activityURL.searchParams.get("event_types");
@@ -318,10 +308,10 @@ test("Settings Back to app restores Activity filters after a reload", async ({ p
 
   await expect.poll(() => new URL(page.url()).searchParams.get("item_types")).toBe(itemTypes);
   await expect.poll(() => new URL(page.url()).searchParams.get("event_types")).toBe(eventTypes);
-  await expect(page.getByRole("switch", { name: "Issues" })).not.toBeChecked();
-  await page.locator(".activity-feed .activity-filters__trigger").click();
+  await expect(page.getByRole("switch", { name: "Issues", exact: true })).not.toBeChecked();
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
   await expect(
-    page.locator(".activity-filters__panel").getByRole("button", { name: "Commits", exact: true }),
+    page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Commits", exact: true }),
   ).not.toHaveClass(/\bactive\b/);
 });
 

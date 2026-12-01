@@ -14,11 +14,23 @@ async function waitForTable(page: Page): Promise<void> {
   await page.locator(".activity-table .activity-row").first().waitFor({ state: "visible", timeout: 10_000 });
 }
 
-async function selectActivityFilterItem(page: Page, label: string): Promise<void> {
-  await page.locator(".activity-filters__trigger").click();
-  await page.locator(".activity-filters__panel").waitFor({ state: "visible" });
-  await page.locator(".activity-filters__item", { hasText: label }).click();
+async function selectActivityFilterItem(page: Page, label: string | RegExp): Promise<void> {
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+  await page.locator(".kit-filter-dropdown__panel").waitFor({ state: "visible" });
+  await filterItem(page, label).click();
 }
+
+// A string matches part of a row's text; a pattern matches its accessible name, which ends in
+// ", excluded" for an excluded condition.
+function filterItem(page: Page, label: string | RegExp) {
+  return typeof label === "string"
+    ? page.locator(".kit-filter-dropdown__item", { hasText: label })
+    : page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: label });
+}
+
+// State's options match the pull request list's: Open hides closed and merged items.
+const OPEN = /^Open$/;
+const ALL_STATES = /^All states$/;
 
 // Verify every badge in the activity table matches the expected text.
 // Uses auto-retrying assertions so it waits for the DOM to settle.
@@ -41,7 +53,7 @@ test.describe("activity feed filters", () => {
   });
 
   test("PR filter shows only PR items", async ({ page }) => {
-    await page.getByRole("switch", { name: "Issues" }).click();
+    await page.getByRole("switch", { name: "Issues", exact: true }).click();
     await expectAllBadges(page, "PR");
   });
 
@@ -52,10 +64,10 @@ test.describe("activity feed filters", () => {
 
   test("All filter shows both PR and issue items", async ({ page }) => {
     // Hide issues to change state, then restore them.
-    await page.getByRole("switch", { name: "Issues" }).click();
+    await page.getByRole("switch", { name: "Issues", exact: true }).click();
     await expectAllBadges(page, "PR");
 
-    await page.getByRole("switch", { name: "Issues" }).click();
+    await page.getByRole("switch", { name: "Issues", exact: true }).click();
 
     // Wait for both badge types to appear, proving the unfiltered
     // response has rendered.
@@ -84,7 +96,7 @@ test.describe("activity feed filters", () => {
     expect(new Set(snapshot.items.map((item) => item.activity_type))).toEqual(new Set(["commit", "notification"]));
     expect(new URL(page.url()).searchParams.get("event_types")).toBe("none");
     await expect(page.getByRole("switch", { name: "PRs" })).toBeChecked();
-    await expect(page.getByRole("switch", { name: "Issues" })).toBeChecked();
+    await expect(page.getByRole("switch", { name: "Issues", exact: true })).toBeChecked();
     await expect(page.locator(".activity-row .evt-label.evt-notification").first()).toBeVisible();
     await expect(page.locator(".activity-row .evt-label.evt-commit").first()).toBeVisible();
     await expect(page.locator(".activity-row .evt-label.evt-comment, .activity-row .evt-label.evt-review")).toHaveCount(
@@ -116,12 +128,17 @@ test.describe("activity feed filters", () => {
     });
   });
 
-  test("hide closed/merged removes those items", async ({ page }) => {
+  test("State Open removes closed and merged items, and Closed keeps only them", async ({ page }) => {
     // Verify closed/merged items exist initially.
     await expect(page.locator(".state-badge.state-closed, .state-badge.state-merged").first()).toBeVisible();
 
-    // Open filter dropdown and enable "Hide closed/merged".
-    await selectActivityFilterItem(page, "Hide closed/merged");
+    await selectActivityFilterItem(page, /^Closed$/);
+    await expect(page.locator(".activity-row", { hasText: "WIP: new dashboard layout" })).toHaveCount(0, {
+      timeout: 5_000,
+    });
+    await expect(page.locator(".state-badge.state-closed, .state-badge.state-merged").first()).toBeVisible();
+
+    await filterItem(page, OPEN).click();
 
     await expect(page.locator(".state-badge.state-closed")).toHaveCount(0, {
       timeout: 5_000,
@@ -129,38 +146,104 @@ test.describe("activity feed filters", () => {
     await expect(page.locator(".state-badge.state-merged")).toHaveCount(0);
   });
 
-  test("refresh preserves the selected time window and hide closed/merged", async ({ page }) => {
+  test("refresh preserves the selected time window and State Open", async ({ page }) => {
     await selectActivityFilterItem(page, "90d");
-    await selectActivityFilterItem(page, "Hide closed/merged");
+    await selectActivityFilterItem(page, OPEN);
     await page.reload();
     await waitForTable(page);
 
-    await expect(page.locator(".activity-filters__trigger")).toContainText("90d");
+    await expect(page.locator(".activity-feed .kit-filter-dropdown__btn")).toContainText("90d");
     await expect(page.locator(".state-badge.state-closed, .state-badge.state-merged")).toHaveCount(0);
-    await selectActivityFilterItem(page, "Hide closed/merged");
+    await selectActivityFilterItem(page, ALL_STATES);
     await expect(page.locator(".state-badge.state-closed, .state-badge.state-merged").first()).toBeVisible();
   });
 
-  test("returning from Settings preserves the time window and hide closed/merged", async ({ page }) => {
+  test("returning from Settings preserves the time window and State Open", async ({ page }) => {
     await selectActivityFilterItem(page, "90d");
-    await selectActivityFilterItem(page, "Hide closed/merged");
+    await selectActivityFilterItem(page, OPEN);
     await page.goto("/settings");
     await page.getByRole("button", { name: "Back to app" }).click();
     await waitForTable(page);
-    await expect(page.locator(".activity-filters__trigger")).toContainText("90d");
+    await expect(page.locator(".activity-feed .kit-filter-dropdown__btn")).toContainText("90d");
     await expect(page.locator(".state-badge.state-closed, .state-badge.state-merged")).toHaveCount(0);
   });
 
-  test("hide bots removes bot-authored items", async ({ page }) => {
+  test("Bots keeps only bot activity, then hides it", async ({ page }) => {
     const botCells = page.locator(".activity-row .col-author", {
       hasText: "dependabot[bot]",
     });
     await expect(botCells.first()).toBeVisible();
 
-    // Open filter dropdown and enable "Hide bots".
-    await selectActivityFilterItem(page, "Hide bots");
+    await selectActivityFilterItem(page, /^Bots/);
+    await expect
+      .poll(async () => (await page.locator(".activity-row .col-author").allTextContents()).map((text) => text.trim()))
+      .toEqual(expect.arrayContaining(["dependabot[bot]"]));
+    await expect(page.locator(".activity-row .col-author").filter({ hasNotText: /bot/ })).toHaveCount(0);
 
+    await filterItem(page, /^Bots/).click();
     await expect(botCells).toHaveCount(0, { timeout: 5_000 });
+  });
+
+  test("Draft keeps or hides draft pull request activity and leaves issues alone", async ({ page }) => {
+    const draftRows = page.locator(".activity-row", { hasText: "WIP: new dashboard layout" });
+    const issueBadges = page.locator(".activity-row .badge", { hasText: "Issue" });
+    await expect(draftRows.first()).toBeVisible();
+
+    const draft = filterItem(page, /^Draft/);
+    await selectActivityFilterItem(page, /^Draft/);
+    await expect(draft).toHaveAttribute("aria-pressed", "true");
+    await expect(draftRows.first()).toBeVisible();
+    await expect(issueBadges.first()).toBeVisible();
+
+    await draft.click();
+    await expect(draft).toHaveAccessibleName(/, left out of results$/);
+    await expect(draftRows).toHaveCount(0, { timeout: 5_000 });
+    await expect(issueBadges.first()).toBeVisible();
+
+    await draft.click();
+    await expect(draftRows.first()).toBeVisible();
+  });
+
+  test("merge queued requires, then excludes, and the exclusion survives reload and navigation", async ({ page }) => {
+    const row = page.locator(".kit-filter-dropdown__item", { hasText: "Merge queued" });
+    const required = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return url.pathname === "/api/v1/activity" && url.searchParams.get("merge_queued") === "true";
+    });
+    await selectActivityFilterItem(page, "Merge queued");
+    expect((await required).status()).toBe(200);
+    await expect(row).toHaveAccessibleName("Merge queued");
+    await expect(row).toHaveAttribute("aria-pressed", "true");
+
+    const filtered = page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return (
+        url.pathname === "/api/v1/activity" &&
+        url.searchParams.get("hide_merge_queued") === "true" &&
+        !url.searchParams.has("merge_queued")
+      );
+    });
+    await row.click();
+    expect((await filtered).status()).toBe(200);
+    await expect(page).toHaveURL(/hide_merge_queued=1/);
+    await expect(row).toHaveAccessibleName(/, left out of results$/);
+
+    await page.reload();
+    await waitForTable(page);
+    await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+    await expect(row).toHaveAccessibleName(/, left out of results$/);
+    await page.keyboard.press("Escape");
+    await page.getByTitle("Settings", { exact: true }).click();
+    await page.getByRole("button", { name: "Back to app" }).click();
+    await page.reload();
+    await waitForTable(page);
+    await page.goto("/?view=flat");
+    await waitForTable(page);
+    await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+    await expect(row).toHaveAccessibleName(/, left out of results$/);
+    await page.getByRole("button", { name: "Reset filters" }).click();
+    await expect(row).toHaveAttribute("aria-pressed", "false");
+    await expect(page).toHaveURL(/hide_merge_queued=0/);
   });
 
   test("24h range shows fewer items than 7d", async ({ page }) => {
@@ -200,15 +283,15 @@ test.describe("activity feed filters", () => {
     }).toPass({ timeout: 10_000 });
   });
 
-  test("author typeahead filters by the PR or issue author", async ({ page }) => {
+  test("the Author flyout filters by the PR or issue author", async ({ page }) => {
     const filteredResponse = page.waitForResponse((response) => {
       const url = new URL(response.url());
       return url.pathname === "/api/v1/activity" && url.searchParams.get("author") === "alice";
     });
 
     await page.getByRole("button", { name: /^Filters/ }).click();
-    await page.getByRole("button", { name: "Filter authors" }).click();
-    await page.getByRole("option", { name: "alice" }).click();
+    await page.getByRole("button", { name: /^Author/ }).click();
+    await page.getByRole("dialog", { name: "Author" }).getByRole("button", { name: "alice", exact: true }).click();
     const response = await filteredResponse;
     expect(response.status()).toBe(200);
     const payload = await response.json();
@@ -233,13 +316,13 @@ test.describe("activity feed filters", () => {
     await expect(page).not.toHaveURL(/author=/);
   });
 
-  test("combined: PRs + hide closed/merged shows only open PRs", async ({ page }) => {
+  test("combined: PRs + State Open shows only open PRs", async ({ page }) => {
     // Hide issues and wait for filtered DOM.
-    await page.getByRole("switch", { name: "Issues" }).click();
+    await page.getByRole("switch", { name: "Issues", exact: true }).click();
     await expectAllBadges(page, "PR");
 
-    // Enable hide closed/merged (client-side filter).
-    await selectActivityFilterItem(page, "Hide closed/merged");
+    // Choose Open (applied in the browser before the next load).
+    await selectActivityFilterItem(page, OPEN);
     await page.locator(".controls-bar").click({ position: { x: 5, y: 5 } });
 
     // Wait for merged/closed badges to disappear.
@@ -278,7 +361,7 @@ test.describe("activity repository-only filtering", () => {
       const itemTypes = url.searchParams.getAll("item_types");
       return url.pathname === "/api/v1/activity" && itemTypes.length === 1 && itemTypes[0] === "repo";
     });
-    await page.getByRole("switch", { name: "Issues" }).click();
+    await page.getByRole("switch", { name: "Issues", exact: true }).click();
     await repoOnlyResponse;
 
     await expect(page.locator(".threaded-view .item-row:not(.branch-activity-row)")).toHaveCount(0);

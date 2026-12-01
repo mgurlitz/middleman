@@ -1,27 +1,37 @@
 <script lang="ts">
+  import { mobileWorkspaceDisplayName } from "../mobile/mobile-workspace-list.js";
+  import type { WorkspaceTab } from "../../app/tab-title.svelte.js";
+  import ErrorShown from "../shared/ErrorShown.svelte";
+  import { reportWorkspaceOpenError, reportWorkspaceOpened } from "../../app/telemetry.js";
+  import { documentVisible } from "../../browser/document-visible.svelte.js";
+  import { updateWorkspaceTarget, visitWorkspaceTargetReference } from "../../api/workspace-targets.js";
   import type { TabbedPanelLeaf } from "../shared/tabbed-panel-layout.js";
   import {
+    quickActionLaunches,
     quickActionWorkspaceKey,
     quickActionWorkspaces,
+    runQuickActionInSession,
     runWorkspaceQuickAction,
   } from "../../stores/workspace-quick-actions.js";
   import { EmptyState, IconButton, Spinner } from "@kenn-io/kit-ui";
-  import { Context, Deferred, Duration, Effect, Fiber, Option, Schedule, Schema, Stream } from "effect";
+  import { Context, Deferred, Duration, Effect, Fiber, Option, Schema, Stream } from "effect";
   import PlayIcon from "@lucide/svelte/icons/play";
   import SearchIcon from "@lucide/svelte/icons/search";
   import { onDestroy, tick, untrack } from "svelte";
-  import { getRoute, navigate } from "../../stores/router.svelte.ts";
+  import { getRoute, getURLChangeCount, navigate } from "../../stores/router.svelte.ts";
   import { resolvedPlatformHost } from "../../api/provider-routes.js";
   import { initItemRefHandler } from "../../utils/itemRefHandler.js";
+  import { navigateToURL } from "../../utils/pageNavigation.js";
   import { isNarrow } from "../../stores/container.svelte.js";
   import WorkspaceListSidebar from "./WorkspaceListSidebar.svelte";
   import SessionTerminalSlot from "./SessionTerminalSlot.svelte";
   import Modal from "../shared/Modal.svelte";
   import ConfirmDialog from "../shared/ConfirmDialog.svelte";
   import DialogButton from "../shared/DialogButton.svelte";
-  import WorkspaceLauncher from "./WorkspaceLauncher.svelte";
+  import WorkspaceLauncher, { type AcpResumeList } from "./WorkspaceLauncher.svelte";
   import WorkspaceInfo from "./WorkspaceInfo.svelte";
   import WorkspaceLauncherOverlay from "./WorkspaceLauncherOverlay.svelte";
+  import { visibleLaunchTargets } from "./launchTargets";
   import LaunchMenu from "./LaunchMenu.svelte";
   import TerminalOptionsMenu from "./TerminalOptionsMenu.svelte";
   import TerminalZoomControl from "./TerminalZoomControl.svelte";
@@ -39,6 +49,8 @@
   } from "../../api/types.js";
   import {
     workspaceSessionWebSocketPath,
+    workspaceTmuxWebSocketPath,
+    workspaceBaseSessionKey,
     type WorkspaceRuntimeState,
   } from "../../api/workspace-runtime.js";
   import {
@@ -47,18 +59,24 @@
     noteSessionMounted,
     noteSessionReleased,
     isSessionSlotVisible,
+    isRestoringSessionFocus,
     onSessionExited,
     requestSessionFocus,
+    sendSessionPrompt,
     sessionHostKey,
     sessionHostPrefix,
     type MountedSession,
     type SessionHostKey,
   } from "../../stores/session-host.svelte.ts";
   import {
+    getInlineWorkspaceController,
     publishHostedSessions,
     registerWorkspaceControls,
     registerWorkspaceLauncher,
+    registerWorkspaceSessionLauncher,
+    publishHostedLaunchTargets,
     setWorkspaceControlsBusy,
+    setWorkspaceSessionLaunchBusy,
   } from "../../stores/workspace-host.svelte.ts";
   import {
     beginWorkspaceSwitch,
@@ -73,6 +91,7 @@
     clampTerminalHeight,
     closeSessionInTerminalGroups,
     collectSessionKeys,
+    collectWorkflowTabKeys,
     createTerminalGroup,
     defaultTerminalLayout,
     findLeafBySession,
@@ -118,7 +137,13 @@
   import { reconnectSchedule } from "../../api/retry-policy.js";
   import { Button, CollapsibleSidebar, SplitResizeHandle, type SplitResizeEvent } from "@kenn-io/kit-ui";
   import { clearActiveTabbedPanelDrag, readTabbedPanelTabDrag } from "../shared/tabbed-panel-drag.js";
-  import { getPaneLayoutStore, promoteSessionBesideWorkspace, type PaneSurfaceKey } from "../../stores/paneLayout.svelte.js";
+  import {
+    detailLaunchInsertTarget,
+    detailSessionLaunchLeaf,
+    getPaneLayoutStore,
+    promoteSessionBesideWorkspace,
+    type PaneSurfaceKey,
+  } from "../../stores/paneLayout.svelte.js";
   import { getStores } from "../../context.js";
   import { parseSessionPaneKey, sessionPaneKey, sessionPaneKeyMatchesWorkspace } from "../../stores/session-pane-key.js";
   import WorkspaceRightSidebar from "../workspace/WorkspaceRightSidebar.svelte";
@@ -153,6 +178,7 @@
   import { showFlash } from "../../stores/flash.svelte.js";
   import {
     claimWorkspaceLaunch,
+    queueWorkspaceLaunch,
     acceptWorkspaceLaunch,
     completeAcceptedWorkspaceLaunch,
     discardWorkspaceLaunch,
@@ -164,6 +190,8 @@
     type WorkspaceLaunchClaim,
   } from "../../stores/workspace-create-pending.svelte.js";
   import { createTerminalZoomController } from "./terminalZoom";
+  import { DEFAULT_ACP_SETTINGS } from "../../api/types.js";
+  import { saveACPSettings } from "../../stores/acp-settings-persistence.js";
   import {
     makeWorkspaceRuntimeOwner,
     makeWorkspaceRuntimePresenterID,
@@ -187,6 +215,7 @@
   // Internal pane hosts can supply their own list and detail sidebar.
   // Standalone workspace and terminal routes show both by default.
   interface Props {
+    onWorkspaceTabChange?: ((workspace: WorkspaceTab | null) => void) | undefined;
     workspaceId: string;
     workspaceHostKey?: string | undefined;
     selectedRepos?: string | undefined;
@@ -238,6 +267,7 @@
     inlineDock = null,
     paneSurface = undefined,
     terminalSettingsReady = true,
+    onWorkspaceTabChange,
   }: Props = $props();
 
   const basePath = (
@@ -260,6 +290,7 @@
     region: "workflow" | "terminal",
     placement: WorkspaceRuntimeLaunchPlacement,
     admissionRuntime?: WorkspaceRuntimeState,
+    acpSessionId?: string,
   ) {
     return Effect.gen(function* () {
       const workflow = yield* WorkspaceRuntimeWorkflow;
@@ -269,6 +300,7 @@
         region,
         placement,
         admissionRuntime,
+        acpSessionId,
       );
     });
   }
@@ -363,6 +395,7 @@
   // by workspace would report the next workspace's control enabled while the shared
   // controller is still refusing input.
   let terminalZoomSaving = $state(false);
+  let acpZoomSaving = $state(false);
   let terminalOptionsSaving = $state(false);
   const terminalZoom = createTerminalZoomController({
     runtime: appRuntime,
@@ -382,6 +415,11 @@
   );
 
   let workspace = $state<Workspace | null>(null);
+  $effect(() => {
+    onWorkspaceTabChange?.(workspace
+    ? { hostKey: workspace.fleet_host_key, id: workspace.id, name: mobileWorkspaceDisplayName(workspace) } : null);
+    return () => onWorkspaceTabChange?.(null);
+  });
   let workspaceReadinessGeneration = 0;
   let runtime = $state.raw<WorkspaceRuntimeState | null>(null);
   let appliedRuntimeState:
@@ -401,7 +439,7 @@
   let runtimeSnapshotAuthoritative = $state(false);
   let restoredSessionKeys = $state.raw<Set<SessionHostKey> | null>(null);
   const recentWorkspaces = createRecentDetails<{ workspace: Workspace; runtime: WorkspaceRuntimeState }>(100);
-  let loadError = $state<string | null>(null);
+  let loadError = $state<{ message: string; report: boolean } | null>(null);
   let retryingSetup = $state(false);
   let refreshingWorkspace = $state(false);
   type DeletingWorkspaceTarget = {
@@ -415,6 +453,7 @@
   let deletingWorkspaceTargets = $state<DeletingWorkspaceTarget[]>([]);
   let retainedRuntimePresenterLeases: RetainedRuntimePresenterLease[] = [];
   let workspacePresentationGeneration = 0;
+  let itemSelectionGeneration = 0;
   const deleteTriggerElements = new Map<string, HTMLElement | null>();
   let emptyLaunchTargetsExecution: { interrupt: () => void } | null = null;
   let sidebarRefreshToken = $state(0);
@@ -441,9 +480,13 @@
   let renameSaving = $state(false);
   let renameInputEl = $state<HTMLInputElement | null>(null);
   onDestroy(() => {
+    // Accepted visits keep persisting, but can no longer present in this view.
+    itemSelectionGeneration += 1;
     terminalZoom.dispose();
     emptyLaunchTargetsExecution?.interrupt();
     emptyLaunchTargetsExecution = null;
+    acpResumeExecution?.interrupt();
+    acpResumeExecution = null;
     const leases = retainedRuntimePresenterLeases;
     retainedRuntimePresenterLeases = [];
     if (leases.length === 0) return;
@@ -684,9 +727,40 @@
   const workspaceLive = $derived(
     workspace?.id === workspaceId && selectedWorkspaceHostKey(workspace) === workspaceHostKey,
   );
+  const embeddedWorkspace = $derived(paneSurface !== undefined);
   const runtimeLive = $derived(
     runtime !== null && runtimeForId === workspaceId && runtimeForHostKey === workspaceHostKey && workspaceLive,
   );
+  // The standalone Workspaces view exposes the same durable terminal as phone.
+  // Detail panes keep their compact session-only layout and promotion behavior.
+  const baseTerminalHostKey = $derived(
+    workspaceLive && workspace?.status === "ready" && workspaceHostKey === undefined && !embeddedWorkspace
+      ? sessionHostKey(workspaceId, undefined, workspaceBaseSessionKey(workspaceId), workspace.created_at)
+      : null,
+  );
+  const workflowLive = $derived(runtimeLive || baseTerminalHostKey !== null);
+  $effect(() => {
+    if (baseTerminalHostKey === null) return;
+    untrack(() => {
+      terminalLayout = {
+        ...terminalLayout,
+        workflowTree: normalizeWorkflowTree(terminalLayout.workflowTree, [
+          ...collectWorkflowTabKeys(terminalLayout.workflowTree), "home",
+        ]),
+      };
+    });
+  });
+  // A workspace counts on its own visible page or when something launches in it;
+  // automatic display beside a PR or issue does not.
+  function reportWorkspaceLaunch(): void {
+    if (usableWorkspace) reportWorkspaceOpened(appRuntime, usableWorkspace.item_type);
+  }
+  $effect(() => {
+    if (!embeddedWorkspace && hostVisible && documentVisible() && usableWorkspace) {
+      reportWorkspaceOpened(appRuntime, usableWorkspace.item_type);
+    }
+  });
+
   const workspaceDetailsReady = $derived(workspaceLive && (runtimeLive || runtimeError !== null));
 
   function hasAppliedRuntimeFor(
@@ -761,7 +835,7 @@
   );
   const renderedWorkspaceInputRegion = $derived.by<WorkspaceInputRegion | null>(() => {
     if (!hostVisible) return null;
-    if (workspaceInputRegion === "workflow" && !runtimeLive) return null;
+    if (workspaceInputRegion === "workflow" && !workflowLive) return null;
     if (
       workspaceInputRegion === "details" &&
       (!workspaceDetailsReady || hideRightSidebar || !sidebarOpen)
@@ -775,7 +849,7 @@
   });
 
   $effect.pre(() => {
-    const workflowVisible = hostVisible && runtimeLive;
+    const workflowVisible = hostVisible && workflowLive;
     const detailsVisible =
       hostVisible && workspaceDetailsReady && !hideRightSidebar && sidebarOpen;
     const terminalVisible = hostVisible && terminalLayout.dock === "bottom";
@@ -952,7 +1026,8 @@
     untrack(() => publishHostedSessions(key, sessions));
   });
 
-  const embeddedWorkspace = $derived(paneSurface !== undefined);
+  const workspaceErrorVisible = $derived(hostVisible && (!embeddedWorkspace || pendingWorkspaceLaunch(workspaceId, workspaceHostKey) !== null));
+
   // `auto` records who opened it: an overlay the view raised over an empty pane is
   // its own to take back once there is something to show, while one the user asked
   // for stays until they dismiss it - they may be picking a second session.
@@ -978,7 +1053,8 @@
     const identity = workspaceIdentitySnapshot(workspaceId);
     return (
       (identity !== undefined ? pendingWorkspaceCreateLaunch(identity) : null) ??
-      pendingWorkspaceLaunch(workspaceId, workspaceHostKey)?.targetKey ?? null
+      pendingWorkspaceLaunch(workspaceId, workspaceHostKey)?.targetKey ??
+      quickActionLaunches.get(quickActionWorkspaceKey(workspaceId, workspaceHostKey))?.targetKey ?? null
     );
   }
 
@@ -1025,6 +1101,44 @@
 
   function closeLauncher(): void {
     launcherState = null;
+    browseAcpSessions(null);
+  }
+
+  // The resume list belongs to the launcher: closing either cancels its read.
+  let acpResumeFor = $state<{ workspaceKey: string; list: AcpResumeList } | null>(null);
+  let acpResumeExecution: { interrupt: () => void } | null = null;
+  const acpResume = $derived(acpResumeFor?.workspaceKey === viewWorkspaceKey ? acpResumeFor.list : null);
+
+  function browseAcpSessions(targetKey: string | null): void {
+    acpResumeExecution?.interrupt();
+    acpResumeExecution = null;
+    if (targetKey === null || !workspaceId) {
+      acpResumeFor = null;
+      return;
+    }
+    const workspaceKey = viewWorkspaceKey;
+    const target = runtimeTarget(workspaceId, workspaceHostKey);
+    const current = () => acpResumeFor?.workspaceKey === workspaceKey && acpResumeFor.list.targetKey === targetKey;
+    acpResumeFor = { workspaceKey, list: { targetKey, status: "loading" } };
+    acpResumeExecution = appRuntime.runCommand(
+      Effect.gen(function* () {
+        const workflow = yield* WorkspaceRuntimeWorkflow;
+        const sessions = yield* workflow.listAcpSessions(target, targetKey);
+        if (current()) acpResumeFor = { workspaceKey, list: { targetKey, status: "ready", sessions } };
+      }),
+      {
+        operation: "workspace.acp.sessions.list",
+        safeContext: { surface: "workspace" },
+        onFailure: (error) => {
+          if (!current()) return;
+          const message =
+            error._tag === "ApiProblemError"
+              ? apiErrorMessage(error.problem, "Could not list sessions")
+              : "Could not list sessions";
+          acpResumeFor = { workspaceKey, list: { targetKey, status: "failed", error: message } };
+        },
+      },
+    );
   }
 
   /**
@@ -1064,8 +1178,33 @@
   // finds no session to focus. The registry belongs to embedded detail surfaces.
   $effect(() => {
     if (!embeddedWorkspace) return;
-    untrack(() => registerWorkspaceLauncher(openLauncher));
-    return () => untrack(() => registerWorkspaceLauncher(null));
+    untrack(() => {
+      registerWorkspaceLauncher(openLauncher);
+      registerWorkspaceSessionLauncher(launchFromDetail);
+    });
+    return () =>
+      untrack(() => {
+        registerWorkspaceLauncher(null);
+        registerWorkspaceSessionLauncher(null);
+      });
+  });
+
+  // The detail header launches into this workspace, so it offers this machine's agents.
+  $effect(() => {
+    if (!embeddedWorkspace) return;
+    const key = { workspaceId, hostKey: workspaceHostKey };
+    const targets = launchTargets;
+    untrack(() => publishHostedLaunchTargets(key, targets));
+    return () => untrack(() => publishHostedLaunchTargets(null));
+  });
+
+  // handleLaunch ignores a launch while one is starting, and a second queued launch
+  // replaces the first, so the detail header must not offer another until this settles.
+  $effect(() => {
+    if (!embeddedWorkspace) return;
+    const busy = launchingKey !== null || pendingWorkspaceLaunch(workspaceId, workspaceHostKey)?.phase === "queued";
+    untrack(() => setWorkspaceSessionLaunchBusy(busy));
+    return () => untrack(() => setWorkspaceSessionLaunchBusy(false));
   });
 
   $effect(() => {
@@ -1090,7 +1229,8 @@
       return;
     }
     const tabs = workflowTabDescriptors;
-    const activeMissing = !tabs.some((tab) => tab.key === activeTabKey) &&
+    const activeMissing = (activeTabKey === "home" && lastRequestedTabKey === null && restoredTabKey === null && runtimeSessions.length > 0 && tabs[0]?.key !== "home") ||
+      !tabs.some((tab) => tab.key === activeTabKey) &&
       !promotedSessionKeys.has(sessionKeyFromWorkflowTab(activeTabKey) ?? "") &&
       !(activeTabKey === "terminal" && runtimeSessions.some((session) => sessionRegion(session) === "terminal"));
     const workspaceKey = viewWorkspaceKey;
@@ -1104,7 +1244,7 @@
       if (tabs.length > 0 && activeMissing) selectWorkspaceTab(tabs[0]!.key, false);
       // A docked terminal is not a workflow tab but is very much on screen, so an
       // empty strip alone does not mean the workspace has nothing to show.
-      if (tabs.length > 0 || anySession) {
+      if (tabs.some((tab) => tab.key !== "home") || anySession) {
         // Take back what the view opened, and only that: a reconnect, a relaunch,
         // or a first runtime load that lands before its sessions do all report zero
         // sessions for a moment, and an auto-opened launcher left over that gap
@@ -1146,7 +1286,7 @@
     const workspaceKey = viewWorkspaceKey;
     // Only what a pane's popover can actually start. Presets are not offered there,
     // so a preset apply cannot be the write that must not be interrupted.
-    const busy = terminalOptionsSaving || terminalZoomSaving;
+    const busy = terminalOptionsSaving || terminalZoomSaving || acpZoomSaving;
     untrack(() => setWorkspaceControlsBusy(workspaceKey, controlsInPane && busy));
     return () => untrack(() => setWorkspaceControlsBusy(workspaceKey, false));
   });
@@ -1161,9 +1301,35 @@
     // is looking at reported as inactive, which took the promote command away from
     // the only session there was to promote.
     soleEmbeddedSession?.key ??
-      sessionKeyFromWorkflowTab(activeTabKey) ??
+      (activeTabKey === "home" && baseTerminalHostKey !== null
+        ? workspaceBaseSessionKey(workspaceId) : sessionKeyFromWorkflowTab(activeTabKey)) ??
       (terminalLayout.open ? terminalLayout.activeSessionKey : null),
   );
+
+  const currentQuickActionSession = $derived(quickActionSession(currentSessionKey));
+
+  // Input ownership ends on blur; the toolbar still targets the session last
+  // selected in the workflow, dock, or a promoted pane.
+  let selectedSessionKey = $state<string | null>(null);
+  const acpZoomActive = $derived(
+    (runtimeSessions.find((session) => session.key === selectedSessionKey) ??
+      runtimeSessions.find((session) => session.key === currentSessionKey))?.kind === "acp",
+  );
+  const acpFontSize = $derived(settingsStore.getACPSettings().font_size);
+
+  function setACPFontSize(fontSize: number): void {
+    if (acpZoomSaving || fontSize === acpFontSize) return;
+    acpZoomSaving = true;
+    appRuntime.runCommand(saveACPSettings(settingsStore, { font_size: fontSize }).pipe(
+      Effect.ensuring(Effect.sync(() => { acpZoomSaving = false; })),
+    ), {
+      operation: "save ACP font size",
+      safeContext: {},
+      onFailure: (error) => {
+        showFlash(`Couldn't save ACP font size: ${settingsErrorMessage(error)}`, { tone: "danger" });
+      },
+    });
+  }
 
   // A promoted agent has its own detail pane, outside the workflow tab strip.
   // Remember that selection too, so Workspaces opens the agent the user was using.
@@ -1180,6 +1346,7 @@
         : workflowTabKeyForSession(session.key);
       if (tab === "terminal") rememberActiveTab(tab);
       else if (activeTabKey !== tab) selectWorkspaceTab(tab);
+      selectedSessionKey = session.key;
     });
   });
 
@@ -1230,17 +1397,37 @@
       : (sessionKey: string) => {
           const session = runtimeSessions.find((candidate) => candidate.key === sessionKey);
           if (!session) return;
-          promoteSessionBesideWorkspace(surfaceLayout, sessionPaneKeyFor(session));
+          if (promoteSessionBesideWorkspace(surfaceLayout, sessionPaneKeyFor(session))) {
+            rememberQuickActionSessionPlacement(sessionKey);
+          }
         },
   );
+
+  function promoteIntoDetailLeaf(session: RuntimeSession, leaf: WorkspaceRuntimeLaunchLeaf): void {
+    const target = surfaceLayout === null ? null : detailLaunchInsertTarget(surfaceLayout, leaf);
+    if (target !== null) {
+      surfaceLayout?.promoteTab(sessionPaneKeyFor(session), target);
+      return;
+    }
+    // The destination left the screen while the agent started, so the session stays
+    // in the workspace pane. Show that pane: whatever took the destination away, such
+    // as another pane maximized since the launch began, may cover it too.
+    if (paneSurface !== undefined) getInlineWorkspaceController(paneSurface).revealWorkspace();
+  }
+
+  function rememberQuickActionSessionPlacement(sessionKey: string): void {
+    const launch = quickActionLaunches.get(quickActionWorkspaceKey(workspaceId, workspaceHostKey));
+    if (launch) (launch.explicitlyMovedSessionKeys ??= new Set()).add(sessionKey);
+  }
 
   /** Bring a promoted session home before a container edit places it. */
   function demoteWorkflowTab(tabKey: WorkflowTabKey): void {
     const sessionKey = sessionKeyFromWorkflowTab(tabKey);
     if (sessionKey === null) return;
     const session = runtimeSessions.find((candidate) => candidate.key === sessionKey);
-    if (!session || !isPromoted(session)) return;
-    surfaceLayout?.demoteTab(sessionPaneKeyFor(session));
+    if (!session) return;
+    rememberQuickActionSessionPlacement(sessionKey);
+    if (isPromoted(session)) surfaceLayout?.demoteTab(sessionPaneKeyFor(session));
   }
 
   const terminalSessions = $derived(
@@ -1359,6 +1546,9 @@
         closable: true,
       });
     }
+    if (baseTerminalHostKey !== null) {
+      tabs.push({ key: "home", label: "Workspace", kind: "plain_shell" });
+    }
     return tabs;
   });
   const renderedWorkflowTree = $derived(
@@ -1451,6 +1641,16 @@
   // the destination slot mounts, and opening a launcher in that parked window
   // prevents Focus Terminal from completing the reveal on Firefox.
   const interactionVisible = $derived(hostVisible || externalControlsVisible);
+  const launcherCardLaunchKey = $derived(launchingKey ?? explicitLaunchTargetKey());
+  // The launcher's card and the frame message are one indicator: the frame message
+  // yields only when a visible card can actually carry the launch.
+  const launchShownOnLauncherCard = $derived(
+    workspace !== null &&
+      launcherOverlayAllowed &&
+      launcherOpen &&
+      interactionVisible &&
+      visibleLaunchTargets(launchTargets).some((target) => target.key === launcherCardLaunchKey),
+  );
 
   $effect(() => {
     if (!interactionVisible) return;
@@ -1477,7 +1677,6 @@
       registerWorkspaceControls({
         snippet: workspaceControls,
         paneActions: workspacePaneActions,
-        stripActions: workspaceStripActions,
         dockRow: workspaceDockRow,
         workspacePaneRowOnly: rowOnly,
         workspaceKey,
@@ -1495,7 +1694,8 @@
   function activeWorkflowSessionKeys(node: WorkflowNode | null): string[] {
     if (node === null) return [];
     if (node.type === "leaf") {
-      const sessionKey = sessionKeyFromWorkflowTab(node.activeTabKey);
+      const sessionKey = node.activeTabKey === "home" && baseTerminalHostKey !== null
+        ? workspaceBaseSessionKey(workspaceId) : sessionKeyFromWorkflowTab(node.activeTabKey);
       return sessionKey === null ? [] : [sessionKey];
     }
     return [...activeWorkflowSessionKeys(node.first), ...activeWorkflowSessionKeys(node.second)];
@@ -1511,8 +1711,9 @@
    * one, and any interaction that re-selected the tab fixed it by accident.
    */
   $effect(() => {
-    if (!runtimeLive) return;
+    if (!workflowLive) return;
     const live = new Set(runtimeSessions.map((session) => session.key));
+    if (baseTerminalHostKey !== null && hostVisible) live.add(workspaceBaseSessionKey(workspaceId));
     const showing = activeWorkflowSessionKeys(renderedWorkflowTree).filter((key) => live.has(key));
     // Untracked: mountSessionTerminal writes the mounted list that the tree's own
     // descriptors read, and it is a no-op for a session already mounted, so this
@@ -1549,6 +1750,7 @@
       workspaceDeletionLifecycleActive ||
       forceDeleting,
   );
+  const usableWorkspace = $derived(workspaceLive && !actionsBlocked ? workspace : null);
   $effect(() => {
     if (!hostVisible || actionsBlocked) itemSearchAnchor = null;
   });
@@ -1818,6 +2020,17 @@
   $effect(() => {
     const prefix = sessionHostPrefix(workspaceId, workspaceHostKey);
     const desired = new Map<SessionHostKey, MountedSession>();
+    if (baseTerminalHostKey !== null && mountedSessionKeys.includes(workspaceBaseSessionKey(workspaceId))) {
+      desired.set(baseTerminalHostKey, {
+        hostKey: baseTerminalHostKey,
+        websocketPath: workspaceTmuxWebSocketPath(workspaceId),
+        status: "running",
+        label: "Workspace",
+        reconnectOnExit: true,
+        cursorWheelInput: false,
+        disabled: actionsBlocked,
+      });
+    }
     for (const session of runtimeSessions) {
       // A promoted session is on screen in a detail pane, which renders its slot
       // but cannot mount it: only this view knows the websocket path, the
@@ -1853,6 +2066,7 @@
     const liveGenerationKeys = runtimeLive && runtimeSnapshotAuthoritative
       ? new Set(runtimeSessions.map(sessionHostKeyFor))
       : null;
+    if (baseTerminalHostKey !== null) liveGenerationKeys?.add(baseTerminalHostKey);
     untrack(() => {
       releaseOwnedSessions(prefix);
       if (desired.size > 0) ownedSessionPrefixes.add(prefix);
@@ -2059,6 +2273,8 @@
         keys.push(workflowTabKeyForSession(session.key));
       }
     }
+    // Keep local placement while details load or embedded rendering temporarily hides it.
+    if (workspaceHostKey === undefined) keys.push("home");
     return keys;
   }
 
@@ -2148,7 +2364,8 @@
   }
 
   function rememberActiveTab(key: WorkflowTabKey): void {
-    if (!workspaceId) return;
+    // Focus the pool gives back after a reparent or navigation is not the user choosing a tab.
+    if (!workspaceId || isRestoringSessionFocus()) return;
     lastRequestedTabKey = key;
     if (lastTabSave?.key === key) return;
     const request = { key };
@@ -2185,6 +2402,7 @@
       workflowTree: activateWorkflowTab(terminalLayout.workflowTree, key),
     };
     activeTabKey = key;
+    selectedSessionKey = sessionKeyFromWorkflowTab(key) ?? (key === "terminal" ? terminalLayout.activeSessionKey : null);
     if (remember) rememberActiveTab(key);
   }
 
@@ -2193,6 +2411,7 @@
       terminalLayout = { ...terminalLayout, open: true };
     }
     if (key === activeTabKey) {
+      selectedSessionKey = sessionKeyFromWorkflowTab(key) ?? (key === "terminal" ? terminalLayout.activeSessionKey : null);
       rememberActiveTab(key);
       return;
     }
@@ -2310,6 +2529,31 @@
 
   function selectWorkspaceItem(itemType: "pr" | "issue", item: NumberedRouteItemRef | null): void {
     if (!workspace || actionsBlocked) return;
+    itemSelectionGeneration += 1;
+    const linkedNumber = itemType === "pr" ? getWorkspacePRNumber(workspace)
+      : workspace.item_type === "issue" ? workspace.item_number : null;
+    const repo = workspace.repo;
+    const target = item ?? (linkedNumber === null ? null : {
+      provider: repo.provider, platformHost: repo.platform_host, repositoryKey: repositoryKeyFromWire(repo),
+      owner: repo.owner, name: repo.name, repoPath: repo.repo_path, number: linkedNumber,
+    });
+    if (target) {
+      const id = workspaceId;
+      const hostKey = workspaceHostKey;
+      appRuntime.runCommand(updateWorkspaceTarget(id, hostKey, itemType, target, false).pipe(
+        Effect.tap(() => Effect.sync(() => {
+          if (isCurrentWorkspace(id, hostKey)) targetsRefreshToken += 1;
+        })),
+      ), {
+        operation: "track visited workspace target", safeContext: { workspaceID: id },
+        onFailure: () => { showFlash("Could not save target. Open it again to retry.", { tone: "danger" }); },
+      });
+    }
+    showWorkspaceItem(itemType, item);
+  }
+
+  function showWorkspaceItem(itemType: "pr" | "issue", item: NumberedRouteItemRef | null): void {
+    if (!workspace) return;
     viewedItems = { ...viewedItems, [itemType]: item };
     writeLocalStorage(
       itemSelectionStorageKey,
@@ -2325,13 +2569,36 @@
 
   function attachWorkspaceItemReferences(node: HTMLElement): (() => void) | undefined {
     if (getRoute().page !== "terminal") return;
-    return initItemRefHandler(appRuntime, (item) => selectWorkspaceItem(item.itemType, {
-      ...item,
-      platformHost: resolvedPlatformHost(item.provider, item.platformHost),
-    }), node, () => settingsStore.getConfiguredRepos().map(repo => ({
+    return initItemRefHandler(appRuntime, undefined, node, () => settingsStore.getConfiguredRepos().map(repo => ({
       provider: repo.provider,
       platformHost: repo.platform_host,
-    })));
+    })), (reference) => {
+      if (!workspace || actionsBlocked) return;
+      const id = workspaceId;
+      const hostKey = workspaceHostKey;
+      const selectionGeneration = ++itemSelectionGeneration;
+      const urlChangesAtClick = getURLChangeCount();
+      appRuntime.runCommand(visitWorkspaceTargetReference(id, hostKey, reference, (resolution) => {
+        if (selectionGeneration !== itemSelectionGeneration || !isCurrentWorkspace(id, hostKey)) return;
+        if (resolution.kind === "item") {
+          const { item } = resolution;
+          showWorkspaceItem(item.itemType, {
+            ...item,
+            platformHost: resolvedPlatformHost(item.provider, item.platformHost),
+          });
+          return;
+        }
+        // A parked view keeps its workspace, so also require an unchanged URL.
+        if (getURLChangeCount() !== urlChangesAtClick) return;
+        if (resolution.kind === "providerPage") navigateToURL(resolution.url);
+        else showFlash(resolution.message, { tone: "danger" });
+      }).pipe(Effect.tap(() => Effect.sync(() => {
+        if (isCurrentWorkspace(id, hostKey)) targetsRefreshToken += 1;
+      }))), {
+        operation: "track visited workspace target", safeContext: { workspaceID: id },
+        onFailure: () => { showFlash("Could not save target. Open it again to retry.", { tone: "danger" }); },
+      });
+    });
   }
 
   function getWorkspacePRNumber(ws: Workspace): number | null {
@@ -2414,9 +2681,6 @@
         syncSidebarTabForWorkspace(nextWorkspace);
         loadError = null;
 
-        if (nextWorkspace.status !== "creating") {
-          stopPolling();
-        }
         if (nextWorkspace.status === "ready") {
           startRuntimePolling();
           if (!hasAppliedRuntimeFor(id, hostKey) && pendingWorkspaceLaunch(id, hostKey)?.phase !== "queued") {
@@ -2432,10 +2696,13 @@
         Effect.sync(() => {
           recordWorkspaceSwitchPhase("workspace-request-end", id, hostKey, { error: true });
           if (!isCurrentWorkspace(id, hostKey)) return null;
-          if (failure._tag === "ApiProblemError" && failure.problem.status === 404) {
+          const missing = failure._tag === "ApiProblemError" && failure.problem.status === 404 &&
+            (hostKey === undefined || failure.problem.code === ProblemCodes.workspaceNotFound);
+          const gone = workspaceLive && missing;
+          if (missing) {
             handleWorkspaceGone(id, hostKey);
           }
-          loadError = workspaceReadFailureMessage(failure);
+          loadError = { message: workspaceReadFailureMessage(failure), report: !gone };
           return null;
         }),
       ),
@@ -2452,6 +2719,7 @@
 
   interface FetchRuntimeOptions {
     force?: boolean;
+    viewing?: boolean;
   }
 
   function fetchRuntimeProgram(
@@ -2506,14 +2774,14 @@
           else if (sessionRegion(selected) === "terminal") restoreWorkspaceTabSelection(activeTabKey);
         }
         mountedSessionKeys = mountedSessionKeys.filter(
-          (key) => data.sessions.some((session) => session.key === key),
+          (key) => key === workspaceBaseSessionKey(id) || data.sessions.some((session) => session.key === key),
         );
         if (admission !== undefined) reconcileQueuedWorkspaceLaunch(data);
         return data;
       });
     }).pipe(
       Effect.catch((failure) =>
-        Effect.sync(() => {
+        Effect.gen(function* () {
           recordWorkspaceSwitchPhase("runtime-request-end", id, hostKey, {
             error: true,
           });
@@ -2522,6 +2790,12 @@
             failure,
             "Runtime load failed",
           );
+          // Another machine sends this Forge no deletion events, so a missing
+          // workspace is confirmed by reading it. That read's 404 clears the
+          // item's link and pane; any other failure keeps them.
+          if (failure._tag === "ApiProblemError" && failure.problem.code === ProblemCodes.workspaceNotFound) {
+            yield* fetchWorkspaceProgram(id, hostKey);
+          }
           return null;
         }),
       ),
@@ -2656,7 +2930,9 @@
                       ? "Retry failed"
                       : "Delete failed";
         if (current) {
-          showFlash(workspaceMutationFailureMessage(state.error, fallback), { tone: "danger" });
+          const message = workspaceMutationFailureMessage(state.error, fallback);
+          showFlash(message, { tone: "danger" });
+          if (state.operation === "Launch") reportWorkspaceOpenError(appRuntime);
         }
         clearRuntimeMutationPending(state);
         return true;
@@ -2694,6 +2970,7 @@
               ),
             );
             if (terminalLayout.dock === "top") selectWorkspaceTab("terminal");
+            requestSessionFocus(sessionHostKeyFor(session));
             clearRuntimeMutationPending(state);
             return true;
           });
@@ -2711,7 +2988,7 @@
             if (leaf?.surface === "workflow") {
               appendWorkflowTabToGroup(workflowTabKeyForSession(session.key), leaf.id, sessions);
             } else if (leaf?.surface === "detail") {
-              surfaceLayout?.promoteTab(sessionPaneKeyFor(session), { kind: "tab", leafID: leaf.id });
+              promoteIntoDetailLeaf(session, leaf);
             }
             closeLauncher();
             requestSessionFocus(sessionHostKeyFor(session));
@@ -2743,6 +3020,9 @@
             );
           }
           if (terminalLayout.dock === "top") selectWorkspaceTab("terminal");
+          // A launch is the user asking for a terminal to type in, the same
+          // explicit request the workflow placement above already makes.
+          requestSessionFocus(sessionHostKeyFor(session));
           clearRuntimeMutationPending(state);
           requestRuntime({ force: true });
           return true;
@@ -2818,7 +3098,6 @@
           if (!isCurrentWorkspace(id, hostKey) || state.workspace.id !== id) return false;
           yield* Effect.sync(() => {
             workspace = state.workspace;
-            if (state.workspace.status === "creating") startPolling();
             clearRuntimeMutationPending(state);
           });
           if (state.workspace.status === "creating") yield* fetchWorkspaceProgram(id, hostKey);
@@ -2889,8 +3168,10 @@
     launchClaim?: WorkspaceLaunchClaim,
     leaf?: WorkspaceRuntimeLaunchLeaf,
     admissionRuntime?: WorkspaceRuntimeState,
+    acpSessionId?: string,
   ): void {
     if (!workspaceId || launchingKey || actionsBlocked) return;
+    reportWorkspaceLaunch();
     const id = workspaceId;
     const hostKey = workspaceHostKey;
     launchingKey = targetKey;
@@ -2920,7 +3201,7 @@
                 }
               },
             }),
-      }, admissionRuntime),
+      }, admissionRuntime, acpSessionId),
       {
         operation: "workspace.session.launch",
         safeContext: { surface: "workspace" },
@@ -2940,22 +3221,69 @@
       : [],
   );
 
+  const quickActionBusy = $derived(
+    quickActionLaunches.has(quickActionWorkspaceKey(workspaceId, workspaceHostKey)),
+  );
+
+  // A launch picked in the detail header. A workspace still being set up takes it
+  // the way a create does: queued, and launched once the workspace is ready.
+  function launchFromDetail(targetKey: string): void {
+    if (workspaceLive && workspace?.status === "ready") handleLaunch(targetKey, undefined, detailLaunchLeaf());
+    else queueWorkspaceLaunch(workspaceId, targetKey, workspaceHostKey, "existing");
+  }
+
+  // Header launches, including ones queued behind a create, open where the user's
+  // placement setting says. Launches from inside the workspace pane do not ask.
+  function detailLaunchLeaf(): WorkspaceRuntimeLaunchLeaf | undefined {
+    if (paneSurface === undefined) return undefined;
+    return detailSessionLaunchLeaf(paneSurface, settingsStore.getWorkspaceSettings().detail_session_placement);
+  }
+
   function handleQuickAction(action: QuickAction, leaf?: WorkspaceRuntimeLaunchLeaf): void {
     if (!workspaceId || actionsBlocked) return;
-    const id = workspaceId;
-    const hostKey = workspaceHostKey;
-    runWorkspaceQuickAction(appRuntime, id, action, hostKey, (session) => {
-      if (!isCurrentWorkspace(id, hostKey)) return;
-      clearClosedSession(session);
-      const sessions = upsertRuntimeSession(session);
-      applySessionToWorkflow(session.key, sessions);
-      if (leaf?.surface === "workflow") {
-        appendWorkflowTabToGroup(workflowTabKeyForSession(session.key), leaf.id, sessions);
-      } else if (leaf?.surface === "detail") {
-        surfaceLayout?.promoteTab(sessionPaneKeyFor(session), { kind: "tab", leafID: leaf.id });
+    runWorkspaceQuickAction(appRuntime, workspaceId, workspace?.item_type, action, workspaceHostKey, undefined, leaf);
+  }
+
+  // The agent a pane is showing, which a quick action can send its prompt to.
+  // Shells are left out: the prompt would run there as commands. A parked chat
+  // counts, because its first message starts its agent.
+  function quickActionSession(sessionKey: string | null): RuntimeSession | null {
+    const session = runtimeSessions.find((candidate) => candidate.key === sessionKey);
+    if (!session) return null;
+    const takesPrompt =
+      session.kind === "acp"
+        ? session.status === "running" || session.status === "parked"
+        : session.kind === "agent" && session.status === "running";
+    return takesPrompt ? session : null;
+  }
+
+  function workflowLeafSession(leaf: TabbedPanelLeaf): RuntimeSession | null {
+    return quickActionSession(
+      sessionKeyFromWorkflowTab(leaf.activeTabKey as WorkflowTabKey) ??
+        (leaf.activeTabKey === "terminal" && terminalLayout.open ? terminalLayout.activeSessionKey : null),
+    );
+  }
+
+  // A chat sends the prompt itself, so it joins the chat's own queue and
+  // outbox. A terminal agent gets it from the server, which types it.
+  function sendQuickActionToSession(action: QuickAction, session: RuntimeSession): void {
+    if (!workspaceId || actionsBlocked) return;
+    const hostKey = sessionHostKeyFor(session);
+    if (session.kind === "acp") {
+      if (!sendSessionPrompt(hostKey, action.prompt)) {
+        showFlash(`"${action.label}" was not sent: ${session.label} is not connected.`, { tone: "danger" });
       }
-      requestSessionFocus(sessionHostKeyFor(session));
-      requestRuntime({ force: true });
+      return;
+    }
+    // Focus waits for the server to finish typing: keys typed into a focused
+    // terminal before then would be submitted with the prompt. By then the
+    // user may be typing elsewhere, so the request is soft and yields to that.
+    const id = workspaceId;
+    const workspaceHost = workspaceHostKey;
+    runQuickActionInSession(appRuntime, id, action, session, workspaceHost, () => {
+      if (isCurrentWorkspace(id, workspaceHost) && isSessionSlotVisible(hostKey)) {
+        requestSessionFocus(hostKey, { soft: true });
+      }
     });
   }
 
@@ -2974,6 +3302,7 @@
         acceptedAt,
         onExpired: Effect.sync(() => {
           showFlash(`${label} launched, but its session did not become available`, { tone: "danger" });
+          reportWorkspaceOpenError(appRuntime);
         }),
       });
     });
@@ -3037,6 +3366,15 @@
 
   function handleSessionExit(session: RuntimeSession): void {
     if (session.workspace_id !== workspaceId) return;
+    // A chat whose agent died is parked under the same session and opens again
+    // from its saved transcript, so only the runtime read can say it is gone.
+    // The read must apply even when it matches the snapshot on screen: applying
+    // it mounts the chat again.
+    if (session.kind === "acp") {
+      appliedRuntimeState = null;
+      requestRuntime({ force: true });
+      return;
+    }
     markSessionClosed(session);
     unmountSessionTerminal(session.key);
     const terminalGroups = closeSessionInTerminalGroups(
@@ -3061,6 +3399,7 @@
     placement: WorkspaceRuntimeLaunchPlacement = { _tag: "Terminal", insertIntoTree: true },
   ): void {
     if (!workspaceId || terminalLaunching || actionsBlocked) return;
+    reportWorkspaceLaunch();
     const id = workspaceId;
     const hostKey = workspaceHostKey;
     terminalLaunching = true;
@@ -3077,7 +3416,9 @@
   }
 
   function toggleTerminalPanel(): void {
-    if (actionsBlocked) return;
+    // Before the runtime read lands, terminalSessions is empty for every
+    // workspace, so opening would launch a shell beside ones already running.
+    if (actionsBlocked || !runtimeLive) return;
     if (terminalLayout.open) {
       terminalLayout = normalizeLayoutForSessions(runtimeSessions, {
         ...terminalLayout,
@@ -3091,9 +3432,21 @@
     terminalLayout = { ...terminalLayout, open: true };
     if (!terminalSessions.some(isActiveRuntimeSession)) {
       launchTerminalSession();
-    } else if (terminalLayout.dock === "top") {
+      return;
+    }
+    if (terminalLayout.dock === "top") {
       selectWorkspaceTab("terminal");
     }
+    // Opening the panel is the user asking to type in it. An explicit
+    // request, like Focus Terminal: the pool's focus-ownership restore only
+    // covers a terminal the user had already focused, and it yields to the
+    // header button the click just focused, so without this the keystrokes
+    // after opening go nowhere.
+    const session =
+      terminalSessions.find(
+        (candidate) => candidate.key === terminalLayout.activeSessionKey && isActiveRuntimeSession(candidate),
+      ) ?? terminalSessions.find(isActiveRuntimeSession);
+    if (session) requestSessionFocus(sessionHostKeyFor(session));
   }
 
   function selectTerminalSession(
@@ -3108,17 +3461,18 @@
         ? { ...candidate, activeSessionKey: sessionKey }
         : candidate,
     );
-    terminalLayout = normalizeLayoutForSessions(
-      sessions,
-      layoutWithTerminalGroups(
-        {
-          ...terminalLayout,
-          open: remember || terminalLayout.open,
-        },
-        groups,
-        group?.id ?? terminalLayout.activeTerminalGroupID,
-      ),
+    const selected = layoutWithTerminalGroups(
+      {
+        ...terminalLayout,
+        open: remember || terminalLayout.open,
+      },
+      groups,
+      group?.id ?? terminalLayout.activeTerminalGroupID,
     );
+    terminalLayout = runtimeSnapshotAuthoritative
+      ? normalizeLayoutForSessions(sessions, selected)
+      : selected;
+    selectedSessionKey = sessionKey;
     if (terminalLayout.dock === "top") {
       selectWorkspaceTab("terminal", remember);
     }
@@ -3134,6 +3488,7 @@
         groupID,
       ),
     );
+    selectedSessionKey = terminalLayout.activeSessionKey;
     if (terminalLayout.dock === "top") {
       selectWorkspaceTab("terminal");
     }
@@ -3143,6 +3498,7 @@
     if (actionsBlocked) return;
     const session = runtimeSessions.find((s) => s.key === sessionKey);
     if (!session) return;
+    rememberQuickActionSessionPlacement(sessionKey);
     if (isPromoted(session)) surfaceLayout?.demoteTab(sessionPaneKeyFor(session));
     const groups = addTerminalGroup(terminalLayout.terminalGroups, sessionKey);
     terminalLayout = normalizeLayoutForSessions(runtimeSessions, {
@@ -3171,6 +3527,7 @@
     sessions: RuntimeSession[] = runtimeSessions,
   ): void {
     if (actionsBlocked) return;
+    if (sessions.some((session) => session.key === sessionKey)) rememberQuickActionSessionPlacement(sessionKey);
     applySessionToWorkflow(sessionKey, sessions);
   }
 
@@ -3574,6 +3931,7 @@
       selectTerminalSession(sessionKey);
       return;
     }
+    rememberQuickActionSessionPlacement(sessionKey);
     const groupsWithoutSource = closeSessionInTerminalGroups(
       terminalLayout.terminalGroups,
       sessionKey,
@@ -3707,12 +4065,13 @@
     const id = workspaceId;
     const hostKey = workspaceHostKey;
     const execution = appRuntime.runCommand(
-      Stream.fromSchedule(Schedule.spaced("3 seconds")).pipe(
-        Stream.runForEach(() =>
+      pollWhileVisible(
+        Effect.suspend(() =>
           isCurrentWorkspace(id, hostKey)
             ? fetchWorkspaceProgram(id, hostKey).pipe(Effect.asVoid)
             : Effect.void,
         ),
+        "3 seconds",
       ),
       {
         operation: "workspace.details.poll",
@@ -3728,6 +4087,12 @@
     workspacePolling = null;
   }
 
+  // Opening a showing workspace starts resuming idle-stopped agents at once rather
+  // than on the first poll.
+  function viewingNow(): boolean {
+    return interactionVisible && document.visibilityState === "visible";
+  }
+
   function startRuntimePolling(): void {
     if (!workspaceId || !interactionVisible) return;
     const key = JSON.stringify([workspaceHostKey ?? null, workspaceId]);
@@ -3739,7 +4104,7 @@
       pollWhileVisible(
         Effect.suspend(() =>
           isCurrentWorkspace(id, hostKey)
-            ? fetchRuntimeProgram().pipe(Effect.asVoid)
+            ? fetchRuntimeProgram({ viewing: true }).pipe(Effect.asVoid)
             : Effect.void,
         ),
         "3 seconds",
@@ -4019,6 +4384,13 @@
 
   let previouslyFocusedEl: HTMLElement | null = null;
 
+  // Into #app, which the parking node sits inside, so #app-scoped rules such as the
+  // 16px touch-field size still reach the dialogs. Component tests mount without #app.
+  function portalToAppRoot(node: HTMLElement): () => void {
+    (document.getElementById("app") ?? document.body).appendChild(node);
+    return () => node.remove();
+  }
+
   $effect(() => {
     let afterTick: Effect.Effect<void> | null = null;
     if (renamePrompt !== null) {
@@ -4064,6 +4436,7 @@
     const id = workspaceId;
     const hostKey = workspaceHostKey;
     workspacePresentationGeneration += 1;
+    itemSelectionGeneration += 1;
     workspaceReadinessGeneration += 1;
     workspaceTabLoaded = false;
     lastRequestedTabKey = null;
@@ -4116,6 +4489,7 @@
     // different workspace's runtime, so reset these even though
     // workspace/runtime themselves are kept.
     activeTabKey = restoredActiveTab;
+    selectedSessionKey = null;
     terminalLayout = layoutForActiveTab;
     terminalLayoutWorkspaceId = storageId;
     launchingKey = null;
@@ -4228,12 +4602,14 @@
                 return signal.workspaceId === id
                   ? fetchWorkspaceProgram(id, hostKey).pipe(Effect.asVoid)
                   : Effect.void;
+              case "ItemDataChanged":
+                return Effect.void;
               case "ReconnectStale":
                 return Effect.sync(() => {
                   diffRefreshToken += 1;
                 }).pipe(
                   Effect.andThen(
-                    Effect.all([fetchWorkspaceProgram(id, hostKey), fetchRuntimeProgram()], {
+                    Effect.all([fetchWorkspaceProgram(id, hostKey), fetchRuntimeProgram({ viewing: viewingNow() })], {
                       concurrency: "unbounded",
                       discard: true,
                     }),
@@ -4269,14 +4645,17 @@
         const eventFiber = yield* Effect.forkChild(events, { startImmediately: true });
         yield* Effect.forkChild(loadWorkspaceTabProgram(id, hostKey), { startImmediately: true });
         if (untrack(() => pendingWorkspaceLaunch(id, hostKey)?.phase) !== "queued") {
-          yield* Effect.forkChild(untrack(() => fetchRuntimeProgram()), { startImmediately: true });
+          yield* Effect.forkChild(untrack(() => fetchRuntimeProgram({ viewing: viewingNow() })), { startImmediately: true });
         }
         const loaded = yield* fetchWorkspaceProgram(id, hostKey);
         yield* Deferred.succeed(initialWorkspace, loaded);
         yield* Effect.sync(() => {
           if (!isCurrentWorkspace(id, hostKey)) return;
-          if (loaded?.status === "creating") startPolling();
-          else if (loaded?.status === "ready") startRuntimePolling();
+          // A failed read leaves a repeat visit's restored workspace on screen.
+          // Its sessions mount only after a runtime read, so keep polling the
+          // runtime rather than leave their panes waiting for good.
+          const shown = loaded ?? (workspaceLive ? workspace : null);
+          if (shown?.status === "ready") startRuntimePolling();
         });
         yield* Fiber.join(eventFiber);
       }),
@@ -4343,12 +4722,112 @@
     void loadEmptyLaunchTargets();
   });
 
+  // Ready workspaces check for deletion through runtime polling. Other remote
+  // states have no runtime poll or local deletion event, so check the workspace
+  // directly while the pane or its controls are visible.
+  const shouldPollWorkspace = $derived(
+    workspaceLive && (workspaceHostKey === undefined
+      ? workspace?.status === "creating"
+      : interactionVisible && workspace?.status !== "ready"),
+  );
+  $effect(() => {
+    if (!shouldPollWorkspace) return;
+    startPolling();
+    return stopPolling;
+  });
+
+  // A quick action can set this workspace up again on another machine, and no
+  // workspace event reaches this Forge when it does. Once each launch ends,
+  // including a launch whose agent started but whose prompt was not delivered,
+  // a view that has not seen the workspace ready reads it again, and keeps
+  // reading while setup runs, as a setup retry from this view does. A launch
+  // that ends before this view's own first read waits for that read.
+  let quickActionLaunchPending = false;
+  $effect(() => {
+    const launch = quickActionLaunches.get(quickActionWorkspaceKey(workspaceId, workspaceHostKey));
+    if (launch && !launch.session) {
+      quickActionLaunchPending = true;
+      return;
+    }
+    if (!quickActionLaunchPending || !workspaceLive) return;
+    quickActionLaunchPending = false;
+    if (workspace?.status === "ready") return;
+    untrack(requestWorkspace);
+  });
+
+  $effect(() => {
+    const workspaceKey = quickActionWorkspaceKey(workspaceId, workspaceHostKey);
+    const launch = quickActionLaunches.get(workspaceKey);
+    const session = launch?.session;
+    if (!session || !workspaceLive || workspace?.status !== "ready") return;
+    untrack(() => {
+      quickActionLaunches.delete(workspaceKey);
+      const tabKey = workflowTabKeyForSession(session.key);
+      const savedGroup = terminalGroupForSession(terminalLayout.terminalGroups, session.key);
+      const hasPlacement = runtimeSessions.some((candidate) => candidate.key === session.key) ||
+        terminalLayout.sessionRegions[session.key] !== undefined ||
+        findWorkflowLeafByTab(terminalLayout.workflowTree, tabKey) !== null || savedGroup !== null;
+      const userPlaced = launch.explicitlyMovedSessionKeys?.has(session.key) ||
+        surfaceLayout?.hasTab(sessionPaneKeyFor(session));
+      clearClosedSession(session);
+      upsertRuntimeSession(session);
+      if (!userPlaced && (launch.leaf !== undefined || !hasPlacement)) {
+        // A handoff confirms this session, not the absence of the other saved sessions.
+        let tree = normalizeWorkflowTree(terminalLayout.workflowTree, [
+          ...collectWorkflowTabKeys(terminalLayout.workflowTree), tabKey,
+        ]);
+        if (launch.leaf?.surface === "workflow") {
+          const placed = appendWorkflowTabToLeaf(tree, tabKey, launch.leaf.id);
+          if (placed && findWorkflowLeafByTab(placed, tabKey)?.id === launch.leaf.id) tree = placed;
+        }
+        terminalLayout = {
+          ...layoutWithTerminalGroups(
+            terminalLayout,
+            closeSessionInTerminalGroups(terminalLayout.terminalGroups, session.key),
+            terminalLayout.activeTerminalGroupID,
+          ),
+          sessionRegions: { ...terminalLayout.sessionRegions, [session.key]: "workflow" },
+          workflowTree: tree,
+        };
+        if (launch.leaf?.surface === "detail") promoteIntoDetailLeaf(session, launch.leaf);
+      }
+      mountSessionTerminal(session.key);
+      if (isPromoted(session)) {
+        surfaceLayout?.activateTab(sessionPaneKeyFor(session));
+      } else {
+        let activeKey = tabKey;
+        if (sessionRegion(session) === "terminal") {
+          const group = terminalGroupForSession(terminalLayout.terminalGroups, session.key);
+          terminalLayout = layoutWithTerminalGroups(
+            { ...terminalLayout, open: true },
+            terminalLayout.terminalGroups.map((candidate) => candidate.id === group?.id
+              ? { ...candidate, activeSessionKey: session.key } : candidate),
+            group?.id ?? terminalLayout.activeTerminalGroupID,
+          );
+          if (terminalLayout.dock === "top") activeKey = "terminal";
+        }
+        if (sessionRegion(session) === "workflow" || terminalLayout.dock === "top") {
+          terminalLayout = {
+            ...terminalLayout,
+            workflowTree: activateWorkflowTab(terminalLayout.workflowTree, activeKey),
+          };
+          activeTabKey = activeKey;
+          rememberActiveTab(activeKey);
+        }
+      }
+      requestSessionFocus(sessionHostKeyFor(session));
+      requestRuntime({ force: true });
+    });
+  });
+
   function reconcileQueuedWorkspaceLaunch(admissionRuntime: WorkspaceRuntimeState): void {
-    if (!workspaceLive || workspace?.status !== "ready" || actionsBlocked ||
+    // handleLaunch ignores a claim while another launch is starting, which would leave
+    // it stuck in "launching". Left queued, it is read again once that launch settles.
+    if (!workspaceLive || workspace?.status !== "ready" || actionsBlocked || launchingKey !== null ||
       (workspaceHostKey === undefined && isWorkspaceIdDeleted(workspaceId))) return;
     const pending = pendingWorkspaceLaunch(workspaceId, workspaceHostKey);
     if (pending?.phase !== "queued") return;
-    if (admissionRuntime.sessions.length > 0) {
+    if (pending.origin === "create" && admissionRuntime.sessions.length > 0) {
       discardWorkspaceLaunch(workspaceId, workspaceHostKey);
       return;
     }
@@ -4356,10 +4835,11 @@
     if (!target || (target.kind !== "agent" && target.kind !== "acp") || !target.available) {
       if (discardWorkspaceLaunch(workspaceId, workspaceHostKey) === null) return;
       showFlash(`Agent "${pending.targetKey}" could not launch: ${target?.disabled_reason ?? "is not available in this workspace"}`, { tone: "danger" });
+      reportWorkspaceOpenError(appRuntime);
       return;
     }
     const claim = claimWorkspaceLaunch(workspaceId, workspaceHostKey);
-    if (claim !== null) handleLaunch(claim.targetKey, claim, undefined, admissionRuntime);
+    if (claim !== null) handleLaunch(claim.targetKey, claim, detailLaunchLeaf(), admissionRuntime);
   }
 
   $effect(() => {
@@ -4472,6 +4952,7 @@
           </div>
         {/if}
       {:else if loadError && !workspaceLive}
+        <ErrorShown kind="workspace_opened" scope={quickActionWorkspaceKey(workspaceId, workspaceHostKey)} shown={workspaceErrorVisible && loadError.report} />
         <div class="state-message error">
           <span
             class="error-icon-badge"
@@ -4485,7 +4966,7 @@
               aria-hidden="true"
             />
           </span>
-          <span>{loadError}</span>
+          <span class="state-message-detail">{loadError.message}</span>
           <button
             class="retry-btn"
             onclick={() => {
@@ -4505,9 +4986,11 @@
         <div class="state-message">
           <Spinner size={18} />
           <span>Setting up workspace...</span>
+          {#if explicitLaunchTargetKey()}<span>Preparing worktree...</span>{/if}
           {@render inlineCollapseControl()}
         </div>
       {:else if workspace.status === "error"}
+        {#if !retryingSetup}<ErrorShown kind="workspace_opened" scope={quickActionWorkspaceKey(workspaceId, workspaceHostKey)} shown={workspaceErrorVisible} />{/if}
         <div class="state-message error">
           <span
             class="error-icon-badge"
@@ -4521,7 +5004,7 @@
               aria-hidden="true"
             />
           </span>
-          <span>
+          <span class="state-message-detail">
             {workspace.error_message ??
               "Workspace setup failed"}
           </span>
@@ -4562,7 +5045,7 @@
               aria-hidden="true"
             />
           </span>
-          <span>
+          <span class="state-message-detail">
             {workspace.error_message ??
               "Workspace deletion failed."}
           </span>
@@ -4746,13 +5229,16 @@
                     disabled={actionsBlocked}
                     hostVisible={interactionVisible}
                     quickActions={workspaceQuickActions}
+                    {quickActionBusy}
                     onQuickAction={handleQuickAction}
+                    currentSession={currentQuickActionSession}
+                    onQuickActionInSession={(action) => { if (currentQuickActionSession) sendQuickActionToSession(action, currentQuickActionSession); }}
                     onLaunch={(key) => handleLaunch(key)}
                   />
                 {/if}
                 <WorkspacePaneControls
                   controls={interactionVisible ? { snippet: headerActions, workspaceKey: viewWorkspaceKey } : null}
-                  busy={terminalOptionsSaving || terminalZoomSaving || applyingWorkflowPreset}
+                  busy={terminalOptionsSaving || terminalZoomSaving || acpZoomSaving || applyingWorkflowPreset}
                 />
               </div>
             {:else}
@@ -4768,6 +5254,7 @@
           <div class="terminal-area">
             <div class="workspace-surface">
               {#if runtimeError}
+                <ErrorShown kind="workspace_opened" scope={quickActionWorkspaceKey(workspaceId, workspaceHostKey)} shown={interactionVisible && (!embeddedWorkspace || pendingWorkspaceLaunch(workspaceId, workspaceHostKey) !== null)} />
                 <div class="runtime-error">{runtimeError}</div>
               {/if}
               <div
@@ -4783,12 +5270,12 @@
                 ondragover={handleWorkflowDragOver}
                 ondrop={handleWorkflowDrop}
               >
-                {#if !runtimeLive}
+                {#if !workflowLive}
                   <div class="state-message">
                     <Spinner size={18} />
                     <span>Loading workspace runtime...</span>
                   </div>
-                {:else if runtimeSessions.length === 0 && createOrLaunchPending()}
+                {:else if runtimeSessions.length === 0 && createOrLaunchPending() && !launchShownOnLauncherCard}
                   {@const targetKey = explicitLaunchTargetKey() ?? launchingKey}
                   {@const message = `Launching ${launchTargets.find((target) => target.key === targetKey)?.label ?? targetKey ?? "session"}...`}
                   <div class="state-message">
@@ -4838,6 +5325,7 @@
                       }}
                     >
                       {#snippet leafActions(leaf)}
+                        {@const leafSession = workflowLeafSession(leaf)}
                         <div class="workflow-actions" style:margin-right={leaf.id === topRightWorkflowLeafID ? "var(--tabbed-panel-solo-actions-width, 0px)" : undefined}>
                           {#if !controlsInPane}{@render workspaceInfo()}{/if}
                           <LaunchMenu
@@ -4846,13 +5334,18 @@
                             disabled={actionsBlocked}
                             {hostVisible}
                             quickActions={workspaceQuickActions}
+                            {quickActionBusy}
                             onQuickAction={(action) => handleQuickAction(action, { surface: "workflow", id: leaf.id })}
+                            currentSession={leafSession}
+                            onQuickActionInSession={(action) => { if (leafSession) sendQuickActionToSession(action, leafSession); }}
                             onLaunch={(key) => handleLaunch(key, undefined, { surface: "workflow", id: leaf.id })}
                           />
                         </div>
                       {/snippet}
                       {#snippet renderTab(tabKey, active)}
-                        {#if tabKey === "terminal"}
+                        {#if tabKey === "home" && baseTerminalHostKey !== null}
+                          <SessionTerminalSlot hostKey={baseTerminalHostKey} visible={active && hostVisible} />
+                        {:else if tabKey === "terminal"}
                           <DockedTerminalPanel
                             {workspaceId}
                             {workspaceHostKey}
@@ -5034,124 +5527,131 @@
   </CollapsibleSidebar>
 </div>
 
-{#if attributionDialogOpen && workspace?.commit_attribution}
-  {@const attribution = workspace.commit_attribution}
-  <Modal
-    open
-    title="Last push"
-    showClose
-    onClose={() => { attributionOpen = false; }}
-  >
-    <div class="push-details">
-      <p>{attribution.message}</p>
-      <dl>
-        <dt>Author</dt>
-        <dd>
-          {attribution.author_name || "Not verified"}
-          {#if attribution.author_email}<span>{attribution.author_email}</span>{/if}
-        </dd>
-        <dt>Committer</dt>
-        <dd>
-          {attribution.committer_name || "Not verified"}
-          {#if attribution.committer_email}<span>{attribution.committer_email}</span>{/if}
-        </dd>
-        <dt>Commit</dt><dd><code>{attribution.oid.slice(0, 12)}</code></dd>
-        <dt>Branch</dt><dd>{attribution.branch}</dd>
-        <dt>Repository</dt><dd>{attribution.repository}</dd>
-      </dl>
-    </div>
-  </Modal>
-{/if}
-
-{#if renamePrompt !== null && interactionVisible}
-  <Modal
-    open={renamePrompt !== null && interactionVisible}
-    title="Rename tab"
-    width={460}
-    frameId="workspace-rename-session"
-    onClose={cancelRenamePrompt}
-  >
-    <form
-      id="rename-session-form"
-      class="rename-form"
-      onsubmit={(event) => {
-        event.preventDefault();
-        void saveRenamePrompt();
-      }}
+<!-- Portalled to the end of #app. Once every session is promoted, the container pane retires
+     and this view is parked inert in a display:none node, while the promoted panes
+     still carry its controls. A dialog those controls open (the Delete confirmation
+     among them) would render inside the parked view, where nobody can see or click
+     it. -->
+<div {@attach portalToAppRoot}>
+  {#if attributionDialogOpen && workspace?.commit_attribution}
+    {@const attribution = workspace.commit_attribution}
+    <Modal
+      open
+      title="Last push"
+      showClose
+      onClose={() => { attributionOpen = false; }}
     >
-      <p class="rename-message">
-        Choose the label shown in the workflow and terminal panes.
-      </p>
-      <label class="rename-field">
-        <span>Name</span>
-        <input
-          bind:this={renameInputEl}
-          bind:value={renameInputValue}
-          autocomplete="off"
-          spellcheck="false"
-        />
-      </label>
-    </form>
+      <div class="push-details">
+        <p>{attribution.message}</p>
+        <dl>
+          <dt>Author</dt>
+          <dd>
+            {attribution.author_name || "Not verified"}
+            {#if attribution.author_email}<span>{attribution.author_email}</span>{/if}
+          </dd>
+          <dt>Committer</dt>
+          <dd>
+            {attribution.committer_name || "Not verified"}
+            {#if attribution.committer_email}<span>{attribution.committer_email}</span>{/if}
+          </dd>
+          <dt>Commit</dt><dd><code>{attribution.oid.slice(0, 12)}</code></dd>
+          <dt>Branch</dt><dd>{attribution.branch}</dd>
+          <dt>Repository</dt><dd>{attribution.repository}</dd>
+        </dl>
+      </div>
+    </Modal>
+  {/if}
 
-    {#snippet footer()}
-      <DialogButton disabled={renameSaving} onclick={cancelRenamePrompt}>
-        Cancel
-      </DialogButton>
-      <DialogButton
-        type="submit"
-        form="rename-session-form"
-        tone="primary"
-        disabled={renameSaving || renameInputValue.trim() === ""}
+  {#if renamePrompt !== null && interactionVisible}
+    <Modal
+      open={renamePrompt !== null && interactionVisible}
+      title="Rename tab"
+      width={460}
+      frameId="workspace-rename-session"
+      onClose={cancelRenamePrompt}
+    >
+      <form
+        id="rename-session-form"
+        class="rename-form"
+        onsubmit={(event) => {
+          event.preventDefault();
+          void saveRenamePrompt();
+        }}
       >
-        {renameSaving ? "Saving..." : "Save"}
-      </DialogButton>
-    {/snippet}
-  </Modal>
-{/if}
+        <p class="rename-message">
+          Choose the label shown in the workflow and terminal panes.
+        </p>
+        <label class="rename-field">
+          <span>Name</span>
+          <input
+            bind:this={renameInputEl}
+            bind:value={renameInputValue}
+            autocomplete="off"
+            spellcheck="false"
+          />
+        </label>
+      </form>
 
-<ConfirmDialog
-  open={stopPromptSession !== null && interactionVisible}
-  title={stopPromptSession
-    ? `Stop ${stopPromptSession.label}?`
-    : "Stop session?"}
-  message="This will stop the running session and close its pane."
-  hint="Any foreground command running inside this session may be interrupted."
-  confirmLabel="Stop session"
-  pendingLabel="Stopping…"
-  busy={stopSessionStopping}
-  tone="danger"
-  frameId="workspace-stop-session"
-  onCancel={cancelStopSession}
-  onConfirm={() => void confirmStopSession()}
-/>
+      {#snippet footer()}
+        <DialogButton disabled={renameSaving} onclick={cancelRenamePrompt}>
+          Cancel
+        </DialogButton>
+        <DialogButton
+          type="submit"
+          form="rename-session-form"
+          tone="primary"
+          disabled={renameSaving || renameInputValue.trim() === ""}
+        >
+          {renameSaving ? "Saving..." : "Save"}
+        </DialogButton>
+      {/snippet}
+    </Modal>
+  {/if}
 
-<ConfirmDialog
-  open={deletePromptOpen && interactionVisible}
-  title="Delete workspace?"
-  message={workspace
-    ? `This removes the worktree and tmux session for ${workspace.git_head_ref}.`
-    : "This removes the worktree and tmux session."}
-  hint="Commits that exist nowhere but this worktree are lost with it. Uncommitted changes are refused and prompt again."
-  confirmLabel="Delete workspace"
-  tone="danger"
-  frameId="workspace-delete"
-  onCancel={cancelDeletePrompt}
-  onConfirm={confirmDeletePrompt}
-/>
+  <ConfirmDialog
+    open={stopPromptSession !== null && interactionVisible}
+    title={stopPromptSession
+      ? `Stop ${stopPromptSession.label}?`
+      : "Stop session?"}
+    message="This will stop the running session and close its pane."
+    hint="Any foreground command running inside this session may be interrupted."
+    confirmLabel="Stop session"
+    pendingLabel="Stopping…"
+    busy={stopSessionStopping}
+    tone="danger"
+    frameId="workspace-stop-session"
+    onCancel={cancelStopSession}
+    onConfirm={() => void confirmStopSession()}
+  />
 
-<ConfirmDialog
-  open={forcePromptMessage !== null && interactionVisible}
-  title="Force delete workspace?"
-  message={forcePromptMessage ?? ""}
-  hint="Force-deleting discards any uncommitted changes in the worktree. This cannot be undone."
-  confirmLabel="Force delete"
-  pendingLabel="Deleting…"
-  busy={forceDeleting}
-  tone="danger"
-  frameId="workspace-force-delete"
-  onCancel={cancelForceDelete}
-  onConfirm={() => void confirmForceDelete()}
-/>
+  <ConfirmDialog
+    open={deletePromptOpen && interactionVisible}
+    title="Delete workspace?"
+    message={workspace
+      ? `This removes the worktree and tmux session for ${workspace.git_head_ref}.`
+      : "This removes the worktree and tmux session."}
+    hint="Commits that exist nowhere but this worktree are lost with it. Uncommitted changes are refused and prompt again."
+    confirmLabel="Delete workspace"
+    tone="danger"
+    frameId="workspace-delete"
+    onCancel={cancelDeletePrompt}
+    onConfirm={confirmDeletePrompt}
+  />
+
+  <ConfirmDialog
+    open={forcePromptMessage !== null && interactionVisible}
+    title="Force delete workspace?"
+    message={forcePromptMessage ?? ""}
+    hint="Force-deleting discards any uncommitted changes in the worktree. This cannot be undone."
+    confirmLabel="Force delete"
+    pendingLabel="Deleting…"
+    busy={forceDeleting}
+    tone="danger"
+    frameId="workspace-force-delete"
+    onCancel={cancelForceDelete}
+    onConfirm={() => void confirmForceDelete()}
+  />
+</div>
 
 <!-- The dock body has one definition for its internal and surface-hosted placements.
      The internal copy follows the workspace host's visibility; the external copy is
@@ -5171,13 +5671,14 @@
                 dock={terminalLayout.dock}
                 height={terminalLayout.height}
                 loading={terminalLaunching}
-                disabled={actionsBlocked}
+                disabled={actionsBlocked || !runtimeLive}
                 hostVisible={dockHostVisible}
                 inputActive={external
                   ? (surfaceLayout?.externalInputActive() ?? false)
                   : workspaceContainerInputActive && renderedWorkspaceInputRegion === "terminal"}
                 onInputActivate={() => {
                   activateWorkspaceInputRegion("terminal");
+                  selectedSessionKey = terminalLayout.activeSessionKey;
                   if (external) surfaceLayout?.setExternalInputActive(true);
                 }}
                 onInputDeactivate={() => {
@@ -5226,11 +5727,19 @@
       launchTargets={launchTargets}
       sessions={runtimeSessions}
       displayLabels={sessionDisplayLabels}
-      {launchingKey}
+      launchingKey={launcherCardLaunchKey}
       readonly={actionsBlocked}
       quickActions={workspaceQuickActions}
+      {quickActionBusy}
       onClose={closeLauncher}
       onLaunch={(key) => handleLaunch(key, undefined, launcherState?.leaf)}
+      {acpResume}
+      onBrowseAcpSessions={browseAcpSessions}
+      onResumeAcp={(key, sessionId) => {
+        const leaf = launcherState?.leaf;
+        browseAcpSessions(null);
+        handleLaunch(key, undefined, leaf, undefined, sessionId);
+      }}
       onQuickAction={(action) => {
         const leaf = launcherState?.leaf;
         closeLauncher();
@@ -5245,7 +5754,7 @@
 {/snippet}
 
 {#snippet workspaceDockHeaderActions()}
-  <WorkspacePaneControls showStripActions={true} />
+  <WorkspacePaneControls />
 {/snippet}
 
 <!-- The workspace's own controls, defined here because every one of them is wired
@@ -5329,11 +5838,12 @@
     />
   {/if}
   <TerminalZoomControl
-    fontSize={terminalFontSize}
-    disabled={actionsBlocked || !terminalSettingsReady || terminalOptionsSaving}
-    onDecrease={terminalZoom.decrease}
-    onIncrease={terminalZoom.increase}
-    onReset={terminalZoom.reset}
+    target={acpZoomActive ? "ACP" : "terminal"}
+    fontSize={acpZoomActive ? acpFontSize : terminalFontSize}
+    disabled={actionsBlocked || !terminalSettingsReady || (acpZoomActive ? acpZoomSaving : terminalOptionsSaving)}
+    onDecrease={() => acpZoomActive ? setACPFontSize(acpFontSize - 1) : terminalZoom.decrease()}
+    onIncrease={() => acpZoomActive ? setACPFontSize(acpFontSize + 1) : terminalZoom.increase()}
+    onReset={() => acpZoomActive ? setACPFontSize(DEFAULT_ACP_SETTINGS.font_size) : terminalZoom.reset()}
   />
   <TerminalOptionsMenu
     disabled={actionsBlocked || !terminalSettingsReady || terminalZoomSaving}
@@ -5384,15 +5894,24 @@
       disabled={actionsBlocked}
       hostVisible={interactionVisible}
       quickActions={workspaceQuickActions}
+      {quickActionBusy}
       onQuickAction={handleQuickAction}
+      currentSession={currentQuickActionSession}
+      onQuickActionInSession={(action) => { if (currentQuickActionSession) sendQuickActionToSession(action, currentQuickActionSession); }}
       onLaunch={(key) => void handleLaunch(key)}
     />
   {/if}
 {/snippet}
 
-<!-- Sits in every related pane's tab strip. Launching is non-destructive and useful
-     from a promoted session too, so it must not disappear with owner-only actions. -->
+<!-- Sits in every related pane's tab strip, so each pane of the workspace can launch,
+     run a quick action, and delete without opening the controls popover. -->
 {#snippet workspacePaneActions(leaf: TabbedPanelLeaf | undefined)}
+  {@const launchLeaf = leaf === undefined || leaf.activeTabKey === "workspace"
+    ? undefined
+    : { surface: "detail" as const, id: leaf.id }}
+  {@const paneSession = launchLeaf === undefined
+    ? currentQuickActionSession
+    : quickActionSession(runtimeSessions.find((session) => sessionPaneKeyFor(session) === leaf?.activeTabKey)?.key ?? null)}
   {@render workspaceInfo()}
   <!-- Ready only. A workspace whose setup failed renders its own actions beside the
        Retry in the error panel, which is where the user is already looking, and one
@@ -5404,18 +5923,23 @@
       disabled={actionsBlocked}
       ariaLabel="Launch session"
       title="Launch session"
-      onclick={() => openLauncher(leaf === undefined || leaf.activeTabKey === "workspace"
-        ? undefined
-        : { surface: "detail", id: leaf.id })}
+      onclick={() => openLauncher(launchLeaf)}
     >
       <PlayIcon size="13" strokeWidth="2" aria-hidden="true" />
     </IconButton>
+    <LaunchMenu
+      showLaunch={false}
+      {launchTargets}
+      {launchingKey}
+      disabled={actionsBlocked}
+      hostVisible={interactionVisible}
+      quickActions={workspaceQuickActions}
+      {quickActionBusy}
+      onQuickAction={(action) => handleQuickAction(action, launchLeaf)}
+      currentSession={paneSession}
+      onQuickActionInSession={(action) => { if (paneSession) sendQuickActionToSession(action, paneSession); }}
+    />
   {/if}
-{/snippet}
-
-<!-- The workspace pane alone owns destructive strip actions. A workspace split
-     across promoted session panes must still present exactly one Delete button. -->
-{#snippet workspaceStripActions()}
   {#if workspaceLive && workspace?.status === "ready"}
     <IconButton
       size="sm"
@@ -5462,8 +5986,22 @@
     font-size: var(--font-size-lg);
   }
 
+  /* Server errors can be any length: a dirty-worktree refusal lists every
+     changed path. The row may shrink to a short split pane, and the text
+     scrolls inside it so the icon and actions stay on screen. */
   .state-message.error {
+    min-height: 0;
     color: var(--accent-red);
+  }
+
+  .state-message-detail {
+    min-width: 0;
+    max-width: 72ch;
+    max-height: min(40vh, 16rem, 100%);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    overflow-wrap: anywhere;
+    white-space: pre-line;
   }
 
   .workspace-zero-state {
@@ -5822,6 +6360,11 @@
     min-height: 0;
     overflow: hidden;
     background: var(--bg-primary);
+  }
+
+  /* The stage is not a flex container, so .state-message's flex: 1 cannot fill it. */
+  .workspace-stage > .state-message {
+    height: 100%;
   }
 
   .sole-embedded-session {

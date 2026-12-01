@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,14 +17,18 @@ import (
 	"go.kenn.io/forge/internal/daemonclient"
 
 	"go.kenn.io/forge/internal/agentactivity"
+	"go.kenn.io/forge/internal/agentprocess"
 	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/kit/agenthook"
+	"go.kenn.io/kit/agentsetup"
 )
 
 const (
 	agentHookSource = "kenn-forge-agent-activity"
 	agentHookMarker = "--source " + agentHookSource
 )
+
+var errAgentHookResponse = errors.New("daemon failed to record agent hook")
 
 func runAgentHookCLI(args []string, stdin io.Reader, stdout io.Writer) error {
 	cmd := newAgentHookCommand(stdin, stdout)
@@ -48,7 +53,9 @@ func receiveAgentHook(
 			agent:      integration,
 			configPath: configPath,
 		}
-		_ = agenthook.Handle(ctx, integration, stdin, stdout, handler)
+		if err := agenthook.Handle(ctx, integration, stdin, stdout, handler); errors.Is(err, errAgentHookResponse) {
+			return err
+		}
 	}
 	return nil
 }
@@ -63,16 +70,15 @@ func (h agentHookRelay) SessionStart(
 	ctx context.Context,
 	input agenthook.SessionStartInput,
 ) (agenthook.SessionStartOutput, error) {
-	return agenthook.SessionStartOutput{
-		AdditionalContext: h.relay(ctx, input.CommonInput),
-	}, nil
+	additionalContext, _ := h.relay(ctx, input.CommonInput)
+	return agenthook.SessionStartOutput{AdditionalContext: additionalContext}, nil
 }
 
 func (h agentHookRelay) UserPromptSubmit(
 	ctx context.Context,
 	input agenthook.UserPromptSubmitInput,
 ) (agenthook.UserPromptSubmitOutput, error) {
-	h.relay(ctx, input.CommonInput)
+	_, _ = h.relay(ctx, input.CommonInput)
 	return agenthook.UserPromptSubmitOutput{}, nil
 }
 
@@ -80,7 +86,7 @@ func (h agentHookRelay) PreToolUse(
 	ctx context.Context,
 	input agenthook.PreToolUseInput,
 ) (agenthook.PreToolUseOutput, error) {
-	h.relay(ctx, input.CommonInput)
+	_, _ = h.relay(ctx, input.CommonInput)
 	return agenthook.PreToolUseOutput{}, nil
 }
 
@@ -88,7 +94,7 @@ func (h agentHookRelay) PostToolUse(
 	ctx context.Context,
 	input agenthook.PostToolUseInput,
 ) (agenthook.PostToolUseOutput, error) {
-	h.relay(ctx, input.CommonInput)
+	_, _ = h.relay(ctx, input.CommonInput)
 	return agenthook.PostToolUseOutput{}, nil
 }
 
@@ -96,7 +102,7 @@ func (h agentHookRelay) PostToolUseFailure(
 	ctx context.Context,
 	input agenthook.PostToolUseFailureInput,
 ) (agenthook.PostToolUseFailureOutput, error) {
-	h.relay(ctx, input.CommonInput)
+	_, _ = h.relay(ctx, input.CommonInput)
 	return agenthook.PostToolUseFailureOutput{}, nil
 }
 
@@ -104,7 +110,7 @@ func (h agentHookRelay) PermissionRequest(
 	ctx context.Context,
 	input agenthook.PermissionRequestInput,
 ) (agenthook.PermissionRequestOutput, error) {
-	h.relay(ctx, input.CommonInput)
+	_, _ = h.relay(ctx, input.CommonInput)
 	return agenthook.PermissionRequestOutput{}, nil
 }
 
@@ -112,7 +118,7 @@ func (h agentHookRelay) Notification(
 	ctx context.Context,
 	input agenthook.NotificationInput,
 ) (agenthook.NotificationOutput, error) {
-	h.relay(ctx, input.CommonInput)
+	_, _ = h.relay(ctx, input.CommonInput)
 	return agenthook.NotificationOutput{}, nil
 }
 
@@ -120,7 +126,7 @@ func (h agentHookRelay) Stop(
 	ctx context.Context,
 	input agenthook.StopInput,
 ) (agenthook.StopOutput, error) {
-	h.relay(ctx, input.CommonInput)
+	_, _ = h.relay(ctx, input.CommonInput)
 	return agenthook.StopOutput{}, nil
 }
 
@@ -128,41 +134,52 @@ func (h agentHookRelay) SessionEnd(
 	ctx context.Context,
 	input agenthook.SessionEndInput,
 ) (agenthook.SessionEndOutput, error) {
-	h.relay(ctx, input.CommonInput)
-	return agenthook.SessionEndOutput{}, nil
+	_, err := h.relay(ctx, input.CommonInput)
+	return agenthook.SessionEndOutput{}, err
 }
 
-func (h agentHookRelay) relay(ctx context.Context, input agenthook.CommonInput) string {
+func (h agentHookRelay) relay(ctx context.Context, input agenthook.CommonInput) (string, error) {
 	daemon, err := daemonclient.Discover(h.configPath, 1500*time.Millisecond)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	var body generated.HookEvent
 	if err := json.Unmarshal(input.Raw, &body); err != nil {
-		return ""
+		return "", nil
 	}
 	req, err := generated.NewReceiveAgentHookRequest(ctx, daemon.BaseURL+"/api/v1", &generated.ReceiveAgentHookRequestOptions{
 		PathParams: &generated.ReceiveAgentHookPath{Agent: string(h.agent)}, Body: &body,
 	})
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set(
 		"X-Kenn-Forge-Runtime-Session-Key",
 		os.Getenv(agentactivity.RuntimeSessionKeyEnv),
 	)
+	setExternalAgentHeaders(req.Header)
 	resp, err := daemon.Client.Do(req)
 	if err != nil {
-		return ""
+		return "", nil
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusInternalServerError {
+		var problem generated.ProblemError
+		details := []string{resp.Status}
+		if err := json.UnmarshalRead(io.LimitReader(resp.Body, 8<<10), &problem); err == nil {
+			if problem.Detail != nil && strings.TrimSpace(*problem.Detail) != "" {
+				details = append(details, *problem.Detail)
+			}
+		}
+		return "", fmt.Errorf("%w: %s", errAgentHookResponse, strings.Join(details, ": "))
+	}
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return ""
+		return "", nil
 	}
 	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, (1<<20)+1))
 	if err != nil || len(responseBody) > 1<<20 {
-		return ""
+		return "", nil
 	}
 	var output struct {
 		HookOutput *struct {
@@ -172,9 +189,30 @@ func (h agentHookRelay) relay(ctx context.Context, input agenthook.CommonInput) 
 		} `json:"hook_output"`
 	}
 	if err := json.Unmarshal(responseBody, &output); err != nil || output.HookOutput == nil {
-		return ""
+		return "", nil
 	}
-	return output.HookOutput.HookSpecificOutput.AdditionalContext
+	return output.HookOutput.HookSpecificOutput.AdditionalContext, nil
+}
+
+// setExternalAgentHeaders tells the daemon what only this process can see about
+// an agent Forge did not start: which process it is, and the Herdr pane or
+// T3 Code thread it runs in. An agent Forge launched has a runtime key and needs
+// none of them.
+func setExternalAgentHeaders(header http.Header) {
+	if os.Getenv(agentactivity.RuntimeSessionKeyEnv) != "" {
+		return
+	}
+	if agent := agentprocess.Current(); agent.PID != 0 {
+		header.Set("X-Kenn-Forge-Agent-Pid", strconv.Itoa(agent.PID))
+		header.Set("X-Kenn-Forge-Agent-Start", agent.Start)
+	}
+	if pane := os.Getenv("HERDR_PANE_ID"); pane != "" {
+		header.Set("X-Kenn-Forge-Herdr-Pane", pane)
+		header.Set("X-Kenn-Forge-Herdr-Socket", os.Getenv("HERDR_SOCKET_PATH"))
+	}
+	if thread := os.Getenv("T3CODE_THREAD_ID"); thread != "" {
+		header.Set("X-Kenn-Forge-T3code-Thread", thread)
+	}
 }
 
 func runAgentHookInstall(action string, args []string, stdout io.Writer) error {
@@ -201,21 +239,32 @@ func selectedAgentHookProfiles(raw string) ([]agenthook.Agent, error) {
 	return agents, nil
 }
 
-func installAgentHooks(action, configPath, rawAgent, binary string, stdout io.Writer) error {
+func installAgentHooks(action, configPath, rawAgent, binary string, dryRun bool, stdout io.Writer) error {
 	agents, err := selectedAgentHookProfiles(rawAgent)
 	if err != nil {
 		return err
 	}
 	if action == "uninstall" {
 		for _, agent := range agents {
-			result, err := agenthook.Uninstall(agent, "", agentHookMarker)
+			operation := agenthook.Uninstall
+			if dryRun {
+				operation = agenthook.PlanUninstall
+			}
+			result, err := operation(agent, "", agentHookMarker)
 			if err != nil {
 				return err
 			}
 			profile, _ := agenthook.LookupProfile(agent)
+			message := "Removed kenn-forge %s hooks from %s\n"
+			if dryRun {
+				message = "Would remove kenn-forge %s hooks from %s\n"
+				if !result.Changed {
+					message = "No kenn-forge %s hooks in %s\n"
+				}
+			}
 			if _, err := fmt.Fprintf(
 				stdout,
-				"Removed kenn-forge %s hooks from %s\n",
+				message,
 				profile.DisplayName,
 				result.ConfigPath,
 			); err != nil {
@@ -225,53 +274,36 @@ func installAgentHooks(action, configPath, rawAgent, binary string, stdout io.Wr
 		return nil
 	}
 
-	cfg, err := config.Load(configPath)
+	target, err := resolveAgentHookTarget(configPath, binary)
 	if err != nil {
 		return err
 	}
-	if cfg.DataDirWasRelative() {
-		return errors.New("agent hook install requires an absolute data_dir")
-	}
-	absoluteConfigPath, err := filepath.Abs(configPath)
-	if err != nil {
-		return fmt.Errorf("resolve agent hook config path: %w", err)
-	}
-	executable := strings.TrimSpace(binary)
-	if executable == "" {
-		executable, err = os.Executable()
-		if err != nil {
-			return fmt.Errorf("resolve kenn-forge executable: %w", err)
-		}
-	}
 	for _, agent := range agents {
 		profile, _ := agenthook.LookupProfile(agent)
-		hooks := make([]agenthook.Hook, 0, len(profile.SupportedEvents))
-		for _, event := range profile.SupportedEvents {
-			hooks = append(hooks, agenthook.Hook{Event: event, Timeout: 2 * time.Second})
+		operation := agenthook.Install
+		if dryRun {
+			operation = agenthook.PlanInstall
 		}
-		result, err := agenthook.Install(agent, agenthook.InstallOptions{
-			Executable: executable,
-			Arguments: []string{
-				"agent-hook", "run",
-				"--agent", string(agent),
-				"--config", absoluteConfigPath,
-				"--source", agentHookSource,
-			},
-			Marker: agentHookMarker,
-			Hooks:  hooks,
-		})
+		result, err := operation(agent, target.options(agent))
 		if err != nil {
 			return err
 		}
+		message := "Installed kenn-forge %s hooks in %s\n"
+		if dryRun {
+			message = "Would install kenn-forge %s hooks in %s\n"
+			if !result.Changed {
+				message = "kenn-forge %s hooks in %s are already current\n"
+			}
+		}
 		if _, err := fmt.Fprintf(
 			stdout,
-			"Installed kenn-forge %s hooks in %s\n",
+			message,
 			profile.DisplayName,
 			result.ConfigPath,
 		); err != nil {
 			return err
 		}
-		if agent == agenthook.AgentCodex {
+		if !dryRun && agent == agenthook.AgentCodex {
 			if _, err := fmt.Fprintln(
 				stdout,
 				"Open /hooks in Codex once to review and trust the new hook commands.",
@@ -281,4 +313,84 @@ func installAgentHooks(action, configPath, rawAgent, binary string, stdout io.Wr
 		}
 	}
 	return nil
+}
+
+func agentHookStatus(configPath, rawAgent, binary string, stdout io.Writer) error {
+	agents, err := selectedAgentHookProfiles(rawAgent)
+	if err != nil {
+		return err
+	}
+	target, err := resolveAgentHookTarget(configPath, binary)
+	if err != nil {
+		return err
+	}
+	failed := false
+	for _, agent := range agents {
+		profile, _ := agenthook.LookupProfile(agent)
+		result, err := agenthook.PlanInstall(agent, target.options(agent))
+		var line string
+		if err != nil {
+			line = fmt.Sprintf("%s: unknown: %v", profile.DisplayName, err)
+			failed = true
+		} else if result.Changed {
+			line = fmt.Sprintf("%s: registration needs install (%s)", profile.DisplayName, result.ConfigPath)
+		} else {
+			line = fmt.Sprintf("%s: registration current (%s)", profile.DisplayName, result.ConfigPath)
+		}
+		if _, err := fmt.Fprintf(stdout, "%s\n  readiness: unknown (hook loading, trust and execution are not inspected)\n", line); err != nil {
+			return err
+		}
+	}
+	if failed {
+		return agentsetup.ErrNotReady
+	}
+	return nil
+}
+
+type agentHookTarget struct {
+	configPath string
+	executable string
+	home       string
+}
+
+func resolveAgentHookTarget(configPath, binary string) (agentHookTarget, error) {
+	cfg, err := config.LoadPending(configPath)
+	if err != nil {
+		return agentHookTarget{}, err
+	}
+	if cfg.DataDirWasRelative() {
+		return agentHookTarget{}, errors.New("agent hook install requires an absolute data_dir")
+	}
+	absoluteConfigPath, err := filepath.Abs(configPath)
+	if err != nil {
+		return agentHookTarget{}, fmt.Errorf("resolve agent hook config path: %w", err)
+	}
+	executable := strings.TrimSpace(binary)
+	if executable == "" {
+		executable, err = os.Executable()
+		if err != nil {
+			return agentHookTarget{}, fmt.Errorf("resolve kenn-forge executable: %w", err)
+		}
+	}
+	return agentHookTarget{configPath: absoluteConfigPath, executable: executable, home: cfg.DataDir}, nil
+}
+
+func (target agentHookTarget) options(agent agenthook.Agent) agenthook.InstallOptions {
+	profile, _ := agenthook.LookupProfile(agent)
+	hooks := make([]agenthook.Hook, 0, len(profile.SupportedEvents))
+	for _, event := range profile.SupportedEvents {
+		hooks = append(hooks, agenthook.Hook{Event: event, Timeout: 2 * time.Second})
+	}
+	return agenthook.InstallOptions{
+		Executable: target.executable,
+		Arguments: []string{
+			"agent-hook", "run",
+			"--agent", string(agent),
+			"--config", target.configPath,
+			"--source", agentHookSource,
+			"--home", target.home,
+		},
+		Marker: agentHookMarker,
+		Hooks:  hooks,
+	}
 }

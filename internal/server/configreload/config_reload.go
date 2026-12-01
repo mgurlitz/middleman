@@ -18,6 +18,7 @@ import (
 	"go.kenn.io/forge/internal/server/syncevents"
 	"go.kenn.io/forge/internal/tokenauth"
 	"go.kenn.io/forge/platform"
+	"go.kenn.io/kit/embedconfig"
 )
 
 // configChangedEvent is the payload broadcast on the SSE "config.changed"
@@ -90,6 +91,11 @@ type StartupConfigSnapshot struct {
 	Hub             *fleetHubStartupBinding
 	RequireAuth     bool
 	TailscaleServe  config.TailscaleServeAPI
+
+	// Embeddings builds the semantic index's encoder and resolves its API
+	// key once at startup.
+	Embeddings      embedconfig.Embedder
+	LocalEmbeddings string
 }
 
 type fleetHubStartupBinding struct {
@@ -130,6 +136,8 @@ func SnapshotStartupConfig(cfg *config.Config) StartupConfigSnapshot {
 		GitHubArchiveCredentialRoutes:   githubArchiveCredentialRoutes(cfg),
 		GitHubAppSplitHosts:             githubAppSplitHosts(cfg),
 		RoborevEndpoint:                 cfg.RoborevEndpoint(),
+		Embeddings:                      cfg.Embeddings,
+		LocalEmbeddings:                 cfg.LocalEmbeddings,
 	}
 	snap.Tmux.Command = slices.Clone(cfg.Tmux.Command)
 	if cfg.Tmux.AgentSessions != nil {
@@ -369,6 +377,57 @@ func (s StartupConfigSnapshot) RestartRequiredFor(cfg *config.Config) bool {
 	return !reflect.DeepEqual(s, candidate)
 }
 
+// providerHostBinding is the part of the snapshot that wires one provider
+// host at startup: its presence, transport, and credential routes.
+type providerHostBinding struct {
+	Hosts            []tokenauth.Key
+	Transports       []startupPlatformTransport
+	CredentialRoutes []tokenauth.Descriptor
+	ArchiveRoutes    []tokenauth.Descriptor
+	AppSplit         bool
+}
+
+func (s StartupConfigSnapshot) providerHostBinding(platformName, host string) providerHostBinding {
+	matches := func(key tokenauth.Key) bool {
+		return key.Platform == platformName && strings.EqualFold(key.Host, host)
+	}
+	routes := func(descs []tokenauth.Descriptor) []tokenauth.Descriptor {
+		var out []tokenauth.Descriptor
+		for _, desc := range descs {
+			if matches(desc.Key) {
+				out = append(out, desc)
+			}
+		}
+		return out
+	}
+	var binding providerHostBinding
+	for _, key := range s.ProviderHosts {
+		if matches(key) {
+			binding.Hosts = append(binding.Hosts, key)
+		}
+	}
+	for _, transport := range s.PlatformTransports {
+		if transport.Platform == platformName && strings.EqualFold(transport.Host, host) {
+			binding.Transports = append(binding.Transports, transport)
+		}
+	}
+	binding.CredentialRoutes = routes(s.GitHubCredentialRoutes)
+	binding.ArchiveRoutes = routes(s.GitHubArchiveCredentialRoutes)
+	binding.AppSplit = platformName == string(platform.KindGitHub) &&
+		slices.ContainsFunc(s.GitHubAppSplitHosts, func(h string) bool { return strings.EqualFold(h, host) })
+	return binding
+}
+
+// ProviderHostRestartRequired reports whether cfg changed a setting that
+// wires the provider host at startup. Reloads keep such a change from taking
+// effect until restart, so a host that starts late must not apply it either.
+func (s StartupConfigSnapshot) ProviderHostRestartRequired(cfg *config.Config, platformName, host string) bool {
+	return !reflect.DeepEqual(
+		s.providerHostBinding(platformName, host),
+		SnapshotStartupConfig(cfg).providerHostBinding(platformName, host),
+	)
+}
+
 // startConfigWatcher initializes the fsnotify-based watcher. It is a noop
 // when cfgPath is empty (tests that build a Server without persistence) or
 // when the parent directory of cfgPath does not exist on disk. The
@@ -416,6 +475,11 @@ func (s *Handlers) HandleConfigFileChanged() {
 		Type: "config.changed",
 		Data: event,
 	})
+	// Revocation persists membership changes to the config file, so it runs
+	// after this reload releases the config locks.
+	if event.Valid && s.ReconcileDeclaredSpokes != nil {
+		s.RunBackground(s.ReconcileDeclaredSpokes)
+	}
 }
 
 // applyConfigChange reloads the config file, copies hot-reloadable fields
@@ -548,7 +612,7 @@ func (s *Handlers) ApplyConfigChange(ctx context.Context) ConfigChangedEvent {
 		s.UpdateExternalContext((*s.Cfg).ExternalContext)
 	}
 	nativeStacksPrevious := s.SwapGitHubNativeStackPreferenceLocked(
-		newCfg.PullRequests.PreferGitHubNativeStacks,
+		newCfg.PullRequests.GitHubNativeStacksEnabled(),
 	)
 	s.RefreshRuntimeTargetsLocked()
 	stripEnvVars := s.updateRuntimeStripEnvVarsLocked(newCfg)
@@ -587,7 +651,7 @@ func (s *Handlers) ApplyConfigChange(ctx context.Context) ConfigChangedEvent {
 		(*s.DocsAPI).ReplaceFolders(newCfg.DocFolders)
 	}
 	s.ReconcileGitHubNativeStackProjection(
-		nativeStacksPrevious, newCfg.PullRequests.PreferGitHubNativeStacks,
+		nativeStacksPrevious, newCfg.PullRequests.GitHubNativeStacksEnabled(),
 	)
 
 	// Removing an exact entry from the TOML file must release its
@@ -810,6 +874,7 @@ func CloneReloadedConfig(in *config.Config) config.Config {
 	}
 	out.Shell.Command = slices.Clone(in.Shell.Command)
 	out.Fleet.Members = slices.Clone(in.Fleet.Members)
+	out.Fleet.DeclaredSpokes = slices.Clone(in.Fleet.DeclaredSpokes)
 	if in.Fleet.Hub != nil {
 		hub := *in.Fleet.Hub
 		out.Fleet.Hub = &hub
@@ -889,6 +954,21 @@ func SanitizeConfigError(err error, cfgPath string) string {
 		msg = strings.ReplaceAll(msg, cfgPath, "config.toml")
 	}
 	return tokenauth.RedactKnownSecrets(msg)
+}
+
+// WithConfig runs fn with a copy of the current configuration while holding
+// the reload lock, so settings saves and reloads wait until fn has read the
+// configuration and published what it built from it.
+func (s *Handlers) WithConfig(ctx context.Context, fn func(*config.Config) error) error {
+	s.ConfigReloadMu.Lock()
+	defer s.ConfigReloadMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.CfgMu.Lock()
+	cfg := CloneReloadedConfig((*s.Cfg))
+	s.CfgMu.Unlock()
+	return fn(&cfg)
 }
 
 // InitializeProviderRepositories discovers the current configuration after HTTP

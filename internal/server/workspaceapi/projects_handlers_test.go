@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -30,8 +31,16 @@ import (
 	"go.kenn.io/forge/internal/testutil/gitfixture"
 	"go.kenn.io/forge/internal/testutil/gitsafe"
 	"go.kenn.io/forge/internal/testutil/reposeed"
+	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/workspace/localruntime"
 	"go.kenn.io/forge/platform"
 )
+
+func TestKillProjectRuntimeTmuxSessionTreatsServerExitAsGone(t *testing.T) {
+	command := []string{"sh", "-c", "echo 'server exited unexpectedly' >&2; exit 1"}
+	err := killProjectRuntimeTmuxSession(t.Context(), command, "session")
+	require.NoError(t, err)
+}
 
 func TestRegisterProjectUsesHubRepositoryIdentity(t *testing.T) {
 	t.Parallel()
@@ -87,6 +96,7 @@ func TestRegisterProjectWithoutHubLinksOnlyTrackedRepository(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			assert := assert.New(t)
 			require := require.New(t)
 			database := dbtest.Open(t)
@@ -148,24 +158,21 @@ func TestWorktreeLifecycleProblemMapsExistingBranch(t *testing.T) {
 func TestManagedWorktreeExecutionUsesSharedProcessLimiter(t *testing.T) { //nolint:paralleltest // swaps the procutil default limiter
 	require := require.New(t)
 	restore := procutil.SetDefaultLimiterForTest(
-		procutil.NewLimiterWithAcquireTimeout(1, time.Millisecond),
+		procutil.NewLimiterWithAcquireTimeout(1, time.Millisecond), //nolint:kennlint // deadlinetest: the held process slot must expire for both managed worktree commands
 	)
 	t.Cleanup(restore)
-	release, err := procutil.TryAcquire(context.Background(), "hold test slot")
+	release, err := procutil.TryAcquire(t.Context(), "hold test slot")
 	require.NoError(err)
 	t.Cleanup(release)
 
 	_, err = runManagedWorktreeGit(
-		context.Background(), gitsafe.Runner(), t.TempDir(), "status",
+		t.Context(), gitsafe.Runner(), t.TempDir(), "status",
 	)
 	require.ErrorIs(err, procutil.ErrProcessLimitReached)
 
-	err = runManagedWorktreeHook(context.Background(), managedworktree.HookCommand{
+	err = runManagedWorktreeHook(t.Context(), managedworktree.HookCommand{
 		Script: "/bin/true", Dir: t.TempDir(), Env: os.Environ(),
 	})
-	require.ErrorIs(err, procutil.ErrProcessLimitReached)
-
-	_, err = managedWorktreeIsDirty(context.Background(), t.TempDir())
 	require.ErrorIs(err, procutil.ErrProcessLimitReached)
 }
 
@@ -212,7 +219,10 @@ func TestCreateProjectWorktreeFromMergeRequestUsesHubFacts(t *testing.T) {
 		HeadRepoCloneURL: origin, ExpectedHeadSHA: headSHA,
 	}
 	resolver := stubLaunchSpecResolver{mergeRequestFacts: &facts}
+	coordinator, err := workspace.NewRepositoryCoordinator("")
+	require.NoError(err)
 	handler := New(Deps{
+		RepositoryWorktrees:        coordinator,
 		DB:                         database,
 		Resolver:                   httpapi.NewRepositoryResolver(httpapi.RepositoryResolverDeps{DB: database}),
 		MergeRequestWorktreeSource: resolver,
@@ -247,4 +257,90 @@ func TestCreateProjectWorktreeFromMergeRequestUsesHubFacts(t *testing.T) {
 	localMR, err := database.GetMergeRequestByRepoIDAndNumber(t.Context(), repoID, 7)
 	require.NoError(err)
 	assert.Nil(localMR)
+}
+
+// A rollback that leaves files behind must not hide why creation failed:
+// the response keeps the cause's status and code and flags the leftovers.
+func TestWorktreeLifecycleProblemKeepsCauseWhenCleanupIsIncomplete(t *testing.T) {
+	t.Parallel()
+	cleanup := fmt.Errorf("%w: path %q", managedworktree.ErrWorktreeCleanupIncomplete, "/work/checkout")
+	for _, tt := range []struct {
+		name   string
+		cause  error
+		status int
+		code   httpapi.ProblemCode
+	}{
+		{"hook failure", &managedworktree.HookError{Script: "setup.sh", ExitCode: 3, Stderr: "boom"}, http.StatusUnprocessableEntity, httpapi.CodeHookFailed},
+		{"branch conflict", managedworktree.ErrBranchAlreadyExists, http.StatusConflict, httpapi.CodeBranchConflict},
+		{"unclassified", errors.New("disk full"), http.StatusInternalServerError, httpapi.CodeInternalError},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			err := worktreeLifecycleProblem(errors.Join(tt.cause, cleanup), "body.setup_script")
+
+			problem, ok := errors.AsType[*httpapi.ProblemError](err)
+			require.True(t, ok, "want *ProblemError, got %T", err)
+			assert.Equal(t, tt.status, problem.Status)
+			assert.Equal(t, tt.code, problem.Code)
+			assert.Equal(t, true, problem.Details["cleanupIncomplete"])
+			assert.Contains(t, problem.Detail, "/work/checkout")
+		})
+	}
+}
+
+func TestForgetProjectWorktreeRuntimeSessionIfExitedWaitsForBusyWriter(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	ctx := t.Context()
+	database := dbtest.Open(t)
+	runtime := localruntime.NewManager(localruntime.Options{})
+	t.Cleanup(runtime.Shutdown)
+	handler := New(Deps{DB: database, Runtime: runtime})
+	t.Cleanup(func() {
+		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+		defer cancel()
+		require.NoError(handler.Shutdown(shutdownCtx))
+	})
+	project, err := database.CreateProject(ctx, db.CreateProjectInput{
+		LocalPath: t.TempDir(), DisplayName: "Example", DefaultBranch: "main",
+	})
+	require.NoError(err)
+	worktree, err := database.CreateProjectWorktree(ctx, db.CreateProjectWorktreeInput{
+		ProjectID: project.ID, Branch: "feature", Path: t.TempDir(),
+	})
+	require.NoError(err)
+	session := localruntime.SessionInfo{
+		Key: worktree.ID + "_helper", WorkspaceID: ProjectWorktreeRuntimeScope(worktree.ID),
+		TargetKey: "helper", TmuxSession: "project-runtime-exited",
+		CreatedAt: time.Date(2026, 11, 12, 3, 37, 1, 0, time.UTC),
+	}
+	require.NoError(database.UpsertProjectWorktreeTmuxSession(ctx, &db.ProjectWorktreeTmuxSession{
+		WorktreeID: worktree.ID, SessionKey: session.Key, SessionName: session.TmuxSession,
+		TargetKey: session.TargetKey, CreatedAt: session.CreatedAt,
+	}))
+
+	// SQLite has one writer. This cleanup once gave its delete two seconds,
+	// and nothing removes the row of a dead session later. Hold it longer.
+	held := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- database.Tx(context.WithoutCancel(ctx), func(*sql.Tx) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	releaseTimer := time.AfterFunc(3*time.Second, func() { close(release) })
+	defer releaseTimer.Stop()
+
+	handler.forgetProjectWorktreeRuntimeSessionIfExited(
+		ctx, session.WorkspaceID, worktree.ID, session,
+	)
+
+	require.NoError(<-holderDone)
+	rows, err := database.ListProjectWorktreeTmuxSessions(ctx, worktree.ID)
+	require.NoError(err)
+	require.Empty(rows)
 }

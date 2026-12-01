@@ -1,6 +1,9 @@
+import { createListPaging } from "./list-paging.svelte.js";
+import { createAcknowledgedProjections } from "./acknowledged-projections.js";
 import { Effect } from "effect";
 import { reuseUnchanged } from "../utils/reuse-unchanged.js";
 import type { AppRuntime } from "../app/runtime.js";
+import { searchEmptyReporter } from "../app/telemetry.js";
 import { TransientTransportError } from "../api/effect-errors.js";
 import type { ApiProblemError } from "../api/effect-errors.js";
 import { executeGeneratedApiRequest, type GeneratedApi } from "../api/generated-api.js";
@@ -39,11 +42,15 @@ import {
 import { providerItemKey } from "./provider-key.js";
 import { SettingsWorkflow, settingsErrorMessage } from "./settings-workflow.js";
 import { nextWorkspaceLifecycleTick } from "./workspace-create-pending.svelte.js";
+import type { TriFilter } from "../utils/tri-filter.js";
 import { readInvolvesMeFilter, writeInvolvesMeFilter } from "./involves-me-filter.js";
 import { readUnassignedFilter, writeUnassignedFilter } from "./unassigned-filter.js";
 import { readIssuePRReferenceFilter, writeIssuePRReferenceFilter } from "./issue-pr-reference-filter.js";
 import { createRecentDetails } from "./recent-details.js";
 import { repoIdentityKey } from "../utils/repo-label.js";
+import { cycleLabelFilter as cycleLabel, labelFilterParams, type LabelFilters } from "../utils/label-filter.js";
+import { isBotAuthor } from "../utils/bot-author.js";
+import { recordUntrackedRepoOpen } from "../utils/itemRefHandler.js";
 import {
   repositoryKeyAllows,
   repositoryKeyFromWire,
@@ -116,16 +123,6 @@ function readErrorMessage(error: ApiProblemError | TransientTransportError): str
   return "Could not reach Kenn Forge";
 }
 
-const GITLAB_RESOURCE_BOT_USERNAME = /^(?:project|group)_\d+_bot_[a-z0-9]+$/;
-
-function isBotAuthor(issue: Issue): boolean {
-  const author = issue.Author.toLowerCase();
-  if (author.endsWith("-bot")) return true;
-  if (issue.repo.provider === "github") return author.endsWith("[bot]");
-  if (issue.repo.provider === "gitlab") return GITLAB_RESOURCE_BOT_USERNAME.test(author);
-  return false;
-}
-
 export function createIssuesStore(opts: IssuesStoreOptions) {
   const runtime = opts.runtime;
   const getGlobalRepo = opts.getGlobalRepo ?? (() => undefined);
@@ -155,8 +152,10 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   let hideBotsMutationGeneration = 0;
   let loading = $state(false);
   let listCapped = $state(false);
+  const paging = createListPaging();
   let storeError = $state<string | null>(null);
   let filterStarred = $state(false);
+  let labelFilters = $state.raw<LabelFilters>(new Map());
   let involvesMe = $state(readInvolvesMeFilter("issues"));
   let unassigned = $state(readUnassignedFilter("issues"));
   let referencedByPR = $state(readIssuePRReferenceFilter());
@@ -177,6 +176,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   // compares it against a creation confirmation's tick to tell a stale
   // pre-create "no workspace" apart from an authoritative post-create one.
   let issueDetailEnvelopeTick = $state(0);
+  const acknowledgedMembership = createAcknowledgedProjections();
   let detailLoading = $state(false);
   let detailSyncing = $state(false);
   let detailError = $state<string | null>(null);
@@ -198,6 +198,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   let unsavedLocalBody = $state<UnsavedIssueTarget | null>(null);
   let issueSyncGeneration = 0;
   let activeIssueSelectionKey: string | null = null;
+  let issueVisitKey: string | null = null;
   let issuePollingGeneration = 0;
   let activeIssueDetailRef: IssueDetailRequestRef | null = null;
   const recentDetails = createRecentDetails<{ detail: IssueDetail; envelopeTick: number; loaded: boolean }>(100);
@@ -211,10 +212,39 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
 
   // --- list reads ---
 
-  const visibleIssues = $derived(hideBots ? issues.filter((issue) => !isBotAuthor(issue)) : issues);
+  // The server applies every filter, Hide bots and labels included, before its
+  // limit, so each page it returns already matches. The browser checks loaded
+  // rows again only so rows from an earlier query never show while a refresh
+  // for new filters fails.
+  const visibleIssues = $derived(
+    hideBots ? issues.filter((issue) => !isBotAuthor(issue.Author, issue.repo.provider)) : issues,
+  );
 
   function getIssues(): Issue[] {
     return visibleIssues;
+  }
+
+  // The server applies label filters with full Unicode case folding, so the
+  // browser does not match labels again.
+  const labelFilteredIssues = $derived(visibleIssues);
+
+  function getFilteredIssues(): Issue[] {
+    return labelFilteredIssues;
+  }
+
+  function getLabelFilters(): LabelFilters {
+    return labelFilters;
+  }
+
+  function cycleLabelFilter(name: string): void {
+    labelFilters = cycleLabel(labelFilters, name);
+    loadIssues(activeListParams);
+  }
+
+  function clearLabelFilters(): void {
+    if (labelFilters.size === 0) return;
+    labelFilters = new Map();
+    loadIssues(activeListParams);
   }
 
   function getHideBots(): boolean {
@@ -235,13 +265,13 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   function getIssueFilterStarred(): boolean {
     return filterStarred;
   }
-  function getInvolvesMe(): boolean {
+  function getInvolvesMe(): TriFilter {
     return involvesMe;
   }
-  function getUnassigned(): boolean {
+  function getUnassigned(): TriFilter {
     return unassigned;
   }
-  function getReferencedByPR(): boolean {
+  function getReferencedByPR(): TriFilter {
     return referencedByPR;
   }
   function canFilterReferencedByPR(): boolean {
@@ -253,7 +283,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
 
   const visibleIssuesByRepo = $derived.by(() => {
     const map = new Map<string, Issue[]>();
-    for (const issue of visibleIssues) {
+    for (const issue of labelFilteredIssues) {
       const key = issueRepoKey(issue);
       const existing = map.get(key);
       if (existing) existing.push(issue);
@@ -358,18 +388,19 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   function setIssueFilterStarred(v: boolean): void {
     filterStarred = v;
   }
-  function setInvolvesMe(value: boolean): void {
+  function setInvolvesMe(value: TriFilter): void {
     involvesMe = value;
     writeInvolvesMeFilter("issues", value);
   }
-  function setUnassigned(value: boolean): void {
+  function setUnassigned(value: TriFilter): void {
     unassigned = value;
     writeUnassignedFilter("issues", value);
   }
-  function setReferencedByPR(value: boolean): void {
+  function setReferencedByPR(value: TriFilter): void {
     referencedByPR = value;
     writeIssuePRReferenceFilter(value);
   }
+  const emptySearch = searchEmptyReporter(runtime);
   function setIssueSearchQuery(q: string | undefined): void {
     searchQuery = q;
   }
@@ -381,8 +412,11 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   }
 
   function hydrateDefaults(settings: IssueSettings): void {
+    const changed = hideBots !== settings.hide_bots;
     hideBots = settings.hide_bots;
     confirmedHideBots = settings.hide_bots;
+    // The server applies Hide bots, so a list loaded before settings arrived reloads with it.
+    if (changed && issues.length > 0) loadIssues(activeListParams);
   }
 
   function setHideBots(value: boolean): void {
@@ -428,18 +462,39 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
     selectedIssue = null;
   }
 
-  function loadIssuesEffect(params: IssuesParams | undefined = activeListParams) {
+  function listQuery(params?: IssuesParams): IssuesParams {
     const globalRepo = getGlobalRepo();
     const query: IssuesParams = {
       state: filterState,
       ...(globalRepo !== undefined && { repo: globalRepo }),
       ...(filterStarred && { starred: true }),
-      ...(involvesMe && { involves_me: true }),
-      ...(unassigned && { unassigned: true }),
-      ...(referencedByPR && canFilterReferencedByPR() && { referenced_by_pr: true }),
+      ...(involvesMe === "require" && { involves_me: true }),
+      ...(involvesMe === "exclude" && { not_involves_me: true }),
+      ...(unassigned === "require" && { unassigned: true }),
+      ...(unassigned === "exclude" && { assigned: true }),
+      ...(referencedByPR === "require" && canFilterReferencedByPR() && { referenced_by_pr: true }),
+      ...(referencedByPR === "exclude" && canFilterReferencedByPR() && { not_referenced_by_pr: true }),
+      ...(hideBots && { hide_bots: true }),
+      ...labelFilterParams(labelFilters),
       ...(searchQuery !== undefined && { q: searchQuery }),
       ...params,
     };
+    return paging.withLimit(query);
+  }
+
+  function applyPage(query: IssuesParams, result: readonly Issue[], params?: IssuesParams): void {
+    issues = reuseUnchanged(issues, result, (item) => item.ID);
+    listCapped = query.limit !== undefined && result.length === query.limit;
+    paging.apply(query, params);
+  }
+
+  function isIssueListLoadingMore(): boolean {
+    return paging.isLoadingMore();
+  }
+
+  function loadIssuesEffect(params: IssuesParams | undefined = activeListParams, options?: { submitted?: boolean }) {
+    const query = listQuery(params);
+    const reportEmpty = options?.submitted ? emptySearch.submission(query.q) : undefined;
     const read = executeGeneratedApiRequest("GET /issues", (client, signal) =>
       client.IssuesService.listIssues(query, { signal }),
     ).pipe(
@@ -458,8 +513,8 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
       ),
       Effect.tap((result) =>
         Effect.sync(() => {
-          issues = reuseUnchanged(issues, result, (item) => item.ID);
-          listCapped = query.limit !== undefined && result.length === query.limit;
+          applyPage(query, result, params);
+          if (result.length === 0) reportEmpty?.();
           loading = false;
         }),
       ),
@@ -467,6 +522,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
         Effect.sync(() => {
           storeError = readErrorMessage(failure);
           loading = false;
+          paging.rollback(query, params, { detail: storeError, retryable: true });
         }),
       ),
     );
@@ -474,17 +530,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
 
   function reconcileIssuesEffect(params: IssuesParams | undefined = activeListParams) {
     return Effect.suspend(() => {
-      const globalRepo = getGlobalRepo();
-      const query: IssuesParams = {
-        state: filterState,
-        ...(globalRepo !== undefined && { repo: globalRepo }),
-        ...(filterStarred && { starred: true }),
-        ...(involvesMe && { involves_me: true }),
-        ...(unassigned && { unassigned: true }),
-        ...(referencedByPR && canFilterReferencedByPR() && { referenced_by_pr: true }),
-        ...(searchQuery !== undefined && { q: searchQuery }),
-        ...params,
-      };
+      const query = listQuery(params);
       const read = executeGeneratedApiRequest("GET /issues after provider event", (client, signal) =>
         client.IssuesService.listIssues(query, { signal }),
       ).pipe(
@@ -495,17 +541,16 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
         const workflow = yield* IssuesWorkflow;
         yield* workflow.reconcile(read, (result) =>
           Effect.sync(() => {
-            issues = reuseUnchanged(issues, result, (item) => item.ID);
-            listCapped = query.limit !== undefined && result.length === query.limit;
+            applyPage(query, result, params);
           }),
         );
       });
     });
   }
 
-  function loadIssues(params?: IssuesParams): void {
+  function loadIssues(params?: IssuesParams, options?: { submitted?: boolean }): void {
     activeListParams = params;
-    runtime.runCommand(loadIssuesEffect(params), {
+    runtime.runCommand(loadIssuesEffect(params, options), {
       operation: "load issues",
       safeContext: {},
       onFailure: (failure) => {
@@ -513,6 +558,11 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
         loading = false;
       },
     });
+  }
+
+  function loadMoreIssues(): void {
+    if (!paging.loadMore(listCapped)) return;
+    loadIssues(activeListParams);
   }
 
   // --- detail writes ---
@@ -720,6 +770,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   function rebaseIssueMutations(
     ref: IssueDetailRequestRef,
     authoritative: IssueDetail,
+    envelopeTick: number,
     installEnvelope: () => boolean,
   ) {
     if (!repositoryKeyAllows(ref.repositoryKey, repositoryKeyFromWire(authoritative.repo)))
@@ -761,7 +812,9 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
           confirmed: applyIssueCommentState(ref, commentID, state),
         });
       }
-      return yield* mutations.rebaseAll(
+      return yield* acknowledgedMembership.rebase(
+        mutations,
+        envelopeTick,
         Effect.sync(() => {
           const applied = installEnvelope();
           if (applied && issueDetailEnvelopeTick >= issueDetailCacheTick) issueDetailCacheTick = 0;
@@ -839,7 +892,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
     expectedGeneration: number,
     requireVisible: boolean,
   ) {
-    return rebaseIssueMutations(ref, authoritative, () => {
+    return rebaseIssueMutations(ref, authoritative, envelopeTick, () => {
       if (expectedGeneration !== issueSyncGeneration) return false;
       if (requireVisible && !isIssueDetailShowingRef(ref)) return false;
       let applied = false;
@@ -870,8 +923,10 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
     const envelopeTick = nextWorkspaceLifecycleTick();
     const sync = executeGeneratedApiRequest("POST issue detail sync", (client, signal) =>
       providerUsesHostRoute(ref)
-        ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: ref.number }, { signal })
-        : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: ref.number }, { signal }),
+        ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: ref.number }, undefined, {
+            signal,
+          })
+        : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: ref.number }, undefined, { signal }),
     ).pipe(
       Effect.map((data): IssueDetail => ({ ...data, events: data.events ?? [] })),
       Effect.tap(() => Effect.sync(reconcileListsAfterDetailSync)),
@@ -975,7 +1030,26 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   function loadIssueDetail(owner: string, name: string, number: number, options: IssueDetailRequestOptions): void {
     const ref = issueDetailRequestRef(owner, name, number, options);
     const key = issueDetailKey(ref);
+    const visitKey = providerItemKey({
+      provider: ref.provider,
+      platformHost: concretePlatformHost(ref),
+      owner,
+      name,
+      number,
+    });
+    if (issueVisitKey !== visitKey) {
+      issueVisitKey = visitKey;
+      recordUntrackedRepoOpen(runtime, {
+        provider: ref.provider,
+        host: concretePlatformHost(ref),
+        owner,
+        name,
+        item_type: "issue",
+        number,
+      });
+    }
     if (activeIssueSelectionKey !== key) {
+      acknowledgedMembership.clear();
       rememberIssueDetail();
       const previous = ref.repositoryKey
         ? recentDetails.get(JSON.stringify([issueDetailKey(ref), ref.repoPath]))
@@ -1044,11 +1118,64 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
     const ref = issueDetailRequestRef(owner, name, number, options);
     activeIssueDetailRef = ref;
     const pollingGeneration = ++issuePollingGeneration;
-    const pollOnce = Effect.suspend(() =>
-      detailSyncing || opts.getAirplaneMode?.()
-        ? Effect.void
-        : refreshIssueDetailProgram(ref, issueSyncGeneration).pipe(Effect.asVoid),
-    ).pipe(Effect.catch(() => Effect.void));
+    // The provider request has no overall timeout, so it runs beside the local
+    // cache read instead of ahead of it, one at a time, and ends with the poll fiber.
+    // When it lands the cache is read again, which holds its commit and anything
+    // newer, so the response body itself is never installed. Only GitHub
+    // checks the provider; other providers would return the local copy.
+    let providerPollInFlight = false;
+    const checksProvider = canonicalProvider(ref.provider) === "github";
+    // GitHub bumps UpdatedAt on any issue or comment change, so these
+    // fields tell a poll that wrote something from one that found nothing.
+    const listFields = () =>
+      issueDetail === null
+        ? ""
+        : JSON.stringify([
+            issueDetail.issue.UpdatedAt,
+            issueDetail.issue.LastActivityAt,
+            issueDetail.issue.CommentCount,
+            issueDetail.events.map((event) => event.ID),
+          ]);
+    const providerPoll = (generation: number, before: string) =>
+      executeGeneratedApiRequest("POST issue detail poll", (client, signal) =>
+        providerUsesHostRoute(ref)
+          ? client.IssuesService.syncIssueOnHost(
+              { ...providerHostRouteParams(ref), number: ref.number },
+              { if_changed: true },
+              { signal },
+            )
+          : client.IssuesService.syncIssue(
+              { ...providerRouteParams(ref), number: ref.number },
+              { if_changed: true },
+              { signal },
+            ),
+      ).pipe(
+        // A user-started sync installs its own response and refreshes the
+        // lists; a re-read started after it would make that response stale.
+        Effect.flatMap(() =>
+          detailSyncing ? Effect.succeed({ applied: false }) : refreshIssueDetailProgram(ref, generation),
+        ),
+        Effect.tap((result) =>
+          Effect.sync(() => {
+            if (result.applied && listFields() !== before) reconcileListsAfterDetailSync();
+          }),
+        ),
+        Effect.catch(() => Effect.void),
+        Effect.ensuring(
+          Effect.sync(() => {
+            providerPollInFlight = false;
+          }),
+        ),
+      );
+    const pollOnce = Effect.gen(function* () {
+      if (detailSyncing || opts.getAirplaneMode?.()) return;
+      const generation = issueSyncGeneration;
+      if (checksProvider && !providerPollInFlight) {
+        providerPollInFlight = true;
+        yield* Effect.forkChild(providerPoll(generation, listFields()), { startImmediately: true });
+      }
+      yield* refreshIssueDetailProgram(ref, generation);
+    }).pipe(Effect.catch(() => Effect.void));
     const program = Effect.gen(function* () {
       const workflow = yield* IssuesWorkflow;
       yield* workflow.poll(pollingGeneration, pollOnce, "60 seconds");
@@ -1110,6 +1237,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   function clearIssueDetail(): void {
     rememberIssueDetail();
     activeIssueSelectionKey = null;
+    acknowledgedMembership.clear();
     ++issueSyncGeneration;
     issueDetail = null;
     issueDetailCacheTick = 0;
@@ -1172,7 +1300,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
               if (status === "superseded") return yield* Effect.fail(superseded());
               const next: IssueDetail = { ...data, events: data.events ?? [] };
               let supersededWhileInstalling = false;
-              yield* rebaseIssueMutations(ref, next, () => {
+              yield* rebaseIssueMutations(ref, next, envelopeTick, () => {
                 const installStatus = ownership();
                 if (installStatus === "irrelevant") return false;
                 if (installStatus === "superseded") {
@@ -1230,8 +1358,10 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
       ).pipe(Effect.map((response) => response.labels ?? []));
       const refreshOnStale = executeGeneratedApiRequest("sync issue after stale label mutation", (client, signal) =>
         providerUsesHostRoute(ref)
-          ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-          : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, { signal }),
+          ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, undefined, {
+              signal,
+            })
+          : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, undefined, { signal }),
       ).pipe(Effect.map((response) => response.issue.labels ?? []));
       const apply = (nextLabels: Label[]) =>
         Effect.sync(() => {
@@ -1239,13 +1369,22 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
             issueDetail = { ...issueDetail, issue: { ...issueDetail.issue, labels: nextLabels } };
           }
         });
+      const acknowledge = (confirmed: Label[]) =>
+        Effect.sync(() => {
+          if (
+            activeIssueSelectionKey === issueDetailKey(ref) ||
+            activeIssueSelectionKey === issueDetailKey({ ...ref, repositoryKey: undefined })
+          ) {
+            acknowledgedMembership.record(key, nextWorkspaceLifecycleTick(), apply(confirmed));
+          }
+        });
       yield* submitDetailMutation(mutations, ref, {
         key,
         baseline: previousLabels,
         optimistic: labels,
         apply,
-        commit,
-        refreshOnStale,
+        commit: commit.pipe(Effect.tap(acknowledge)),
+        refreshOnStale: refreshOnStale.pipe(Effect.tap(acknowledge)),
       });
       yield* Effect.sync(refreshIssuesIfActive);
       yield* invokeMutationCallback(callbacks.onSuccess);
@@ -1298,8 +1437,10 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
       ).pipe(Effect.map((response) => response.assignees ?? []));
       const refreshOnStale = executeGeneratedApiRequest("sync issue after stale assignee mutation", (client, signal) =>
         providerUsesHostRoute(ref)
-          ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-          : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, { signal }),
+          ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, undefined, {
+              signal,
+            })
+          : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, undefined, { signal }),
       ).pipe(Effect.map((response) => response.issue.assignees ?? []));
       const apply = (nextAssignees: string[]) =>
         Effect.sync(() => {
@@ -1310,13 +1451,22 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
             };
           }
         });
+      const acknowledge = (confirmed: string[]) =>
+        Effect.sync(() => {
+          if (
+            activeIssueSelectionKey === issueDetailKey(ref) ||
+            activeIssueSelectionKey === issueDetailKey({ ...ref, repositoryKey: undefined })
+          ) {
+            acknowledgedMembership.record(key, nextWorkspaceLifecycleTick(), apply(confirmed));
+          }
+        });
       yield* submitDetailMutation(mutations, ref, {
         key,
         baseline: previousAssignees,
         optimistic: assignees,
         apply,
-        commit,
-        refreshOnStale,
+        commit: commit.pipe(Effect.tap(acknowledge)),
+        refreshOnStale: refreshOnStale.pipe(Effect.tap(acknowledge)),
       });
       yield* Effect.sync(refreshIssuesIfActive);
       yield* invokeMutationCallback(callbacks.onSuccess);
@@ -1369,8 +1519,10 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
         commit,
         refreshOnStale: executeGeneratedApiRequest("sync issue after stale comment submission", (client, signal) =>
           providerUsesHostRoute(ref)
-            ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-            : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, { signal }),
+            ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, undefined, {
+                signal,
+              })
+            : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, undefined, { signal }),
         ).pipe(Effect.asVoid),
       });
       const gen = yield* Effect.sync(() => {
@@ -1455,8 +1607,10 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
       ).pipe(Effect.as(optimistic));
       const refreshOnStale = executeGeneratedApiRequest("sync issue after stale comment edit", (client, signal) =>
         providerUsesHostRoute(ref)
-          ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-          : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, { signal }),
+          ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, undefined, {
+              signal,
+            })
+          : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, undefined, { signal }),
       ).pipe(Effect.map((response) => issueCommentState(response.events ?? [], commentID, baseline)));
       const apply = (state: IssueCommentMutationState) => applyIssueCommentState(ref, commentID, state);
       yield* Effect.sync(() => trackIssueCommentMutation(commentID, baseline));
@@ -1543,8 +1697,10 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
       ).pipe(Effect.as(optimistic));
       const refreshOnStale = executeGeneratedApiRequest("sync issue after stale comment deletion", (client, signal) =>
         providerUsesHostRoute(ref)
-          ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-          : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, { signal }),
+          ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, undefined, {
+              signal,
+            })
+          : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, undefined, { signal }),
       ).pipe(Effect.map((response) => issueCommentState(response.events ?? [], commentID, baseline)));
       const apply = (state: IssueCommentMutationState) => applyIssueCommentState(ref, commentID, state);
       yield* Effect.sync(() => {
@@ -1706,12 +1862,14 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
         const envelopeTick = nextWorkspaceLifecycleTick();
         return executeGeneratedApiRequest("sync issue after stale body mutation", (client, signal) =>
           providerUsesHostRoute(ref)
-            ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-            : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, { signal }),
+            ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, undefined, {
+                signal,
+              })
+            : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, undefined, { signal }),
         ).pipe(
           Effect.map((detail): IssueDetail => ({ ...detail, events: detail.events ?? [] })),
           Effect.tap((detail) =>
-            rebaseIssueMutations(ref, detail, () => {
+            rebaseIssueMutations(ref, detail, envelopeTick, () => {
               if (!isIssueDetailShowingRef(ref)) return false;
               let applied = false;
               applyEnvelopeAt(envelopeTick, () => {
@@ -1738,7 +1896,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
       }
       const response = confirmed;
       if (response !== undefined) {
-        yield* rebaseIssueMutations(ref, response.detail, () => {
+        yield* rebaseIssueMutations(ref, response.detail, response.envelopeTick, () => {
           if (!isIssueDetailShowingRef(ref)) return false;
           let applied = false;
           applyEnvelopeAt(response.envelopeTick, () => {
@@ -1840,12 +1998,15 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
         refreshOnStale,
       });
       mutationSettled = true;
-      yield* loadIssuesEffect();
-      if (isIssueDetailShowingRef(detailRef)) {
-        yield* refreshIssueDetailProgram(detailRef, issueSyncGeneration).pipe(
-          Effect.catch(() => Effect.succeed(false)),
-        );
-      }
+      yield* Effect.all(
+        [
+          loadIssuesEffect(),
+          isIssueDetailShowingRef(detailRef)
+            ? refreshIssueDetailProgram(detailRef, issueSyncGeneration).pipe(Effect.catch(() => Effect.succeed(false)))
+            : Effect.void,
+        ],
+        { concurrency: "unbounded" },
+      );
     });
     runtime.runCommand(program, {
       operation: currentlyStarred ? "unstar issue" : "star issue",
@@ -1888,12 +2049,14 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
         const envelopeTick = nextWorkspaceLifecycleTick();
         return executeGeneratedApiRequest("sync issue after stale state mutation", (client, signal) =>
           providerUsesHostRoute(ref)
-            ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, { signal })
-            : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, { signal }),
+            ? client.IssuesService.syncIssueOnHost({ ...providerHostRouteParams(ref), number: number }, undefined, {
+                signal,
+              })
+            : client.IssuesService.syncIssue({ ...providerRouteParams(ref), number: number }, undefined, { signal }),
         ).pipe(
           Effect.map((detail): IssueDetail => ({ ...detail, events: detail.events ?? [] })),
           Effect.tap((detail) =>
-            rebaseIssueMutations(ref, detail, () => {
+            rebaseIssueMutations(ref, detail, envelopeTick, () => {
               if (!isIssueDetailShowingRef(ref)) return false;
               let applied = false;
               applyEnvelopeAt(envelopeTick, () => {
@@ -1928,10 +2091,16 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
         refreshOnStale,
       });
       mutationSettled = true;
-      yield* loadIssuesEffect();
-      if (isIssueDetailShowingRef(ref)) {
-        yield* refreshIssueDetailProgram(ref, issueSyncGeneration);
-      }
+      // A failed detail read must not interrupt the list reload, which would
+      // skip its loading cleanup, so its exit is re-raised afterwards.
+      const [, detailExit] = yield* Effect.all(
+        [
+          loadIssuesEffect(),
+          Effect.exit(isIssueDetailShowingRef(ref) ? refreshIssueDetailProgram(ref, issueSyncGeneration) : Effect.void),
+        ],
+        { concurrency: "unbounded" },
+      );
+      yield* detailExit;
       yield* invokeMutationCallback(callbacks.onSuccess);
     }).pipe(Effect.ensuring(invokeMutationCallback(callbacks.onSettled)));
     runtime.runCommand(program, {
@@ -1958,7 +2127,7 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
   // --- navigation ---
 
   function getDisplayOrderIssues(): Issue[] {
-    return getGroupByRepo() ? repoOrderedIssues : visibleIssues;
+    return getGroupByRepo() ? repoOrderedIssues : labelFilteredIssues;
   }
 
   function selectNextIssue(): void {
@@ -2032,6 +2201,8 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
     getHideBots,
     isIssuesLoading,
     isIssueListCapped,
+    isIssueListLoadingMore,
+    getMoreRows: () => paging,
     getIssuesError,
     getSelectedIssue,
     getIssueFilterStarred,
@@ -2045,14 +2216,20 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
     canFilterReferencedByPR,
     getIssueSearchQuery,
     setIssueSearchQuery,
+    searchTextChanged: emptySearch.textChanged,
     getIssueFilterState,
     setIssueFilterState,
     hydrateDefaults,
     setHideBots,
     issuesByRepo,
+    getFilteredIssues,
+    getLabelFilters,
+    cycleLabelFilter,
+    clearLabelFilters,
     selectIssue,
     clearIssueSelection,
     loadIssues,
+    loadMoreIssues,
     loadIssuesEffect,
     reconcileIssuesEffect,
     refreshActiveIssueDetailEffect,
@@ -2069,6 +2246,9 @@ export function createIssuesStore(opts: IssuesStoreOptions) {
     startIssueDetailPolling,
     stopIssueDetailPolling,
     clearIssueDetail,
+    endIssueVisit: () => {
+      issueVisitKey = null;
+    },
     setIssueLabels,
     setIssueAssignees,
     submitIssueComment,

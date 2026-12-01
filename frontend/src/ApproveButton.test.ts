@@ -59,16 +59,9 @@ describe("ApproveButton tooltips", () => {
     renderApproveButton();
 
     const trigger = screen.getByRole("button", { name: /approve/i });
-    expect(trigger.getAttribute("title")).toBe("Open the approval form to submit a code review on this pull request");
-  });
-
-  it("expanded submit button carries the actual submit-review tooltip", async () => {
-    renderApproveButton();
-
-    await fireEvent.click(screen.getByRole("button", { name: /approve/i }));
-
-    const submit = screen.getByTitle("Submit an approving code review on this pull request");
-    expect(submit.getAttribute("title")).toBe("Submit an approving code review on this pull request");
+    expect(trigger.getAttribute("title")).toBe(
+      "Open the approval form to submit a code review on this pull request, or double-click to approve without a comment",
+    );
   });
 
   it("keeps the approval trigger stable while opening the approval popover", async () => {
@@ -122,7 +115,7 @@ describe("ApproveButton tooltips", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
 
     expect(trigger.getAttribute("aria-expanded")).toBe("false");
-    expect(screen.queryByRole("dialog", { name: "Approve pull request" })).toBeNull();
+    expect(screen.queryByRole("dialog", { name: "Submit pull request review" })).toBeNull();
   });
 
   it("keeps the approval popover open and trigger disabled while submitting", async () => {
@@ -269,7 +262,7 @@ describe("ApproveButton tooltips", () => {
 
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.getByRole("button", { name: /approve/i }).getAttribute("title")).toBe(
-      "Open the approval form to submit a code review on this pull request",
+      "Open the approval form to submit a code review on this pull request, or double-click to approve without a comment",
     );
   });
 });

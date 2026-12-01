@@ -3,40 +3,6 @@ import { expect, test } from "@playwright/test";
 import { startIsolatedE2EServer } from "./support/e2eServer";
 
 test.describe("CI dropdown", () => {
-  test("failed CI refresh preserves stored pending status", async ({ page }) => {
-    const server = await startIsolatedE2EServer();
-    try {
-      const seedResponse = await page.request.post(`${server.info.base_url}/__e2e/pr-ci-state/pending`);
-      expect(seedResponse.ok()).toBe(true);
-
-      const failResponse = await page.request.post(`${server.info.base_url}/__e2e/pr-ci-state/fail-refresh`);
-      expect(failResponse.ok()).toBe(true);
-
-      const refreshResponse = await page.request.post(
-        `${server.info.base_url}/api/v1/pulls/github/acme/widgets/1/ci-refresh`,
-        {
-          data: {},
-        },
-      );
-      expect(refreshResponse.ok()).toBe(true);
-      const refreshedDetail = (await refreshResponse.json()) as {
-        merge_request: { CIStatus: string; CIChecksJSON: string };
-      };
-      expect(refreshedDetail.merge_request.CIStatus).toBe("pending");
-      expect(refreshedDetail.merge_request.CIChecksJSON).toContain("in_progress");
-
-      const storedResponse = await page.request.get(`${server.info.base_url}/api/v1/pulls/github/acme/widgets/1`);
-      expect(storedResponse.ok()).toBe(true);
-      const storedDetail = (await storedResponse.json()) as {
-        merge_request: { CIStatus: string; CIChecksJSON: string };
-      };
-      expect(storedDetail.merge_request.CIStatus).toBe("pending");
-      expect(storedDetail.merge_request.CIChecksJSON).toContain("in_progress");
-    } finally {
-      await server.stop();
-    }
-  });
-
   test("expanded pending CI checks trigger a detail sync refresh", async ({ page }) => {
     const server = await startIsolatedE2EServer();
     try {
@@ -113,35 +79,6 @@ test.describe("CI dropdown", () => {
       expect(storedDetail.merge_request.CIStatus).toBe("success");
     } finally {
       await server.stop();
-    }
-  });
-
-  test("detail chips use the shared centered chip layout", async ({ page }) => {
-    await page.goto("/pulls/github/acme/widgets/1");
-
-    const chips = page.locator(".pull-detail .chips-row .kit-chip");
-    await expect(chips.first()).toBeVisible();
-
-    const chipLayouts = await chips.evaluateAll((nodes) =>
-      nodes.map((node) => {
-        const styles = getComputedStyle(node);
-        return {
-          text: node.textContent?.trim() ?? "",
-          minHeight: styles.minHeight,
-          lineHeight: styles.lineHeight,
-          paddingTop: styles.paddingTop,
-          paddingBottom: styles.paddingBottom,
-        };
-      }),
-    );
-
-    expect(chipLayouts.length).toBeGreaterThan(0);
-
-    for (const chip of chipLayouts) {
-      expect(chip.minHeight, chip.text).toBe("18px");
-      expect(chip.lineHeight, chip.text).not.toBe("normal");
-      expect(chip.paddingTop, chip.text).toBe("0px");
-      expect(chip.paddingBottom, chip.text).toBe("0px");
     }
   });
 

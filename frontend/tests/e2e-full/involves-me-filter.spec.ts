@@ -9,7 +9,7 @@ const storageKeys = {
 
 async function selectFilter(page: Page, trigger: string): Promise<void> {
   await page.locator(trigger).click();
-  await page.locator(".kit-filter-dropdown__item, .activity-filters__item", { hasText: "Involves me" }).click();
+  await page.locator(".kit-filter-dropdown__item", { hasText: "Involves me" }).click();
 }
 
 function waitForInvolvesMeRequest(page: Page, path: string): ReturnType<Page["waitForResponse"]> {
@@ -27,7 +27,7 @@ function waitForUnassignedRequest(page: Page, path: string): ReturnType<Page["wa
 }
 
 async function expectFilterItemInViewport(page: Page, label: string): Promise<void> {
-  const item = page.locator(".kit-filter-dropdown__item, .activity-filters__item", { hasText: label });
+  const item = page.locator(".kit-filter-dropdown__item", { hasText: label });
   await expect(item).toBeVisible();
   const box = await item.boundingBox();
   const viewport = page.viewportSize();
@@ -76,7 +76,7 @@ test.describe("Involves me standard filters", () => {
     await expect(page.locator(".activity-row").first()).toBeVisible();
     expect(await page.evaluate((key) => localStorage.getItem(key), storageKeys.activity)).toBeNull();
     const activityResponse = waitForInvolvesMeRequest(page, "/api/v1/activity");
-    await selectFilter(page, ".activity-filters__trigger");
+    await selectFilter(page, ".activity-feed .kit-filter-dropdown__btn");
     expect((await activityResponse).ok()).toBe(true);
 
     expect(
@@ -91,18 +91,21 @@ test.describe("Involves me standard filters", () => {
     await page.goto(`${baseURL}/m/pulls`);
     await expect(page.locator(".focus-list .pull-item").first()).toBeVisible();
     await page.getByRole("button", { name: "Filters" }).click();
+    // The phone shows a three-way filter as an Any/Yes/No select.
     const pullsResponse = waitForInvolvesMeRequest(page, "/api/v1/pulls");
-    await page.getByRole("button", { name: "Involves me" }).click();
+    await page.getByRole("combobox", { name: /Involves me/ }).click();
+    await page.getByRole("option", { name: "Yes" }).click();
     expect((await pullsResponse).ok()).toBe(true);
-    await expect(page.getByRole("button", { name: "Involves me" })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByRole("combobox", { name: /Involves me/ })).toContainText("Yes");
 
     await page.goto(`${baseURL}/m/issues`);
     await expect(page.locator(".focus-list .issue-item").first()).toBeVisible();
     await page.getByRole("button", { name: "Filters" }).click();
     const issuesResponse = waitForInvolvesMeRequest(page, "/api/v1/issues");
-    await page.getByRole("button", { name: "Involves me" }).click();
+    await page.getByRole("combobox", { name: /Involves me/ }).click();
+    await page.getByRole("option", { name: "Yes" }).click();
     expect((await issuesResponse).ok()).toBe(true);
-    await expect(page.getByRole("button", { name: "Involves me" })).toHaveAttribute("aria-pressed", "true");
+    await expect(page.getByRole("combobox", { name: /Involves me/ })).toContainText("Yes");
   });
 
   test("keeps Unassigned reachable in the regular Pulls, Issues, and Activity menus", async ({ page }) => {
@@ -126,11 +129,72 @@ test.describe("Involves me standard filters", () => {
 
     await page.goto(baseURL);
     await expect(page.locator(".activity-row").first()).toBeVisible();
-    await page.locator(".activity-filters__trigger").click();
+    await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
     await expectFilterItemInViewport(page, "Unassigned");
     const activityResponse = waitForUnassignedRequest(page, "/api/v1/activity");
-    await page.locator(".activity-filters__item", { hasText: "Unassigned" }).click();
+    await page.locator(".kit-filter-dropdown__item", { hasText: "Unassigned" }).click();
     expect((await activityResponse).ok()).toBe(true);
+  });
+
+  test("a second click asks the server for the opposite filter and persists it", async ({ page }) => {
+    const baseURL = server!.info.base_url;
+    const waitForQuery = (path: string, param: string) =>
+      page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return url.pathname === path && url.searchParams.get(param) === "true";
+      });
+
+    for (const surface of [
+      {
+        route: `${baseURL}/pulls`,
+        row: ".pull-item",
+        trigger: ".compact-filter-menu .kit-filter-dropdown__btn",
+        path: "/api/v1/pulls",
+        key: "pulls",
+      },
+      {
+        route: `${baseURL}/issues`,
+        row: ".issue-item",
+        trigger: ".compact-filter-menu .kit-filter-dropdown__btn",
+        path: "/api/v1/issues",
+        key: "issues",
+      },
+      {
+        route: baseURL,
+        row: ".activity-row",
+        trigger: ".activity-feed .kit-filter-dropdown__btn",
+        path: "/api/v1/activity",
+        key: "activity",
+      },
+    ] as const) {
+      await page.goto(surface.route);
+      await expect(page.locator(surface.row).first()).toBeVisible();
+      await page.locator(surface.trigger).click();
+
+      for (const filter of [
+        { label: "Involves me", on: "involves_me", off: "not_involves_me", storage: "involves-me" },
+        { label: "Unassigned", on: "unassigned", off: "assigned", storage: "unassigned" },
+      ]) {
+        const item = page.locator(".kit-filter-dropdown__item", { hasText: filter.label });
+        const required = waitForQuery(surface.path, filter.on);
+        await item.click();
+        expect((await required).ok()).toBe(true);
+
+        const excluded = waitForQuery(surface.path, filter.off);
+        await item.click();
+        const response = await excluded;
+        expect(response.ok(), await response.text()).toBe(true);
+        expect(new URL(response.url()).searchParams.get(filter.on)).toBeNull();
+        await expect(item).toHaveAccessibleName(/, left out of results$/);
+        const storageKey = `kenn-forge:filters:${surface.key}:${filter.storage}`;
+        await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), storageKey)).toBe("0");
+
+        // The third click turns the filter off again.
+        await item.click();
+        await expect(item).toHaveAttribute("aria-pressed", "false");
+        await expect.poll(() => page.evaluate((key) => localStorage.getItem(key), storageKey)).toBeNull();
+      }
+    }
   });
 
   test("collapses pull and issue controls into the filter menu on compact canonical routes", async ({ page }) => {
@@ -144,10 +208,7 @@ test.describe("Involves me standard filters", () => {
       await page.goto(`${baseURL}/${list.route}`);
       await expect(page.locator(`.focus-list ${list.item}`).first()).toBeVisible();
       expect(new URL(page.url()).pathname).toBe(`/${list.route}`);
-      await expect(page.locator("#focus-list-filters .state-toggle")).toBeHidden();
-      await expect(page.locator("#focus-list-filters .visibility-controls")).toBeHidden();
-
-      const trigger = page.locator("#focus-list-filters .compact-filter-menu .kit-filter-dropdown__btn");
+      const trigger = page.locator(".focus-list .header .kit-filter-dropdown__btn");
       await expect(trigger).toBeVisible();
       await trigger.click();
       await expectFilterItemInViewport(page, "Unassigned");

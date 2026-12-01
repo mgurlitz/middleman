@@ -136,6 +136,7 @@ func (s *Handlers) ToRepoSummaryResponse(
 	resp := itemapi.RepoSummaryResponse{
 		Repo:                s.RepoResolver.Ref(summary.Repo),
 		PlatformHost:        summary.Repo.PlatformHost,
+		WebURL:              summary.Repo.WebURL,
 		DefaultPlatformHost: defaultPlatformHost,
 		Owner:               summary.Repo.Owner,
 		Name:                summary.Repo.Name,
@@ -217,5 +218,15 @@ func (s *Handlers) ToRepoSummaryResponse(
 			LastActivityAt: itemapi.FormatUTCRFC3339(issue.LastActivityAt),
 		})
 	}
+	securitySummary := summary.Security
+	if len(securitySummary.Scanners) == 0 {
+		if s.RepoResolver.HasSecurityAlertCapability(summary.Repo) {
+			securitySummary.Status = db.SecuritySummaryStatusNotSynced
+		} else {
+			securitySummary.Status = db.SecuritySummaryStatusUnsupported
+		}
+	}
+	secResp := itemapi.RepoSecuritySummaryFromDB(securitySummary)
+	resp.Security = &secResp
 	return resp
 }

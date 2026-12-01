@@ -1,14 +1,19 @@
 <script lang="ts">
+  import { Disclosure, overlayScrollbars, Spinner } from "@kenn-io/kit-ui";
   import Terminal from "@lucide/svelte/icons/terminal";
   import ChatContentBlock from "./ChatContentBlock.svelte";
-  import { isImageContent, lineDiff, stripAnsi } from "./chat-content.js";
+  import { isInlineMediaContent, lineDiff, stripAnsi } from "./chat-content.js";
   import { decodeAppDescriptor } from "./mcp-app.js";
+  import { preserveContentScroll, type ContentScrollPositions } from "./chat-content-scroll.js";
   import type { ChatMessage } from "./chat-types.js";
 
-  let { message, id }: { message: ChatMessage; id: string } = $props();
+  let { message, id, contentScroll, rawInputOpen, rawOutputOpen, onRawToggle }: {
+    message: ChatMessage; id: string; contentScroll: ContentScrollPositions; rawInputOpen: boolean; rawOutputOpen: boolean;
+    onRawToggle: (field: "input" | "output", open: boolean) => void;
+  } = $props();
 
   // Image and app outputs are already visible below the tool group.
-  const content = $derived((message.toolContent ?? []).filter((item) => !item.content || (!isImageContent(item.content) && !decodeAppDescriptor(item.content))));
+  const content = $derived((message.toolContent ?? []).filter((item) => !item.content || (!isInlineMediaContent(item.content) && !decodeAppDescriptor(item.content))));
   const diffPaths = $derived(new Set(content.flatMap((item) => (item.type === "diff" && item.path ? [item.path] : []))));
   // A location a diff already names adds nothing; its line number moves into the diff caption.
   const locations = $derived((message.locations ?? []).filter((location) => !diffPaths.has(location.path)));
@@ -24,6 +29,9 @@
 </script>
 
 <div class="details" {id}>
+  {#if message.detailsOmitted}
+    <span class="loading"><Spinner size={12} label="" />Loading details…</span>
+  {/if}
   {#if locations.length}
     <ul class="locations" aria-label="Locations">
       {#each locations as location, index (index)}
@@ -36,7 +44,7 @@
       {@const line = diffLine(item.path)}
       <figure class="diff">
         <figcaption><code title={item.path ?? undefined}>{shortPath(item.path)}{line != null ? `:${line}` : ""}</code>{item.oldText == null ? " · new file" : ""}</figcaption>
-        <ol aria-label={`Changes to ${item.path ?? "file"}`}>
+        <ol aria-label={`Changes to ${item.path ?? "file"}`} {@attach preserveContentScroll(contentScroll, message.id, ["diff", item.path ?? "", index])} {@attach overlayScrollbars({ axis: "both" })}>
           {#each lineDiff(item.oldText, item.newText) as line, lineIndex (lineIndex)}
             {#if line.kind === "gap"}
               <li class="gap" aria-label="Unchanged lines hidden">…</li>
@@ -55,22 +63,22 @@
       {#if item.output}
         <figure class="terminal-output">
           <figcaption><Terminal size={12} aria-hidden="true" />Output{@render exit(item.exitCode)}</figcaption>
-          <pre aria-label="Command output">{stripAnsi(item.output)}</pre>
+          <pre aria-label="Command output" {@attach preserveContentScroll(contentScroll, message.id, ["terminal", item.terminalId ?? "", index])} {@attach overlayScrollbars({ axis: "both" })}>{stripAnsi(item.output)}</pre>
         </figure>
       {:else if item.exitCode != null}
         <span class="terminal"><Terminal size={12} aria-hidden="true" />No output{@render exit(item.exitCode)}</span>
       {/if}
     {:else if item.content?.type === "text"}
-      <pre class="output">{item.content.text ?? ""}</pre>
+      <pre class="output" {@attach preserveContentScroll(contentScroll, message.id, ["content", index])} {@attach overlayScrollbars({ axis: "both" })}>{item.content.text ?? ""}</pre>
     {:else if item.content}
       <ChatContentBlock content={item.content} />
     {/if}
   {/each}
   {#if message.rawInput}
-    <details class="raw"><summary>Raw input</summary><pre>{message.rawInput}</pre></details>
+    <Disclosure variant="plain" class="raw" title="Raw input" open={rawInputOpen} ontoggle={(open) => onRawToggle("input", open)}><pre {@attach preserveContentScroll(contentScroll, message.id, ["raw-input"])} {@attach overlayScrollbars({ axis: "both" })}>{message.rawInput}</pre></Disclosure>
   {/if}
   {#if message.rawOutput}
-    <details class="raw"><summary>Raw output</summary><pre>{message.rawOutput}</pre></details>
+    <Disclosure variant="plain" class="raw" title="Raw output" open={rawOutputOpen} ontoggle={(open) => onRawToggle("output", open)}><pre {@attach preserveContentScroll(contentScroll, message.id, ["raw-output"])} {@attach overlayScrollbars({ axis: "both" })}>{message.rawOutput}</pre></Disclosure>
   {/if}
 </div>
 
@@ -82,6 +90,7 @@
     min-width: 0;
     padding: 0 var(--space-5) var(--space-3) calc(14px + var(--space-4) + var(--space-5));
   }
+  .loading,
   .terminal {
     display: inline-flex;
     align-items: center;
@@ -185,12 +194,5 @@
   }
   .exit--failed {
     color: var(--accent-red);
-  }
-  .raw summary {
-    color: var(--text-secondary);
-    cursor: pointer;
-  }
-  .raw pre {
-    margin-top: var(--space-2);
   }
 </style>

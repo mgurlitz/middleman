@@ -74,16 +74,17 @@ func resultBytes(r Result) int64 {
 		n += stringsBytes(g.CandidateID, g.ObjectID, g.Reason, g.Span.Before, g.Span.Through)
 	}
 	for _, c := range r.Evidence.Candidates {
-		n += stringsBytes(string(c.Repository.Provider), c.Repository.Host, c.Repository.ID, c.ID, c.Terminal, c.SourceHead, c.Method, c.MethodEvidence, c.TerminalEvidence) + stringsBytes(c.Source...)
+		n += stringsBytes(string(c.Repository.Provider), c.Repository.Host, c.Repository.ID, c.ID, c.Terminal, c.SourceHead, c.SourceBase, c.Method, c.MethodEvidence, c.TerminalEvidence) + stringsBytes(c.Source...)
 	}
 	for _, o := range r.Observations {
 		d := o.Change
 		n += stringsBytes(d.TargetBranch, d.Terminal, d.TerminalEvidence, o.Reason, o.FailureStage, o.NextPage) + stringsBytes(o.Source...)
-		for _, s := range []*string{d.MergeSHA, d.SquashSHA, d.SourceHead} {
+		for _, s := range []*string{d.Title, d.Description, d.MergeSHA, d.SquashSHA, d.SourceHead, d.SourceBase} {
 			if s != nil {
 				n += int64(len(*s))
 			}
 		}
+		n += stringsBytes(d.Labels...)
 		for _, a := range []*platform.Account{d.Author, d.Merger} {
 			if a != nil {
 				n += int64(len(a.Type))

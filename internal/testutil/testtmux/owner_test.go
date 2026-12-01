@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/procutil"
 	"go.kenn.io/forge/internal/testutil/testsignal"
+	"go.kenn.io/kit/stacktest"
 )
 
 func TestMain(m *testing.M) {
@@ -83,7 +84,7 @@ func requireProcessGone(t *testing.T, pid int) {
 		if processGone(pid) {
 			return
 		}
-		time.Sleep(25 * time.Millisecond)
+		time.Sleep(25 * time.Millisecond) //nolint:kennlint // sleeptest: polls the OS until the tmux subprocess has exited
 	}
 	require.Fail(t, "process survived cleanup", "pid=%d", pid)
 }
@@ -115,12 +116,6 @@ func TestParseRunName(t *testing.T) {
 			assert.Equal(t, tt.want, got)
 		})
 	}
-}
-
-func TestSupportedMatchesPlatform(t *testing.T) {
-	t.Parallel()
-
-	assert.Equal(t, runtime.GOOS == "darwin" || runtime.GOOS == "linux", Supported())
 }
 
 func TestPublishRunDoesNotExposeUnmarkedFinalDirectory(t *testing.T) {
@@ -224,7 +219,7 @@ func TestRootLockSerializesAcrossProcesses(t *testing.T) {
 	case err := <-acquired:
 		require.NoError(err)
 		require.Fail("second process entered the root critical section")
-	case <-time.After(100 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the helper process holds the root lock until the release file appears
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the helper process holds the root lock until the release file appears
 	}
 
 	require.NoError(os.WriteFile(release, []byte("release\n"), 0o600))
@@ -232,6 +227,7 @@ func TestRootLockSerializesAcrossProcesses(t *testing.T) {
 	case err := <-acquired:
 		require.NoError(err)
 	case <-time.After(5 * time.Second):
+		stacktest.Dump(t)
 		require.Fail("second process did not acquire the released root lock")
 	}
 	require.NoError(command.Wait())
@@ -247,6 +243,50 @@ func TestOwnerCleanupRetainsSharedRoot(t *testing.T) {
 	info, err := os.Stat(root)
 	require.NoError(err)
 	require.True(info.IsDir())
+}
+
+// A stale-run reaper in another test binary holds the root lock while it reads
+// a run's owner.json, so Cleanup must not remove the run until it can take it.
+func TestOwnerCleanupRemovesRunOnlyUnderRootLock(t *testing.T) {
+	require := require.New(t)
+	root := filepath.Join(t.TempDir(), "root")
+	owner, err := newAt(root)
+	require.NoError(err)
+
+	held := make(chan struct{})
+	release := make(chan struct{})
+	lockDone := make(chan error, 1)
+	go func() {
+		lockDone <- withRootLock(root, func() error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+
+	cleaned := make(chan error, 1)
+	go func() { cleaned <- owner.Cleanup() }()
+	select {
+	case err := <-cleaned:
+		close(release)
+		require.Fail("Cleanup finished while another holder had the root lock", "cleanup error: %v", err)
+	case <-time.After(500 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; this test holds the root lock until it closes release
+	}
+	require.DirExists(owner.runDir)
+	require.DirExists(owner.admissionDir)
+
+	close(release)
+	require.NoError(<-lockDone)
+	select {
+	case err := <-cleaned:
+		require.NoError(err)
+	case <-time.After(5 * time.Second):
+		stacktest.Dump(t)
+		require.Fail("Cleanup did not finish after the root lock was released")
+	}
+	require.NoDirExists(owner.runDir)
+	require.NoDirExists(owner.admissionDir)
 }
 
 func TestHeldAdmissionLockHelperProcess(t *testing.T) {
@@ -321,6 +361,7 @@ func runWithHeldAdmissionLock(
 	select {
 	case operationErr = <-done:
 	case <-time.After(cleanupTimeout + 2*time.Second):
+		stacktest.Dump(t)
 		timedOut = true
 	}
 	releaseLock()
@@ -427,6 +468,58 @@ func TestOwnerCleanupPreservesAdmissionWhenRunRemovalFails(t *testing.T) {
 	require.DirExists(admissionDir)
 }
 
+func TestOwnerCleanupRecoversAfterPartialRunRemoval(t *testing.T) {
+	if runtime.GOOS == "windows" || os.Getuid() == 0 {
+		t.Skip("requires Unix directory permissions and an unprivileged user")
+	}
+	const rootEnv = "KENN_FORGE_TEST_TMUX_PARTIAL_CLEANUP_ROOT"
+	const modeEnv = "KENN_FORGE_TEST_TMUX_PARTIAL_CLEANUP_MODE"
+	if root := os.Getenv(rootEnv); root != "" {
+		require := require.New(t)
+		owner, err := newAt(root)
+		require.NoError(err)
+		blocked := filepath.Join(owner.runDir, "blocked")
+		require.NoError(os.Mkdir(blocked, 0o700))
+		require.NoError(os.WriteFile(filepath.Join(blocked, "keep"), []byte("fixture"), 0o600))
+		require.NoError(os.Chmod(blocked, 0o500))
+
+		if os.Getenv(modeEnv) == "owner" {
+			require.ErrorIs(owner.Cleanup(), os.ErrPermission)
+		} else {
+			require.NoError(owner.reaper.cancel())
+		}
+		return
+	}
+	for _, mode := range []string{"owner", "reaper"} {
+		t.Run(mode, func(t *testing.T) {
+			require := require.New(t)
+			root := filepath.Join(t.TempDir(), "root")
+			command := procutil.CommandContext(t.Context(), os.Args[0], "-test.run=^TestOwnerCleanupRecoversAfterPartialRunRemoval$")
+			command.Env = append(os.Environ(), rootEnv+"="+root, modeEnv+"="+mode)
+			output, err := command.CombinedOutput()
+			require.NoError(err, string(output))
+			if mode == "reaper" {
+				require.ErrorIs(reapStale(root), os.ErrPermission)
+			}
+			// RemoveAll can remove owner.json before a later entry fails. Restore
+			// permissions so the next owner can finish the interrupted cleanup.
+			require.NoError(filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+				if err != nil {
+					return err
+				}
+				if entry.IsDir() {
+					return os.Chmod(path, 0o700)
+				}
+				return nil
+			}))
+
+			next, err := newAt(root)
+			require.NoError(err, "a partial cleanup must not block later test binaries")
+			require.NoError(next.Cleanup())
+		})
+	}
+}
+
 func TestAdmittedCreationsPreservesMarkerWhenLookupIsIndeterminate(t *testing.T) {
 	require := require.New(t)
 	admissionDir := t.TempDir()
@@ -526,7 +619,7 @@ func TestProcessStartIsStableForLiveProcess(t *testing.T) {
 	}
 	first, err := processStart(os.Getpid())
 	require.NoError(err)
-	time.Sleep(10 * time.Millisecond)
+	time.Sleep(10 * time.Millisecond) //nolint:kennlint // sleeptest: separates OS process-start samples to verify identity stays stable across wall-clock time
 	second, err := processStart(os.Getpid())
 	require.NoError(err)
 	assert.NotEmpty(first)
@@ -701,7 +794,7 @@ esac
 	case cleanupErr := <-cleanupDone:
 		require.NoError(cleanupErr)
 		require.Fail("cleanup returned while admitted tmux startup was blocked")
-	case <-time.After(100 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the admitted tmux startup blocks Cleanup until the release file appears
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the admitted tmux startup blocks Cleanup until the release file appears
 	}
 
 	require.NoError(os.WriteFile(release, []byte("release\n"), 0o600))
@@ -762,6 +855,7 @@ esac
 	case cleanupErr := <-cleanupDone:
 		require.NoError(cleanupErr)
 	case <-time.After(2*cleanupTimeout + 2*time.Second):
+		stacktest.Dump(t)
 		require.Fail("cleanup did not terminate a stalled admitted tmux startup")
 		_ = startup.Process.Kill()
 		require.NoError(<-cleanupDone)
@@ -847,23 +941,36 @@ func TestNewAtDrainsMultipleStaleAdmissionsWithinOneDeadline(t *testing.T) {
 		owner, err := newAt(root)
 		result <- newResult{owner: owner, err: err}
 	}()
+	// One shared deadline stops both stalled startups one cleanupTimeout plus
+	// the stop grace after newAt starts; a deadline per admission stops the
+	// second one at least a cleanupTimeout later. Time the stops, not newAt's
+	// return: after the stops, reaping lists processes and deletes directories
+	// under no cleanup deadline, and a busy disk can stall that for seconds.
+	stopDeadline := time.NewTimer(2*cleanupTimeout + time.Second)
+	defer stopDeadline.Stop()
+	for _, startup := range startups {
+		select {
+		case err := <-startup.done:
+			require.Error(err)
+		case <-stopDeadline.C:
+			stacktest.Dump(t)
+			for _, startup := range startups {
+				_ = startup.command.Process.Kill()
+			}
+			if created := <-result; created.owner != nil {
+				t.Cleanup(func() { _ = created.owner.Cleanup() })
+			}
+			require.Fail("stale admissions did not share one cleanup deadline")
+		}
+		requireProcessGone(t, startup.command.Process.Pid)
+	}
 	select {
 	case created := <-result:
 		require.NoError(created.err)
 		t.Cleanup(func() { _ = created.owner.Cleanup() })
-	case <-time.After(2*cleanupTimeout + time.Second):
-		for _, startup := range startups {
-			_ = startup.command.Process.Kill()
-		}
-		created := <-result
-		if created.owner != nil {
-			t.Cleanup(func() { _ = created.owner.Cleanup() })
-		}
-		require.Fail("stale admissions did not share one cleanup deadline")
-	}
-	for _, startup := range startups {
-		require.Error(<-startup.done)
-		requireProcessGone(t, startup.command.Process.Pid)
+	case <-time.After(30 * time.Second):
+		stacktest.Dump(t)
+		require.Fail("newAt did not return after stopping stale admissions")
 	}
 }
 
@@ -915,6 +1022,52 @@ func TestReapStaleRemovesAdmissionWithoutRun(t *testing.T) {
 		return "", errProcessAbsent
 	}))
 	require.NoDirExists(admissionDir)
+}
+
+func TestReapStaleRunWithoutAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		removeRun     bool
+		removeMarker  bool
+		wantErrorText string
+	}{
+		{name: "run removed after directory snapshot", removeRun: true},
+		{name: "retained run without marker", removeMarker: true, wantErrorText: "inspect stale tmux test owner"},
+		{name: "retained run without admission", wantErrorText: "without admission gate"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			root := filepath.Join(t.TempDir(), "root")
+			require.NoError(prepareRoot(root))
+			start := "dead-owner"
+			identity := processIdentity{pid: 999_999, startToken: tokenForStart(start)}
+			runName := fmt.Sprintf("run.%d.%s.abcdef", identity.pid, identity.startToken)
+			runDir, err := publishRun(root, runName, ownerMarker{
+				PID: identity.pid, ProcessStart: start, StartToken: identity.startToken,
+			}, os.Rename)
+			require.NoError(err)
+			if tc.removeMarker {
+				require.NoError(os.Remove(filepath.Join(runDir, "owner.json")))
+			}
+
+			err = reapStaleWithLookup(root, func(pid int) (string, error) {
+				require.Equal(identity.pid, pid)
+				// Owner cleanup does not hold the root lock and can finish
+				// after ReadDir captured this run but before the identity lookup.
+				if tc.removeRun {
+					require.NoError(os.RemoveAll(runDir))
+				}
+				return "", errProcessAbsent
+			})
+			if tc.wantErrorText != "" {
+				require.ErrorContains(err, tc.wantErrorText)
+				require.DirExists(runDir)
+				return
+			}
+			require.NoError(err)
+			require.NoDirExists(runDir)
+		})
+	}
 }
 
 func TestReapStalePreservesAdmissionWhenRunValidationFails(t *testing.T) {

@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/apiclient"
@@ -190,7 +190,7 @@ func TestAPIMergePR405ReturnsGitHubMessage(t *testing.T) {
 	mock := &serverfake.MockGH{
 		MergePullRequestFn: func(_ context.Context, _, _ string, _ int, _, _, _ string) (*gh.PullRequestMergeResult, error) {
 			return nil, &gh.ErrorResponse{
-				Response: &http.Response{StatusCode: 405},
+				Response: &http.Response{StatusCode: http.StatusMethodNotAllowed},
 				Message:  "Pull Request is not mergeable",
 			}
 		},
@@ -220,7 +220,7 @@ func TestAPIMergePR409ReturnsGitHubMessage(t *testing.T) {
 	mock := &serverfake.MockGH{
 		MergePullRequestFn: func(_ context.Context, _, _ string, _ int, _, _, _ string) (*gh.PullRequestMergeResult, error) {
 			return nil, &gh.ErrorResponse{
-				Response: &http.Response{StatusCode: 409},
+				Response: &http.Response{StatusCode: http.StatusConflict},
 				Message:  "Head branch was modified",
 			}
 		},
@@ -249,7 +249,7 @@ func TestAPIMergePRNetworkErrorReturns502(t *testing.T) {
 
 	mock := &serverfake.MockGH{
 		MergePullRequestFn: func(_ context.Context, _, _ string, _ int, _, _, _ string) (*gh.PullRequestMergeResult, error) {
-			return nil, fmt.Errorf("connection refused")
+			return nil, errors.New("connection refused")
 		},
 	}
 
@@ -810,6 +810,7 @@ func TestAPIApproveWorkflows(t *testing.T) {
 		t.Context(), repo.ID, 1, time.Now().UTC(), "abc123", true, 2,
 	))
 	client := servertest.SetupTestClient(t, srv)
+	events, _ := srv.Hub().Subscribe(t.Context(), false)
 
 	resp, err := client.HTTP.ApprovePullWorkflowsWithResponse(t.Context(), &generated.ApprovePullWorkflowsRequestOptions{PathParams: &generated.ApprovePullWorkflowsPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1)}})
 	require.NoError(err)
@@ -820,6 +821,17 @@ func TestAPIApproveWorkflows(t *testing.T) {
 	assert.EqualValues(2, *resp.JSON200.ApprovedCount)
 	assert.Equal([]int64{81, 82}, approvedRunIDs)
 
+	// The fake still lists both runs, like GitHub's lagging run list right
+	// after an approval. The post-approval sync must not restore the flag.
+	deadline := time.After(10 * time.Second)
+	for refreshed := false; !refreshed; {
+		select {
+		case event := <-events:
+			refreshed = event.Event.Type == "pr_detail_refreshed"
+		case <-deadline:
+			require.FailNow("workflow approval sync did not finish")
+		}
+	}
 	pr, err := database.GetMergeRequest(t.Context(), "github", "github.com", "acme", "widget", 1)
 	require.NoError(err)
 	require.NotNil(pr)
@@ -871,10 +883,10 @@ func TestAPIApproveWorkflowsZeroMatchesStillSyncsPR(t *testing.T) {
 	require.NotNil(resp.JSON200)
 	assert.Equal("approved_workflows", resp.JSON200.Status)
 
-	pr, err := database.GetMergeRequest(t.Context(), "github", "github.com", "acme", "widget", 1)
-	require.NoError(err)
-	require.NotNil(pr)
-	assert.Equal("abc123", pr.PlatformHeadSHA)
+	assert.Eventually(func() bool {
+		pr, err := database.GetMergeRequest(t.Context(), "github", "github.com", "acme", "widget", 1)
+		return err == nil && pr != nil && pr.PlatformHeadSHA == "abc123"
+	}, 10*time.Second, 20*time.Millisecond)
 }
 
 func TestAPIApproveWorkflowsReturnsUnderlyingApprovalErrorAfterPartialFailure(t *testing.T) {
@@ -923,7 +935,7 @@ func TestAPIApproveWorkflowsReturnsUnderlyingApprovalErrorAfterPartialFailure(t 
 		ApproveWorkflowRunFn: func(_ context.Context, _, _ string, runID int64) error {
 			approvedRunIDs = append(approvedRunIDs, runID)
 			if runID == 92 {
-				return fmt.Errorf("permission denied")
+				return errors.New("permission denied")
 			}
 			return nil
 		},
@@ -942,10 +954,12 @@ func TestAPIApproveWorkflowsReturnsUnderlyingApprovalErrorAfterPartialFailure(t 
 	assert.Contains(*resp.Error.Detail, "permission denied")
 	assert.Equal([]int64{91, 92}, approvedRunIDs)
 
-	pr, err := database.GetMergeRequest(t.Context(), "github", "github.com", "acme", "widget", 1)
-	require.NoError(err)
-	require.NotNil(pr)
-	assert.Equal("abc123", pr.PlatformHeadSHA)
+	// Runs approved before the failure still change the pull request, so it
+	// is refreshed in the background.
+	assert.Eventually(func() bool {
+		pr, err := database.GetMergeRequest(t.Context(), "github", "github.com", "acme", "widget", 1)
+		return err == nil && pr != nil && pr.PlatformHeadSHA == "abc123"
+	}, 10*time.Second, 20*time.Millisecond)
 }
 
 // TestAPIApproveWorkflowsForForkPR verifies the approve endpoint reaches
@@ -1596,7 +1610,7 @@ func TestAPIEditPRCommentRejectsNilProviderPayload(t *testing.T) {
 	}}))
 	client := servertest.SetupTestClient(t, srv)
 
-	resp, err := client.HTTP.EditPrCommentWithResponse(t.Context(), &generated.EditPrCommentRequestOptions{PathParams: &generated.EditPrCommentPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1), CommentID: int64(commentID)}, Body: &generated.EditPrCommentBody{Body: "edited body"}})
+	resp, err := client.HTTP.EditPrCommentWithResponse(t.Context(), &generated.EditPrCommentRequestOptions{PathParams: &generated.EditPrCommentPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1), CommentID: commentID}, Body: &generated.EditPrCommentBody{Body: "edited body"}})
 	require.Error(err)
 	require.NotNil(resp)
 	require.Equal(http.StatusBadGateway, resp.StatusCode)
@@ -1958,7 +1972,7 @@ func TestAPIReadyForReview(t *testing.T) {
 	require.NoError(err)
 
 	now := time.Now().UTC().Truncate(time.Second)
-	prID, err := database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
+	_, err = database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
 		RepoID:         repoID,
 		PlatformID:     1001,
 		Number:         1,
@@ -1980,7 +1994,6 @@ func TestAPIReadyForReview(t *testing.T) {
 		LastActivityAt: now,
 	})
 	require.NoError(err)
-	require.NoError(database.EnsureKanbanState(t.Context(), prID))
 
 	resp, err := client.HTTP.MarkPullReadyForReviewWithResponse(t.Context(), &generated.MarkPullReadyForReviewRequestOptions{PathParams: &generated.MarkPullReadyForReviewPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1)}})
 	require.NoError(err)
@@ -2169,7 +2182,7 @@ func TestAPIReadyForReviewDoesNotGetRevertedByStaleSync(t *testing.T) {
 	repoID, err := reposeed.Seed(t.Context(), database, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
 	require.NoError(err)
 
-	prID, err := database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
+	_, err = database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
 		RepoID:          repoID,
 		PlatformID:      101,
 		Number:          1,
@@ -2193,7 +2206,6 @@ func TestAPIReadyForReviewDoesNotGetRevertedByStaleSync(t *testing.T) {
 		LastActivityAt:  staleUpdatedAt.Add(-time.Minute),
 	})
 	require.NoError(err)
-	require.NoError(database.EnsureKanbanState(t.Context(), prID))
 
 	syncDone := make(chan *generated.SyncPullResp, 1)
 	syncErr := make(chan error, 1)
@@ -3060,7 +3072,7 @@ func TestAPIForgejoSyncPersistsCompleteLargeReviewDatasetBeforeSuccess(t *testin
 	provider.ReviewThreads = make([]platform.MergeRequestReviewThread, 101)
 	for i := range provider.ReviewThreads {
 		line := i + 1
-		id := fmt.Sprintf("%d", line)
+		id := strconv.Itoa(line)
 		provider.ReviewThreads[i] = platform.MergeRequestReviewThread{
 			ProviderThreadID: "thread-" + id, ProviderReviewID: "review-" + id,
 			ProviderCommentID: "comment-" + id, Body: "inline note " + id,
@@ -3633,30 +3645,16 @@ func TestAPIGitealikePinnedMergeGenericConflictStaysConflict(t *testing.T) {
 		"an unrelated 409 must not present as a stale-head re-review flow")
 }
 
-func TestAPIGitealikeApproveSubmitsReview(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	assert := assert.New(t)
-	require := require.New(t)
-	transport := &serverfake.ApiTestGitealikeTransport{}
-	client := setupGitealikeHeadPinServer(t, transport)
-
-	pin := "abc123"
-	resp, err := client.HTTP.ApprovePullOnHostWithResponse(t.Context(), &generated.ApprovePullOnHostRequestOptions{PathParams: &generated.ApprovePullOnHostPath{PlatformHost: "gitea.test", Provider: "gitea", Owner: "tea", Name: "kettle", Number: int64(7)}, Body: &generated.ApprovePullOnHostBody{
-		Body:            "lgtm",
-		ExpectedHeadSha: &pin,
-	}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, resp.StatusCode, string(resp.Body))
-	assert.Contains(transport.MutationCalls, "review:7:lgtm:abc123")
-}
-
 func TestAPIGitealikeApproveRefreshesAfterMutation(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	assert := assert.New(t)
 	require := require.New(t)
 	transport := &serverfake.ApiTestGitealikeTransport{}
 	client := setupGitealikeHeadPinServer(t, transport)
-	transport.HeadCalls = 0
+	// The provider's copy moves on before the approval; only a post-mutation
+	// refresh can bring the new title into the stored pull request.
+	transport.Pulls[0].Title = "Add kettle, refreshed"
+	transport.Pulls[0].Updated = transport.Pulls[0].Updated.Add(time.Hour)
 
 	pin := "abc123"
 	resp, err := client.HTTP.ApprovePullOnHostWithResponse(t.Context(), &generated.ApprovePullOnHostRequestOptions{PathParams: &generated.ApprovePullOnHostPath{PlatformHost: "gitea.test", Provider: "gitea", Owner: "tea", Name: "kettle", Number: int64(7)}, Body: &generated.ApprovePullOnHostBody{
@@ -3665,8 +3663,12 @@ func TestAPIGitealikeApproveRefreshesAfterMutation(t *testing.T) {
 	}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode, string(resp.Body))
-	assert.Equal(1, transport.HeadCalls)
 	assert.Contains(transport.MutationCalls, "review:7:lgtm:abc123")
+	assert.Eventually(func() bool {
+		detail, err := client.HTTP.GetPullOnHostWithResponse(t.Context(), &generated.GetPullOnHostRequestOptions{PathParams: &generated.GetPullOnHostPath{PlatformHost: "gitea.test", Provider: "gitea", Owner: "tea", Name: "kettle", Number: int64(7)}})
+		return err == nil && detail.JSON200 != nil &&
+			detail.JSON200.MergeRequest.Title == "Add kettle, refreshed"
+	}, 10*time.Second, 20*time.Millisecond)
 }
 
 func TestAPIGitealikeMergeConflictReturnsConflict(t *testing.T) {

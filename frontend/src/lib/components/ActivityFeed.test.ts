@@ -3,6 +3,7 @@ import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import type { ActivityItem, ActivitySubject, WorkspaceActivitySubject } from "../api/types.js";
 import { makeAppRuntime, type OwnedAppRuntime } from "../app/runtime.js";
+import { cycleLabelFilter as cycleLabel, type LabelFilters } from "../utils/label-filter.js";
 
 const runtimeCapture = vi.hoisted(() => ({ current: undefined as OwnedAppRuntime | undefined }));
 
@@ -21,10 +22,16 @@ beforeEach(() => {
   itemActivity.value = [];
   workspaceActivity.value = [];
   hideBots.value = false;
+  hideDrafts.value = false;
+  mergeQueued.value = undefined;
+  labelFilters.value = new Map();
+  cycleLabelFilter.mockClear();
+  setHideDrafts.mockClear();
   useWorkspaceActivityForRecency.value = false;
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   if (runtimeCapture.current) await Effect.runPromise(runtimeCapture.current.disposeEffect);
   runtimeCapture.current = undefined;
 });
@@ -59,7 +66,8 @@ function activityItem(id: string, overrides: Partial<ActivityItem> = {}): Activi
 function branchActivityItem(id: string, overrides: Partial<ActivityItem> = {}): ActivityItem {
   return activityItem(id, {
     activity_type: "default_branch_commit",
-    author: "alice",
+    author: "Alice Example",
+    commit_author: "alice",
     author_name: "Alice Example",
     body_preview: "Refresh cache warmer",
     branch_name: "main",
@@ -106,6 +114,23 @@ const rollUpCommits = vi.hoisted(() => ({ value: false }));
 const hideDefaultBranchActivity = vi.hoisted(() => ({ value: false }));
 const hideClosedMerged = vi.hoisted(() => ({ value: false }));
 const hideBots = vi.hoisted(() => ({ value: false }));
+const hideDrafts = vi.hoisted(() => ({ value: false }));
+const mergeQueued = vi.hoisted(() => ({ value: undefined as "require" | "exclude" | undefined }));
+const onlyClosedMerged = vi.hoisted(() => ({ value: false }));
+const onlyBots = vi.hoisted(() => ({ value: false }));
+const onlyDrafts = vi.hoisted(() => ({ value: false }));
+const pullAttributeFilters = vi.hoisted(() => ({ value: [] as string[] }));
+const labelFilters = vi.hoisted(() => ({ value: new Map() as LabelFilters }));
+const cycleLabelFilter = vi.hoisted(() =>
+  vi.fn((name: string) => {
+    labelFilters.value = cycleLabel(labelFilters.value, name);
+  }),
+);
+const setHideDrafts = vi.hoisted(() =>
+  vi.fn((value: boolean) => {
+    hideDrafts.value = value;
+  }),
+);
 const useWorkspaceActivityForRecency = vi.hoisted(() => ({ value: false }));
 const hideOrgName = vi.hoisted(() => ({ value: false }));
 const setActivityFilterTypes = vi.hoisted(() => vi.fn());
@@ -113,13 +138,22 @@ const enabledItemTypes = vi.hoisted(() => ({
   value: new Set<"pr" | "issue">(["pr", "issue"]),
 }));
 const enabledEvents = vi.hoisted(() => ({
-  value: new Set(["comment", "review", "commit", "force_push"]),
+  value: new Set(["comment", "review", "commit", "force_push", "iteration", "merged"]),
 }));
 const showNotifications = vi.hoisted(() => ({ value: true }));
 const activityCapped = vi.hoisted(() => ({ value: false }));
 const itemActivityCapped = vi.hoisted(() => ({ value: false }));
-const involvesMe = vi.hoisted(() => ({ value: false }));
-const unassigned = vi.hoisted(() => ({ value: false }));
+const olderItemsAvailable = vi.hoisted(() => ({ value: false }));
+const canLoadMore = vi.hoisted(() => ({ value: false }));
+const loadingMore = vi.hoisted(() => ({ value: false }));
+const loadMoreActivity = vi.hoisted(() => vi.fn());
+const loadOlderItems = vi.hoisted(() => vi.fn());
+const savedPosition = vi.hoisted(() => ({
+  value: undefined as { scope: string; top: number; mounted: number } | undefined,
+}));
+const setScrollPosition = vi.hoisted(() => vi.fn());
+const involvesMe = vi.hoisted(() => ({ value: undefined as "require" | "exclude" | undefined }));
+const unassigned = vi.hoisted(() => ({ value: undefined as "require" | "exclude" | undefined }));
 const markNotificationSeen = vi.hoisted(() => vi.fn(async () => undefined));
 const loadActivity = vi.hoisted(() => vi.fn(async () => undefined));
 const threadLoadError = vi.hoisted(() => ({ value: null as string | null }));
@@ -148,10 +182,29 @@ vi.mock("../context.js", () => ({
       getActivityAuthorsError: () => null,
       getEnabledEvents: () => enabledEvents.value,
       getShowNotifications: () => showNotifications.value,
+      getStarred: () => false,
+      setStarred: vi.fn(),
+      getReferencedByPR: () => undefined,
+      setReferencedByPR: vi.fn(),
+      getHideBotAuthoredIssues: () => false,
+      setHideBotAuthoredIssues: vi.fn(),
+      getTimeRangeDefault: () => "7d",
+      getViewModeDefault: () => "flat",
       getInvolvesMe: () => involvesMe.value,
       getUnassigned: () => unassigned.value,
       getHideClosedMerged: () => hideClosedMerged.value,
       getHideBots: () => hideBots.value,
+      getHideDrafts: () => hideDrafts.value,
+      getMergeQueued: () => mergeQueued.value,
+      getActivityState: () => (onlyClosedMerged.value ? "closed" : hideClosedMerged.value ? "open" : "all"),
+      getBots: () => (onlyBots.value ? "require" : hideBots.value ? "exclude" : undefined),
+      getDraft: () => (onlyDrafts.value ? "require" : hideDrafts.value ? "exclude" : undefined),
+      getPullAttributeFilters: () => pullAttributeFilters.value,
+      getLabelFilters: () => labelFilters.value,
+      cycleLabelFilter,
+      clearLabelFilters: vi.fn(() => {
+        labelFilters.value = new Map();
+      }),
       getUseWorkspaceActivityForRecency: () => useWorkspaceActivityForRecency.value,
       getHideDefaultBranchActivity: () => hideDefaultBranchActivity.value,
       getEnabledItemTypes: () => enabledItemTypes.value,
@@ -165,6 +218,17 @@ vi.mock("../context.js", () => ({
       isActivityLoading: () => false,
       isActivityCapped: () => activityCapped.value,
       isItemActivityCapped: () => itemActivityCapped.value,
+      getActivityScopeKey: () => "scope",
+      getScrollPosition: () => savedPosition.value,
+      setScrollPosition,
+      getOlderItems: () => ({ loading: false, problem: null, retry: (more: () => void) => more() }),
+      getMoreActivity: () => ({ loading: loadingMore.value, problem: null, retry: (more: () => void) => more() }),
+      canLoadOlderItems: () => olderItemsAvailable.value,
+      isLoadingOlderItems: () => false,
+      loadOlderItems,
+      canLoadMoreActivity: () => canLoadMore.value,
+      isLoadingMoreActivity: () => loadingMore.value,
+      loadMoreActivity,
       getCollapseThreads: () => collapseThreads.value,
       collapseAllThreads,
       expandAllThreads,
@@ -185,15 +249,34 @@ vi.mock("../context.js", () => ({
       setShowNotifications: vi.fn((value: boolean) => {
         showNotifications.value = value;
       }),
-      setInvolvesMe: vi.fn((value: boolean) => {
+      setInvolvesMe: vi.fn((value: "require" | "exclude" | undefined) => {
         involvesMe.value = value;
       }),
-      setUnassigned: vi.fn((value: boolean) => {
+      setUnassigned: vi.fn((value: "require" | "exclude" | undefined) => {
         unassigned.value = value;
       }),
       markNotificationSeen,
       setHideClosedMerged: vi.fn(),
       setHideBots: vi.fn(),
+      setHideDrafts,
+      setActivityState: vi.fn((state: "open" | "closed" | "all") => {
+        onlyClosedMerged.value = state === "closed";
+        hideClosedMerged.value = state === "open";
+      }),
+      setBots: vi.fn((value: "require" | "exclude" | undefined) => {
+        onlyBots.value = value === "require";
+        hideBots.value = value === "exclude";
+      }),
+      setDraft: vi.fn((value: "require" | "exclude" | undefined) => {
+        onlyDrafts.value = value === "require";
+        setHideDrafts(value === "exclude");
+      }),
+      setPullAttributeFilters: vi.fn((next: string[]) => {
+        pullAttributeFilters.value = next;
+      }),
+      setMergeQueued: (value: "require" | "exclude" | undefined) => {
+        mergeQueued.value = value;
+      },
       setHideDefaultBranchActivity: vi.fn((value: boolean) => {
         hideDefaultBranchActivity.value = value;
       }),
@@ -203,13 +286,14 @@ vi.mock("../context.js", () => ({
       setViewMode: vi.fn(),
       syncToURL: vi.fn(),
     },
+    issues: { canFilterReferencedByPR: () => true },
     settings: {
       getWorkspaceSettings: () => ({ show_agent_status_in_lists: false }),
       isSettingsLoaded: () => true,
       hasConfiguredRepos: () => true,
     },
     sync: {
-      subscribeSyncComplete: vi.fn(() => () => undefined),
+      subscribeSyncCompleteWithoutLiveUpdates: vi.fn(() => () => undefined),
     },
     grouping: {
       getGroupByRepo: () => true,
@@ -223,20 +307,43 @@ vi.mock("../context.js", () => ({
 }));
 
 describe("ActivityFeed compact mode", () => {
+  let observeEnd: IntersectionObserverCallback | undefined;
   beforeEach(() => {
+    observeEnd = undefined;
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        constructor(callback: IntersectionObserverCallback) {
+          observeEnd = callback;
+        }
+        observe() {}
+        disconnect() {}
+      },
+    );
     viewMode.value = "flat";
     collapseThreads.value = false;
     rollUpCommits.value = false;
     hideDefaultBranchActivity.value = false;
     hideClosedMerged.value = false;
+    onlyClosedMerged.value = false;
+    onlyBots.value = false;
+    onlyDrafts.value = false;
+    pullAttributeFilters.value = [];
     hideOrgName.value = false;
     enabledItemTypes.value = new Set(["pr", "issue"]);
-    enabledEvents.value = new Set(["comment", "review", "commit", "force_push"]);
+    enabledEvents.value = new Set(["comment", "review", "commit", "force_push", "iteration", "merged"]);
     showNotifications.value = true;
-    involvesMe.value = false;
-    unassigned.value = false;
+    involvesMe.value = undefined;
+    unassigned.value = undefined;
     activityCapped.value = false;
     itemActivityCapped.value = false;
+    olderItemsAvailable.value = false;
+    canLoadMore.value = false;
+    loadingMore.value = false;
+    loadMoreActivity.mockClear();
+    loadOlderItems.mockClear();
+    savedPosition.value = undefined;
+    setScrollPosition.mockClear();
     selectedAuthor.value = undefined;
     setActivityAuthor.mockClear();
     setActivityFilterTypes.mockClear();
@@ -258,6 +365,18 @@ describe("ActivityFeed compact mode", () => {
     cleanup();
   });
 
+  it.each([80, 0])("restores a saved position when the threaded list shrinks to %i entries", async (count) => {
+    viewMode.value = "threaded";
+    savedPosition.value = { scope: "scope", top: 600, mounted: 100 };
+    items.value = Array.from({ length: count }, (_, i) => activityItem(String(i), { item_number: i + 1 }));
+    render(ActivityFeed, { props: { compact: false, onSelectItem: vi.fn() } });
+    const viewport = await screen.findByRole("region", { name: "Threaded activity" });
+    await vi.waitFor(() => expect(viewport.scrollTop).toBe(600));
+    viewport.scrollTop = 300;
+    await fireEvent.scroll(viewport);
+    expect(setScrollPosition).toHaveBeenLastCalledWith(300, count);
+  });
+
   it("renders compact rows instead of the wide table", () => {
     const { container } = render(ActivityFeed, {
       props: {
@@ -276,13 +395,59 @@ describe("ActivityFeed compact mode", () => {
     expect(screen.getByText("Add widget caching layer")).toBeTruthy();
   });
 
-  it("warns about parent truncation separately from event truncation", () => {
-    itemActivityCapped.value = true;
-
-    render(ActivityFeed, { props: { compact: true } });
-
-    expect(screen.getByText(/5,000 most recently active pull requests and issues/)).toBeTruthy();
+  it.each([false, true])("keeps paging controls without a ceiling notice (pending: %s)", async (pending) => {
+    activityCapped.value = true;
+    canLoadMore.value = true;
+    loadingMore.value = pending;
+    const { container } = render(ActivityFeed);
+    if (pending) {
+      expect(container.textContent).toContain("Loading more events");
+    } else {
+      expect(container.querySelector(".kit-list-end")).toBeTruthy();
+      observeEnd!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+      expect(loadMoreActivity).toHaveBeenCalledOnce();
+    }
     expect(screen.queryByText(/most recent 5,000 events/)).toBeNull();
+  });
+
+  it("keeps older activity available when the loaded page has no matches", () => {
+    activityCapped.value = true;
+    // Bots: required hides the loaded human-authored rows in the browser.
+    onlyBots.value = true;
+    canLoadMore.value = true;
+    const { container } = render(ActivityFeed);
+    expect(screen.queryByText("No activity found")).toBeNull();
+    expect(screen.getByText("No matches in loaded activity")).toBeTruthy();
+    expect(container.querySelector(".kit-list-end")).toBeTruthy();
+    observeEnd!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    expect(loadMoreActivity).toHaveBeenCalledOnce();
+  });
+
+  it("shows the event ceiling notice after paging ends", () => {
+    activityCapped.value = true;
+    viewMode.value = "threaded";
+    render(ActivityFeed);
+    expect(screen.getByText(/most recent 5,000 events/)).toBeTruthy();
+  });
+
+  it("loads older items at the end of the threaded view", () => {
+    itemActivityCapped.value = true;
+    olderItemsAvailable.value = true;
+    viewMode.value = "threaded";
+    const { container } = render(ActivityFeed);
+    expect(screen.getByText(/Item totals cover loaded items only/)).toBeTruthy();
+    expect(container.querySelector(".kit-list-end")).toBeTruthy();
+    observeEnd!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+    expect(loadOlderItems).toHaveBeenCalledOnce();
+  });
+
+  it("hides the older item control in flat view", () => {
+    itemActivityCapped.value = true;
+    olderItemsAvailable.value = true;
+    viewMode.value = "flat";
+    const { container } = render(ActivityFeed);
+    expect(screen.queryByText(/Item totals cover loaded items only/)).toBeNull();
+    expect(container.querySelector(".kit-list-end")).toBeNull();
   });
 
   it("offers to retry a failed thread history load", async () => {
@@ -356,14 +521,34 @@ describe("ActivityFeed compact mode", () => {
     expect(container.textContent).not.toContain("Bot-authored workspace");
   });
 
-  it("selects a single PR or issue author from the typeahead", async () => {
+  it("selects a single PR or issue author from the Author flyout", async () => {
     render(ActivityFeed, { props: { compact: false } });
 
     await fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Filter authors: Anyone" }));
-    await fireEvent.mouseDown(screen.getByRole("option", { name: "Alice" }));
+    await fireEvent.click(screen.getByRole("button", { name: /^Author/ }));
+    const flyout = screen.getByRole("dialog", { name: "Author" });
+    expect(within(flyout).getByRole("button", { name: "Anyone" }).getAttribute("aria-pressed")).toBe("true");
+    await fireEvent.click(within(flyout).getByRole("button", { name: "Alice" }));
 
     expect(setActivityAuthor).toHaveBeenCalledWith("Alice");
+  });
+
+  it("counts each item once in the Labels flyout and cycles the clicked label", async () => {
+    const labeled = (...names: string[]) => names.map((name) => ({ name, color: "d73a4a", is_default: false }));
+    items.value = [
+      activityItem("first-comment", { item_number: 7, labels: labeled("bug") }),
+      activityItem("second-comment", { item_number: 7, labels: labeled("bug") }),
+      activityItem("other-item", { item_number: 8, labels: labeled("bug", "ui") }),
+    ];
+    render(ActivityFeed, { props: { compact: false } });
+
+    await fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /^Labels/ }));
+    const flyout = screen.getByRole("dialog", { name: "Labels" });
+    expect(within(flyout).getByRole("button", { name: /^bug/ }).textContent).toContain("2");
+    await fireEvent.click(within(flyout).getByRole("button", { name: /^ui/ }));
+
+    expect(cycleLabelFilter).toHaveBeenCalledWith("ui");
   });
 
   it("shows a clearable author chip in the wide toolbar", async () => {
@@ -379,12 +564,14 @@ describe("ActivityFeed compact mode", () => {
     selectedAuthor.value = "Alice";
     render(ActivityFeed, { props: { compact: true } });
 
-    expect(screen.getByRole("button", { name: /Filters.*Alice/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Filters · Alice" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Clear author filter Alice" })).toBeNull();
   });
 
   it("resets popover filters and author without changing the PR and issue toggles", async () => {
     selectedAuthor.value = "Alice";
+    hideDrafts.value = true;
+    mergeQueued.value = "exclude";
     enabledItemTypes.value = new Set(["pr"]);
     render(ActivityFeed, { props: { compact: false } });
 
@@ -392,65 +579,169 @@ describe("ActivityFeed compact mode", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
 
     expect(setActivityAuthor).toHaveBeenCalledWith(undefined);
+    expect(hideDrafts.value).toBe(false);
+    expect(mergeQueued.value).toBeUndefined();
     expect(enabledItemTypes.value).toEqual(new Set(["pr"]));
   });
 
-  it("exposes exclusive choices as radio groups and independent filters as toggles", async () => {
+  it("exposes whether each choice and filter is on", async () => {
     render(ActivityFeed, { props: { compact: false } });
 
     await fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
 
-    const viewGroup = screen.getByRole("radiogroup", { name: "View" });
-    expect(within(viewGroup).getByRole("radio", { name: "Flat" }).getAttribute("aria-checked")).toBe("true");
-    expect(within(viewGroup).getByRole("radio", { name: "Threaded" }).getAttribute("aria-checked")).toBe("false");
-
-    const rangeGroup = screen.getByRole("radiogroup", { name: "Time range" });
-    expect(within(rangeGroup).getByRole("radio", { name: "7d" }).getAttribute("aria-checked")).toBe("true");
+    expect(screen.getByRole("button", { name: "Flat" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Threaded" }).getAttribute("aria-pressed")).toBe("false");
+    expect(screen.getByRole("button", { name: "7d" }).getAttribute("aria-pressed")).toBe("true");
 
     expect(screen.getByRole("button", { name: "Roll up commits" }).getAttribute("aria-pressed")).toBe("false");
     expect(screen.getByRole("button", { name: "Comments" }).getAttribute("aria-pressed")).toBe("true");
     expect(screen.getByRole("button", { name: "Unassigned" }).getAttribute("aria-pressed")).toBe("false");
   });
 
-  it("reloads server-filtered activity when closed or bot visibility changes", async () => {
+  it("reloads server-filtered activity when state, bot, draft, or PR filters change", async () => {
     render(ActivityFeed, { props: { compact: false } });
     const mountedReads = loadActivity.mock.calls.length;
 
     await fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Hide closed/merged" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Open" }));
+    expect(hideClosedMerged.value).toBe(true);
     expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 1);
 
-    await fireEvent.click(screen.getByRole("button", { name: "Hide bots" }));
-    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 2);
+    const bots = screen.getByRole("button", { name: "Bots" });
+    await fireEvent.click(bots);
+    await fireEvent.click(bots);
+    expect(hideBots.value).toBe(true);
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 3);
+
+    const draft = screen.getByRole("button", { name: "Draft" });
+    await fireEvent.click(draft);
+    expect(onlyDrafts.value).toBe(true);
+    await fireEvent.click(draft);
+    expect(setHideDrafts).toHaveBeenLastCalledWith(true);
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 5);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Approved" }));
+    expect(pullAttributeFilters.value).toEqual(["approved"]);
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 6);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Passing CI" }));
+    expect(pullAttributeFilters.value).toEqual(["approved", "passed_ci"]);
+    await fireEvent.click(screen.getByRole("button", { name: "Failed CI" }));
+    expect(pullAttributeFilters.value).toEqual(["approved", "failed_ci"]);
+    await fireEvent.click(screen.getByRole("button", { name: "Failed CI" }));
+    expect(pullAttributeFilters.value).toEqual(["approved"]);
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 9);
 
     await fireEvent.click(screen.getByRole("button", { name: "Unassigned" }));
-    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 3);
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 10);
+
+    await fireEvent.click(screen.getByRole("button", { name: "Merge queued" }));
+    expect(mergeQueued.value).toBe("require");
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 11);
   });
 
-  it("keeps the filter popover open and focus on the selected radio during keyboard navigation", async () => {
+  it("filters loaded pull request rows by fork and workspace in the browser and leaves issues alone", async () => {
+    items.value = [
+      activityItem("fork", { item_number: 1, item_title: "Fork pull request", head_repo_kind: "fork" }),
+      activityItem("same", {
+        item_number: 2,
+        item_title: "Same-repo pull request",
+        head_repo_kind: "same_repo",
+        workspace: { id: "ws-2", status: "ready" } as ActivityItem["workspace"],
+      }),
+      activityItem("issue", { item_number: 3, item_title: "Open issue", item_type: "issue" }),
+    ];
+    const visible = (filters: string[]) => {
+      pullAttributeFilters.value = filters;
+      const view = render(ActivityFeed, { props: { compact: false } });
+      const text = view.container.textContent ?? "";
+      view.unmount();
+      return ["Fork pull request", "Same-repo pull request", "Open issue"].filter((title) => text.includes(title));
+    };
+
+    expect(visible(["fork"])).toEqual(["Fork pull request", "Open issue"]);
+    expect(visible(["not_fork"])).toEqual(["Same-repo pull request", "Open issue"]);
+    expect(visible(["has_workspace"])).toEqual(["Same-repo pull request", "Open issue"]);
+    expect(visible(["no_workspace"])).toEqual(["Fork pull request", "Open issue"]);
+
+    pullAttributeFilters.value = [];
+    render(ActivityFeed, { props: { compact: false } });
+    const mountedReads = loadActivity.mock.calls.length;
+    await fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
+    await fireEvent.click(screen.getByRole("button", { name: "From fork" }));
+    expect(pullAttributeFilters.value).toEqual(["fork"]);
+    await fireEvent.click(screen.getByRole("button", { name: "Has workspace" }));
+    expect(pullAttributeFilters.value).toEqual(["fork", "has_workspace"]);
+    // The server applies From fork and Has workspace before its limit, so each change reloads.
+    expect(loadActivity).toHaveBeenCalledTimes(mountedReads + 2);
+  });
+
+  it("keeps only closed and merged items, or only bot activity, before the next load", async () => {
+    items.value = [
+      activityItem("open", { item_number: 1, item_title: "Open by a person" }),
+      activityItem("merged", { item_number: 2, item_title: "Merged by a person", item_state: "merged" }),
+      activityItem("bot", { item_number: 3, item_title: "Open by a bot", author: "renovate[bot]" }),
+    ];
+    onlyClosedMerged.value = true;
+    const closed = render(ActivityFeed, { props: { compact: false } });
+    expect(closed.container.textContent).toContain("Merged by a person");
+    expect(closed.container.textContent).not.toContain("Open by a person");
+    closed.unmount();
+
+    onlyClosedMerged.value = false;
+    onlyBots.value = true;
+    const bots = render(ActivityFeed, { props: { compact: false } });
+    expect(bots.container.textContent).toContain("Open by a bot");
+    expect(bots.container.textContent).not.toContain("Open by a person");
+  });
+
+  it("cycles Involves me, Unassigned, and Merge queued through required, excluded, and off", async () => {
+    render(ActivityFeed, { props: { compact: false } });
+    await fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
+
+    for (const [label, state] of [
+      ["Involves me", involvesMe],
+      ["Unassigned", unassigned],
+      ["Merge queued", mergeQueued],
+    ] as const) {
+      loadActivity.mockClear();
+      const row = screen.getByRole("button", { name: label });
+      await fireEvent.click(row);
+      expect(state.value).toBe("require");
+
+      await fireEvent.click(row);
+      expect(state.value).toBe("exclude");
+
+      await fireEvent.click(row);
+      expect(state.value).toBeUndefined();
+      // Each step changes a server filter, so each one reloads.
+      expect(loadActivity).toHaveBeenCalledTimes(3);
+    }
+  });
+
+  it("counts an excluded filter in the badge and clears it on reset", async () => {
+    unassigned.value = "exclude";
     render(ActivityFeed, { props: { compact: false } });
 
-    await fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
-    const viewGroup = screen.getByRole("radiogroup", { name: "View" });
-    const flat = within(viewGroup).getByRole("radio", { name: "Flat" });
-    const threaded = within(viewGroup).getByRole("radio", { name: "Threaded" });
+    const trigger = screen.getByRole("button", { name: /^Filters/ });
+    expect(trigger.textContent).toContain("1");
+    await fireEvent.click(trigger);
+    expect(screen.getByRole("button", { name: "Unassigned , left out of results" }).getAttribute("aria-pressed")).toBe(
+      "true",
+    );
 
-    flat.focus();
-    await fireEvent.keyDown(flat, { key: "ArrowRight" });
-
-    expect(screen.getByLabelText("Activity filters")).toBeTruthy();
-    expect(document.activeElement).toBe(threaded);
+    await fireEvent.click(screen.getByRole("button", { name: "Reset filters" }));
+    expect(unassigned.value).toBeUndefined();
   });
 
-  it("exposes threaded grouping as an exclusive choice", async () => {
+  it("shows which threaded grouping is chosen", async () => {
     viewMode.value = "threaded";
     render(ActivityFeed, { props: { compact: false } });
 
     await fireEvent.click(screen.getByRole("button", { name: /^Filters/ }));
 
-    const grouping = screen.getByRole("radiogroup", { name: "Grouping" });
-    expect(within(grouping).getByRole("radio", { name: "By repo" }).getAttribute("aria-checked")).toBe("true");
-    expect(within(grouping).getByRole("radio", { name: "All" }).getAttribute("aria-checked")).toBe("false");
+    expect(screen.getByRole("button", { name: "By repo" }).getAttribute("aria-pressed")).toBe("true");
+    expect(screen.getByRole("button", { name: "Flat list" }).getAttribute("aria-pressed")).toBe("false");
   });
 
   it("independently toggles PR and issue visibility", async () => {
@@ -480,6 +771,8 @@ describe("ActivityFeed compact mode", () => {
       "comment",
       "review",
       "force_push",
+      "iteration",
+      "merged",
       "notification",
     ]);
 
@@ -539,6 +832,24 @@ describe("ActivityFeed compact mode", () => {
     );
     expect(repoCells).toEqual(["widgets", "widgets"]);
     expect(container.textContent).not.toContain("acme/widgets");
+  });
+
+  it("uses the provider-qualified repo chip color in flat table rows even with platform_repo_id", () => {
+    items.value = [
+      activityItem("with-id", {
+        repo: {
+          ...activityItem("repo-src").repo,
+          platform_repo_id: 42,
+        },
+      }),
+    ];
+
+    const { container } = render(ActivityFeed, {
+      props: { compact: false },
+    });
+
+    const chip = container.querySelector(".activity-row .repo-chip.repo-tag");
+    expect(chip?.getAttribute("style")).toContain("var(--accent-coral, #f34e3f)");
   });
 
   it("keeps hidden-org flat activity repo labels distinguishable", () => {
@@ -655,6 +966,7 @@ describe("ActivityFeed compact mode", () => {
     expect(row?.querySelector(".state-badge")).not.toBeNull();
   });
 
+
   it("shows workspace indicators in flat activity rows", () => {
     items.value = [
       activityItem("pr-workspace", {
@@ -693,7 +1005,7 @@ describe("ActivityFeed compact mode", () => {
     expect(row?.querySelector(".chip--kind-issue")).toBeNull();
   });
 
-  it("shows individual default-branch commits in the flat table", () => {
+  it("shows each default-branch commit with its linked author in the flat table", () => {
     items.value = [
       branchActivityItem("branch-commit-1", {
         body_preview: "Ship direct main commit 1",
@@ -715,6 +1027,7 @@ describe("ActivityFeed compact mode", () => {
 
     const rows = container.querySelectorAll(".activity-row");
     expect(rows).toHaveLength(3);
+    expect(rows[0]?.querySelector(".cell--author")?.textContent?.trim()).toBe("alice");
     expect(container.textContent).toContain("Ship direct main commit 1");
     expect(container.textContent).toContain("Ship direct main commit 2");
     expect(container.textContent).toContain("Ship direct main commit 3");
@@ -818,6 +1131,8 @@ describe("ActivityFeed compact mode", () => {
       "review",
       "commit",
       "force_push",
+      "iteration",
+      "merged",
       "notification",
     ]);
   });
@@ -835,6 +1150,8 @@ describe("ActivityFeed compact mode", () => {
       "comment",
       "review",
       "commit",
+      "iteration",
+      "merged",
       "notification",
     ]);
   });
@@ -857,6 +1174,8 @@ describe("ActivityFeed compact mode", () => {
       "review",
       "commit",
       "force_push",
+      "iteration",
+      "merged",
       "notification",
     ]);
   });
@@ -877,6 +1196,8 @@ describe("ActivityFeed compact mode", () => {
       "review",
       "commit",
       "force_push",
+      "iteration",
+      "merged",
     ]);
   });
 

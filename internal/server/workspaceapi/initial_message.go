@@ -189,7 +189,7 @@ func (s *Handler) SubmitInitialMessageService(
 	if !reserved {
 		return existingInitialMessageAttemptResult(attempt, proposed)
 	}
-	if err := s.runtime.SubmitInitialMessage(ctx, req.WorkspaceID, req.RuntimeSessionKey, message); err != nil {
+	if err := s.runtime.SubmitInitialMessage(ctx, req.WorkspaceID, req.RuntimeSessionKey, message, messageSender(req.FromAgent)); err != nil {
 		return s.handleInitialMessageSubmitError(
 			req.WorkspaceID, req.RuntimeSessionKey, proposed, err,
 		)
@@ -200,8 +200,29 @@ func (s *Handler) SubmitInitialMessageService(
 	return initialMessageAttemptResult(delivered), nil
 }
 
+// messageSender names who sends a message through these services. An agent's
+// is a coordinator's; ACP chats tag the prompt with it.
+func messageSender(fromAgent bool) localruntime.ACPSender {
+	if fromAgent {
+		return localruntime.ACPSender{Kind: localruntime.ACPSenderCoordinator}
+	}
+	return localruntime.ACPSender{Kind: localruntime.ACPSenderUser}
+}
+
+// SubmitAgentMessageService delivers a follow-up message an agent sends
+// through a Forge tool.
 func (s *Handler) SubmitAgentMessageService(
 	ctx context.Context, workspaceID, runtimeSessionKey, message string,
+) (AgentMessageResult, error) {
+	return s.submitAgentMessage(ctx, workspaceID, runtimeSessionKey, message, messageSender(true), true)
+}
+
+// submitAgentMessage delivers one message from sender to a live agent
+// session. With startStoredChat it first starts the agent of a stored chat
+// that is not running.
+func (s *Handler) submitAgentMessage(
+	ctx context.Context, workspaceID, runtimeSessionKey, message string,
+	sender localruntime.ACPSender, startStoredChat bool,
 ) (AgentMessageResult, error) {
 	if s.runtime == nil {
 		return AgentMessageResult{}, httpapi.ServiceUnavailable("agent message delivery not configured")
@@ -215,6 +236,11 @@ func (s *Handler) SubmitAgentMessageService(
 		return AgentMessageResult{}, httpapi.Validation(
 			"runtime_session_key", "runtime_session_key is required",
 		)
+	}
+	if startStoredChat {
+		if err := s.startStoredChatForMessage(ctx, workspaceID, runtimeSessionKey); err != nil {
+			return AgentMessageResult{}, err
+		}
 	}
 	message, messageBytes, err := normalizeAgentMessage(message, s.runtimeSessionKind(workspaceID, runtimeSessionKey))
 	if err != nil {
@@ -234,11 +260,12 @@ func (s *Handler) SubmitAgentMessageService(
 			httpapi.CodeConflict, "agent runtime session is not live", nil,
 		)
 	}
-	if err := s.runtime.SubmitAgentMessage(ctx, workspaceID, runtimeSessionKey, message); err != nil {
+	if err := s.runtime.SubmitAgentMessage(ctx, workspaceID, runtimeSessionKey, message, sender); err != nil {
 		if errors.Is(err, localruntime.ErrBracketedPasteInactive) {
 			return AgentMessageResult{}, ErrInitialMessageInputModeNotReady
 		}
-		if errors.Is(err, localruntime.ErrInitialMessageNotWritten) {
+		if errors.Is(err, localruntime.ErrInitialMessageNotWritten) ||
+			errors.Is(err, localruntime.ErrACPSupervised) {
 			return AgentMessageResult{}, httpapi.Conflict(httpapi.CodeConflict, err.Error(), nil)
 		}
 		return AgentMessageResult{}, httpapi.Internal("submit agent message failed")
@@ -246,6 +273,30 @@ func (s *Handler) SubmitAgentMessageService(
 	return AgentMessageResult{
 		TargetKey: targetKey, MessageBytes: messageBytes, SubmittedAt: s.now().UTC(),
 	}, nil
+}
+
+// startStoredChatForMessage starts the agent of a stored chat that is not
+// running, since a message needs it. Other runtimes are left to the caller's
+// liveness check.
+func (s *Handler) startStoredChatForMessage(ctx context.Context, workspaceID, key string) error {
+	if _, err := s.runtime.ACP(workspaceID, key); err == nil || s.workspaces == nil {
+		return nil
+	}
+	summary, err := s.getRuntimeWorkspace(ctx, workspaceID)
+	if err != nil {
+		return err
+	}
+	stored, err := s.workspaces.RuntimeSessionsForWorkspace(ctx, workspaceID)
+	if err != nil {
+		return httpapi.Internal("list runtime sessions: " + err.Error())
+	}
+	if _, ok := storedChat(stored, key); !ok {
+		return nil
+	}
+	if _, err := s.startWorkspaceChat(ctx, &summary.Workspace, key); err != nil {
+		return httpapi.Conflict(httpapi.CodeConflict, "start chat agent: "+err.Error(), nil)
+	}
+	return nil
 }
 
 func (s *Handler) handleInitialMessageSubmitError(
@@ -258,7 +309,9 @@ func (s *Handler) handleInitialMessageSubmitError(
 		s.releaseInitialMessageAttempt(workspaceID, runtimeSessionKey, proposed)
 		return InitialMessageResult{}, ErrInitialMessageInputModeNotReady
 	}
-	if errors.Is(err, localruntime.ErrInitialMessageNotWritten) {
+	// A supervised chat refuses the message before anything is written.
+	if errors.Is(err, localruntime.ErrInitialMessageNotWritten) ||
+		errors.Is(err, localruntime.ErrACPSupervised) {
 		s.releaseInitialMessageAttempt(workspaceID, runtimeSessionKey, proposed)
 		return InitialMessageResult{}, httpapi.Conflict(
 			httpapi.CodeConflict, err.Error(), nil,

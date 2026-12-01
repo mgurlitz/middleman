@@ -33,6 +33,8 @@ test("Activity filter defaults save to TOML and apply in a new browser session",
     page.getByRole("checkbox", { name: "Pull requests", exact: true }),
     page.getByRole("checkbox", { name: "Reviews", exact: true }),
     page.getByRole("button", { name: "Hide notifications", exact: true }),
+    page.getByRole("button", { name: "Hide drafts", exact: true }),
+    page.getByRole("button", { name: "Hide queued for merge", exact: true }),
     page.getByRole("button", { name: "Hide default-branch activity", exact: true }),
     page.getByRole("button", { name: "Roll up commits", exact: true }),
     page.getByRole("button", { name: "Toggle hide closed/merged", exact: true }),
@@ -52,6 +54,8 @@ test("Activity filter defaults save to TOML and apply in a new browser session",
     item_types: ["issue"],
     event_types: ["comment", "commit", "force_push"],
     hide_notifications: true,
+    hide_drafts: true,
+    hide_merge_queued: true,
     hide_default_branch: true,
     roll_up_commits: true,
     hide_closed: true,
@@ -61,12 +65,13 @@ test("Activity filter defaults save to TOML and apply in a new browser session",
   try {
     const freshPage = await context.newPage();
     await freshPage.goto(isolatedServer!.info.base_url);
-    await expect(freshPage.locator(".activity-filters__trigger")).toContainText("30d");
-    await freshPage.locator(".activity-filters__trigger").click();
+    await expect(freshPage.locator(".activity-feed .kit-filter-dropdown__btn")).toContainText("30d");
+    await freshPage.locator(".activity-feed .kit-filter-dropdown__btn").click();
     for (const [name, pressed] of [
       ["Reviews", false],
       ["Notifications", false],
-      ["Hide closed/merged", true],
+      // The saved Hide closed/merged default shows as State Open.
+      ["Open", true],
       ["Hide default-branch activity", true],
       ["Roll up commits", true],
     ] as const) {
@@ -74,6 +79,10 @@ test("Activity filter defaults save to TOML and apply in a new browser session",
         "aria-pressed",
         String(pressed),
       );
+    }
+    // The saved Hide queued for merge and Hide drafts defaults show as excluded condition rows.
+    for (const name of [/^Merge queued\b.*left out of results$/, /^Draft\b.*left out of results$/]) {
+      await expect(freshPage.getByRole("button", { name })).toHaveAttribute("aria-pressed", "true");
     }
   } finally {
     await context.close();
@@ -87,6 +96,8 @@ test("Activity filter defaults save to TOML and apply in a new browser session",
           item_types: ["pr", "issue"],
           event_types: ["comment", "review", "commit", "force_push"],
           hide_notifications: false,
+          hide_drafts: false,
+          hide_merge_queued: false,
           hide_default_branch: false,
           roll_up_commits: false,
           hide_closed: false,
@@ -134,12 +145,13 @@ test("activity default view mode and time range persist through the segmented co
 
   await page.getByRole("button", { name: "Back to app" }).click();
   for (const label of ["Flat", "7d"]) {
-    await page.locator(".activity-filters__trigger").click();
-    await page.locator(".activity-filters__item", { hasText: label }).click();
+    await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+    // Exact: Group's "Flat list" also contains "Flat".
+    await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: label, exact: true }).click();
   }
   await page.reload();
-  await expect(page.locator(".activity-filters__trigger")).toContainText("Flat · 7d");
-  await page.locator(".activity-filters__trigger").click();
+  await expect(page.locator(".activity-feed .kit-filter-dropdown__btn")).toContainText("Flat · 7d");
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
   await page.getByRole("button", { name: "Roll up commits", exact: true }).click();
   await page.keyboard.press("Escape");
   await page.getByTitle("Settings", { exact: true }).click();
@@ -150,8 +162,8 @@ test("activity default view mode and time range persist through the segmented co
   await page.getByRole("button", { name: "Toggle hide bots" }).click();
   expect((await activitySave).status()).toBe(200);
   await page.getByRole("button", { name: "Back to app" }).click();
-  await expect(page.locator(".activity-filters__trigger")).toContainText("Flat · 7d");
-  await page.locator(".activity-filters__trigger").click();
+  await expect(page.locator(".activity-feed .kit-filter-dropdown__btn")).toContainText("Flat · 7d");
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
   await expect(page.getByRole("button", { name: "Roll up commits", exact: true })).toHaveAttribute(
     "aria-pressed",
     "true",

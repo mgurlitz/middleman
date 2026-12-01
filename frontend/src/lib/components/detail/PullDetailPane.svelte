@@ -11,6 +11,9 @@
 </script>
 
 <script lang="ts">
+  import { getAppRuntime } from "../../app/runtime-context.js";
+  import { reportPRViewed } from "../../app/telemetry.js";
+  import { documentVisible } from "../../browser/document-visible.svelte.js";
   import PullDetail from "./PullDetail.svelte";
   import DiffFilesLayout from "../diff/DiffFilesLayout.svelte";
   import { reviewThreadsFromEvents } from "../diff/review-thread-context.js";
@@ -35,7 +38,7 @@
     inlineWorkspace?: InlineWorkspaceController | null;
     onStackMemberNavigate?: ((ref: PullRequestRouteRef) => boolean | void) | undefined;
     onDetailTabChange?: ((tab: "conversation" | "files") => void) | undefined;
-    onOpenWorkspace?: ((workspaceId: string) => void) | undefined;
+    onOpenWorkspace?: ((workspaceId: string, hostKey?: string) => void) | undefined;
     onViewWorkspaces?: (() => void) | undefined;
     /** Phone-like routes render PR actions as one kit action grid. */
     phonePresentation?: boolean;
@@ -62,6 +65,11 @@
     phoneFilesLayout = false,
   }: Props = $props();
 
+  const appRuntime = getAppRuntime();
+  $effect(() => {
+    if (visible && documentVisible() && (detail || tabKey === "files")) reportPRViewed(appRuntime, pr.provider);
+  });
+
   // Provider capabilities are unknown until the detail lands. Assuming the
   // permissive set would render mutation controls a provider cannot honor, but
   // the diff needs something concrete to mount against, so this is deliberately
@@ -75,6 +83,7 @@
     read_releases: true,
     read_labels: true,
     read_markdown_images: false,
+    read_markdown_media: false,
     read_authenticated_user: false,
     read_ci: true,
     read_workflows: false,
@@ -88,8 +97,11 @@
     reviewer_mutation: false,
     state_mutation: true,
     merge_mutation: true,
+    merge_queue_mutation: false,
+    merge_credential_rules: false,
     review_mutation: true,
     workflow_approval: true,
+    update_branch: false,
     ready_for_review: true,
     draft_mutation: true,
     issue_mutation: true,
@@ -113,6 +125,7 @@
 
 {#if tabKey === "conversation"}
   <PullDetail
+    {visible}
     owner={pr.owner}
     name={pr.name}
     number={pr.number}
@@ -136,6 +149,7 @@
        leak across pull requests. -->
   {#key scrollKey}
     <DiffFilesLayout
+      reportErrors={true}
       owner={pr.owner}
       name={pr.name}
       number={pr.number}

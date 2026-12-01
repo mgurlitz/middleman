@@ -1,22 +1,19 @@
 package runtimeservertest
 
 import (
-	"bufio"
 	"fmt"
 	"net/http"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"syscall"
 	"testing"
 	"time"
 
-	"github.com/creack/pty/v2"
 	"go.kenn.io/forge/internal/testutil/gitsafe"
 	serverfake "go.kenn.io/forge/internal/testutil/serverfake"
 	servertest "go.kenn.io/forge/internal/testutil/servertest"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 
 	shellquote "github.com/kballard/go-shellquote"
 	"github.com/stretchr/testify/assert"
@@ -103,7 +100,7 @@ func TestServerStartupReapsUnrecordedRuntimeTmuxSessionE2E(t *testing.T) {
 	serverfake.SeedPR(t, database, "acme", "widget", 1)
 
 	worktreeDir := filepath.Join(dir, "worktrees")
-	ownerMarker := workspace.NewManager(database, worktreeDir).TmuxOwnerMarker()
+	ownerMarker := workspacetest.NewManager(t, database, worktreeDir).TmuxOwnerMarker()
 	require.NoError(os.WriteFile(tmuxPath, fmt.Appendf(nil, `#!/bin/sh
 TMUX_RECORD=%s
 TMUX_TEST_OWNER_MARKER=%s
@@ -169,62 +166,4 @@ exit 0
 	assert.NotContains(argvs, []string{
 		"kill-session", "-t", "middleman-0000000000000001",
 	})
-}
-
-func TestServerRuntimeHelperProcess(t *testing.T) {
-	args := os.Args
-	if sep := slices.Index(args, "--"); sep >= 0 {
-		args = args[sep+1:]
-	}
-	if len(args) > 0 && args[0] == serverfake.ServerRuntimeHelperMarker {
-		args = args[1:]
-	} else if os.Getenv("KENN_FORGE_SERVER_RUNTIME_HELPER") != "1" {
-		return
-	}
-	if len(args) == 0 {
-		os.Exit(2)
-	}
-	mode := args[0]
-	switch mode {
-	case "sleep":
-		serverfake.BlockServerRuntimeHelper()
-	case "echo":
-		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err == nil {
-			fmt.Print("echo:" + line)
-		}
-		serverfake.BlockServerRuntimeHelper()
-	case "size-live":
-		reader := bufio.NewReader(os.Stdin)
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil {
-				return
-			}
-			rows, cols, sizeErr := pty.Getsize(os.Stdin)
-			if sizeErr == nil {
-				fmt.Printf("size:%d:%d:%s", rows, cols, line)
-			}
-		}
-	case "pty-close-then-sleep":
-		// Simulate the systemd-run-wrapper window the bridge has to
-		// survive: PTY EOF observed (drainOutput exits) well before
-		// cmd.Wait returns. Ignoring SIGHUP keeps us alive when the
-		// runtime closes the PTY master in response to our slave
-		// close — without that, the kernel SIGHUPs the session leader
-		// and cmd.Wait returns alongside drainOutput, which hides the
-		// race we're trying to exercise. Closing stdin/stdout/stderr
-		// drops every slave fd; the master sees EOF immediately. The
-		// 2 s sleep gives the exit-frame promptness assertion clear
-		// daylight: a regression that gates on cmd.Wait would deliver
-		// at ~2 s, well past the test's promptness budget.
-		signal.Ignore(syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
-		_ = os.Stdin.Close()
-		_ = os.Stdout.Close()
-		_ = os.Stderr.Close()
-		time.Sleep(2 * time.Second)
-		os.Exit(7)
-	default:
-		os.Exit(2)
-	}
 }

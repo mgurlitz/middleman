@@ -1,8 +1,10 @@
+import { startTestTelemetry } from "../../testing/telemetry.js";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import { Effect } from "effect";
 import { tick, type ComponentProps } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vite-plus/test";
-import type { DiffResult, Label, PullDetail } from "../../api/types.js";
+import type { DiffResult, Label, PullDetail, RuntimeSession } from "../../api/types.js";
+import { quickActionLaunches, quickActionWorkspaces } from "../../stores/workspace-quick-actions.js";
 import { loadFleetSnapshot } from "../../api/fleet-snapshot.js";
 import { makeAppRuntime, type OwnedAppRuntime } from "../../app/runtime.js";
 import { NAVIGATE_KEY, STORES_KEY } from "../../context.js";
@@ -13,8 +15,10 @@ import { createSettingsStore } from "../../stores/settings.svelte.js";
 import { createWorkflowActionsStore } from "../../stores/workflow-actions.svelte.js";
 import { dismissFlash, getFlashes, showFlash } from "../../stores/flash.svelte.js";
 import {
+  createdWorkspaceRef,
   discardWorkspaceLaunch,
   nextWorkspaceLifecycleTick,
+  pendingWorkspaceLaunch,
   resetWorkspaceCreatePendingForTest,
 } from "../../stores/workspace-create-pending.svelte.js";
 import type { GeneratedClient } from "../../api/generated-api.js";
@@ -41,7 +45,21 @@ const launchTargets = [
 // The pending-create store is module-scoped so it can survive component
 // remounts; tests that leave a deferred create unresolved must not leak
 // that pending identity into later tests.
-afterEach(resetWorkspaceCreatePendingForTest);
+afterEach(() => {
+  resetWorkspaceCreatePendingForTest();
+  quickActionLaunches.clear();
+  quickActionWorkspaces.clear();
+});
+
+// Create Workspace waits until the page has looked for the item's workspace on
+// other machines.
+async function waitForWorkspaceLookup(): Promise<void> {
+  await waitFor(() =>
+    expect(
+      (screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement).disabled,
+    ).toBe(false),
+  );
+}
 
 let detailRuntime: OwnedAppRuntime | null = null;
 
@@ -107,6 +125,7 @@ const capabilities = {
   comment_mutation: false,
   state_mutation: true,
   merge_mutation: false,
+  merge_credential_rules: true,
   review_mutation: false,
   workflow_approval: false,
   ready_for_review: false,
@@ -204,7 +223,6 @@ function pullDetail(): PullDetail {
       ClosedAt: null,
       MergeableState: "clean",
       DetailFetchedAt: "2026-05-01T12:05:00Z",
-      KanbanStatus: "new",
       Starred: false,
       labels: [],
     },
@@ -235,7 +253,8 @@ function renderPullDetail(
     hideWorkspaceAction?: boolean;
     defaultExecutionTarget?: string;
     phonePresentation?: boolean;
-    onOpenWorkspace?: (workspaceId: string) => void;
+    onOpenWorkspace?: (workspaceId: string, hostKey?: string) => void;
+    subscribeWorkspaceEvents?: (subscriber: (event: { type: "open" }) => void) => () => void;
     hideTabs?: boolean;
     detailLoading?: boolean;
     detailFromCache?: boolean;
@@ -303,9 +322,9 @@ function renderPullDetail(
     getDetailError: () => null,
     isDetailSyncing: () => options.detailSyncing ?? false,
     isPullMerging: () => false,
+    pullBranchUpdate: () => undefined,
     getDetailLoaded: () => true,
     getDiscussionLoaded: () => true,
-    updateKanbanState: vi.fn(),
     setPullState: vi.fn(
       (_ref: ProviderRouteRef, _number: number, _state: string, callbacks: ProviderActionCallbacks) => {
         callbacks.onSuccess?.();
@@ -349,6 +368,8 @@ function renderPullDetail(
       (_ref: ProviderRouteRef, _number: number, body: unknown, deferred: boolean, callbacks: MergePullCallbacks) =>
         runMergeAction(deferred ? "/merge/deferred" : "/merge", body, callbacks),
     ),
+    cancelDeferredMerge: vi.fn(),
+    dequeuePull: vi.fn(),
     editComment: vi.fn(),
     submitComment: vi.fn(),
     savePRBodyInBackground: vi.fn(),
@@ -413,6 +434,7 @@ function renderPullDetail(
           pulls: { loadPulls: vi.fn() },
           activity: { loadActivity: vi.fn() },
           detailActivityView: createDetailActivityViewStore(),
+          events: { subscribeWorkspaceEvents: options.subscribeWorkspaceEvents ?? (() => () => undefined) },
           settings,
           workflowActions,
         },
@@ -770,6 +792,69 @@ describe("PullDetail provider workflow actions", () => {
     expect(screen.getByRole("button", { name: "Release" })).toBeTruthy();
   });
 
+  it("keeps the actions menu open across same-PR detail refreshes and closes it on repository change", async () => {
+    const firstDetail = pullDetail();
+    enableWorkflowActions(firstDetail);
+    const refreshedDetail = pullDetail();
+    enableWorkflowActions(refreshedDetail);
+    refreshedDetail.merge_request.Title = "Refreshed pull title";
+
+    let activeDetail = firstDetail;
+    const baseApi = workflowClient(firstDetail);
+    let detailFetches = 0;
+    const GET = vi.fn(async (path: string, options?: Parameters<typeof baseApi.GET>[1]) => {
+      if (path.includes("/pulls/")) {
+        detailFetches += 1;
+        return { data: activeDetail };
+      }
+      if (path.endsWith("/workflows")) {
+        return {
+          data: {
+            repo: activeDetail.repo,
+            environments: [],
+            workflows: [releaseWorkflow],
+          },
+        };
+      }
+      return baseApi.GET(path, options);
+    });
+    const client = { GET, POST: baseApi.POST } as unknown as GeneratedClient;
+    detailRuntime = makeTestAppRuntime(client);
+    const detailStore = createDetailStore({ runtime: detailRuntime });
+
+    const { rerender } = renderPullDetail(firstDetail, baseApi.repoSettings, client, {
+      actionsModeVisible: true,
+      runtimeClient: client,
+      store: detailStore,
+    });
+
+    await waitFor(() => {
+      expect(detailFetches).toBeGreaterThanOrEqual(1);
+      expect(GET.mock.calls.some(([path]) => String(path).endsWith("/workflows"))).toBe(true);
+    });
+    await fireEvent.click(await screen.findByRole("button", { name: "Run workflow" }));
+    expect(await screen.findByRole("region", { name: "GitHub Actions" })).toBeTruthy();
+
+    activeDetail = refreshedDetail;
+    const fetchesBeforeRefresh = detailFetches;
+    await detailStore.loadDetail("acme", "widget", 1, {
+      provider: "github",
+      platformHost: "github.com",
+      repoPath: "acme/widget",
+      sync: false,
+    });
+    await waitFor(() => {
+      expect(detailFetches).toBeGreaterThan(fetchesBeforeRefresh);
+    });
+    await tick();
+
+    expect(screen.getByRole("region", { name: "GitHub Actions" })).toBeTruthy();
+
+    await rerender({ name: "other", repoPath: "acme/other", number: 2 });
+    await tick();
+    expect(screen.queryByRole("region", { name: "GitHub Actions" })).toBeNull();
+  });
+
   it("opens the shared confirmation without dispatching when a workflow is selected", async () => {
     const detail = pullDetail();
     const { api } = await openReleaseWorkflow(detail);
@@ -844,6 +929,7 @@ describe("PullDetail provider workflow actions", () => {
             pulls: { loadPulls: vi.fn() },
             activity: { loadActivity: vi.fn() },
             detailActivityView: createDetailActivityViewStore(),
+            events: { subscribeWorkspaceEvents: () => () => undefined },
             settings,
             workflowActions: createWorkflowActionsStore({ runtime: detailRuntime }),
           },
@@ -1035,6 +1121,69 @@ describe("PullDetail provider workflow actions", () => {
 });
 
 describe("PullDetail activity refresh", () => {
+  it.each([
+    { provider: "gitlab" },
+    { platformHost: "code.example.com" },
+    { owner: "other-team", name: "other-widget", repoPath: "other-team/other-widget" },
+    { repositoryKey: { kind: "id", id: 7999 } },
+  ] satisfies Partial<ComponentProps<typeof PullDetailComponent>>[])(
+    "reloads merge settings after a repository change: %j",
+    async (next) => {
+      const detail = pullDetail();
+      detail.repo.capabilities.merge_mutation = true;
+      const initialSettings = {
+        AllowSquashMerge: true,
+        AllowMergeCommit: false,
+        AllowRebaseMerge: false,
+        ViewerCanMerge: true,
+      };
+      const refreshedSettings = Promise.withResolvers<{ data: typeof initialSettings }>();
+      let refreshing = false;
+      const apiClient = {
+        GET: vi.fn(async () => (refreshing ? refreshedSettings.promise : { data: initialSettings })),
+        POST: vi.fn(async () => ({ data: {} })),
+      };
+      const { rerender } = renderPullDetail(detail, initialSettings, apiClient, {
+        detailProps: { repositoryKey: repositoryKeyFromWire(detail.repo) },
+      });
+      await screen.findByRole("button", { name: "Squash and merge" });
+
+      const initialReads = apiClient.GET.mock.calls.length;
+      refreshing = true;
+      detail.repo.provider = next.provider ?? detail.repo.provider;
+      detail.repo.platform_host = next.platformHost ?? detail.repo.platform_host;
+      detail.repo_owner = next.owner ?? detail.repo_owner;
+      detail.repo_name = next.name ?? detail.repo_name;
+      detail.repo.repo_path = next.repoPath ?? detail.repo.repo_path;
+      if (next.repositoryKey?.kind === "id") detail.repo.platform_repo_id = next.repositoryKey.id;
+      await rerender(next);
+      await waitFor(() => expect(apiClient.GET.mock.calls.length).toBeGreaterThan(initialReads));
+      expect(screen.queryByRole("button", { name: "Squash and merge" })).toBeNull();
+      refreshedSettings.resolve({
+        data: { ...initialSettings, AllowSquashMerge: false, AllowRebaseMerge: true },
+      });
+      expect(await screen.findByRole("button", { name: "Rebase and merge" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Squash and merge" })).toBeNull();
+    },
+  );
+
+  it("does not reload pull detail when repositoryKey hydrates for the same repository, but reloads on replacement", async () => {
+    const detail = pullDetail();
+    const loadedKey = repositoryKeyFromWire(detail.repo);
+    expect(loadedKey).toBeDefined();
+
+    const { rerender, detailStore } = renderPullDetail(detail, undefined, undefined, {
+      detailProps: { repositoryKey: undefined },
+    });
+    expect(detailStore.loadDetail).toHaveBeenCalledTimes(1);
+
+    await rerender({ repositoryKey: loadedKey });
+    expect(detailStore.loadDetail).toHaveBeenCalledTimes(1);
+
+    await rerender({ repositoryKey: { kind: "id", id: 7999 } });
+    expect(detailStore.loadDetail).toHaveBeenCalledTimes(2);
+  });
+
   it.each([false, true])("allows a cached pull draft only for the selected item (mismatch=%s)", async (mismatch) => {
     const detail = pullDetail();
     detail.repo.capabilities = { ...detail.repo.capabilities, comment_mutation: true };
@@ -1070,6 +1219,23 @@ describe("PullDetail activity refresh", () => {
   afterEach(() => {
     cleanup();
     for (const item of getFlashes()) dismissFlash(item.id);
+  });
+
+  it.each([false, true])("loads external context only for the detail it shows (mismatch=%s)", async (mismatch) => {
+    const detail = pullDetail();
+    const client = { GET: vi.fn(async () => ({ data: {} })), POST: vi.fn(async () => ({ data: {} })) };
+    renderPullDetail(detail, undefined, client, {
+      runtimeClient: client as unknown as GeneratedClient,
+      detailProps: { number: detail.merge_request.Number + (mismatch ? 1 : 0) },
+    });
+    const loadsContext = () => client.GET.mock.calls.some(([path]) => String(path).includes("/external-context/"));
+
+    if (mismatch) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(loadsContext()).toBe(false);
+    } else {
+      await waitFor(() => expect(loadsContext()).toBe(true));
+    }
   });
 
   it("refreshes the whole selected pull request from the Activity header", async () => {
@@ -1213,6 +1379,7 @@ describe("PullDetail activity refresh", () => {
             pulls: { loadPulls: vi.fn() },
             activity: { loadActivity: vi.fn() },
             detailActivityView: createDetailActivityViewStore(),
+            events: { subscribeWorkspaceEvents: () => () => undefined },
             settings: {
               getWorkspaceSettings: () => ({ default_execution_target: "" }),
               getLaunchTargets: () => launchTargets,
@@ -1240,6 +1407,466 @@ describe("PullDetail activity refresh", () => {
   });
 });
 
+describe("PullDetail pending mutations across selections", () => {
+  beforeEach(() => localStorage.clear());
+  afterEach(() => {
+    cleanup();
+    for (const item of getFlashes()) dismissFlash(item.id);
+  });
+
+  const labelCatalog: Label[] = [
+    { name: "bug", color: "ff0000", description: "" },
+    { name: "enhancement", color: "00ff00", description: "" },
+  ];
+
+  function renderPendingMutations(configure?: (detail: PullDetail) => void, initialNumber = 1) {
+    const pulls = [pullDetail(), pullDetail()];
+    pulls.forEach((detail, index) => {
+      detail.merge_request = {
+        ...detail.merge_request,
+        ID: index + 1,
+        Number: index + 1,
+        URL: `https://github.com/acme/widget/pull/${index + 1}`,
+        Title: `Pull request ${index + 1}`,
+        Body: `Description ${index + 1}`,
+      };
+      configure?.(detail);
+    });
+    type MutationResponse = { data?: unknown; error?: ProblemBody };
+    const responses = pulls.map(() => Promise.withResolvers<MutationResponse>());
+    const reloads = new Map<number, Promise<{ data: PullDetail }>>();
+    const mutation = vi.fn((path: string, options?: Record<string, unknown>) => {
+      if (
+        path !== "/pulls/{provider}/{owner}/{name}/{number}" &&
+        path !== "/pulls/{provider}/{owner}/{name}/{number}/github-state" &&
+        path !== "/pulls/{provider}/{owner}/{name}/{number}/labels" &&
+        path !== "/pulls/{provider}/{owner}/{name}/{number}/assignees" &&
+        path !== "/pulls/{provider}/{owner}/{name}/{number}/comments/{comment_id}"
+      ) {
+        throw new Error(`Unexpected mutation: ${path}`);
+      }
+      const {
+        path: { number },
+      } = options?.params as { path: { number: number } };
+      return responses[number - 1].promise;
+    });
+    detailRuntime = makeTestAppRuntime({
+      GET: vi.fn(async (path: string, options?: Record<string, unknown>) => {
+        if (path === "/repo/{provider}/{owner}/{name}/labels") return { data: { labels: labelCatalog } };
+        if (path === "/repo/{provider}/{owner}/{name}/comment-autocomplete")
+          return { data: { users: ["alice", "bob"] } };
+        if (path !== "/pulls/{provider}/{owner}/{name}/{number}") return { data: {} };
+        const {
+          path: { number },
+        } = options?.params as { path: { number: number } };
+        return reloads.get(number) ?? { data: pulls[number - 1] };
+      }),
+      PUT: mutation,
+      PATCH: mutation,
+      POST: mutation,
+    });
+    const commands = vi.spyOn(detailRuntime, "runCommand");
+    const store = createDetailStore({ runtime: detailRuntime });
+    const view = renderPullDetail(pulls[0], undefined, undefined, {
+      store,
+      detailProps: {
+        number: initialNumber,
+        repositoryKey: repositoryKeyFromWire(pulls[0].repo),
+        autoSync: false,
+        hideStaleWhileLoading: true,
+      },
+    });
+    const finishMutation = async (number: number, response: MutationResponse = { data: pulls[number - 1] }) => {
+      const index = commands.mock.calls.findIndex(
+        ([, options]) =>
+          options.safeContext.number === number &&
+          [
+            "update pull request content",
+            "change pull request state",
+            "update pull request labels",
+            "update pull request assignees",
+            "edit pull request comment",
+          ].includes(options.operation),
+      );
+      expect(index).toBeGreaterThanOrEqual(0);
+      responses[number - 1].resolve(response);
+      expect((await commands.mock.results[index].value.exit)._tag).toBe(response.error ? "Failure" : "Success");
+      await tick();
+    };
+    const selectCachedPull = async (number: number) => {
+      const pending = Promise.withResolvers<{ data: PullDetail }>();
+      reloads.set(number, pending.promise);
+      await view.rerender({ number });
+      await waitFor(() => expect(store.isDetailFromCache()).toBe(true));
+      expect(screen.getByRole("heading", { name: `Pull request ${number}`, exact: true })).toBeTruthy();
+      reloads.delete(number);
+      pending.resolve({ data: pulls[number - 1] });
+      await waitFor(() => expect(store.isDetailFromCache()).toBe(false));
+    };
+    return { ...view, pulls, mutation, finishMutation, selectCachedPull };
+  }
+
+  it.each([
+    ["route", false],
+    ["route", true],
+    ["repository ID", false],
+    ["repository ID", true],
+  ] as const)("discards another repository's label catalog after a %s change (failure=%s)", async (change, fail) => {
+    const oldDetail = pullDetail();
+    const nextDetail = pullDetail();
+    const nextName = change === "route" ? "other" : "widget";
+    const retainedLabel = { name: "priority", color: "0000ff", description: "" };
+    for (const [index, detail] of [oldDetail, nextDetail].entries()) {
+      detail.repo.capabilities = { ...capabilities, read_labels: true, label_mutation: true };
+      detail.merge_request.Title = `Repository ${index + 1} pull request`;
+    }
+    nextDetail.repo_name = nextName;
+    nextDetail.repo = {
+      ...nextDetail.repo,
+      ID: 2,
+      Name: nextName,
+      name: nextName,
+      repo_path: `acme/${nextName}`,
+      platform_repo_id: 1002,
+    };
+    nextDetail.merge_request.RepoID = 2;
+    nextDetail.merge_request.labels = [labelCatalog[0], retainedLabel];
+    let selectedDetail = oldDetail;
+    const pendingCatalog = Promise.withResolvers<{ data?: { labels: Label[] }; error?: ProblemBody }>();
+    const loadCatalog = vi
+      .fn()
+      .mockResolvedValueOnce({ data: { labels: labelCatalog } })
+      .mockImplementation(() => pendingCatalog.promise);
+    const mutation = vi.fn(async () => ({ data: { labels: [retainedLabel] } }));
+    detailRuntime = makeTestAppRuntime({
+      GET: vi.fn(async (path: string, options?: Record<string, unknown>) => {
+        if (path === "/repo/{provider}/{owner}/{name}/labels") return loadCatalog(options);
+        if (path === "/pulls/{provider}/{owner}/{name}/{number}") return { data: selectedDetail };
+        return { data: {} };
+      }),
+      PUT: mutation,
+    });
+    const store = createDetailStore({ runtime: detailRuntime });
+    const view = renderPullDetail(oldDetail, undefined, undefined, {
+      store,
+      detailProps: {
+        repositoryKey: repositoryKeyFromWire(oldDetail.repo),
+        autoSync: false,
+        hideStaleWhileLoading: true,
+      },
+    });
+    await screen.findByRole("heading", { name: oldDetail.merge_request.Title, exact: true });
+    await fireEvent.click(screen.getByRole("button", { name: "Labels", exact: true }));
+    await screen.findByRole("menuitemcheckbox", { name: "enhancement", exact: true });
+
+    selectedDetail = nextDetail;
+    await view.rerender({
+      name: nextName,
+      repoPath: `acme/${nextName}`,
+      repositoryKey: repositoryKeyFromWire(nextDetail.repo),
+    });
+    await screen.findByRole("heading", { name: nextDetail.merge_request.Title, exact: true });
+    await fireEvent.click(screen.getByRole("button", { name: "Labels", exact: true }));
+    await waitFor(() => expect(loadCatalog).toHaveBeenCalledTimes(2));
+    expect(loadCatalog).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        params: { path: { provider: "github", owner: "acme", name: nextName } },
+      }),
+    );
+    const picker = within(screen.getByRole("dialog", { name: "Edit labels" }));
+    if (fail) {
+      pendingCatalog.resolve({
+        error: { code: "internalError", status: 500, title: "Catalog unavailable", type: "about:blank" },
+      });
+      await picker.findByRole("alert");
+    }
+    expect(picker.queryAllByRole("menuitemcheckbox")).toHaveLength(0);
+    expect(mutation).not.toHaveBeenCalled();
+    if (fail) return;
+
+    pendingCatalog.resolve({ data: { labels: [labelCatalog[0], retainedLabel] } });
+    await picker.findByRole("menuitemcheckbox", { name: "priority", exact: true });
+    await fireEvent.click(picker.getByRole("menuitemcheckbox", { name: "bug", exact: true }));
+    await waitFor(() =>
+      expect(mutation).toHaveBeenCalledWith(
+        "/pulls/{provider}/{owner}/{name}/{number}/labels",
+        expect.objectContaining({
+          params: { path: { provider: "github", owner: "acme", name: nextName, number: 1 } },
+          body: { labels: ["priority"] },
+        }),
+      ),
+    );
+  });
+
+  it.each(["toggle", "clear"] as const)(
+    "keeps pending assignee %s acknowledgements with their cached PR",
+    async (action) => {
+      const view = renderPendingMutations((detail) => {
+        detail.repo.capabilities = { ...detail.repo.capabilities, assignee_mutation: true };
+        detail.merge_request.assignees = ["alice"];
+      }, 2);
+      await screen.findByRole("heading", { name: "Pull request 2", exact: true });
+      await view.rerender({ number: 1 });
+      await screen.findByRole("heading", { name: "Pull request 1", exact: true });
+      for (const number of [1, 2]) {
+        if (number === 2) await view.selectCachedPull(2);
+        await fireEvent.click(screen.getByRole("button", { name: "Edit assignees" }));
+        const picker = within(await screen.findByRole("dialog", { name: "Edit assignees" }));
+        const bob = await picker.findByRole("menuitemcheckbox", { name: "bob", exact: true });
+        await fireEvent.click(action === "toggle" ? bob : picker.getByRole("button", { name: "Clear selected users" }));
+        await waitFor(() =>
+          expect(view.mutation).toHaveBeenCalledWith(
+            "/pulls/{provider}/{owner}/{name}/{number}/assignees",
+            expect.objectContaining({
+              params: { path: { provider: "github", owner: "acme", name: "widget", number } },
+              body: { assignees: action === "toggle" ? ["alice", "bob"] : [] },
+            }),
+          ),
+        );
+      }
+
+      const picker = within(screen.getByRole("dialog", { name: "Edit assignees" }));
+      const bob = picker.getByRole("menuitemcheckbox", { name: /bob/ }) as HTMLButtonElement;
+      expect(bob.disabled).toBe(true);
+      const response = { data: { assignees: action === "toggle" ? ["alice", "bob"] : [] } };
+      await view.finishMutation(1, response);
+      expect(bob.disabled).toBe(true);
+      if (action === "toggle") expect(picker.getByText("Saving…")).toBeTruthy();
+      await view.finishMutation(2, response);
+      expect(bob.disabled).toBe(false);
+      expect(bob.getAttribute("aria-checked")).toBe(String(action === "toggle"));
+    },
+  );
+
+  it("keeps pending comment edits separate when navigating to a cached PR", async () => {
+    // jsdom has no layout API for ProseMirror's selection scrolling.
+    for (const [name, value] of Object.entries({
+      getClientRects: () => [],
+      getBoundingClientRect: () => new DOMRect(),
+    })) {
+      const descriptor = Object.getOwnPropertyDescriptor(Range.prototype, name);
+      Object.defineProperty(Range.prototype, name, { configurable: true, value });
+      onTestFinished(() => {
+        if (descriptor) Object.defineProperty(Range.prototype, name, descriptor);
+        else Reflect.deleteProperty(Range.prototype, name);
+      });
+    }
+    const view = renderPendingMutations((detail) => {
+      detail.repo.capabilities = { ...detail.repo.capabilities, comment_mutation: true };
+      detail.events = [
+        {
+          ...reviewEvent("alice"),
+          ID: detail.merge_request.Number + 100,
+          PlatformID: detail.merge_request.Number + 100,
+          EventType: "issue_comment",
+          Body: `Comment on PR ${detail.merge_request.Number}`,
+        },
+      ];
+    }, 2);
+    await screen.findByRole("heading", { name: "Pull request 2", exact: true });
+    await view.rerender({ number: 1 });
+    await screen.findByRole("heading", { name: "Pull request 1", exact: true });
+    for (const number of [1, 2]) {
+      if (number === 2) await view.selectCachedPull(2);
+      const edit = (await screen.findByRole("button", { name: "Edit comment" })) as HTMLButtonElement;
+      expect(edit.disabled).toBe(false);
+      expect((screen.getByRole("button", { name: "Delete comment" }) as HTMLButtonElement).disabled).toBe(false);
+      await fireEvent.click(edit);
+      const input = view.container.querySelector<HTMLElement>(".edit-panel .comment-editor-input")!;
+      input.focus();
+      input.innerHTML = `<p>Edited comment on PR ${number}</p>`;
+      await fireEvent.input(input);
+      // Let ProseMirror's DOM observer publish the edited content before saving.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await waitFor(() =>
+        expect(view.container.querySelector<HTMLButtonElement>(".edit-action--primary")?.disabled).toBe(false),
+      );
+      await fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+      await waitFor(() =>
+        expect(view.mutation).toHaveBeenCalledWith(
+          "/pulls/{provider}/{owner}/{name}/{number}/comments/{comment_id}",
+          expect.objectContaining({
+            params: { path: { provider: "github", owner: "acme", name: "widget", number, comment_id: number + 100 } },
+            body: { body: `Edited comment on PR ${number}` },
+          }),
+        ),
+      );
+    }
+    await view.finishMutation(1, { data: {} });
+    expect(view.container.querySelector(".edit-panel .comment-editor-input")?.textContent).toBe(
+      "Edited comment on PR 2",
+    );
+    expect((screen.getByRole("button", { name: "Saving...", exact: true }) as HTMLButtonElement).disabled).toBe(true);
+    view.pulls[1].events[0].Body = "Edited comment on PR 2";
+    await view.finishMutation(2, { data: {} });
+    expect(view.container.querySelector(".edit-panel")).toBeNull();
+    expect(screen.getByText("Edited comment on PR 2", { exact: true })).toBeTruthy();
+  });
+
+  it.each([
+    ["toggle", false],
+    ["toggle", true],
+    ["clear", false],
+    ["clear", true],
+  ] as const)("keeps an old %s-label result out of the next picker (failure=%s)", async (action, failFirst) => {
+    const view = renderPendingMutations((detail) => {
+      detail.repo.capabilities = { ...detail.repo.capabilities, read_labels: true, label_mutation: true };
+      detail.merge_request.labels = [labelCatalog[0]];
+    });
+    await screen.findByRole("heading", { name: "Pull request 1", exact: true });
+    await fireEvent.click(screen.getByRole("button", { name: "Labels", exact: true }));
+    await screen.findByRole("menuitemcheckbox", { name: "enhancement", exact: true });
+    await fireEvent.click(
+      action === "toggle"
+        ? screen.getByRole("menuitemcheckbox", { name: "enhancement", exact: true })
+        : screen.getByRole("button", { name: "Clear selected labels" }),
+    );
+    await waitFor(() =>
+      expect(view.mutation).toHaveBeenCalledWith(
+        "/pulls/{provider}/{owner}/{name}/{number}/labels",
+        expect.objectContaining({
+          params: { path: { provider: "github", owner: "acme", name: "widget", number: 1 } },
+          body: { labels: action === "toggle" ? ["bug", "enhancement"] : [] },
+        }),
+      ),
+    );
+
+    await view.rerender({ number: 2 });
+    await screen.findByRole("heading", { name: "Pull request 2", exact: true });
+    await fireEvent.click(screen.getByRole("button", { name: "Labels", exact: true }));
+    await fireEvent.click(await screen.findByRole("menuitemcheckbox", { name: "enhancement", exact: true }));
+    await waitFor(() =>
+      expect(view.mutation).toHaveBeenCalledWith(
+        "/pulls/{provider}/{owner}/{name}/{number}/labels",
+        expect.objectContaining({
+          params: { path: { provider: "github", owner: "acme", name: "widget", number: 2 } },
+          body: { labels: ["bug", "enhancement"] },
+        }),
+      ),
+    );
+
+    await view.finishMutation(
+      1,
+      failFirst
+        ? {
+            error: {
+              code: "internalError",
+              status: 500,
+              title: "Label update failed",
+              detail: "PR 1 label update failed",
+              type: "about:blank",
+            },
+          }
+        : { data: { labels: action === "toggle" ? labelCatalog : [] } },
+    );
+    const picker = within(screen.getByRole("dialog", { name: "Edit labels" }));
+    const pending = picker.getByRole("menuitemcheckbox", { name: /enhancement/ }) as HTMLButtonElement;
+    expect(pending.disabled).toBe(true);
+    expect(picker.getByText("Saving…")).toBeTruthy();
+    expect(picker.queryByRole("alert")).toBeNull();
+
+    await view.finishMutation(2, { data: { labels: labelCatalog } });
+    expect(pending.disabled).toBe(false);
+    expect(pending.getAttribute("aria-checked")).toBe("true");
+    expect(picker.queryByRole("alert")).toBeNull();
+  });
+
+  it.each([
+    ["title", false],
+    ["title", true],
+    ["body", false],
+    ["body", true],
+  ] as const)("keeps a pending %s save scoped to its selection (next PR saving=%s)", async (field, savingNext) => {
+    const view = renderPendingMutations();
+    const editorSelector = field === "title" ? ".title-edit-input" : ".body-edit-textarea";
+    const editor = () => view.container.querySelector<HTMLInputElement | HTMLTextAreaElement>(editorSelector)!;
+    const editButton = () => view.container.querySelector<HTMLButtonElement>(`.edit-${field}-btn`)!;
+    await screen.findByRole("heading", { name: "Pull request 1", exact: true });
+    await fireEvent.click(editButton());
+    await fireEvent.input(editor(), { target: { value: "Saved on PR 1" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+    await waitFor(() =>
+      expect(view.mutation).toHaveBeenCalledWith(
+        "/pulls/{provider}/{owner}/{name}/{number}",
+        expect.objectContaining({
+          params: { path: { provider: "github", owner: "acme", name: "widget", number: 1 } },
+          body: { [field]: "Saved on PR 1" },
+        }),
+      ),
+    );
+
+    await view.rerender({ number: 2 });
+    await screen.findByRole("heading", { name: "Pull request 2", exact: true });
+    await fireEvent.click(editButton());
+    expect(editor().disabled).toBe(false);
+    await fireEvent.input(editor(), { target: { value: "Draft on PR 2" } });
+    if (savingNext) {
+      await fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+      await waitFor(() => expect(view.mutation).toHaveBeenCalledTimes(2));
+    }
+
+    await view.finishMutation(1);
+    expect(editor()).not.toBeNull();
+    expect(editor().value).toBe("Draft on PR 2");
+    expect(editor().disabled).toBe(savingNext);
+    if (!savingNext) {
+      await fireEvent.click(screen.getByRole("button", { name: "Save", exact: true }));
+    }
+    await waitFor(() =>
+      expect(view.mutation).toHaveBeenCalledWith(
+        "/pulls/{provider}/{owner}/{name}/{number}",
+        expect.objectContaining({
+          params: { path: { provider: "github", owner: "acme", name: "widget", number: 2 } },
+          body: { [field]: "Draft on PR 2" },
+        }),
+      ),
+    );
+    if (field === "title") view.pulls[1].merge_request.Title = "Draft on PR 2";
+    else view.pulls[1].merge_request.Body = "Draft on PR 2";
+    await view.finishMutation(2);
+    expect(editor()).toBeNull();
+    expect(await screen.findByText("Draft on PR 2", { exact: true })).toBeTruthy();
+  });
+
+  it("keeps pending state changes scoped to their selections", async () => {
+    const view = renderPendingMutations();
+    await screen.findByRole("heading", { name: "Pull request 1", exact: true });
+    await fireEvent.click(screen.getByRole("button", { name: "Close", exact: true }));
+    await waitFor(() =>
+      expect(view.mutation).toHaveBeenCalledWith(
+        "/pulls/{provider}/{owner}/{name}/{number}/github-state",
+        expect.objectContaining({
+          params: { path: { provider: "github", owner: "acme", name: "widget", number: 1 } },
+          body: { state: "closed" },
+        }),
+      ),
+    );
+
+    await view.rerender({ number: 2 });
+    await screen.findByRole("heading", { name: "Pull request 2", exact: true });
+    const close = screen.getByRole("button", { name: "Close", exact: true }) as HTMLButtonElement;
+    expect(close.disabled).toBe(false);
+    await fireEvent.click(close);
+    await waitFor(() =>
+      expect(view.mutation).toHaveBeenCalledWith(
+        "/pulls/{provider}/{owner}/{name}/{number}/github-state",
+        expect.objectContaining({
+          params: { path: { provider: "github", owner: "acme", name: "widget", number: 2 } },
+          body: { state: "closed" },
+        }),
+      ),
+    );
+
+    await view.finishMutation(1);
+    const closing = screen.getByRole("button", { name: "Closing...", exact: true }) as HTMLButtonElement;
+    expect(closing.disabled).toBe(true);
+    view.pulls[1].merge_request.State = "closed";
+    await view.finishMutation(2);
+    const reopen = (await screen.findByRole("button", { name: "Reopen", exact: true })) as HTMLButtonElement;
+    expect(reopen.disabled).toBe(false);
+  });
+});
+
 describe("PullDetail approvals", () => {
   beforeEach(() => {
     localStorage.clear();
@@ -1262,7 +1889,9 @@ describe("PullDetail approvals", () => {
     expect(screen.queryByText("Refreshing...")).toBeNull();
   });
 
-  it("keeps task checkboxes disabled while highlighted markdown is pending", () => {
+  // The full render can wait up to 30s on a video attachment check, so the
+  // first paint must already accept task toggles.
+  it("keeps task checkboxes usable while highlighted markdown is pending", () => {
     markdownMockState.pending = true;
     const detail = pullDetail();
     detail.merge_request.Body = ["- [ ] pending task", "", "```toml", 'model_provider = "my-custom"', "```"].join("\n");
@@ -1271,12 +1900,13 @@ describe("PullDetail approvals", () => {
 
     const checkbox = container.querySelector<HTMLInputElement>(".markdown-body input[type='checkbox']");
     expect(checkbox).not.toBeNull();
-    expect(checkbox?.disabled).toBe(true);
-    expect(checkbox?.dataset.taskIndex).toBeUndefined();
+    expect(checkbox?.disabled).toBe(false);
+    expect(checkbox?.dataset.taskIndex).toBe("0");
   });
 
-  it("explains that creating a workspace enables agent sessions", () => {
+  it("explains that creating a workspace enables agent sessions", async () => {
     renderPullDetail(pullDetail(), undefined, undefined, { hideWorkspaceAction: false });
+    await waitForWorkspaceLookup();
 
     const buttons = screen.getAllByRole("button", { name: "Create Workspace" });
     expect(buttons.length).toBeGreaterThan(0);
@@ -1663,24 +2293,6 @@ describe("PullDetail approvals", () => {
     expect(screen.queryByRole("dialog", { name: "Edit labels" })).toBeNull();
   });
 
-  it("keeps the visible Labels action on small button geometry", async () => {
-    const detail = pullDetail();
-    detail.repo.capabilities = {
-      ...capabilities,
-      read_labels: true,
-      label_mutation: true,
-    };
-
-    renderPullDetail(detail);
-
-    const labelsAction = screen.getByRole("button", { name: "Labels" });
-    const labelsIcon = labelsAction.querySelector("svg");
-
-    expect(labelsAction.classList.contains("kit-button--sm")).toBe(true);
-    expect(labelsIcon?.getAttribute("width")).toBe("16");
-    expect(labelsIcon?.getAttribute("height")).toBe("16");
-  });
-
   it("uses the shared View menu to persist compact activity rows", async () => {
     const detail = pullDetail();
     detail.events = [
@@ -1733,9 +2345,8 @@ describe("PullDetail approvals", () => {
     expect(screen.queryByTestId("merge-warnings-chip")).toBeNull();
   });
 
-  it("shows required CI and branch freshness warnings behind the merge warnings chip", async () => {
+  it("shows required CI warnings behind the merge warnings chip", async () => {
     const detail = pullDetail();
-    detail.merge_request.MergeableState = "behind";
     detail.merge_request.CIStatus = "failure";
     detail.merge_request.CIChecksJSON = JSON.stringify([
       {
@@ -1751,13 +2362,187 @@ describe("PullDetail approvals", () => {
     renderPullDetail(detail);
 
     const chip = screen.getByTestId("merge-warnings-chip");
-    expect(chip.textContent).toContain("2 merge warnings");
-    expect(screen.queryByText("Required status checks have not passed.")).toBeNull();
+    expect(chip.textContent).toContain("1 merge warning");
+    expect(screen.queryByText("Required status checks have not passed: build.")).toBeNull();
 
     await fireEvent.click(chip);
 
-    expect(screen.getByText("Required status checks have not passed.")).toBeTruthy();
-    expect(screen.getByText("This branch is behind the base branch and may need to be updated.")).toBeTruthy();
+    expect(screen.getByText("Required status checks have not passed: build.")).toBeTruthy();
+  });
+
+  describe("required review notice", () => {
+    const noticeText = "This pull request needs an approving review before merging.";
+
+    function reviewRequiredDetail(): PullDetail {
+      const detail = pullDetail();
+      detail.merge_request.MergeableState = "blocked";
+      detail.merge_request.merge_rules = "blocked";
+      detail.merge_request.ReviewDecision = "review_required";
+      return detail;
+    }
+
+    it("shows the notice and the chip while the required review blocks the merge", () => {
+      renderPullDetail(reviewRequiredDetail());
+
+      expect(screen.getByText(noticeText).closest("[role=status]")).not.toBeNull();
+      expect(screen.getByText("Review required")).toBeTruthy();
+    });
+
+    it("keeps the notice while required checks are pending", () => {
+      const detail = reviewRequiredDetail();
+      detail.merge_request.CIStatus = "pending";
+
+      renderPullDetail(detail);
+
+      expect(screen.getByText(noticeText)).toBeTruthy();
+    });
+
+    it("keeps only the chip when the merge credential is not blocked", () => {
+      const detail = reviewRequiredDetail();
+      detail.merge_request.merge_rules = "clear";
+
+      renderPullDetail(detail);
+
+      expect(screen.queryByText(noticeText)).toBeNull();
+      expect(screen.getByText("Review required")).toBeTruthy();
+    });
+
+    it("shows nothing new when the provider reports no required review", () => {
+      const detail = reviewRequiredDetail();
+      detail.merge_request.ReviewDecision = "";
+
+      renderPullDetail(detail);
+
+      expect(screen.queryByText(noticeText)).toBeNull();
+      expect(screen.queryByText("Review required")).toBeNull();
+    });
+
+    it("shows nothing for a merged pull request", () => {
+      const detail = reviewRequiredDetail();
+      detail.merge_request.State = "merged";
+
+      renderPullDetail(detail);
+
+      expect(screen.queryByText(noticeText)).toBeNull();
+      expect(screen.queryByText("Review required")).toBeNull();
+    });
+  });
+
+  describe("behind-base notice", () => {
+    const noticeText = "This branch is behind main and must be updated before merging.";
+
+    function behindDetail(updateBranch: boolean): PullDetail {
+      const detail = pullDetail();
+      detail.merge_request.MergeableState = "behind";
+      detail.repo.capabilities = { ...capabilities, update_branch: updateBranch };
+      return detail;
+    }
+
+    it("offers the only Update branch action from the notice when the provider can update", () => {
+      renderPullDetail(behindDetail(true));
+
+      const notice = screen.getByText(noticeText).closest<HTMLElement>("[role=status]");
+      expect(notice).not.toBeNull();
+      expect(within(notice!).getByRole("button", { name: "Update branch" })).toBeTruthy();
+      expect(screen.getAllByRole("button", { name: "Update branch" })).toHaveLength(1);
+      expect(screen.queryByTestId("merge-warnings-chip")).toBeNull();
+    });
+
+    it("shows the notice without an update action when the provider cannot update", () => {
+      renderPullDetail(behindDetail(false));
+
+      expect(screen.getByText(noticeText)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Update branch" })).toBeNull();
+    });
+
+    it("keeps Update branch in the actions when a branch is behind but not blocked", () => {
+      const detail = behindDetail(true);
+      detail.merge_request.MergeableState = "clean";
+      detail.repo.operations = { update_branch: { available: true } } as PullDetail["repo"]["operations"];
+
+      renderPullDetail(detail);
+
+      expect(screen.queryByText(noticeText)).toBeNull();
+      expect(screen.getByRole("button", { name: "Update branch" }).closest("[role=status]")).toBeNull();
+    });
+
+    it("keeps a merge queue target's behind state as a merge warning", async () => {
+      const detail = behindDetail(false);
+      detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+
+      renderPullDetail(detail);
+
+      expect(screen.queryByText(noticeText)).toBeNull();
+
+      await fireEvent.click(screen.getByTestId("merge-warnings-chip"));
+
+      expect(screen.getByText("This branch is behind the base branch.")).toBeTruthy();
+    });
+
+    it("hides the notice for a closed pull request", () => {
+      const detail = behindDetail(true);
+      detail.merge_request.State = "closed";
+
+      renderPullDetail(detail);
+
+      expect(screen.queryByText(noticeText)).toBeNull();
+    });
+
+    it("hides the notice while the detail is stale for the route", () => {
+      const detail = behindDetail(true);
+      detail.repo_owner = "someone-else";
+
+      renderPullDetail(detail);
+
+      expect(screen.queryByText(noticeText)).toBeNull();
+    });
+  });
+
+  it("names a required check that never reported in the merge warnings", async () => {
+    const detail = pullDetail();
+    detail.merge_request.CIStatus = "pending";
+    detail.merge_request.CIChecksJSON = JSON.stringify([
+      { name: "lint", status: "completed", conclusion: "success", url: "", app: "", required: true },
+      {
+        name: "deploy-gate",
+        status: "expected",
+        conclusion: "",
+        url: "",
+        app: "",
+        required: true,
+        origin: "required_rule",
+      },
+    ]);
+
+    renderPullDetail(detail);
+
+    await fireEvent.click(screen.getByTestId("merge-warnings-chip"));
+
+    expect(screen.getByText("Required status checks have not passed: deploy-gate.")).toBeTruthy();
+  });
+
+  it("raises no required-checks warning while a required check is running", () => {
+    const detail = pullDetail();
+    detail.merge_request.CIStatus = "pending";
+    detail.merge_request.CIChecksJSON = JSON.stringify([
+      { name: "lint", status: "in_progress", conclusion: "", url: "", app: "", required: true },
+    ]);
+
+    renderPullDetail(detail);
+
+    expect(screen.queryByTestId("merge-warnings-chip")).toBeNull();
+  });
+
+  it("raises no required-checks warning when every required check passed", () => {
+    const detail = pullDetail();
+    detail.merge_request.CIStatus = "success";
+    detail.merge_request.CIChecksJSON = JSON.stringify([
+      { name: "lint", status: "completed", conclusion: "success", url: "", app: "", required: true },
+    ]);
+
+    renderPullDetail(detail);
+
+    expect(screen.queryByTestId("merge-warnings-chip")).toBeNull();
   });
 
   it("labels the chip Conflicts and links to the provider when the branch is dirty", async () => {
@@ -1776,9 +2561,14 @@ describe("PullDetail approvals", () => {
     expect(link.getAttribute("href")).toBe(detail.merge_request.URL);
   });
 
-  it("surfaces branch protection warnings through the merge warnings chip", async () => {
+  it.each([
+    ["blocked", "Branch protection or repository rules block this merge."],
+    ["blocked_bypassable", "Branch protection or repository rules block this merge. You can bypass them."],
+  ])("warns when the rules block the merge credential (%s)", async (rules, text) => {
     const detail = pullDetail();
     detail.merge_request.MergeableState = "blocked";
+    detail.merge_request.merge_rules = rules;
+    detail.merge_request.CIStatus = "success";
 
     renderPullDetail(detail);
 
@@ -1787,7 +2577,22 @@ describe("PullDetail approvals", () => {
 
     await fireEvent.click(chip);
 
-    expect(screen.getByText("Branch protection rules may prevent this merge.")).toBeTruthy();
+    expect(screen.getByText(text)).toBeTruthy();
+  });
+
+  it.each([
+    ["the merge credential sees the rules as clear", "clear", "success"],
+    ["the merge credential's answer has not arrived", "", "success"],
+    ["required checks are still running", "blocked", "pending"],
+  ])("does not warn about rules when %s", (_case, rules, ciStatus) => {
+    const detail = pullDetail();
+    detail.merge_request.MergeableState = "blocked";
+    detail.merge_request.merge_rules = rules;
+    detail.merge_request.CIStatus = ciStatus;
+
+    renderPullDetail(detail);
+
+    expect(screen.queryByTestId("merge-warnings-chip")).toBeNull();
   });
 
   it("shows only server warnings on the chip when the detail is stale", async () => {
@@ -1857,6 +2662,27 @@ describe("PullDetail approvals", () => {
     expect(button.title).toBe(`github.com rate-limited; retry at ${localRetryTime}`);
   });
 
+  it("lets the user cancel a queued merge while an immediate merge is rate-limited", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.deferred_merge_pending = true;
+
+    const { detailStore } = renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+      operations: {
+        merge_pr: { available: false, code: "rate_limited", unavailable_reason: "github.com rate-limited" },
+      },
+    });
+
+    const queued = await screen.findByRole<HTMLButtonElement>("button", { name: "Merging after CI" });
+    expect(queued.disabled).toBe(false);
+    await fireEvent.click(queued);
+    expect(detailStore.cancelDeferredMerge).toHaveBeenCalledTimes(1);
+  });
+
   it("disables ready-for-review with reason when its operation is unavailable", async () => {
     // A GitHub App split host with no user write credential reports
     // missing_write_credential on every mutation; non-merge actions
@@ -1889,41 +2715,121 @@ describe("PullDetail approvals", () => {
     expect(button.title).toBe("No user credential for writes on github.com");
   });
 
-  it("opens a state menu from the open chip and marks a pull request as draft", async () => {
-    const detail = pullDetail();
-    detail.repo.capabilities = {
-      ...capabilities,
-      draft_mutation: true,
-    } as PullDetail["repo"]["capabilities"];
-    const apiClient = {
-      GET: vi.fn(async () => ({
-        data: {
-          AllowSquashMerge: false,
-          AllowMergeCommit: false,
-          AllowRebaseMerge: false,
-          ViewerCanMerge: true,
+  describe("Convert to draft action", () => {
+    function draftableDetail(): PullDetail {
+      const detail = pullDetail();
+      detail.repo.capabilities = {
+        ...capabilities,
+        draft_mutation: true,
+        ready_for_review: true,
+      } as PullDetail["repo"]["capabilities"];
+      return detail;
+    }
+
+    it("converts an open pull request through the shared state mutation", async () => {
+      const { detailStore } = renderPullDetail(draftableDetail());
+
+      await fireEvent.click(screen.getByRole("button", { name: "Convert to draft" }));
+
+      expect(detailStore.setPullState).toHaveBeenCalledWith(
+        {
+          provider: "github",
+          platformHost: "github.com",
+          owner: "acme",
+          name: "widget",
+          repoPath: "acme/widget",
         },
-      })),
-      POST: vi.fn(async () => ({ data: { state: "draft" } })),
-    };
+        1,
+        "draft",
+        expect.objectContaining({ onSuccess: expect.any(Function), onSettled: expect.any(Function) }),
+      );
+    });
 
-    const { detailStore } = renderPullDetail(detail, undefined, apiClient);
+    it("offers Ready for review in its place on a draft", () => {
+      renderPullDetail(draftableDetail());
+      expect(screen.getByRole("button", { name: "Convert to draft" })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: /ready for review/i })).toBeNull();
+      cleanup();
 
-    await fireEvent.click(screen.getByRole("button", { name: "State: Open" }));
-    await fireEvent.click(screen.getByRole("menuitem", { name: "Draft" }));
+      const detail = draftableDetail();
+      detail.merge_request.IsDraft = true;
+      renderPullDetail(detail);
 
-    expect(detailStore.setPullState).toHaveBeenCalledWith(
-      {
-        provider: "github",
-        platformHost: "github.com",
-        owner: "acme",
-        name: "widget",
-        repoPath: "acme/widget",
-      },
-      1,
-      "draft",
-      expect.objectContaining({ onSuccess: expect.any(Function), onSettled: expect.any(Function) }),
-    );
+      expect(screen.getByRole("button", { name: /ready for review/i })).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Convert to draft" })).toBeNull();
+    });
+
+    it("stays hidden for a provider without the capability", () => {
+      renderPullDetail(draftableDetail());
+      expect(screen.getByRole("button", { name: "Convert to draft" })).toBeTruthy();
+      cleanup();
+
+      const detail = draftableDetail();
+      detail.repo.capabilities = {
+        ...detail.repo.capabilities,
+        draft_mutation: false,
+      };
+      renderPullDetail(detail);
+
+      expect(screen.queryByRole("button", { name: "Convert to draft" })).toBeNull();
+    });
+
+    it("stays hidden on a closed pull request", () => {
+      renderPullDetail(draftableDetail());
+      expect(screen.getByRole("button", { name: "Convert to draft" })).toBeTruthy();
+      cleanup();
+
+      const detail = draftableDetail();
+      detail.merge_request.State = "closed";
+      renderPullDetail(detail);
+
+      expect(screen.queryByRole("button", { name: "Convert to draft" })).toBeNull();
+    });
+
+    it("disables with the reason when the operation is unavailable", async () => {
+      const detail = draftableDetail();
+      detail.repo.operations = {
+        mark_draft: {
+          available: false,
+          code: "missing_write_credential",
+          unavailable_reason: "No user credential for writes on github.com",
+        },
+      } as unknown as PullDetail["repo"]["operations"];
+
+      const { detailStore } = renderPullDetail(detail);
+
+      const button = screen.getByRole<HTMLButtonElement>("button", { name: "Convert to draft" });
+      expect(button.disabled).toBe(true);
+      expect(button.title).toBe("No user credential for writes on github.com");
+      await fireEvent.click(button);
+      expect(detailStore.setPullState).not.toHaveBeenCalled();
+    });
+
+    it("names only the running conversion while it is in flight", async () => {
+      const { detailStore } = renderPullDetail(draftableDetail());
+      let settle = () => {};
+      detailStore.setPullState.mockImplementation((_ref, _number, _state, callbacks) => {
+        settle = () => callbacks.onSettled?.();
+      });
+
+      await fireEvent.click(screen.getByRole("button", { name: "Convert to draft" }));
+
+      const converting = screen.getByRole<HTMLButtonElement>("button", { name: "Converting..." });
+      expect(converting.disabled).toBe(true);
+      const close = screen.getByRole<HTMLButtonElement>("button", { name: "Close" });
+      expect(close.disabled).toBe(true);
+      expect(screen.queryByRole("button", { name: "Closing..." })).toBeNull();
+
+      settle();
+      await waitFor(() => expect(screen.getByRole("button", { name: "Convert to draft" })).toBeTruthy());
+    });
+
+    it("joins the phone action grid", () => {
+      renderPullDetail(draftableDetail(), undefined, undefined, { phonePresentation: true });
+
+      const grid = screen.getByRole("group", { name: "Pull request actions" });
+      expect(within(grid).getByRole("button", { name: "Convert to draft" })).toBeTruthy();
+    });
   });
 
   it("gates actions from the detail payload before repo settings resolve", async () => {
@@ -2064,6 +2970,7 @@ describe("PullDetail approvals", () => {
               isSubmitting: () => false,
             },
             detailActivityView: createDetailActivityViewStore(),
+            events: { subscribeWorkspaceEvents: () => () => undefined },
             settings: {
               getWorkspaceSettings: () => ({ default_execution_target: "" }),
               getLaunchTargets: () => [],
@@ -2143,7 +3050,199 @@ describe("PullDetail approvals", () => {
     await fireEvent.click(await screen.findByRole("button", { name: "Squash and merge" }));
 
     expect(screen.getByRole("dialog", { name: "Merge Pull Request" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Merge after CI is complete" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Merge after CI" })).toBeTruthy();
+  });
+
+  it("tells the merge modal which native stack members stay open", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_request.Number = 1;
+    detail.stack = {
+      stack_id: 1,
+      stack_name: "feature",
+      position: 1,
+      size: 2,
+      health: "ready",
+      native: true,
+      members: [
+        {
+          number: 1,
+          title: "base",
+          state: "open",
+          ci_status: "success",
+          review_decision: "",
+          mergeable_state: "clean",
+          position: 1,
+          is_draft: false,
+          base_branch: "main",
+          blocked_by: null,
+        },
+        {
+          number: 2,
+          title: "follow-up",
+          state: "open",
+          ci_status: "success",
+          review_decision: "",
+          mergeable_state: "clean",
+          position: 2,
+          is_draft: false,
+          base_branch: "feature/base",
+          blocked_by: null,
+        },
+      ],
+    };
+
+    renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Squash and merge" }));
+
+    const dialog = screen.getByRole("dialog", { name: "Merge Pull Request" });
+    expect(within(dialog).getByText("Only this pull request merges.")).toBeTruthy();
+    expect(within(dialog).getByText(/#2\s+stays open/)).toBeTruthy();
+  });
+
+  function twoMemberStack(native: boolean): NonNullable<PullDetail["stack"]> {
+    return {
+      stack_id: 1,
+      stack_name: "feature",
+      position: 2,
+      size: 2,
+      health: "ready",
+      native,
+      ...(native ? {} : { mid_stack_blocker: 1 }),
+      members: [
+        {
+          number: 1,
+          title: "base",
+          state: "open",
+          ci_status: "success",
+          review_decision: "",
+          mergeable_state: "clean",
+          position: 1,
+          is_draft: false,
+          base_branch: "main",
+          blocked_by: null,
+        },
+        {
+          number: 2,
+          title: "follow-up",
+          state: "open",
+          ci_status: "success",
+          review_decision: "",
+          mergeable_state: "clean",
+          position: 2,
+          is_draft: false,
+          base_branch: "feature/base",
+          blocked_by: null,
+        },
+      ],
+    };
+  }
+
+  it("merges a native stack from its top member while mid-stack merges are disabled", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_request.Number = 2;
+    detail.stack = twoMemberStack(true);
+
+    renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+
+    const button = await screen.findByRole("button", { name: "Merge stack: 2 pull requests" });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    await fireEvent.click(button);
+
+    const dialog = screen.getByRole("dialog", { name: "Merge Stack" });
+    expect(within(dialog).getByRole("button", { name: "Squash and merge 2 pull requests" })).toBeTruthy();
+  });
+
+  it("offers Enqueue stack for a native stack whose base has a merge queue", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_request.Number = 2;
+    detail.stack = twoMemberStack(true);
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+
+    renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+
+    const button = await screen.findByRole("button", { name: "Enqueue stack: 2 pull requests" });
+    expect((button as HTMLButtonElement).disabled).toBe(false);
+    expect(within(button).getByText("2")).toBeTruthy();
+  });
+
+  it("blocks merging an inferred stack member the server reports would leave one behind", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_request.Number = 2;
+    detail.stack = twoMemberStack(false);
+
+    renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+
+    const button = await screen.findByRole("button", { name: "Squash and merge" });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+    expect(button.title).toBe("Merge #1 first; mid-stack merges are disabled in settings");
+  });
+
+  it("tells the user to turn on native stacks when a GitHub stack top is blocked with them off", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_request.Number = 2;
+    detail.stack = twoMemberStack(false);
+
+    const { settings } = renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+    settings.setPullRequestSettings({ allow_mid_stack_merges: false, prefer_github_native_stacks: false });
+
+    const button = await screen.findByRole("button", { name: "Squash and merge" });
+    await waitFor(() => {
+      expect(button.title).toBe(
+        'Merge #1 first; mid-stack merges are disabled in settings. To merge a stack made with gh stack from its top, turn on "Prefer GitHub native stacks" in settings',
+      );
+    });
+    expect((button as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("does not suggest GitHub native stacks for a blocked stack on another provider", async () => {
+    const detail = pullDetail();
+    detail.repo.provider = "gitlab";
+    detail.repo.platform_host = "gitlab.example.com";
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_request.Number = 2;
+    detail.stack = twoMemberStack(false);
+
+    const { settings } = renderPullDetail(
+      detail,
+      { AllowSquashMerge: true, AllowMergeCommit: false, AllowRebaseMerge: false, ViewerCanMerge: true },
+      undefined,
+      { detailProps: { provider: "gitlab", platformHost: "gitlab.example.com" } },
+    );
+    settings.setPullRequestSettings({ allow_mid_stack_merges: false, prefer_github_native_stacks: false });
+
+    const button = await screen.findByRole("button", { name: "Squash and merge" });
+    expect(button.title).toBe("Merge #1 first; mid-stack merges are disabled in settings");
   });
 
   it("does not offer a merge action when no merge method is enabled", async () => {
@@ -2360,10 +3459,10 @@ describe("PullDetail approvals", () => {
     await fireEvent.click(await screen.findByRole("button", { name: "Squash and merge" }));
 
     expect(screen.getByRole("dialog", { name: "Merge Pull Request" })).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Merge after CI is complete" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Merge after CI" })).toBeTruthy();
   });
 
-  it("shows the queued merge state and still allows an immediate merge while a deferred merge waits", async () => {
+  it("cancels a queued merge when its button is clicked", async () => {
     const detail = pullDetail();
     detail.repo.capabilities.merge_mutation = true;
     detail.deferred_merge_pending = true;
@@ -2378,7 +3477,7 @@ describe("PullDetail approvals", () => {
       },
     ]);
 
-    renderPullDetail(detail, {
+    const { detailStore } = renderPullDetail(detail, {
       AllowSquashMerge: true,
       AllowMergeCommit: false,
       AllowRebaseMerge: false,
@@ -2386,20 +3485,593 @@ describe("PullDetail approvals", () => {
     });
 
     const queued = await vi.waitFor(() => {
-      const found = screen.queryByRole("button", { name: "Merge queued" });
+      const found = screen.queryByRole("button", { name: "Merging after CI" });
       expect(found).not.toBeNull();
       return found as HTMLButtonElement;
     });
     expect(queued.disabled).toBe(false);
-    expect(queued.title).toContain("Click to merge immediately");
+    expect(queued.title).toBe("Cancel queued merge");
 
-    // Clicking the queued action reopens the merge modal so the user can
-    // force an immediate merge — but it must not offer queueing a second
-    // deferred merge, which the server would reject.
     await fireEvent.click(queued);
-    expect(screen.getByRole("dialog", { name: "Merge Pull Request" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Merge after CI is complete" })).toBeNull();
-    expect(screen.getByRole("button", { name: "Squash and merge" })).toBeTruthy();
+    expect(detailStore.cancelDeferredMerge).toHaveBeenCalledTimes(1);
+    expect(detailStore.cancelDeferredMerge.mock.calls[0]?.[1]).toBe(detail.merge_request.Number);
+    expect(screen.queryByRole("dialog", { name: "Merge Pull Request" })).toBeNull();
+  });
+
+  describe("when the provider reports the merge is blocked", () => {
+    const squashOnly = {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    };
+
+    function blockedDetail(): PullDetail {
+      const detail = pullDetail();
+      detail.repo.capabilities.merge_mutation = true;
+      detail.merge_request.MergeableState = "blocked";
+      detail.merge_request.merge_rules = "blocked";
+      return detail;
+    }
+
+    function inProgressCheck(): string {
+      return JSON.stringify([
+        {
+          name: "lint",
+          status: "completed",
+          conclusion: "success",
+          url: "https://example.com/lint",
+          app: "GitHub Actions",
+        },
+        {
+          name: "build",
+          status: "in_progress",
+          conclusion: "",
+          url: "https://example.com/build",
+          app: "GitHub Actions",
+        },
+      ]);
+    }
+
+    it("disables the merge button and names the reason when every reported check passed", async () => {
+      // Without readable rules, a required check that has not reported yet has
+      // no row; only the provider's blocked state reveals it.
+      const detail = blockedDetail();
+      detail.merge_request.CIStatus = "success";
+      detail.merge_request.CIChecksJSON = JSON.stringify([
+        {
+          name: "lint",
+          status: "completed",
+          conclusion: "success",
+          url: "https://example.com/lint",
+          app: "GitHub Actions",
+        },
+      ]);
+
+      renderPullDetail(detail, squashOnly);
+
+      const merge = await screen.findByRole<HTMLButtonElement>("button", { name: "Squash and merge" });
+      expect(merge.disabled).toBe(true);
+      expect(merge.title).toBe("Blocked by branch protection or repository rules");
+      await fireEvent.click(merge);
+      expect(screen.queryByRole("dialog", { name: "Merge Pull Request" })).toBeNull();
+    });
+
+    it("says why the merge is unavailable where the user can see it", async () => {
+      // A disabled button's tooltip often never appears, so the reason is also
+      // shown as text, with a link to GitHub, which names the blocking rule.
+      const detail = blockedDetail();
+      detail.merge_request.CIStatus = "success";
+      detail.merge_request.CIChecksJSON = "[]";
+      detail.merge_request.URL = "https://github.com/acme/widgets/pull/1";
+
+      renderPullDetail(detail, squashOnly);
+
+      await screen.findByRole<HTMLButtonElement>("button", { name: "Squash and merge" });
+      const notice = await screen.findByText(/Merge unavailable: Blocked by branch protection or repository rules/);
+      const link = within(notice).getByRole<HTMLAnchorElement>("link", { name: "GitHub's merge box names the rule" });
+      expect(link.href).toBe("https://github.com/acme/widgets/pull/1");
+    });
+
+    it("shows no merge notice when the merge is available", async () => {
+      const detail = blockedDetail();
+      detail.merge_request.merge_rules = "clear";
+      detail.merge_request.CIStatus = "success";
+      detail.merge_request.CIChecksJSON = "[]";
+
+      renderPullDetail(detail, squashOnly);
+
+      const merge = await screen.findByRole<HTMLButtonElement>("button", { name: "Squash and merge" });
+      await waitFor(() => expect(merge.disabled).toBe(false));
+      expect(screen.queryByText(/Merge unavailable/)).toBeNull();
+    });
+
+    it("offers only a merge after CI while checks are pending", async () => {
+      const detail = blockedDetail();
+      detail.merge_request.CIStatus = "pending";
+      detail.merge_request.CIChecksJSON = inProgressCheck();
+
+      renderPullDetail(detail, squashOnly);
+
+      expect(screen.queryByRole("button", { name: "Squash and merge" })).toBeNull();
+      const mergeAfterCI = await screen.findByRole<HTMLButtonElement>("button", { name: "Merge after CI" });
+      expect(mergeAfterCI.disabled).toBe(false);
+      await fireEvent.click(mergeAfterCI);
+
+      const dialog = within(screen.getByRole("dialog", { name: "Merge Pull Request" }));
+      expect(dialog.getByRole("button", { name: "Merge after CI" })).toBeTruthy();
+      expect(dialog.queryByRole("button", { name: "Merge now" })).toBeNull();
+    });
+
+    it("still lets the user cancel a queued merge the rules block from merging now", async () => {
+      const detail = blockedDetail();
+      detail.deferred_merge_pending = true;
+      detail.merge_request.CIStatus = "pending";
+      detail.merge_request.CIChecksJSON = inProgressCheck();
+
+      const { detailStore } = renderPullDetail(detail, squashOnly);
+
+      const queued = await screen.findByRole<HTMLButtonElement>("button", { name: "Merging after CI" });
+      expect(queued.disabled).toBe(false);
+      await fireEvent.click(queued);
+      expect(detailStore.cancelDeferredMerge).toHaveBeenCalledTimes(1);
+    });
+
+    it("merges without a bypass when the merge credential sees the rules clear", async () => {
+      // Split auth: the sync App sees the pull request blocked, the user who
+      // merges does not.
+      const detail = blockedDetail();
+      detail.merge_request.merge_rules = "clear";
+      detail.merge_request.CIStatus = "success";
+
+      renderPullDetail(detail, squashOnly);
+
+      const merge = await screen.findByRole<HTMLButtonElement>("button", { name: "Squash and merge" });
+      expect(merge.disabled).toBe(false);
+      await fireEvent.click(merge);
+
+      const dialog = within(screen.getByRole("dialog", { name: "Merge Pull Request" }));
+      expect(dialog.queryByRole("checkbox", { name: "Bypass branch protection and repository rules" })).toBeNull();
+      expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Squash and merge" }).disabled).toBe(false);
+    });
+
+    it("offers a merge after CI without a bypass tick while checks are pending", async () => {
+      const detail = blockedDetail();
+      detail.merge_request.merge_rules = "blocked_bypassable";
+      detail.merge_request.CIStatus = "pending";
+      detail.merge_request.CIChecksJSON = inProgressCheck();
+
+      renderPullDetail(detail, squashOnly);
+
+      await fireEvent.click(await screen.findByRole<HTMLButtonElement>("button", { name: "Merge after CI" }));
+
+      const dialog = within(screen.getByRole("dialog", { name: "Merge Pull Request" }));
+      expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Merge after CI" }).disabled).toBe(false);
+      expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Merge now" }).disabled).toBe(true);
+    });
+
+    it("lets a merge credential that may bypass the rules merge after choosing to bypass", async () => {
+      const detail = blockedDetail();
+      detail.merge_request.merge_rules = "blocked_bypassable";
+      detail.merge_request.CIStatus = "success";
+
+      renderPullDetail(detail, squashOnly);
+
+      const merge = await screen.findByRole<HTMLButtonElement>("button", { name: "Squash and merge" });
+      expect(merge.disabled).toBe(false);
+      await fireEvent.click(merge);
+
+      const dialog = within(screen.getByRole("dialog", { name: "Merge Pull Request" }));
+      expect(dialog.getByRole("checkbox", { name: "Bypass branch protection and repository rules" })).toBeTruthy();
+      expect(dialog.getByRole<HTMLButtonElement>("button", { name: "Squash and merge" }).disabled).toBe(true);
+    });
+
+    it("still adds the pull request to the base branch's merge queue", async () => {
+      const detail = blockedDetail();
+      detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+
+      renderPullDetail(detail, squashOnly);
+
+      expect((await screen.findByRole<HTMLButtonElement>("button", { name: "Add to merge queue" })).disabled).toBe(
+        false,
+      );
+    });
+  });
+
+  it("adds the pull request to the merge queue without a dialog when there is nothing to decide", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    // The server merges directly with the request's method if the queue was
+    // turned off since sync, so the method must be one the repository allows.
+    detail.merge_queue_target = { branch: "main", merge_method: "merge" };
+
+    const settings = { AllowSquashMerge: true, AllowMergeCommit: false, AllowRebaseMerge: false, ViewerCanMerge: true };
+    const apiClient = {
+      GET: vi.fn(async () => ({ data: settings })),
+      POST: vi.fn(async () => ({ data: {} })),
+    };
+    renderPullDetail(detail, settings, apiClient);
+
+    const enqueue = await screen.findByRole("button", { name: "Add to merge queue" });
+    expect(screen.queryByRole("button", { name: "Merge" })).toBeNull();
+    await fireEvent.click(enqueue);
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(apiClient.POST).toHaveBeenCalledOnce());
+    expect(apiClient.POST).toHaveBeenCalledWith("/merge", {
+      body: expect.objectContaining({ method: "squash", expected_head_sha: "head" }),
+    });
+  });
+
+  it("opens the merge queue dialog when the workspace could be deleted after the merge", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+    detail.workspace = { id: "ws-1", status: "ready" };
+
+    const settings = { AllowSquashMerge: true, AllowMergeCommit: true, AllowRebaseMerge: false, ViewerCanMerge: true };
+    const apiClient = {
+      GET: vi.fn(async () => ({ data: settings })),
+      POST: vi.fn(async () => ({ data: {} })),
+    };
+    renderPullDetail(detail, settings, apiClient);
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Add to merge queue" }));
+
+    const dialog = within(screen.getByRole("dialog", { name: "Add to merge queue" }));
+    expect(dialog.getByRole("checkbox", { name: "Delete workspace after merge" })).toBeTruthy();
+    expect(apiClient.POST).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    {
+      condition: "CI is still running",
+      button: "Add to merge queue",
+      primary: "Add to queue after CI",
+      setup: (detail: PullDetail) => {
+        detail.merge_request.CIStatus = "pending";
+        detail.merge_request.CIChecksJSON = JSON.stringify([
+          {
+            name: "build",
+            status: "in_progress",
+            conclusion: "",
+            url: "https://example.com/build",
+            app: "GitHub Actions",
+          },
+        ]);
+      },
+    },
+    {
+      condition: "CI has failed",
+      button: "Add to merge queue",
+      primary: "Add to merge queue",
+      setup: (detail: PullDetail) => {
+        detail.merge_request.CIStatus = "failure";
+      },
+    },
+    {
+      condition: "the pull request is a draft",
+      button: "Add to merge queue",
+      primary: "Add to merge queue",
+      setup: (detail: PullDetail) => {
+        detail.merge_request.IsDraft = true;
+      },
+    },
+  ])("opens the merge queue dialog without submitting when $condition", async ({ button, primary, setup }) => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+    setup(detail);
+
+    const settings = { AllowSquashMerge: true, AllowMergeCommit: false, AllowRebaseMerge: false, ViewerCanMerge: true };
+    const apiClient = {
+      GET: vi.fn(async () => ({ data: settings })),
+      POST: vi.fn(async () => ({ data: {} })),
+    };
+    renderPullDetail(detail, settings, apiClient);
+
+    await fireEvent.click(await screen.findByRole("button", { name: button }));
+
+    const dialog = within(screen.getByRole("dialog", { name: "Add to merge queue" }));
+    expect(dialog.getByRole("button", { name: primary })).toBeTruthy();
+    expect(apiClient.POST).not.toHaveBeenCalled();
+  });
+
+  function bottomOfStackDetail(native: boolean): PullDetail {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+    detail.merge_request.Number = 1;
+    detail.stack = {
+      stack_id: 1,
+      stack_name: "feature",
+      position: 1,
+      size: 2,
+      health: "ready",
+      native,
+      members: [
+        {
+          number: 1,
+          title: "base",
+          state: "open",
+          ci_status: "success",
+          review_decision: "",
+          mergeable_state: "clean",
+          position: 1,
+          is_draft: false,
+          base_branch: "main",
+          blocked_by: null,
+          reviewed_head_sha: "head",
+        },
+        {
+          number: 2,
+          title: "follow-up",
+          state: "open",
+          ci_status: "success",
+          review_decision: "",
+          mergeable_state: "clean",
+          position: 2,
+          is_draft: false,
+          base_branch: "feature/base",
+          blocked_by: null,
+          reviewed_head_sha: "follow-up-head",
+        },
+      ],
+    };
+    return detail;
+  }
+
+  it.each([
+    { stack: "a stack the provider does not own", native: false },
+    { stack: "a stack the provider owns", native: true },
+  ])("adds the bottom of $stack to the merge queue without a dialog", async ({ native }) => {
+    const settings = { AllowSquashMerge: true, AllowMergeCommit: false, AllowRebaseMerge: false, ViewerCanMerge: true };
+    const apiClient = {
+      GET: vi.fn(async () => ({ data: settings })),
+      POST: vi.fn(async () => ({ data: {} })),
+    };
+    renderPullDetail(bottomOfStackDetail(native), settings, apiClient);
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Add to merge queue" }));
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    await waitFor(() => expect(apiClient.POST).toHaveBeenCalledOnce());
+  });
+
+  it("offers to wait instead of enqueueing a native stack when a member below still runs CI", async () => {
+    const detail = bottomOfStackDetail(true);
+    const stack = detail.stack!;
+    // This pull request sits second, above #5, whose CI is still running.
+    stack.position = 2;
+    stack.members = [
+      { ...stack.members[0]!, number: 5, ci_status: "pending" },
+      { ...stack.members[1]!, number: 1 },
+    ];
+    const settings = { AllowSquashMerge: true, AllowMergeCommit: false, AllowRebaseMerge: false, ViewerCanMerge: true };
+    const apiClient = {
+      GET: vi.fn(async () => ({ data: settings })),
+      POST: vi.fn(async () => ({ data: {} })),
+    };
+    renderPullDetail(detail, settings, apiClient);
+
+    await fireEvent.click(await screen.findByRole("button", { name: /Enqueue stack/ }));
+
+    const dialog = within(screen.getByRole("dialog", { name: "Add stack to merge queue" }));
+    expect(dialog.getByRole("button", { name: "Add to queue after CI" })).toBeTruthy();
+    expect(apiClient.POST).not.toHaveBeenCalled();
+  });
+
+  it("removes a queued pull request from the merge queue after the user confirms", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.repo.capabilities.merge_queue_mutation = true;
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+    detail.merge_queue = {
+      position: 2,
+      state: "awaiting_checks",
+      enqueued_at: "2026-05-01T12:00:00Z",
+      observed_at: "2026-05-01T12:04:00Z",
+    };
+
+    const { detailStore } = renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+
+    const inQueue = await screen.findByRole<HTMLButtonElement>("button", { name: "In merge queue" });
+    expect(inQueue.disabled).toBe(false);
+    expect(inQueue.title).toContain("Added ");
+    expect(screen.queryByRole("button", { name: "Add to merge queue" })).toBeNull();
+    expect(screen.getByText("#2 in queue")).toBeTruthy();
+
+    await fireEvent.click(inQueue);
+    const confirm = screen.getByRole("dialog", { name: "Remove from merge queue?" });
+    await fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
+    expect(detailStore.dequeuePull).not.toHaveBeenCalled();
+    expect(screen.queryByRole("dialog", { name: "Remove from merge queue?" })).toBeNull();
+
+    await fireEvent.click(inQueue);
+    await fireEvent.click(
+      within(screen.getByRole("dialog", { name: "Remove from merge queue?" })).getByRole("button", { name: "Remove" }),
+    );
+    expect(detailStore.dequeuePull).toHaveBeenCalledTimes(1);
+    expect(detailStore.dequeuePull.mock.calls[0]?.[1]).toBe(detail.merge_request.Number);
+  });
+
+  it("keeps the in-queue merge action disabled where the provider cannot dequeue", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.repo.capabilities.merge_queue_mutation = false;
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+    detail.merge_queue = {
+      position: 2,
+      state: "awaiting_checks",
+      enqueued_at: "2026-05-01T12:00:00Z",
+      observed_at: "2026-05-01T12:04:00Z",
+    };
+
+    renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+
+    const inQueue = await screen.findByRole<HTMLButtonElement>("button", { name: "In merge queue" });
+    expect(inQueue.disabled).toBe(true);
+  });
+
+  it.each([
+    { queue: "a queued entry", state: "queued" },
+    { queue: "a stacked entry the queue reports as unmergeable", state: "unmergeable" },
+  ])("labels the pull request state Queued for $queue, as the provider's header does", async ({ state }) => {
+    const detail = pullDetail();
+    detail.merge_queue_target = { branch: "feature/base", merge_method: "squash" };
+    detail.merge_queue = {
+      position: 2,
+      state,
+      enqueued_at: "2026-05-01T12:00:00Z",
+      observed_at: "2026-05-01T12:04:00Z",
+    };
+
+    const { container } = renderPullDetail(detail);
+
+    await screen.findByText("#2 in queue");
+    const chipTexts = [...container.querySelectorAll(".chips-row .kit-chip")].map((chip) => chip.textContent?.trim());
+    expect(chipTexts).toContain("Queued");
+    expect(chipTexts).not.toContain("Open");
+    expect(container.querySelector(".chips-row .kit-chip--tone-danger")).toBeNull();
+  });
+
+  it("keeps the Open state for a pull request outside the merge queue", async () => {
+    const { container } = renderPullDetail(pullDetail());
+
+    await waitFor(() => {
+      const chipTexts = [...container.querySelectorAll(".chips-row .kit-chip")].map((chip) => chip.textContent?.trim());
+      expect(chipTexts).toContain("Open");
+    });
+  });
+
+  it("keeps a persistent notice with the humanized reason after the merge queue removes the pull request", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+    detail.merge_queue_removal = { removed_at: "2026-05-01T12:00:00Z", reason: "branch_protection_failure" };
+
+    renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+
+    const notice = await screen.findByText(/^Removed from the merge queue /);
+    expect(notice.textContent).toContain(": Branch protection failure.");
+    expect(screen.getByText("Removed from queue")).toBeTruthy();
+    expect((await screen.findByRole<HTMLButtonElement>("button", { name: "Add to merge queue" })).disabled).toBe(false);
+  });
+
+  it("names and links the merge group checks that failed when the queue removed the pull request", async () => {
+    const detail = pullDetail();
+    detail.repo.capabilities.merge_mutation = true;
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+    detail.merge_queue_removal = {
+      removed_at: "2026-05-01T12:00:00Z",
+      reason: "failed_checks",
+      failed_checks: [
+        { name: "unit tests", url: "https://github.com/acme/widget/actions/runs/1/job/3" },
+        { name: "ci/external" },
+      ],
+    };
+
+    renderPullDetail(detail, {
+      AllowSquashMerge: true,
+      AllowMergeCommit: false,
+      AllowRebaseMerge: false,
+      ViewerCanMerge: true,
+    });
+
+    const notice = await screen.findByText(/^Removed from the merge queue /);
+    expect(notice.textContent?.replace(/\s+/g, " ")).toContain(
+      ": Failed checks. Failed in the merge group: unit tests, ci/external.",
+    );
+    const link = screen.getByRole<HTMLAnchorElement>("link", { name: "unit tests" });
+    expect(link.href).toBe("https://github.com/acme/widget/actions/runs/1/job/3");
+    expect(screen.queryByRole("link", { name: "ci/external" })).toBeNull();
+  });
+
+  it("expands the merge queue list when clicking the queue position chip and navigates to another queued PR", async () => {
+    const detail = pullDetail();
+    detail.merge_request.BaseBranch = "main";
+    detail.merge_queue_target = { branch: "main", merge_method: "squash" };
+    detail.merge_queue = {
+      branch: "main",
+      position: 2,
+      state: "awaiting_checks",
+      enqueued_at: "2026-05-01T12:00:00Z",
+      observed_at: "2026-05-01T12:04:00Z",
+    };
+
+    const onStackMemberNavigate = vi.fn(() => true);
+    const runtimeGet = vi.fn(async (path: string) => {
+      if (path === "/pulls") {
+        return {
+          data: [
+            {
+              ...detail.merge_request,
+              ID: 10,
+              Number: 10,
+              Title: "Ahead in queue",
+              URL: "https://github.com/acme/widget/pull/10",
+              repo: detail.repo,
+              merge_queue: {
+                branch: "main",
+                position: 1,
+                state: "mergeable",
+                enqueued_at: "2026-05-01T11:55:00Z",
+                observed_at: "2026-05-01T12:04:00Z",
+              },
+            },
+            {
+              ...detail.merge_request,
+              repo: detail.repo,
+              merge_queue: detail.merge_queue,
+            },
+          ],
+        };
+      }
+      return { data: {} };
+    });
+
+    renderPullDetail(detail, undefined, undefined, {
+      runtimeClient: { GET: runtimeGet } as unknown as GeneratedClient,
+      detailProps: { onStackMemberNavigate },
+    });
+
+    const chip = await screen.findByTestId("merge-queue-chip");
+    expect(chip.textContent?.trim()).toBe("#2 in queue");
+    await fireEvent.click(chip);
+
+    const panel = await screen.findByRole("region", { name: "main merge queue" });
+    const list = await within(panel).findByRole("list", { name: "Queued pull requests" });
+    const rows = within(list).getAllByRole("link");
+    expect(rows.map((row) => row.textContent?.replace(/\s+/g, " ").trim())).toEqual([
+      expect.stringContaining("#10 Ahead in queue"),
+      expect.stringContaining(`#${detail.merge_request.Number} ${detail.merge_request.Title}`),
+    ]);
+    expect(rows[1]?.getAttribute("aria-current")).toBe("true");
+
+    await fireEvent.click(rows[0]!);
+    expect(onStackMemberNavigate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        provider: "github",
+        owner: "acme",
+        name: "widget",
+        number: 10,
+      }),
+    );
   });
 
   it.each(["failure", "failed", "error", "cancelled", "canceled", "timed_out"])(
@@ -2424,7 +4096,7 @@ describe("PullDetail approvals", () => {
         "CI has failed. Merging now will include changes with failing checks.",
       );
       expect(dialog.getByRole("button", { name: "Merge Anyway" })).toBeTruthy();
-      expect(dialog.queryByRole("button", { name: "Merge after CI is complete" })).toBeNull();
+      expect(dialog.queryByRole("button", { name: "Merge after CI" })).toBeNull();
     },
   );
 
@@ -2461,7 +4133,7 @@ describe("PullDetail approvals", () => {
     expect(screen.getByRole("dialog", { name: "Merge Pull Request" })).toBeTruthy();
     // A failed aggregate with a still-running check must not route to deferred
     // merge, since the backend would reject that with a 409.
-    expect(screen.queryByRole("button", { name: "Merge after CI is complete" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Merge after CI" })).toBeNull();
     expect(screen.getByRole("alert").textContent).toContain("CI has failed.");
     expect(screen.getByRole("button", { name: "Merge Anyway" })).toBeTruthy();
   });
@@ -2802,6 +4474,21 @@ describe("PullDetail inline workspace handoff", () => {
       await fireEvent.click(create);
       expect(apiClient.POST).not.toHaveBeenCalled();
     } else {
+      // A devbox create also waits until the page has looked for a workspace
+      // on other machines.
+      expect((create as HTMLButtonElement).disabled).toBe(true);
+      snapshot.resolve({
+        data: {
+          hosts: [
+            {
+              configKey: "devbox:compute-a",
+              kind: "devbox",
+              operationAvailability: { workspaceWrite: { available: true } },
+            },
+          ],
+          workspaces: [],
+        },
+      });
       await waitFor(() => expect((create as HTMLButtonElement).disabled).toBe(false));
       await fireEvent.click(create);
       await waitFor(() =>
@@ -2845,71 +4532,736 @@ describe("PullDetail inline workspace handoff", () => {
     );
   });
 
-  it.each(["pending", "failed"])(
-    "creates on the saved devbox when cached availability is unavailable and directory refresh is %s",
-    async (refresh) => {
-      const snapshot = Promise.withResolvers<unknown>();
-      const apiClient = {
-        GET: vi
-          .fn()
-          .mockResolvedValueOnce({
-            data: {
-              hosts: [
-                {
-                  configKey: "devbox:compute-a",
-                  kind: "devbox",
-                  operationAvailability: {
-                    workspaceWrite: { available: false, unavailableReason: "Devbox is in maintenance" },
-                  },
+  it("creates on the saved devbox when cached availability is unavailable and directory refresh fails", async () => {
+    const snapshot = Promise.withResolvers<unknown>();
+    const apiClient = {
+      GET: vi
+        .fn()
+        .mockResolvedValueOnce({
+          data: {
+            hosts: [
+              {
+                configKey: "devbox:compute-a",
+                kind: "devbox",
+                operationAvailability: {
+                  workspaceWrite: { available: false, unavailableReason: "Devbox is in maintenance" },
                 },
-              ],
-            },
-          })
-          .mockImplementation((path: string) =>
-            path === "/snapshot" ? snapshot.promise : Promise.resolve({ data: {} }),
-          ),
-        POST: vi.fn().mockResolvedValue({ data: { id: "ws-devbox", status: "provisioning" } }),
-      };
-      detailRuntime = makeTestAppRuntime(apiClient);
-      const warm = detailRuntime.runCommand(loadFleetSnapshot(), {
-        operation: "warm workspace directory",
-        safeContext: {},
-        onFailure: () => {},
-      });
-      expect((await warm.exit)._tag).toBe("Success");
+              },
+            ],
+          },
+        })
+        .mockImplementation((path: string) =>
+          path === "/snapshot" ? snapshot.promise : Promise.resolve({ data: {} }),
+        ),
+      POST: vi.fn().mockResolvedValue({ data: { id: "ws-devbox", status: "provisioning" } }),
+    };
+    detailRuntime = makeTestAppRuntime(apiClient);
+    const warm = detailRuntime.runCommand(loadFleetSnapshot(), {
+      operation: "warm workspace directory",
+      safeContext: {},
+      onFailure: () => {},
+    });
+    expect((await warm.exit)._tag).toBe("Success");
 
+    renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "devbox:compute-a",
+    });
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(apiClient.GET.mock.calls.filter(([path]) => path === "/snapshot")).toHaveLength(2));
+    snapshot.reject(new Error("directory unavailable"));
+    await waitFor(() => expect(create.title).toContain("Preferred devbox status unavailable."));
+    expect(create.disabled).toBe(false);
+    await fireEvent.click(create);
+    await waitFor(() =>
+      expect(apiClient.POST).toHaveBeenCalledWith(
+        "/devboxes/{connection_id}/workspaces",
+        expect.objectContaining({
+          params: { path: { connection_id: "compute-a" } },
+          body: {
+            provider: "github",
+            platform_host: "github.com",
+            platform_repo_id: 1001,
+            owner: "acme",
+            name: "widget",
+            mr_number: 1,
+          },
+        }),
+      ),
+    );
+    expect(apiClient.POST).toHaveBeenCalledTimes(1);
+  });
+
+  const hubNode = "a".repeat(32);
+  const buildBNode = "b".repeat(32);
+  function fleetHosts(buildBWrite: { available: boolean; unavailableReason?: string }) {
+    return [
+      {
+        configKey: "c".repeat(32),
+        kind: "self",
+        name: "build-a",
+        baseURL: "https://build-a.example.test",
+        operationAvailability: { workspaceWrite: { available: true } },
+      },
+      {
+        configKey: hubNode,
+        kind: "remote",
+        federationRole: "hub",
+        name: "forge-hub",
+        baseURL: "https://forge-hub.example.test",
+        operationAvailability: { workspaceWrite: { available: true } },
+      },
+      {
+        configKey: buildBNode,
+        kind: "remote",
+        federationRole: "spoke",
+        name: "build-b",
+        baseURL: "https://build-b.example.test",
+        operationAvailability: { workspaceWrite: buildBWrite },
+      },
+    ];
+  }
+
+  it("creates on the fleet member the saved default names by origin", async () => {
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: fleetHosts({ available: true }) } }),
+      POST: vi.fn().mockResolvedValue({ data: { id: "ws-remote", status: "provisioning" } }),
+    };
+    const { navigate } = renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+    });
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+    await fireEvent.click(create);
+    await waitFor(() =>
+      expect(apiClient.POST).toHaveBeenCalledWith(
+        "/fleet/hosts/{host_key}/workspaces",
+        expect.objectContaining({
+          params: { path: { host_key: buildBNode } },
+          body: expect.objectContaining({ owner: "acme", name: "widget", mr_number: 1 }),
+        }),
+      ),
+    );
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/terminal/fleet/${buildBNode}/ws-remote`));
+  });
+
+  it("opens a quick action's workspace on the default fleet member beside the pull request", async () => {
+    const controller = createTestController("split");
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: fleetHosts({ available: true }) } }),
+      POST: vi.fn(async (path: string) =>
+        path === "/fleet/hosts/{host_key}/workspaces"
+          ? { data: { id: "ws-remote", status: "provisioning" } }
+          : { data: { session: { key: "runtime-1" }, initial_message: { state: "delivered" } } },
+      ),
+    };
+    const { navigate, settings } = renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      inlineWorkspace: controller,
+      defaultExecutionTarget: "https://build-b.example.test",
+    });
+    settings.setQuickActions([{ label: "Review", agent: "claude", prompt: "Review this change" }]);
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+
+    await fireEvent.click(screen.getByRole("button", { name: "Quick actions" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }));
+
+    await waitFor(() =>
+      expect(apiClient.POST).toHaveBeenCalledWith(
+        "/fleet/hosts/{host_key}/workspaces/{id}/runtime/agent-handoffs",
+        expect.objectContaining({
+          params: { path: { host_key: buildBNode, id: "ws-remote" } },
+          body: expect.objectContaining({ target_key: "claude", message: "Review this change" }),
+        }),
+      ),
+    );
+    expect(controller.recordCreated).toHaveBeenCalledWith(identity, {
+      id: "ws-remote",
+      status: "provisioning",
+      hostKey: buildBNode,
+      hostLabel: "build-b",
+    });
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("launches in a linked remote workspace, and asks its machine again when its setup failed since", async () => {
+    // The link still says ready; only the devbox knows its setup failed since.
+    const controller = {
+      ...createTestController("split"),
+      effectiveWorkspaceRef: () => ({ id: "ws-remote", status: "ready", hostKey: "devbox:compute-a" }),
+    };
+    const posts: string[] = [];
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: [] } }),
+      POST: vi.fn(async (path: string) => {
+        posts.push(path);
+        if (path === "/devboxes/{connection_id}/workspaces") {
+          return { data: { id: "ws-remote", status: "error", reused: true } };
+        }
+        if (path === "/devboxes/{connection_id}/workspaces/{id}/retry") return { data: { id: "ws-remote" } };
+        // The first handoff finds the setup failure; the one after the retry runs.
+        if (posts.filter((posted) => posted === path).length === 1) {
+          return {
+            error: { status: 409, code: "conflict", title: "Conflict", detail: "workspace setup failed: clone failed" },
+            response: new Response(null, { status: 409 }),
+          };
+        }
+        return { data: { session: { key: "runtime-1" }, initial_message: { state: "delivered" } } };
+      }),
+    };
+    const { settings, navigate } = renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      inlineWorkspace: controller,
+    });
+    // This machine lacks the agent; the devbox validates its own.
+    settings.setLaunchTargets([]);
+    settings.setQuickActions([{ label: "Review", agent: "claude", prompt: "Review this change" }]);
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Quick actions" }));
+    const review = screen.getByRole("menuitem", { name: /Review/ });
+    expect(review.hasAttribute("disabled")).toBe(false);
+    await fireEvent.click(review);
+
+    await waitFor(() =>
+      expect(posts).toEqual([
+        "/devboxes/{connection_id}/workspaces/{id}/runtime/agent-handoffs",
+        "/devboxes/{connection_id}/workspaces",
+        "/devboxes/{connection_id}/workspaces/{id}/retry",
+        "/devboxes/{connection_id}/workspaces/{id}/runtime/agent-handoffs",
+      ]),
+    );
+    // The recovered action reports no failure.
+    expect(getFlashes()).toEqual([]);
+    expect(controller.revealWorkspace).toHaveBeenCalled();
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("offers a linked remote workspace's own agents in the header launch menu", async () => {
+    const controller = {
+      ...createTestController("split"),
+      effectiveWorkspaceRef: () => ({ id: "ws-remote", status: "ready", hostKey: "devbox:compute-a" }),
+      launchTargets: () => [{ key: "devbox-agent", label: "Devbox Agent", kind: "agent" as const, available: true }],
+    };
+    const { settings } = renderPullDetail(pullDetail(), undefined, undefined, {
+      hideWorkspaceAction: false,
+      inlineWorkspace: controller,
+    });
+    settings.setLaunchTargets([{ key: "codex", label: "Codex", kind: "agent", available: true }]);
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Launch an agent" }));
+    expect(screen.queryByRole("menuitem", { name: "Codex" })).toBeNull();
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Devbox Agent" }));
+    expect(controller.launchSession).toHaveBeenCalledWith("devbox-agent");
+  });
+
+  it("names an unavailable default and creates on a machine the user picks instead", async () => {
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({
+        data: { hosts: fleetHosts({ available: false, unavailableReason: "Host is offline." }) },
+      }),
+      POST: vi.fn().mockResolvedValue({ data: { id: "ws-hub", status: "provisioning" } }),
+    };
+    renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+    });
+    const notice = within(await screen.findByRole("group", { name: "Create on another machine" }));
+    expect(notice.getByRole("status").textContent).toBe(
+      "Your default machine, build-b, is unavailable: Host is offline.",
+    );
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+    expect(notice.getAllByRole("button").map((button) => button.textContent?.trim())).toEqual([
+      "Create on build-a (this machine)",
+      "Create on forge-hub",
+    ]);
+    await fireEvent.click(notice.getByRole("button", { name: "Create on forge-hub" }));
+    await waitFor(() =>
+      expect(apiClient.POST).toHaveBeenCalledWith(
+        "/fleet/hosts/{host_key}/workspaces",
+        expect.objectContaining({ params: { path: { host_key: hubNode } } }),
+      ),
+    );
+    expect(apiClient.POST).toHaveBeenCalledTimes(1);
+  });
+
+  it("opens a workspace created on another fleet member through the host callback", async () => {
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: fleetHosts({ available: true }) } }),
+      POST: vi.fn().mockResolvedValue({ data: { id: "ws-remote", status: "provisioning" } }),
+    };
+    const onOpenWorkspace = vi.fn();
+    const { navigate } = renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+      onOpenWorkspace,
+    });
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+    await fireEvent.click(create);
+    await waitFor(() => expect(onOpenWorkspace).toHaveBeenCalledWith("ws-remote", buildBNode));
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("opens the replacement once a remote workspace's machine reports it gone, with no pane beside the item", async () => {
+    const posts: string[] = [];
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: fleetHosts({ available: true }) } }),
+      POST: vi.fn(async (path: string, init: { params?: { path?: { id?: string } } }) => {
+        const id = init.params?.path?.id;
+        posts.push(id ? `${path} ${id}` : path);
+        if (path === "/fleet/hosts/{host_key}/workspaces") {
+          return { data: { id: posts.length === 1 ? "ws-remote" : "ws-new", status: "ready" } };
+        }
+        if (id === "ws-remote") {
+          return {
+            error: { status: 404, code: "workspaceNotFound", title: "Not Found", detail: "workspace not found" },
+            response: new Response(null, { status: 404 }),
+          };
+        }
+        return { data: { session: { key: "runtime-1" }, initial_message: { state: "delivered" } } };
+      }),
+    };
+    const onOpenWorkspace = vi.fn();
+    const { settings } = renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+      onOpenWorkspace,
+    });
+    settings.setQuickActions([{ label: "Review", agent: "claude", prompt: "Review this change" }]);
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+    await fireEvent.click(create);
+    await waitFor(() => expect(onOpenWorkspace).toHaveBeenCalledWith("ws-remote", buildBNode));
+    onOpenWorkspace.mockClear();
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Quick actions" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }));
+
+    await waitFor(() => expect(onOpenWorkspace).toHaveBeenCalledExactlyOnceWith("ws-new", buildBNode));
+    await waitFor(() =>
+      expect(posts).toEqual([
+        "/fleet/hosts/{host_key}/workspaces",
+        "/fleet/hosts/{host_key}/workspaces/{id}/runtime/agent-handoffs ws-remote",
+        "/fleet/hosts/{host_key}/workspaces",
+        "/fleet/hosts/{host_key}/workspaces/{id}/runtime/agent-handoffs ws-new",
+      ]),
+    );
+    expect(getFlashes()).toEqual([]);
+  });
+
+  it.each([
+    ["deleting", "This pull request's workspace on build-b is being deleted. Try again once it is gone."],
+    ["deletion_failed", "Workspace deletion on build-b failed. Open Workspaces to retry."],
+  ])("shows recovery guidance for a remote workspace in %s", async (status, message) => {
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: fleetHosts({ available: true }) } }),
+      POST: vi.fn().mockResolvedValue({ data: { id: "ws-going", status } }),
+    };
+    const onOpenWorkspace = vi.fn();
+    renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+      onOpenWorkspace,
+    });
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+    await fireEvent.click(create);
+    await waitFor(() =>
+      expect(getFlashes()).toEqual([
+        expect.objectContaining({
+          tone: "warning",
+          message,
+        }),
+      ]),
+    );
+    expect(onOpenWorkspace).not.toHaveBeenCalled();
+    const detail = pullDetail();
+    expect(
+      createdWorkspaceRef({
+        provider: detail.repo.provider,
+        platformHost: detail.platform_host,
+        owner: detail.repo_owner,
+        name: detail.repo_name,
+        repoPath: detail.repo.repo_path,
+        number: detail.merge_request.Number,
+        itemType: "pull",
+      }),
+    ).toBeNull();
+    expect(screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0]).toBeTruthy();
+  });
+
+  it("enables creation when an unavailable default machine comes back", async () => {
+    let snapshots = 0;
+    const apiClient = {
+      GET: vi.fn(async (path: string) => {
+        if (path !== "/snapshot") return { data: {} };
+        snapshots += 1;
+        return {
+          data: {
+            hosts: fleetHosts(
+              snapshots === 1 ? { available: false, unavailableReason: "Host is offline." } : { available: true },
+            ),
+          },
+        };
+      }),
+      POST: vi.fn(),
+    };
+    let notify: ((event: { type: "open" }) => void) | undefined;
+    renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+      subscribeWorkspaceEvents: (subscriber) => {
+        notify = subscriber;
+        return () => undefined;
+      },
+    });
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await screen.findByRole("group", { name: "Create on another machine" });
+    expect(create.disabled).toBe(true);
+    await waitFor(() => expect(notify).toBeDefined());
+    notify!({ type: "open" });
+    await waitFor(() => expect(create.disabled).toBe(false));
+    expect(screen.queryByRole("group", { name: "Create on another machine" })).toBeNull();
+  });
+
+  it("offers other machines when the saved devbox cannot take the repository", async () => {
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: fleetHosts({ available: true }) } }),
+      POST: vi.fn(),
+    };
+    const detail = pullDetail();
+    detail.repo.platform_host = "ghe.example.com";
+    detail.platform_host = "ghe.example.com";
+    renderPullDetail(detail, undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "devbox:compute-a",
+      detailProps: { platformHost: "ghe.example.com" },
+    });
+    const notice = within(await screen.findByRole("group", { name: "Create on another machine" }));
+    expect(notice.getAllByRole("button").map((button) => button.textContent?.trim())).toEqual([
+      "Create on build-a (this machine)",
+      "Create on forge-hub",
+      "Create on build-b",
+    ]);
+  });
+
+  it("opens the workspace another fleet member runs for the pull request", async () => {
+    const fleetWorkspace = (id: string, number: number) => ({
+      id,
+      status: "ready",
+      fleet_host_key: buildBNode,
+      item_type: "pull_request",
+      item_number: number,
+      platform_host: "github.com",
+      repo_owner: "acme",
+      repo_name: "widget",
+      repo: {
+        provider: "github",
+        platform_host: "github.com",
+        platform_repo_id: 1001,
+        owner: "acme",
+        name: "widget",
+        repo_path: "acme/widget",
+      },
+    });
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({
+        data: {
+          hosts: fleetHosts({ available: true }),
+          workspaces: [fleetWorkspace("ws-other-pr", 2), fleetWorkspace("ws-remote", 1)],
+        },
+      }),
+      POST: vi.fn(),
+    };
+    const onOpenWorkspace = vi.fn();
+    // This machine has no workspace for the pull request and no default machine.
+    renderPullDetail(pullDetail(), undefined, apiClient, { hideWorkspaceAction: false, onOpenWorkspace });
+
+    const open = (await screen.findAllByRole("button", { name: "Open Workspace", exact: true }))[0]!;
+    expect(screen.queryByRole("button", { name: "Create Workspace", exact: true })).toBeNull();
+    await fireEvent.click(open);
+    expect(onOpenWorkspace).toHaveBeenCalledWith("ws-remote", buildBNode);
+    expect(apiClient.POST).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["this machine", undefined],
+    // A node ID is sent before the snapshot names its machine, so this default
+    // is ready while the lookup is still running.
+    ["another fleet member", buildBNode],
+  ])("holds Create Workspace on %s until it has looked for one on other machines", async (_label, target) => {
+    const snapshot = Promise.withResolvers<unknown>();
+    const apiClient = { GET: vi.fn(() => snapshot.promise), POST: vi.fn() };
+    renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      ...(target ? { defaultExecutionTarget: target } : {}),
+    });
+
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    expect(create.disabled).toBe(true);
+    expect(create.getAttribute("title")).toBe("Checking other machines for a workspace.");
+    snapshot.resolve({ data: { hosts: fleetHosts({ available: true }), workspaces: [] } });
+    await waitFor(() => expect(create.disabled).toBe(false));
+  });
+
+  it("lets the surface beside the pull request claim the workspace another fleet member runs", async () => {
+    workspaceHost.resetWorkspaceHostForTest();
+    onTestFinished(workspaceHost.resetWorkspaceHostForTest);
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({
+        data: {
+          hosts: fleetHosts({ available: true }),
+          workspaces: [
+            {
+              id: "ws-remote",
+              status: "ready",
+              fleet_host_key: buildBNode,
+              item_type: "pull_request",
+              item_number: 1,
+              platform_host: "github.com",
+              repo_owner: "acme",
+              repo_name: "widget",
+              repo: {
+                provider: "github",
+                platform_host: "github.com",
+                platform_repo_id: 1001,
+                owner: "acme",
+                name: "widget",
+                repo_path: "acme/widget",
+              },
+            },
+          ],
+        },
+      }),
+      POST: vi.fn(),
+    };
+    const controller = workspaceHost.getInlineWorkspaceController("prs");
+    const identity = {
+      provider: "github",
+      platformHost: "github.com",
+      owner: "acme",
+      name: "widget",
+      repoPath: "acme/widget",
+      number: 1,
+      itemType: "pull",
+    };
+    // A fresh page: this machine has no workspace for the pull request and
+    // nothing was created in this tab.
+    renderPullDetail(pullDetail(), undefined, apiClient, { hideWorkspaceAction: false, inlineWorkspace: controller });
+
+    expect((await screen.findAllByRole("button", { name: "Focus Terminal", exact: true })).length).toBeGreaterThan(0);
+    // The surface claims from the controller with the detail's own workspace,
+    // which names none here.
+    expect(controller.effectiveWorkspaceRef(identity, null)).toMatchObject({ id: "ws-remote", hostKey: buildBNode });
+  });
+
+  it("opens the existing workspace on the default fleet member instead of failing a repeat create", async () => {
+    const fleetWorkspace = (id: string, number: number) => ({
+      id,
+      status: "ready",
+      fleet_host_key: buildBNode,
+      item_type: "pull_request",
+      item_number: number,
+      platform_host: "github.com",
+      repo_owner: "acme",
+      repo_name: "widget",
+      repo: {
+        provider: "github",
+        platform_host: "github.com",
+        platform_repo_id: 1001,
+        owner: "acme",
+        name: "widget",
+        repo_path: "acme/widget",
+      },
+    });
+    // Another tab created the workspace after this page looked for one.
+    let posted = false;
+    const apiClient = {
+      GET: vi.fn(async () => ({
+        data: {
+          hosts: fleetHosts({ available: true }),
+          workspaces: posted
+            ? [fleetWorkspace("ws-other-pr", 2), fleetWorkspace("ws-existing", 1)]
+            : [fleetWorkspace("ws-other-pr", 2)],
+        },
+      })),
+      POST: vi.fn(async () => {
+        posted = true;
+        return {
+          error: {
+            type: "about:blank",
+            title: "Conflict",
+            status: 409,
+            code: "workspaceAlreadyExists",
+            detail: "workspace already exists for this MR",
+          },
+          response: new Response(null, { status: 409 }),
+        };
+      }),
+    };
+    const { navigate } = renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+    });
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+    await fireEvent.click(create);
+    await waitFor(() => expect(navigate).toHaveBeenCalledWith(`/terminal/fleet/${buildBNode}/ws-existing`));
+    expect(getFlashes()).toEqual([]);
+  });
+
+  it.each([
+    ["a new workspace", false, "create"],
+    ["the workspace that already exists", true, "existing"],
+  ] as const)(
+    "asks for the agent chosen at create in %s on the default fleet member",
+    async (_label, exists, origin) => {
+      // The existing workspace was created elsewhere after this page loaded.
+      let posted = false;
+      const apiClient = {
+        GET: vi.fn(async () => ({
+          data: {
+            hosts: fleetHosts({ available: true }),
+            workspaces: !(exists && posted)
+              ? []
+              : [
+                  {
+                    id: "ws-existing",
+                    status: "ready",
+                    fleet_host_key: buildBNode,
+                    item_type: "pull_request",
+                    item_number: 1,
+                    platform_host: "github.com",
+                    repo_owner: "acme",
+                    repo_name: "widget",
+                    repo: {
+                      provider: "github",
+                      platform_host: "github.com",
+                      platform_repo_id: 1001,
+                      owner: "acme",
+                      name: "widget",
+                      repo_path: "acme/widget",
+                    },
+                  },
+                ],
+          },
+        })),
+        POST: vi.fn(async () => {
+          posted = true;
+          return exists
+            ? {
+                error: { type: "about:blank", title: "Conflict", status: 409, code: "workspaceAlreadyExists" },
+                response: new Response(null, { status: 409 }),
+              }
+            : { data: { id: "ws-new", status: "creating" } };
+        }),
+      };
       renderPullDetail(pullDetail(), undefined, apiClient, {
         hideWorkspaceAction: false,
-        defaultExecutionTarget: "devbox:compute-a",
+        defaultExecutionTarget: "https://build-b.example.test",
       });
-      const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
-      await waitFor(() => expect(apiClient.GET.mock.calls.filter(([path]) => path === "/snapshot")).toHaveLength(2));
-      if (refresh === "failed") {
-        snapshot.reject(new Error("directory unavailable"));
-        await waitFor(() => expect(create.title).toContain("Preferred devbox status unavailable."));
-      }
-      expect(create.disabled).toBe(false);
-      await fireEvent.click(create);
+      const options = screen.getAllByRole("button", { name: "Create Workspace options" })[0] as HTMLButtonElement;
+      await waitFor(() => expect(options.disabled).toBe(false));
+      await fireEvent.click(options);
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Codex" }));
+      const workspaceId = exists ? "ws-existing" : "ws-new";
       await waitFor(() =>
-        expect(apiClient.POST).toHaveBeenCalledWith(
-          "/devboxes/{connection_id}/workspaces",
-          expect.objectContaining({
-            params: { path: { connection_id: "compute-a" } },
-            body: {
-              provider: "github",
-              platform_host: "github.com",
-              platform_repo_id: 1001,
-              owner: "acme",
-              name: "widget",
-              mr_number: 1,
-            },
-          }),
-        ),
+        expect(pendingWorkspaceLaunch(workspaceId, buildBNode)).toMatchObject({ targetKey: "codex", origin }),
       );
-      expect(apiClient.POST).toHaveBeenCalledTimes(1);
-      snapshot.resolve({ data: { hosts: [] } });
     },
   );
+
+  it("keeps rechecking after a failed read when the saved devbox cannot take the repository", async () => {
+    let snapshots = 0;
+    const apiClient = {
+      GET: vi.fn(async (path: string) => {
+        if (path !== "/snapshot") return { data: {} };
+        snapshots += 1;
+        if (snapshots === 1) throw new Error("directory unavailable");
+        return { data: { hosts: fleetHosts({ available: true }) } };
+      }),
+      POST: vi.fn(),
+    };
+    let notify: ((event: { type: "open" }) => void) | undefined;
+    const detail = pullDetail();
+    detail.repo.platform_host = "ghe.example.com";
+    detail.platform_host = "ghe.example.com";
+    renderPullDetail(detail, undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "devbox:compute-a",
+      detailProps: { platformHost: "ghe.example.com" },
+      subscribeWorkspaceEvents: (subscriber) => {
+        notify = subscriber;
+        return () => undefined;
+      },
+    });
+    await waitFor(() => expect(notify).toBeDefined());
+    expect(screen.queryByRole("group", { name: "Create on another machine" })).toBeNull();
+    notify!({ type: "open" });
+    expect(await screen.findByRole("group", { name: "Create on another machine" })).toBeTruthy();
+  });
+
+  it("offers other machines after a create fails because the default went offline", async () => {
+    let offline = false;
+    const apiClient = {
+      GET: vi.fn(async (path: string) =>
+        path === "/snapshot"
+          ? {
+              data: {
+                hosts: fleetHosts(
+                  offline ? { available: false, unavailableReason: "Host is offline." } : { available: true },
+                ),
+              },
+            }
+          : { data: {} },
+      ),
+      POST: vi.fn(async () => {
+        offline = true;
+        return {
+          error: {
+            type: "about:blank",
+            title: "Bad Gateway",
+            status: 502,
+            code: "upstreamError",
+            detail: "host offline",
+          },
+          response: new Response(null, { status: 502 }),
+        };
+      }),
+    };
+    renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+    });
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+    expect(screen.queryByRole("group", { name: "Create on another machine" })).toBeNull();
+    await fireEvent.click(create);
+    const notice = within(await screen.findByRole("group", { name: "Create on another machine" }));
+    expect(notice.getByRole("status").textContent).toBe(
+      "Your default machine, build-b, is unavailable: Host is offline.",
+    );
+    expect(create.disabled).toBe(true);
+  });
+
+  it("leaves agent checks for a quick action on another machine to that machine", async () => {
+    const apiClient = {
+      GET: vi.fn().mockResolvedValue({ data: { hosts: fleetHosts({ available: true }) } }),
+      POST: vi.fn(),
+    };
+    const { settings } = renderPullDetail(pullDetail(), undefined, apiClient, {
+      hideWorkspaceAction: false,
+      defaultExecutionTarget: "https://build-b.example.test",
+    });
+    settings.setQuickActions([{ label: "Review", agent: "claude", prompt: "Review this change" }]);
+    const create = screen.getAllByRole("button", { name: "Create Workspace", exact: true })[0] as HTMLButtonElement;
+    await waitFor(() => expect(create.disabled).toBe(false));
+    await fireEvent.click(screen.getByRole("button", { name: "Quick actions" }));
+    expect((screen.getByRole("menuitem", { name: /Review/ }) as HTMLButtonElement).disabled).toBe(false);
+  });
 
   function deferredWorkspaceApiClient() {
     let resolvePost!: (value: { data?: { id: string; status: string; created?: boolean } }) => void;
@@ -3036,6 +5388,36 @@ describe("PullDetail inline workspace handoff", () => {
     await vi.waitFor(() => expect(apiClient.POST).toHaveBeenCalled());
   });
 
+  it.each(["create", "agent", "quick action"])("reports rejected creation only for launches: %s", async (intent) => {
+    const apiClient = {
+      GET: vi.fn(async () => ({ data: {} })),
+      POST: vi.fn().mockResolvedValue({ error: { status: 403, title: "Create denied" } }),
+    };
+    const { settings } = renderPullDetail(pullDetail(), undefined, apiClient, { hideWorkspaceAction: false });
+    await waitForWorkspaceLookup();
+    settings.setQuickActions([{ label: "Review", agent: "codex", prompt: "Review this change" }]);
+    const telemetry = vi.fn();
+    await startTestTelemetry(detailRuntime!, (event) => telemetry(event)).ready;
+    if (intent === "agent") {
+      await fireEvent.click(screen.getAllByRole("button", { name: "Create Workspace options" })[0]!);
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Codex" }));
+    } else if (intent === "quick action") {
+      await fireEvent.click(screen.getByRole("button", { name: "Quick actions" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: /Review/ }));
+    } else await fireEvent.click(screen.getAllByRole("button", { name: "Create Workspace" })[0]!);
+    await waitFor(() =>
+      expect(getFlashes()).toEqual(expect.arrayContaining([expect.objectContaining({ message: "Create denied" })])),
+    );
+    if (intent === "create") expect(telemetry).not.toHaveBeenCalled();
+    else
+      await waitFor(() =>
+        expect(telemetry).toHaveBeenCalledExactlyOnceWith({
+          event: "error_shown",
+          properties: { surface: "web", kind: "workspace_opened" },
+        }),
+      );
+  });
+
   it("keeps the primary workspace create action launch-free", async () => {
     const { apiClient, resolvePost } = deferredWorkspaceApiClient();
     const { navigate } = renderPullDetail(pullDetail(), undefined, apiClient, {
@@ -3071,6 +5453,7 @@ describe("PullDetail inline workspace handoff", () => {
     const { navigate } = renderPullDetail(pullDetail(), undefined, apiClient, {
       hideWorkspaceAction: false,
     });
+    await waitForWorkspaceLookup();
 
     await fireEvent.click(
       screen.getAllByRole("button", {
@@ -3085,28 +5468,41 @@ describe("PullDetail inline workspace handoff", () => {
     expect(discardWorkspaceLaunch("ws-new", undefined)).toBe("codex");
   });
 
-  it("runs a quick action: creates the workspace, then hands the prompt to the agent", async () => {
-    const rebase = { label: "Rebase", agent: "codex", prompt: "rebase this pull request onto main" };
+  it("retains an ACP quick-action handoff for the workspace view after creation", async () => {
+    const controller = createTestController("split");
+    const telemetry = vi.fn();
+    const rebase = { label: "Rebase", agent: "chat", prompt: "rebase this pull request onto main" };
+    const session: RuntimeSession = {
+      key: "runtime-1",
+      workspace_id: "ws-new",
+      target_key: "chat",
+      label: "Chat agent",
+      kind: "acp",
+      display_region: "workflow",
+      status: "running",
+      created_at: "2026-10-01T00:00:00Z",
+    };
+    const handoff = Promise.withResolvers<{ data: { session: RuntimeSession; initial_message: { state: string } } }>();
     const posts: Array<{ path: string; options: Record<string, unknown> | undefined }> = [];
     const apiClient = {
       GET: vi.fn(async () => ({ data: {} })),
       POST: vi.fn(async (path: string, options?: Record<string, unknown>) => {
         posts.push({ path, options });
         if (path === "/workspaces") return { data: { id: "ws-new", status: "creating", created: true } };
-        return {
-          data: {
-            session: { key: "runtime-1", target_key: "codex" },
-            initial_message: { state: "delivered", target_key: "codex", message_bytes: 34 },
-          },
-        };
+        return handoff.promise;
       }),
     };
     const { navigate, settings } = renderPullDetail(pullDetail(), undefined, apiClient, {
       hideWorkspaceAction: false,
+      inlineWorkspace: controller,
     });
+    await waitForWorkspaceLookup();
+    settings.setLaunchTargets([{ key: "chat", label: "Chat agent", kind: "acp", available: true }]);
+    startTestTelemetry(detailRuntime!, (event) => telemetry(event));
     settings.setQuickActions([rebase]);
 
     await fireEvent.click(await screen.findByRole("button", { name: "Quick actions" }));
+    expect(screen.getByRole("menuitem", { name: /Rebase/ }).hasAttribute("disabled")).toBe(false);
     await fireEvent.click(screen.getByRole("menuitem", { name: /Rebase/ }));
 
     await waitFor(() => expect(posts).toHaveLength(2));
@@ -3114,11 +5510,22 @@ describe("PullDetail inline workspace handoff", () => {
     expect(posts[1]!.path).toBe("/workspaces/{id}/runtime/agent-handoffs");
     expect(posts[1]!.options).toMatchObject({
       params: { path: { id: "ws-new" } },
-      body: { target_key: "codex", message: "rebase this pull request onto main" },
+      body: { target_key: "chat", message: "rebase this pull request onto main" },
     });
-    await waitFor(() => expect(navigate).toHaveBeenCalledWith("/terminal/ws-new"));
+    await waitFor(() => expect(controller.recordCreated).toHaveBeenCalled());
+    expect(navigate).not.toHaveBeenCalledWith("/terminal/ws-new");
+    await waitFor(() =>
+      expect(telemetry).toHaveBeenCalledExactlyOnceWith({
+        event: "workspace_opened",
+        properties: { item_type: "pull_request", surface: "web" },
+      }),
+    );
     // A quick action never queues a frontend launch; the server owns it.
     expect(discardWorkspaceLaunch("ws-new", undefined)).toBeNull();
+    expect(quickActionLaunches.get("ws-new")).toMatchObject({ targetKey: "chat" });
+    expect(quickActionLaunches.get("ws-new")?.session).toBeUndefined();
+    handoff.resolve({ data: { session, initial_message: { state: "delivered" } } });
+    await waitFor(() => expect(quickActionLaunches.get("ws-new")?.session).toEqual(session));
     expect(getFlashes()).toEqual([]);
   });
 
@@ -3139,6 +5546,7 @@ describe("PullDetail inline workspace handoff", () => {
       }),
     };
     const { settings } = renderPullDetail(pullDetail(), undefined, apiClient, { hideWorkspaceAction: false });
+    await waitForWorkspaceLookup();
     settings.setQuickActions([{ label: "Rebase", agent: "codex", prompt: "rebase this" }]);
 
     await fireEvent.click(await screen.findByRole("button", { name: "Quick actions" }));
@@ -3172,6 +5580,7 @@ describe("PullDetail inline workspace handoff", () => {
       }),
     };
     const { settings } = renderPullDetail(pullDetail(), undefined, apiClient, { hideWorkspaceAction: false });
+    await waitForWorkspaceLookup();
     settings.setQuickActions([{ label: "Rebase", agent: "codex", prompt: "rebase this" }]);
 
     await fireEvent.click(await screen.findByRole("button", { name: "Quick actions" }));
@@ -3340,6 +5749,62 @@ describe("PullDetail inline workspace handoff", () => {
     expect(navigate).not.toHaveBeenCalled();
   });
 
+  it("runs quick actions and agent launches in the pull request's existing workspace", async () => {
+    const detail = pullDetail();
+    detail.workspace = { id: "ws-1", status: "ready" };
+    const controller = createTestController("split");
+    controller.effectiveWorkspaceRef = vi.fn((_identity, envelopeRef) => envelopeRef ?? null);
+    const posts: Array<{ path: string; options: Record<string, unknown> | undefined }> = [];
+    const apiClient = {
+      GET: vi.fn(async () => ({ data: {} })),
+      POST: vi.fn(async (path: string, options?: Record<string, unknown>) => {
+        posts.push({ path, options });
+        return { data: { session: { key: "runtime-1" }, initial_message: { state: "delivered" } } };
+      }),
+    };
+    const { settings } = renderPullDetail(detail, undefined, apiClient, {
+      hideWorkspaceAction: false,
+      inlineWorkspace: controller,
+    });
+    settings.setLaunchTargets([{ key: "codex", label: "Codex", kind: "agent", available: true }]);
+    settings.setQuickActions([{ label: "Rebase", agent: "codex", prompt: "rebase this pull request onto main" }]);
+
+    await fireEvent.click(await screen.findByRole("button", { name: "Quick actions" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: /Rebase/ }));
+
+    await waitFor(() => expect(posts).toHaveLength(1));
+    expect(posts[0]).toMatchObject({
+      path: "/workspaces/{id}/runtime/agent-handoffs",
+      options: {
+        params: { path: { id: "ws-1" } },
+        body: { target_key: "codex", message: "rebase this pull request onto main" },
+      },
+    });
+    expect(controller.revealWorkspace).toHaveBeenCalled();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Launch an agent" }));
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Codex" }));
+    expect(controller.launchSession).toHaveBeenCalledWith("codex");
+    expect(posts).toHaveLength(1);
+  });
+
+  it("holds the header agent menu while a session starts, leaving quick actions usable", async () => {
+    const detail = pullDetail();
+    detail.workspace = { id: "ws-1", status: "ready" };
+    const controller = createTestController("split");
+    controller.effectiveWorkspaceRef = vi.fn((_identity, envelopeRef) => envelopeRef ?? null);
+    controller.sessionLaunching = () => true;
+    const { settings } = renderPullDetail(detail, undefined, undefined, {
+      hideWorkspaceAction: false,
+      inlineWorkspace: controller,
+    });
+    settings.setLaunchTargets([{ key: "codex", label: "Codex", kind: "agent", available: true }]);
+    settings.setQuickActions([{ label: "Rebase", agent: "codex", prompt: "rebase this pull request onto main" }]);
+
+    expect((await screen.findByRole("button", { name: "Quick actions" })).hasAttribute("disabled")).toBe(false);
+    expect(screen.getByRole("button", { name: "Launch an agent" }).hasAttribute("disabled")).toBe(true);
+  });
+
   it.each(["deleting", "deletion_failed"])(
     "routes an inline %s workspace to recovery instead of opening its runtime",
     async (status) => {
@@ -3375,7 +5840,6 @@ describe("PullDetail inline workspace handoff", () => {
     expect(within(grid).getByRole("button", { name: "Close" })).toBeTruthy();
     expect(document.querySelector(".actions-menu-trigger")).toBeNull();
     expect(document.querySelector(".actions-row--measure")).toBeNull();
-    expect(document.querySelector(".kanban-select")).toBeNull();
     expect(screen.getAllByRole("button", { name: "Open Workspace" })).toHaveLength(1);
 
     await fireEvent.click(within(grid).getByRole("button", { name: "Open Workspace" }));

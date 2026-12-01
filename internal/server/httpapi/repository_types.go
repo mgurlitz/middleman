@@ -18,13 +18,17 @@ type ProviderCapabilitiesResponse struct {
 	ReadWorkflowRuns            bool     `json:"read_workflow_runs"`
 	ReadLabels                  bool     `json:"read_labels"`
 	ReadMarkdownImages          bool     `json:"read_markdown_images"`
+	ReadMarkdownMedia           bool     `json:"read_markdown_media"`
 	ReadAuthenticatedUser       bool     `json:"read_authenticated_user"`
 	CommentMutation             bool     `json:"comment_mutation"`
 	StateMutation               bool     `json:"state_mutation"`
 	MergeMutation               bool     `json:"merge_mutation"`
+	MergeQueueMutation          bool     `json:"merge_queue_mutation"`
+	MergeCredentialRules        bool     `json:"merge_credential_rules"`
 	ReviewMutation              bool     `json:"review_mutation"`
 	WorkflowApproval            bool     `json:"workflow_approval"`
 	WorkflowDispatch            bool     `json:"workflow_dispatch"`
+	UpdateBranch                bool     `json:"update_branch"`
 	ReadyForReview              bool     `json:"ready_for_review"`
 	DraftMutation               bool     `json:"draft_mutation"`
 	IssueMutation               bool     `json:"issue_mutation"`
@@ -54,6 +58,7 @@ type RepoOperations struct {
 	MergePR               OperationAvailability `json:"merge_pr"`
 	ClosePR               OperationAvailability `json:"close_pr"`
 	ReopenPR              OperationAvailability `json:"reopen_pr"`
+	UpdateBranch          OperationAvailability `json:"update_branch"`
 	MarkReadyForReview    OperationAvailability `json:"mark_ready_for_review"`
 	MarkDraft             OperationAvailability `json:"mark_draft"`
 	SubmitReview          OperationAvailability `json:"submit_review"`
@@ -79,15 +84,17 @@ type RepoOperations struct {
 // RepoRefResponse describes a repository in API responses. Its JSON
 // encoding is RepoRefResponseJSON.
 type RepoRefResponse struct {
-	Provider      string                       `json:"provider"`
-	PlatformHost  string                       `json:"platform_host"`
-	Key           platform.RepositoryKey       `json:"-" repokey:"platform_repo_id,bitbucket_repository_uuid,omitempty"`
-	RepoPath      string                       `json:"repo_path"`
-	Owner         string                       `json:"owner"`
-	Name          string                       `json:"name"`
-	DefaultBranch string                       `json:"default_branch,omitempty"`
-	Capabilities  ProviderCapabilitiesResponse `json:"capabilities"`
-	Operations    *RepoOperations              `json:"operations,omitempty"`
+	Provider      string                 `json:"provider"`
+	PlatformHost  string                 `json:"platform_host"`
+	Key           platform.RepositoryKey `json:"-" repokey:"platform_repo_id,bitbucket_repository_uuid,omitempty"`
+	RepoPath      string                 `json:"repo_path"`
+	Owner         string                 `json:"owner"`
+	Name          string                 `json:"name"`
+	DefaultBranch string                 `json:"default_branch,omitempty"`
+	// Private is absent until the provider reports the repository's privacy.
+	Private      *bool                        `json:"private,omitempty"`
+	Capabilities ProviderCapabilitiesResponse `json:"capabilities"`
+	Operations   *RepoOperations              `json:"operations,omitempty"`
 }
 
 func (r RepoRefResponse) MarshalJSON() ([]byte, error) {

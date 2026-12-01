@@ -1,5 +1,5 @@
 import { providerRouteParams, type ProviderRouteRef as APIProviderRouteRef } from "./api/provider-routes.js";
-import type { RepositoryKey } from "./api/repository-key.js";
+import { repositoryKeyFromWire, repositoryKeyToWire, type RepositoryKey } from "./api/repository-key.js";
 
 export type RepositoryRouteRef = {
   provider: string;
@@ -67,15 +67,36 @@ export function buildProviderIssueRoute(ref: ProviderRouteRef & { number: number
 }
 
 export function buildFocusPullRequestRoute(ref: PullRequestRouteRef): string {
-  return `/focus${buildProviderPullRequestRoute(providerRouteRef(ref))}`;
+  return withRepositoryKey(`/focus${buildProviderPullRequestRoute(providerRouteRef(ref))}`, ref.repositoryKey);
 }
 
 export function buildFocusPullRequestFilesRoute(ref: PullRequestRouteRef): string {
-  return `/focus${buildProviderPullRequestFilesRoute(providerRouteRef(ref))}`;
+  return withRepositoryKey(`/focus${buildProviderPullRequestFilesRoute(providerRouteRef(ref))}`, ref.repositoryKey);
 }
 
 export function buildFocusIssueRoute(ref: IssueRouteRef): string {
-  return `/focus${buildProviderIssueRoute(providerRouteRef(ref))}`;
+  return withRepositoryKey(`/focus${buildProviderIssueRoute(providerRouteRef(ref))}`, ref.repositoryKey);
+}
+
+// Owner/name is a mutable route that another repository can take over. A
+// focus detail opened from a row with verified identity carries that identity,
+// so the detail rejects a replacement repository's same-number item.
+function withRepositoryKey(path: string, repositoryKey: RepositoryKey | undefined): string {
+  const params = repositoryKeyQuery(repositoryKey);
+  return params.size > 0 ? `${path}?${params.toString()}` : path;
+}
+
+function repositoryKeyQuery(repositoryKey: RepositoryKey | undefined): URLSearchParams {
+  const params = new URLSearchParams();
+  for (const [field, value] of Object.entries(repositoryKeyToWire(repositoryKey))) params.set(field, String(value));
+  return params;
+}
+
+export function parseRepositoryKeyQuery(params: URLSearchParams): RepositoryKey | undefined {
+  return repositoryKeyFromWire({
+    platform_repo_id: Number(params.get("platform_repo_id")),
+    bitbucket_repository_uuid: params.get("bitbucket_repository_uuid"),
+  });
 }
 
 export function buildFocusListRoute(ref: FocusListRouteRef): string {
@@ -131,7 +152,7 @@ function providerRouteRef(ref: NumberedRouteItemRef): ProviderRouteRef & { numbe
   };
 }
 
-function providerItemPath(kind: "pulls" | "issues", ref: ProviderRouteRef & { number: number }): string {
+function providerItemPath(kind: "pulls" | "issues" | "queues", ref: ProviderRouteRef & { number: number }): string {
   const routeRef = providerRouteParts(ref);
   const encodedProvider = encodeURIComponent(routeRef.provider);
   const encodedOwner = encodeURIComponent(routeRef.owner);
@@ -158,4 +179,63 @@ function providerRouteParts(ref: ProviderRouteRef): ReturnType<typeof providerRo
     name,
     repoPath,
   } satisfies APIProviderRouteRef);
+}
+
+export type WorklistDetailTab = "conversation" | "files";
+
+export type WorklistItemSelection = RoutedItemRef & { detailTab: WorklistDetailTab };
+
+export function buildMergeQueuesRoute(): string {
+  return "/queues";
+}
+
+/** A pull request opened beside the merge queues. */
+export function buildMergeQueuePullRoute(ref: PullRequestRouteRef, tab?: "files"): string {
+  const path = providerItemPath("queues", providerRouteRef(ref));
+  return tab === "files" ? `${path}/files` : path;
+}
+
+export function buildWorklistsRoute(): string {
+  return "/worklists";
+}
+
+export function buildWorklistRoute(worklistId: number, selected?: WorklistItemSelection | null): string {
+  const route = `/worklists/${encodeURIComponent(worklistId.toString())}`;
+  if (!selected) return route;
+  const params = new URLSearchParams();
+  params.set("selected", `${selected.itemType}:${selected.number}`);
+  params.set("provider", selected.provider);
+  if (selected.platformHost) params.set("platform_host", selected.platformHost);
+  params.set("repo_path", selected.repoPath);
+  for (const [field, value] of repositoryKeyQuery(selected.repositoryKey)) params.set(field, value);
+  if (selected.itemType === "pr" && selected.detailTab === "files") params.set("selected_tab", "files");
+  return `${route}?${params.toString()}`;
+}
+
+export function buildMobileWorklistRoute(worklistId?: number): string {
+  return worklistId === undefined ? "/m/worklists" : `/m/worklists/${encodeURIComponent(worklistId.toString())}`;
+}
+
+export function parseWorklistSelection(search: string): WorklistItemSelection | null {
+  const params = new URLSearchParams(search.startsWith("?") ? search.slice(1) : search);
+  const match = params.get("selected")?.match(/^(pr|issue):(\d+)$/);
+  const provider = params.get("provider")?.trim();
+  const repoPath = trimSlashes(params.get("repo_path") ?? "");
+  if (!match || !provider) return null;
+  const parts = repoPath.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  const itemType = match[1] as "pr" | "issue";
+  const platformHost = params.get("platform_host")?.trim();
+  const repositoryKey = parseRepositoryKeyQuery(params);
+  return {
+    itemType,
+    provider,
+    ...(platformHost && { platformHost }),
+    ...(repositoryKey && { repositoryKey }),
+    repoPath,
+    owner: parts.slice(0, -1).join("/"),
+    name: parts[parts.length - 1]!,
+    number: parseInt(match[2]!, 10),
+    detailTab: itemType === "pr" && params.get("selected_tab") === "files" ? "files" : "conversation",
+  };
 }

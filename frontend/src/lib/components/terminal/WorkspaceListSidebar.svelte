@@ -1,4 +1,7 @@
 <script lang="ts">
+  import RepoPrivateIcon from "../shared/RepoPrivateIcon.svelte";
+  import AuthorFilterMenu from "../shared/AuthorFilterMenu.svelte";
+  import { workspaceAuthorOptions, workspaceMatchesAuthor } from "./workspace-author-filter.js";
   import QuerySearchInput from "../shared/QuerySearchInput.svelte";
   import { buildCanonicalProviderItemURL } from "../../utils/item-reference.js";
   import {
@@ -6,24 +9,40 @@
     formatRelativeTime,
     formatTimestamp,
     IconButton,
+    Menu,
+    MenuContent,
+    MenuItem,
+    MenuSeparator,
     StatusDot,
+    type MenuAnchorPoint,
     type StatusDotStatus,
   } from "@kenn-io/kit-ui";
   import PlusIcon from "@lucide/svelte/icons/plus";
   import PencilIcon from "@lucide/svelte/icons/pencil";
   import PinIcon from "@lucide/svelte/icons/pin";
+  import PinOffIcon from "@lucide/svelte/icons/pin-off";
+  import CopyIcon from "@lucide/svelte/icons/copy";
+  import ExternalLinkIcon from "@lucide/svelte/icons/external-link";
+  import FolderOpenIcon from "@lucide/svelte/icons/folder-open";
+  import LinkIcon from "@lucide/svelte/icons/link";
+  import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
+  import Trash2Icon from "@lucide/svelte/icons/trash-2";
+  import SquareIcon from "@lucide/svelte/icons/square";
+  import ZapIcon from "@lucide/svelte/icons/zap";
   import {
     openNewWorkspaceDialog,
     type NewWorkspaceRepoSeed,
   } from "../../stores/new-workspace.svelte.js";
-  import { onMount, tick } from "svelte";
-  import { Effect, Stream } from "effect";
+  import { onDestroy, onMount, tick } from "svelte";
+  import { pushModalFrame } from "../../stores/keyboard/modal-stack.svelte.js";
+  import { Effect, Result, Stream } from "effect";
   import { navigate } from "../../stores/router.svelte.ts";
   import GitBranchIcon from "@lucide/svelte/icons/git-branch";
   import ArrowUpIcon from "@lucide/svelte/icons/arrow-up";
   import ArrowDownIcon from "@lucide/svelte/icons/arrow-down";
   import { apiErrorMessage } from "../../api/runtime.js";
   import { ApiProblemError } from "../../api/effect-errors.js";
+  import { ProblemCodes, problemConflictReason } from "../../api/problems.js";
   import {
     executeGeneratedApiRequest,
     executeOpaqueGeneratedApiRequest,
@@ -31,9 +50,18 @@
   import { getAppRuntime } from "../../app/runtime-context.js";
   import { getStores } from "../../context.js";
   import { showFlash } from "../../stores/flash.svelte.js";
+  import type { QuickAction } from "../../api/types.js";
+  import { runQuickActionOnWorkspaces } from "../../stores/bulk-quick-action.js";
+  import {
+    quickActionDisabledReason,
+    quickActionTarget,
+    sortQuickActionsByLabel,
+  } from "../../stores/workspace-quick-actions.js";
+  import { stopSessionsInWorkspaces } from "../../stores/workspace-sessions-stop.js";
   import type { HostSummary as GeneratedHostSummary } from "../../api/generated/models/index.js";
   import { DiffStats, FilterDropdown, ScrollBox, SidebarToggle } from "@kenn-io/kit-ui";
   import GroupedSidebarSection from "../shared/GroupedSidebarSection.svelte";
+  import PullStatusTokens from "../shared/PullStatusTokens.svelte";
   import SidebarTitlePopover from "../sidebar/SidebarTitlePopover.svelte";
   import type { WorkspaceItemIdentity } from "../../workspace-inline.js";
   import {
@@ -45,13 +73,17 @@
   import ConfirmDialog from "../shared/ConfirmDialog.svelte";
   import {
     defaultWorkspaceListDisplayOptions,
+    applyManualOrder,
     defaultWorkspaceListSort,
     loadWorkspaceListDisplayOptions,
     loadWorkspaceListSort,
     loadPinnedWorkspaces,
+    loadWorkspaceOrder,
+    moveOrderKey,
     saveWorkspaceListDisplayOptions,
     saveWorkspaceListSort,
     savePinnedWorkspaces,
+    saveWorkspaceOrder,
     workspaceAgentStatePriority,
     workspaceAgentStateSortTime,
     workspaceListSortTimestamp,
@@ -86,8 +118,13 @@
   import { setWorkspaceRepoCatalog } from "../../stores/workspace-repo-catalog.svelte.js";
   import { loadFleetSnapshot } from "../../api/fleet-snapshot.js";
   import { repositoryKeyFromWire } from "../../api/repository-key.js";
+  import { workspaceItemAccent, workspaceItemState, type WorkspaceItemState } from "./workspace-item-state.js";
+  import { workspaceHoverDetails } from "./workspace-hover-details.js";
+  import { workspacePullStatus } from "./workspace-pull-status.js";
+  import { isSelectAllShortcut } from "../../utils/range-selection.svelte.js";
 
   type Workspace = WorkspaceListItem;
+  type WorkspaceActionKind = "push" | "pull" | "reveal" | "delete" | "stop";
 
   type HostSummary = GeneratedHostSummary;
   type CatalogLoadStatus = "loading" | "loaded" | "failed";
@@ -145,7 +182,9 @@
   }: Props = $props();
 
   const runtime = getAppRuntime();
-  const { events: eventsStore, detail } = getStores();
+  const { events: eventsStore, detail, settings } = getStores();
+  const quickActions = $derived(sortQuickActionsByLabel(settings.getQuickActions()));
+  const launchTargets = $derived(settings.getLaunchTargets());
 
   const doneAcknowledgementsStorageKey =
     "kenn-forge:workspace-agent-done-acknowledgements/v1";
@@ -171,26 +210,40 @@
   let fleetPeerErrors = $state.raw<Record<string, string>>({});
   let collapsedGroups = $state<string[]>([]);
   let searchQuery = $state("");
+  let author = $state("");
+  let closedPullRequestsOnly = $state(false);
   let sortMode = $state<WorkspaceListSort>(loadWorkspaceListSort());
   let pinnedWorkspaceKeys = $state.raw(loadPinnedWorkspaces());
   let pinsCollapsed = $state(false);
+  let workspaceOrderKeys = $state.raw(loadWorkspaceOrder());
+  // The row being dragged and the gap it would drop into. `lifted` dims the
+  // source a frame after dragstart, so the browser's drag image is captured
+  // from the undimmed row.
+  let reorderDrag = $state<{ group: string; key: string; lifted: boolean } | null>(null);
+  let reorderDrop = $state<{ key: string; side: ReorderSide } | null>(null);
   let workspaceListStatus = $state<"loading" | "retrying" | "loaded">("loading");
+  // Kept after close so the menu can return focus to the right-clicked row.
   let contextMenu = $state<{
     ws: Workspace;
-    x: number;
-    y: number;
+    anchor: MenuAnchorPoint;
+    row: HTMLElement | undefined;
   } | null>(null);
+  let contextMenuOpen = $state(false);
+  // Row keys picked with shift-click (range) or Cmd/Ctrl-click (toggle).
+  // Separate from the opened workspace, which stays route-owned.
+  let multiSelectedKeys = $state.raw<ReadonlySet<string>>(new Set());
+  let selectionAnchorKey = $state<string | null>(null);
   let deleteConfirmWorkspace = $state<Workspace | null>(null);
   let deleteConfirmForce = $state(false);
-  let workspaceAction = $state<{
-    workspaceKey: string;
-    action: "push" | "pull" | "reveal" | "delete";
-  } | null>(null);
-  let contextMenuEl = $state<HTMLDivElement | null>(null);
+  let bulkDeleteConfirm = $state.raw<Workspace[] | null>(null);
+  let stopSessionsConfirm = $state.raw<Workspace[] | null>(null);
+  let quickActionConfirm = $state.raw<{ action: QuickAction; targets: Workspace[] } | null>(null);
+  // The action running in each busy row, keyed by workspaceRowKey. Rows run
+  // actions independently, so a delete never waits for another row's work.
+  let workspaceActions = $state.raw<ReadonlyMap<string, WorkspaceActionKind>>(new Map());
   // Row elements keyed by workspaceRowKey so the snippet-rendered rows can
   // each anchor their own truncation popover.
   let rowEls = $state<Record<string, HTMLElement | null>>({});
-  let contextMenuStyle = $state("");
   let acknowledgedDoneStates = $state.raw<Record<string, string>>(
     loadDoneAcknowledgements(),
   );
@@ -220,18 +273,18 @@
     key: string;
     items: Workspace[];
   };
+  type ReorderSide = "before" | "after";
+
+  const pinnedReorderGroup = "pinned";
+  const workspaceDragType = "application/x-kenn-forge-workspace";
 
   const parsedSearchQuery = $derived(parseSearchQuery(searchQuery));
   const hasSearchQuery = $derived(!isEmptySearchQuery(parsedSearchQuery));
   const selectedRepoValues = $derived(new Set(parseRepoFilterValue(selectedRepos)));
-  const deleteConfirmBusy = $derived(
-    deleteConfirmWorkspace !== null &&
-      workspaceActionMatches(deleteConfirmWorkspace, "delete"),
-  );
 
-  const visibleWorkspaces = $derived.by(() => {
+  const scopedWorkspaces = $derived.by(() => {
     const repoIdentities = workspaces.map(workspaceRepoFilterIdentity);
-    const scoped = selectedRepoValues.size === 0
+    return selectedRepoValues.size === 0
       ? workspaces
       : workspaces.filter((workspace) => {
           const value = canonicalRepoFilterValue(
@@ -240,9 +293,22 @@
           );
           return value !== null && selectedRepoValues.has(value);
         });
-    if (!hasSearchQuery) return scoped;
-    return scoped.filter((ws) => workspaceMatchesSearch(ws, parsedSearchQuery));
   });
+  // Global shortcuts stay off while the filter panel is open, as in any
+  // other popover that takes focus.
+  let popFilterFrame: (() => void) | undefined;
+  function setFiltersOpen(open: boolean): void {
+    popFilterFrame?.();
+    popFilterFrame = open ? pushModalFrame(`${workspaceRefreshOwner}-filters`, []) : undefined;
+  }
+  onDestroy(() => popFilterFrame?.());
+
+  const authorOptions = $derived(workspaceAuthorOptions(scopedWorkspaces));
+  const visibleWorkspaces = $derived(scopedWorkspaces.filter((ws) =>
+    workspaceMatchesAuthor(ws, author) &&
+    (!closedPullRequestsOnly || pullRequestClosed(ws)) &&
+    (!hasSearchQuery || workspaceMatchesSearch(ws, parsedSearchQuery)),
+  ));
 
   const pinnedWorkspaces = $derived(
     pinnedWorkspaceKeys.flatMap((key) =>
@@ -252,7 +318,7 @@
   const unpinnedWorkspaces = $derived(visibleWorkspaces.filter((ws) => !isPinned(ws)));
 
   const sidebarCountLabel = $derived(
-    hasSearchQuery || selectedRepoValues.size > 0
+    hasSearchQuery || author || closedPullRequestsOnly || selectedRepoValues.size > 0
       ? `${visibleWorkspaces.length}/${workspaces.length}`
       : `${workspaces.length}`,
   );
@@ -268,6 +334,9 @@
         groups.push({ key, items: [ws] });
       }
     }
+    for (const group of groups) {
+      group.items = applyManualOrder(group.items, workspaceRowKey, workspaceOrderKeys);
+    }
     return groups;
   });
 
@@ -278,6 +347,7 @@
   );
 
   const viewBadgeCount = $derived(
+    Number(Boolean(author)) + Number(closedPullRequestsOnly) + Number(hasSearchQuery) +
     Number(sortMode !== defaultWorkspaceListSort) +
       Number(
         displayOptions.showOrgNames !==
@@ -290,6 +360,25 @@
   );
 
   const viewSections = $derived.by(() => [
+    {
+      items: [
+        {
+          id: "author",
+          label: "Author",
+          detail: author || "Anyone",
+          active: Boolean(author),
+          submenu: authorFilterMenu,
+          onSelect: () => {},
+        },
+        {
+          id: "merged-or-closed",
+          label: "Merged or closed PRs",
+          description: "Show only workspaces whose pull request was merged or closed.",
+          active: closedPullRequestsOnly,
+          onSelect: () => (closedPullRequestsOnly = !closedPullRequestsOnly),
+        },
+      ],
+    },
     {
       title: "Sorting",
       items: workspaceListSortOptions.map((option) => ({
@@ -333,15 +422,16 @@
   const fleetDegraded = $derived(
     fleetError !== null || Object.keys(fleetPeerErrors).length > 0,
   );
-  const showWorkspaceHostBadges = $derived(
-    fleetHosts.length > 1 &&
-      fleetHosts.find((host) => host.kind === "self")?.federationRole === "hub",
-  );
+  // Hubs and spokes list the whole fleet's workspaces, so rows name their machine.
+  const showWorkspaceHostBadges = $derived.by(() => {
+    const role = fleetHosts.find((host) => host.kind === "self")?.federationRole;
+    return fleetHosts.length > 1 && (role === "hub" || role === "spoke");
+  });
 
   // Flat ordering for status and timestamp sorts. The org/repo mode keeps
   // the API order (created_at DESC) inside each repo group.
-  // Agent status follows the same attention-first priority as the server's
-  // aggregate hook state, then keeps newer workspaces first within a status.
+  // Agent status puts workspaces needing attention first (approval, input,
+  // done), then keeps newer workspaces first within a status.
   // "Activity" means terminal output only (tmux_last_output_at).
   // "Item activity" means the synced PR/issue last_activity_at.
   // Missing timestamps fall back to workspace creation time.
@@ -367,6 +457,30 @@
     );
   });
 
+  // Rows in on-screen order, skipping collapsed sections, so a shift-click
+  // range and bulk actions only ever cover rows the user can see.
+  const renderedWorkspaces = $derived.by<Workspace[]>(() => {
+    const rows = !hasSearchQuery && pinsCollapsed ? [] : [...pinnedWorkspaces];
+    if (sortMode !== "repo") return [...rows, ...sortedFlat];
+    for (const group of grouped) {
+      if (!hasSearchQuery && collapsedGroups.includes(group.key)) continue;
+      rows.push(...group.items);
+    }
+    return rows;
+  });
+  const multiSelectedWorkspaces = $derived(
+    renderedWorkspaces.filter((ws) => multiSelectedKeys.has(workspaceRowKey(ws))),
+  );
+
+  function resetFilters(): void {
+    author = "";
+    closedPullRequestsOnly = false;
+    searchQuery = "";
+    setSort(defaultWorkspaceListSort);
+    displayOptions = { ...defaultWorkspaceListDisplayOptions };
+    saveWorkspaceListDisplayOptions(displayOptions);
+  }
+
   function setSort(sort: WorkspaceListSort): void {
     sortMode = sort;
     saveWorkspaceListSort(sort);
@@ -376,14 +490,121 @@
     return pinnedWorkspaceKeys.includes(workspaceRowKey(ws));
   }
 
-  function togglePin(ws: Workspace): void {
+  async function togglePin(ws: Workspace): Promise<void> {
     const key = workspaceRowKey(ws);
-    pinnedWorkspaceKeys = isPinned(ws)
-      ? pinnedWorkspaceKeys.filter((candidate) => candidate !== key)
-      : [...pinnedWorkspaceKeys, key];
+    if (isPinned(ws)) {
+      pinnedWorkspaceKeys = pinnedWorkspaceKeys.filter((candidate) => candidate !== key);
+      const groupKey = repoIdentityKey(workspaceRepoIdentity(ws));
+      collapsedGroups = collapsedGroups.filter((candidate) => candidate !== groupKey);
+    } else {
+      pinnedWorkspaceKeys = [...pinnedWorkspaceKeys, key];
+    }
     savePinnedWorkspaces(pinnedWorkspaceKeys);
     pinsCollapsed = false;
     closeContextMenu();
+    // Pinning moves the row into another list, replacing the element the
+    // menu would return focus to. The destination list is expanded above so
+    // the new row renders.
+    await tick();
+    rowEls[key]?.focus();
+  }
+
+  function repoReorderGroup(repoKey: string): string {
+    return `repo:${repoKey}`;
+  }
+
+  function visibleReorderKeys(group: string): string[] {
+    const rows = group === pinnedReorderGroup
+      ? pinnedWorkspaces
+      : grouped.find((candidate) => repoReorderGroup(candidate.key) === group)?.items ?? [];
+    return rows.map(workspaceRowKey);
+  }
+
+  function startReorder(event: DragEvent, ws: Workspace, group: string): void {
+    if (!event.dataTransfer) return;
+    const key = workspaceRowKey(ws);
+    event.dataTransfer.effectAllowed = "move";
+    // A private type keeps the row from dropping as text into inputs or
+    // terminals; Firefox needs some payload to start the drag at all.
+    event.dataTransfer.setData(workspaceDragType, key);
+    reorderDrag = { group, key, lifted: false };
+    reorderDrop = null;
+    requestAnimationFrame(() => {
+      if (reorderDrag?.key === key) reorderDrag = { ...reorderDrag, lifted: true };
+    });
+  }
+
+  function acceptsReorder(event: DragEvent, group: string): boolean {
+    return reorderDrag?.group === group &&
+      (event.dataTransfer?.types.includes(workspaceDragType) ?? false);
+  }
+
+  // Runs for dragenter as well as dragover: a row is only a drop target
+  // when both are cancelled.
+  function overReorder(event: DragEvent, ws: Workspace, group: string | null): void {
+    if (!reorderDrag) return;
+    if (group === null || !acceptsReorder(event, group)) {
+      // Leaving the default in place shows the not-allowed cursor over
+      // another group's rows.
+      reorderDrop = null;
+      return;
+    }
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = "move";
+    const row = event.currentTarget as HTMLElement;
+    const rect = row.getBoundingClientRect();
+    const side: ReorderSide = event.clientY < rect.top + rect.height / 2 ? "before" : "after";
+    const key = workspaceRowKey(ws);
+    const visible = visibleReorderKeys(group);
+    const moved = moveOrderKey(visible, reorderDrag.key, key, side);
+    // Gaps beside the dragged row would not move it; show no target there.
+    const next = moved.every((candidate, index) => candidate === visible[index])
+      ? null
+      : { key, side };
+    if (next?.key !== reorderDrop?.key || next?.side !== reorderDrop?.side) reorderDrop = next;
+  }
+
+  function leaveReorder(event: DragEvent): void {
+    const entered = event.relatedTarget;
+    if (entered instanceof Element && entered.closest(".ws-row")) return;
+    reorderDrop = null;
+  }
+
+  function dropReorder(event: DragEvent, group: string): void {
+    if (!reorderDrag || !acceptsReorder(event, group)) return;
+    event.preventDefault();
+    const source = reorderDrag.key;
+    const drop = reorderDrop;
+    endReorder();
+    if (drop) applyReorder(group, source, drop.key, drop.side);
+  }
+
+  function endReorder(): void {
+    reorderDrag = null;
+    reorderDrop = null;
+  }
+
+  // Moves within the group's full membership, not just its visible rows, so
+  // workspaces a search, author, or PR state filter hides keep their places.
+  function applyReorder(group: string, source: string, target: string, side: ReorderSide): void {
+    if (group === pinnedReorderGroup) {
+      pinnedWorkspaceKeys = moveOrderKey(pinnedWorkspaceKeys, source, target, side);
+      savePinnedWorkspaces(pinnedWorkspaceKeys);
+      return;
+    }
+    const members = applyManualOrder(
+      workspaces.filter((ws) =>
+        !isPinned(ws) && repoReorderGroup(repoIdentityKey(workspaceRepoIdentity(ws))) === group
+      ),
+      workspaceRowKey,
+      workspaceOrderKeys,
+    ).map(workspaceRowKey);
+    const memberSet = new Set(members);
+    workspaceOrderKeys = [
+      ...workspaceOrderKeys.filter((key) => !memberSet.has(key)),
+      ...moveOrderKey(members, source, target, side),
+    ];
+    saveWorkspaceOrder(workspaceOrderKeys);
   }
 
   function setDisplayOption(
@@ -393,40 +614,6 @@
     displayOptions = { ...displayOptions, [key]: value };
     saveWorkspaceListDisplayOptions(displayOptions);
   }
-
-  $effect(() => {
-    if (!contextMenu) return;
-
-    function closeForOutsideClick(event: MouseEvent): void {
-      if (
-        contextMenuEl &&
-        event.target instanceof Node &&
-        contextMenuEl.contains(event.target)
-      ) {
-        return;
-      }
-      closeContextMenu();
-    }
-
-    function closeForEscape(event: KeyboardEvent): void {
-      if (event.key === "Escape") closeContextMenu();
-    }
-
-    function reposition(): void {
-      positionContextMenu();
-    }
-
-    document.addEventListener("mousedown", closeForOutsideClick);
-    document.addEventListener("keydown", closeForEscape);
-    window.addEventListener("resize", reposition);
-    window.addEventListener("scroll", closeContextMenu, true);
-    return () => {
-      document.removeEventListener("mousedown", closeForOutsideClick);
-      document.removeEventListener("keydown", closeForEscape);
-      window.removeEventListener("resize", reposition);
-      window.removeEventListener("scroll", closeContextMenu, true);
-    };
-  });
 
   $effect(() => {
     onWorkspaceListStateChange?.({
@@ -698,7 +885,9 @@
         return { label: "Input", status: "waiting", tone: "input" };
       case "done": {
         const version = doneStateVersion(ws);
-        if (sortMode !== "agent-status" && version !== null && acknowledgedDoneStates[workspaceRowKey(ws)] === version) {
+        // The Agent status sort ranks by the server's state, so an
+        // acknowledged row keeps its place and only loses the badge.
+        if (version !== null && acknowledgedDoneStates[workspaceRowKey(ws)] === version) {
           return null;
         }
         return { label: "Done", status: "idle", tone: "done" };
@@ -768,7 +957,7 @@
       !workspaceOperationAvailable(ws, "terminalAttach")
     ) return;
     const doneVersion = doneStateVersion(ws);
-    if (sortMode !== "agent-status" && doneVersion !== null) {
+    if (doneVersion !== null) {
       acknowledgedDoneStates = {
         ...acknowledgedDoneStates,
         [workspaceRowKey(ws)]: doneVersion,
@@ -778,17 +967,15 @@
     navigate(workspaceRoute(ws));
   }
 
-  function itemStateClass(ws: Workspace): string {
-    if (ws.item_type === "kata_task") {
-      return "kata";
-    }
-    if (ws.item_type === "issue") {
-      return ws.mr_state === "closed" ? "closed" : "issue";
-    }
-    if (ws.mr_is_draft) return "draft";
-    if (ws.mr_state === "merged") return "merged";
-    if (ws.mr_state === "closed") return "closed";
-    return "open";
+  function itemState(ws: Workspace): WorkspaceItemState {
+    return workspaceItemState(ws, ws.item_type === "issue" ? "issue" : "pr");
+  }
+
+  // Covers ad-hoc workspaces through their detected PR. Issue workspaces
+  // report the issue's state, so they never match.
+  function pullRequestClosed(ws: Workspace): boolean {
+    const state = workspaceItemState(ws, "pr");
+    return state === "merged" || state === "closed";
   }
 
   function shortBranch(ref: string): string {
@@ -907,40 +1094,82 @@
     return "";
   }
 
+  function clearMultiSelection(): void {
+    multiSelectedKeys = new Set();
+    selectionAnchorKey = null;
+  }
+
+  function selectAllOnShortcut(event: KeyboardEvent): void {
+    if (!isSelectAllShortcut(event)) return;
+    event.preventDefault();
+    multiSelectedKeys = new Set(renderedWorkspaces.map(workspaceRowKey));
+    selectionAnchorKey = null;
+  }
+
+  function isMultiSelected(ws: Workspace): boolean {
+    return multiSelectedKeys.has(workspaceRowKey(ws));
+  }
+
+  // The opened workspace starts a selection the way the focused file does in
+  // a file manager, so shift-click from it selects the range in between.
+  function openedRowKey(): string | null {
+    const opened = renderedWorkspaces.find(isSelectedWorkspace);
+    return opened ? workspaceRowKey(opened) : null;
+  }
+
+  function selectWorkspaceRange(ws: Workspace): void {
+    const keys = renderedWorkspaces.map(workspaceRowKey);
+    const clickedKey = workspaceRowKey(ws);
+    const anchorKey = [selectionAnchorKey, openedRowKey()].find(
+      (key) => key !== null && keys.includes(key),
+    ) ?? clickedKey;
+    const from = keys.indexOf(anchorKey);
+    const to = keys.indexOf(clickedKey);
+    multiSelectedKeys = new Set(keys.slice(Math.min(from, to), Math.max(from, to) + 1));
+    selectionAnchorKey = anchorKey;
+  }
+
+  function toggleWorkspaceSelection(ws: Workspace): void {
+    const key = workspaceRowKey(ws);
+    const next = new Set(multiSelectedWorkspaces.map(workspaceRowKey));
+    if (next.size === 0) {
+      const opened = openedRowKey();
+      if (opened !== null) next.add(opened);
+    }
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    multiSelectedKeys = next;
+    selectionAnchorKey = key;
+  }
+
+  // Shift extends a range and Cmd/Ctrl toggles a row; neither opens the
+  // workspace. A plain activation drops the selection and opens the row.
+  function activateRow(event: MouseEvent | KeyboardEvent, ws: Workspace): void {
+    if (event.shiftKey) {
+      selectWorkspaceRange(ws);
+    } else if (event.metaKey || event.ctrlKey) {
+      toggleWorkspaceSelection(ws);
+    } else {
+      clearMultiSelection();
+      openWorkspace(ws);
+    }
+  }
+
   function openContextMenu(event: MouseEvent, ws: Workspace): void {
     event.preventDefault();
     event.stopPropagation();
+    // Right-clicking outside the selection acts on that row alone.
+    if (!isMultiSelected(ws)) clearMultiSelection();
     contextMenu = {
       ws,
-      x: event.clientX,
-      y: event.clientY,
+      anchor: { x: event.clientX, y: event.clientY },
+      row: event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined,
     };
-    runtime.runCommand(Effect.promise(() => tick()).pipe(Effect.andThen(Effect.sync(positionContextMenu))), {
-      operation: "position workspace context menu",
-      safeContext: { workspaceId: ws.id },
-      onFailure: () => undefined,
-    });
-  }
-
-  function positionContextMenu(): void {
-    if (!contextMenu || !contextMenuEl) return;
-    const margin = 8;
-    const width = contextMenuEl.offsetWidth;
-    const height = contextMenuEl.offsetHeight;
-    const left = Math.min(
-      Math.max(margin, contextMenu.x),
-      Math.max(margin, window.innerWidth - width - margin),
-    );
-    const top = Math.min(
-      Math.max(margin, contextMenu.y),
-      Math.max(margin, window.innerHeight - height - margin),
-    );
-    contextMenuStyle = `left: ${left}px; top: ${top}px;`;
+    contextMenuOpen = true;
   }
 
   function closeContextMenu(): void {
-    contextMenu = null;
-    contextMenuStyle = "";
+    contextMenuOpen = false;
   }
 
   function copyMenuText(value: string, successMessage: string): void {
@@ -981,12 +1210,10 @@
 
   function workspaceActionMatches(
     ws: Workspace,
-    action?: "push" | "pull" | "reveal" | "delete",
+    action?: WorkspaceActionKind,
   ): boolean {
-    return (
-      workspaceAction?.workspaceKey === workspaceRowKey(ws) &&
-      (action === undefined || workspaceAction.action === action)
-    );
+    const current = workspaceActions.get(workspaceRowKey(ws));
+    return current !== undefined && (action === undefined || current === action);
   }
 
   function workspaceActionsDisabled(ws: Workspace): boolean {
@@ -996,40 +1223,57 @@
   }
 
   function workspaceBusyLabel(ws: Workspace): string {
-    if (!workspaceActionMatches(ws)) return "";
-    if (workspaceAction?.action === "push") return "Pushing branch";
-    if (workspaceAction?.action === "pull") return "Pulling branch";
-    if (workspaceAction?.action === "reveal") return "Opening folder";
-    if (workspaceAction?.action === "delete") return "Deleting workspace";
-    return "";
+    switch (workspaceActions.get(workspaceRowKey(ws))) {
+      case "push": return "Pushing branch";
+      case "pull": return "Pulling branch";
+      case "reveal": return "Opening folder";
+      case "delete": return "Deleting workspace";
+      case "stop": return "Stopping sessions";
+      case undefined: return "";
+    }
+  }
+
+  function workspaceDeletable(ws: Workspace): boolean {
+    return ws.status !== "deleting" &&
+      !workspaceActionMatches(ws) &&
+      workspaceOperationAvailable(ws, "workspaceWrite") &&
+      !(isWorkspaceActionDisabled?.(ws.id, ws.fleet_host_key) ?? false);
   }
 
   function startWorkspaceAction(
     ws: Workspace,
     action: "push" | "pull" | "reveal" | "delete",
   ): boolean {
-    const externallyDisabled = isWorkspaceActionDisabled?.(ws.id, ws.fleet_host_key) ?? false;
-    const deletionDisabled = ws.status === "deleting" || externallyDisabled;
     if (
-      workspaceAction !== null ||
-      !workspaceOperationAvailable(ws, "workspaceWrite") ||
-      (action === "delete" ? deletionDisabled : workspaceActionsDisabled(ws))
+      workspaceActionMatches(ws) ||
+      !(action === "delete" ? workspaceDeletable(ws) : !workspaceActionsDisabled(ws))
     ) return false;
-    workspaceAction = { workspaceKey: workspaceRowKey(ws), action };
+    claimWorkspaceActions([ws], action);
     return true;
   }
 
-  function finishWorkspaceAction(ws: Workspace): void {
-    if (workspaceActionMatches(ws)) {
-      workspaceAction = null;
-    }
+  function claimWorkspaceActions(targets: Workspace[], action: WorkspaceActionKind): void {
+    const next = new Map(workspaceActions);
+    for (const ws of targets) next.set(workspaceRowKey(ws), action);
+    workspaceActions = next;
   }
 
-  function syncWorkspaceBranch(ws: Workspace, action: "push" | "pull"): void {
-    if (!startWorkspaceAction(ws, action)) return;
-    const label = action === "push" ? "Push branch" : "Pull remote changes";
+  function finishWorkspaceAction(ws: Workspace): void {
+    const key = workspaceRowKey(ws);
+    if (!workspaceActions.has(key)) return;
+    const next = new Map(workspaceActions);
+    next.delete(key);
+    workspaceActions = next;
+  }
+
+  // Rows not already running an action; bulk actions skip busy rows.
+  function idleWorkspaces(targets: Workspace[]): Workspace[] {
+    return targets.filter((ws) => !workspaceActionMatches(ws));
+  }
+
+  function branchSyncRequest(ws: Workspace, action: "push" | "pull") {
     const hostKey = ws.fleet_host_key;
-    const command = hostKey
+    return hostKey
       ? action === "push"
         ? executeOpaqueGeneratedApiRequest<unknown>("push remote workspace branch", (generatedClient, signal) =>
             (hostKey.startsWith("devbox:") ? generatedClient.DevboxesService.pushDevboxWorkspace({ connectionId: hostKey.slice(7),  id: ws.id }, { signal }) : generatedClient.FleetService.pushFleetWorkspaceBranch({ hostKey, id: ws.id }, { signal })),
@@ -1044,8 +1288,13 @@
         : executeGeneratedApiRequest("pull workspace branch", (generatedClient, signal) =>
             generatedClient.WorkspacesService.pullWorkspaceBranch({ id: ws.id }, { signal }),
           ).pipe(Effect.asVoid);
+  }
+
+  function syncWorkspaceBranch(ws: Workspace, action: "push" | "pull"): void {
+    if (!startWorkspaceAction(ws, action)) return;
+    const label = action === "push" ? "Push branch" : "Pull remote changes";
     runtime.runCommand(
-      command.pipe(
+      branchSyncRequest(ws, action).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
             requestApplicationWorkspaceRefresh();
@@ -1058,6 +1307,123 @@
         operation: `${action} workspace branch`,
         safeContext: { workspaceId: ws.id, remote: Boolean(ws.fleet_host_key) },
         onFailure: (failure) => showFlash(failureMessage(failure, `${label} failed.`), { tone: "danger" }),
+      },
+    );
+  }
+
+  // Why a bulk pull skipped a workspace, or null when there was nothing to pull.
+  function bulkPullProblem(failure: unknown): string | null {
+    if (!(failure instanceof ApiProblemError)) return failureMessage(failure, "Pull failed.");
+    if (problemConflictReason(failure.problem) === "in_sync") return null;
+    if (failure.problem.code === ProblemCodes.worktreeDirty) return "has uncommitted changes";
+    if (failure.problem.code === ProblemCodes.branchConflict) return "has local commits the remote does not have";
+    return failureMessage(failure, "Pull failed.");
+  }
+
+  // Fast-forwards each workspace from its remote branch. The server fetches
+  // first and refuses dirty or diverged worktrees, so nothing local is lost
+  // and no confirmation is needed. One message reports the result.
+  function pullWorkspaceBranches(selected: Workspace[]): void {
+    closeContextMenu();
+    const targets = idleWorkspaces(selected);
+    if (targets.length === 0) return;
+    clearMultiSelection();
+    claimWorkspaceActions(targets, "pull");
+    runtime.runCommand(
+      Effect.forEach(
+        targets,
+        (ws) => Effect.result(branchSyncRequest(ws, "pull")).pipe(
+          Effect.map((result) => ({ ws, result })),
+          Effect.ensuring(Effect.sync(() => finishWorkspaceAction(ws))),
+        ),
+        { concurrency: 4 },
+      ).pipe(
+        Effect.flatMap((outcomes) =>
+          Effect.sync(() => {
+            requestApplicationWorkspaceRefresh();
+            const pulled = outcomes.filter(({ result }) => Result.isSuccess(result)).length;
+            const problems = outcomes.flatMap(({ ws, result }) => {
+              const problem = Result.isFailure(result) ? bulkPullProblem(result.failure) : null;
+              return problem === null ? [] : [`${displayName(ws)}: ${problem}.`];
+            });
+            const current = outcomes.length - pulled - problems.length;
+            const counts = [
+              `Pulled ${pulled} of ${outcomes.length} workspaces`,
+              ...(current > 0 ? [`${current} already up to date`] : []),
+            ].join("; ");
+            showFlash(
+              problems.length === 0 ? `${counts}.` : `${counts}. ${problems.length} skipped: ${problems.join(" ")}`,
+              { tone: problems.length === 0 ? "success" : problems.length === outcomes.length ? "danger" : "warning" },
+            );
+          }),
+        ),
+      ),
+      {
+        operation: "pull workspace branches",
+        safeContext: { count: targets.length },
+        onFailure: (failure) => showFlash(failureMessage(failure, "Pull failed."), { tone: "danger" }),
+      },
+    );
+  }
+
+  // Quick actions run in workspaces that finished or are finishing setup.
+  function quickActionAvailable(ws: Workspace): boolean {
+    return !workspaceActionsDisabled(ws) && ws.status !== "error";
+  }
+
+  // This Forge's launch targets do not describe another fleet member, which
+  // checks its own agents when the action runs.
+  function onOtherFleetMember(ws: Workspace): boolean {
+    return isRemoteWorkspace(ws) && ws.fleet_host_key?.startsWith("devbox:") !== true;
+  }
+
+  function quickActionAgentLabel(action: QuickAction): string {
+    return quickActionTarget(action, launchTargets)?.label ?? action.agent;
+  }
+
+  function chooseQuickAction(action: QuickAction, targets: Workspace[]): void {
+    closeContextMenu();
+    if (targets.length === 1) runQuickAction(action, targets);
+    else quickActionConfirm = { action, targets };
+  }
+
+  // Launches finish in the background; one message reports them all.
+  function runQuickAction(action: QuickAction, targets: Workspace[]): void {
+    quickActionConfirm = null;
+    clearMultiSelection();
+    runQuickActionOnWorkspaces(
+      runtime,
+      targets.map((ws) => ({ id: ws.id, hostKey: ws.fleet_host_key ?? undefined, label: displayName(ws) })),
+      action,
+    );
+  }
+
+  function openStopSessionsDialog(targets: Workspace[]): void {
+    stopSessionsConfirm = targets;
+    closeContextMenu();
+  }
+
+  function workspaceListMessage(verb: string, targets: Workspace[]): string {
+    const names = targets.slice(0, 3).map((ws) => `"${displayName(ws)}"`);
+    const more = targets.length - names.length;
+    return `${verb} ${names.join(", ")}${more > 0 ? ` and ${more} more` : ""}?`;
+  }
+
+  // Stops every launched agent, ACP chat, and shell like closing their tabs,
+  // but keeps the workspaces. Rows show a busy state until their sessions
+  // are stopped; one message then reports the result.
+  function confirmStopSessions(): void {
+    const targets = idleWorkspaces(stopSessionsConfirm ?? []).filter((ws) => !workspaceActionsDisabled(ws));
+    if (targets.length === 0) return;
+    stopSessionsConfirm = null;
+    clearMultiSelection();
+    claimWorkspaceActions(targets, "stop");
+    stopSessionsInWorkspaces(
+      runtime,
+      targets.map((ws) => ({ workspaceId: ws.id, hostKey: ws.fleet_host_key ?? undefined, label: displayName(ws), ws })),
+      ({ ws }) => {
+        finishWorkspaceAction(ws);
+        requestApplicationWorkspaceRefresh();
       },
     );
   }
@@ -1093,16 +1459,21 @@
   }
 
   function closeDeleteWorkspaceDialog(): void {
-    if (deleteConfirmWorkspace && workspaceActionMatches(deleteConfirmWorkspace, "delete")) return;
     deleteConfirmWorkspace = null;
     deleteConfirmForce = false;
   }
 
-  function confirmDeleteWorkspaceFromList(): void {
-    const ws = deleteConfirmWorkspace;
-    if (!ws || !startWorkspaceAction(ws, "delete")) return;
-    const force = deleteConfirmForce;
-    onWorkspaceDeletePendingChange?.(ws.id, ws.fleet_host_key, true);
+  function deleteFailureMessage(failure: unknown): string {
+    const problem = failure instanceof ApiProblemError ? failure.problem : undefined;
+    const fallback = problem?.status === 409
+      ? "Workspace has uncommitted changes. Open it to force delete."
+      : "Delete failed.";
+    return failureMessage(failure, fallback);
+  }
+
+  // Deletes one workspace and evicts it from this list. Callers mark the
+  // workspace pending and claim its row before running this.
+  function deleteWorkspaceFromList(ws: Workspace, force: boolean) {
     const hostKey = ws.fleet_host_key;
     const command = hostKey
       ? executeOpaqueGeneratedApiRequest<unknown>("delete remote workspace", (generatedClient, signal) =>
@@ -1122,55 +1493,131 @@
             { signal },
           ),
         ).pipe(Effect.asVoid);
+    return command.pipe(
+      Effect.tap(() => removeWorkspaceListEntry(ws.id, hostKey)),
+      Effect.tap(() =>
+        Effect.sync(() => {
+          workspaces = workspaces.filter(
+            (candidate) => candidate.id !== ws.id || candidate.fleet_host_key !== hostKey,
+          );
+          // Report the deletion regardless of selection so a hosting shell's
+          // inline claim cannot briefly reclaim a workspace this list destroyed.
+          onWorkspaceDeleted?.(
+            ws.id,
+            hostKey,
+            ws.repo
+              ? {
+                  provider: ws.repo.provider,
+                  platformHost: ws.repo.platform_host,
+                  owner: ws.repo.owner,
+                  name: ws.repo.name,
+                  repoPath: ws.repo.repo_path,
+                  number: ws.item_number,
+                  itemType: ws.item_type,
+                }
+              : undefined,
+          );
+        }),
+      ),
+      Effect.ensuring(
+        Effect.sync(() => {
+          onWorkspaceDeletePendingChange?.(ws.id, hostKey, false);
+          finishWorkspaceAction(ws);
+        }),
+      ),
+    );
+  }
+
+  // The dialog closes as soon as the delete starts so other rows stay
+  // usable; the row keeps its busy state until the server answers.
+  function confirmDeleteWorkspaceFromList(): void {
+    const ws = deleteConfirmWorkspace;
+    const force = deleteConfirmForce;
+    if (!ws || !startWorkspaceAction(ws, "delete")) return;
+    closeDeleteWorkspaceDialog();
+    onWorkspaceDeletePendingChange?.(ws.id, ws.fleet_host_key, true);
     runtime.runCommand(
-      command.pipe(
-        Effect.tap(() => removeWorkspaceListEntry(ws.id, hostKey)),
+      deleteWorkspaceFromList(ws, force).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
-            workspaces = workspaces.filter(
-              (candidate) => candidate.id !== ws.id || candidate.fleet_host_key !== hostKey,
-            );
-            // Report the deletion regardless of selection so a hosting shell's
-            // inline claim cannot briefly reclaim a workspace this list destroyed.
-            onWorkspaceDeleted?.(
-              ws.id,
-              hostKey,
-              ws.repo
-                ? {
-                    provider: ws.repo.provider,
-                    platformHost: ws.repo.platform_host,
-                    owner: ws.repo.owner,
-                    name: ws.repo.name,
-                    repoPath: ws.repo.repo_path,
-                    number: ws.item_number,
-                    itemType: ws.item_type,
-                  }
-                : undefined,
-            );
             requestApplicationWorkspaceRefresh();
-            closeContextMenu();
             if (isSelectedWorkspace(ws)) navigate("/workspaces");
-          }),
-        ),
-        Effect.ensuring(
-          Effect.sync(() => {
-            onWorkspaceDeletePendingChange?.(ws.id, hostKey, false);
-            finishWorkspaceAction(ws);
-            deleteConfirmWorkspace = null;
-            deleteConfirmForce = false;
           }),
         ),
       ),
       {
         operation: "delete workspace",
-        safeContext: { workspaceId: ws.id, remote: Boolean(hostKey) },
+        safeContext: { workspaceId: ws.id, remote: Boolean(ws.fleet_host_key) },
         onFailure: (failure) => {
           const problem = failure instanceof ApiProblemError ? failure.problem : undefined;
-          const fallback = problem?.status === 409
-            ? "Workspace has uncommitted changes. Open it to force delete."
-            : "Delete failed.";
-          showFlash(failureMessage(failure, fallback), { tone: "danger" });
+          // Offer force only when no other confirmation is open, so a late
+          // refusal never replaces a dialog the user is answering.
+          if (
+            !force &&
+            problem?.code === ProblemCodes.worktreeDirty &&
+            deleteConfirmWorkspace === null &&
+            bulkDeleteConfirm === null &&
+            stopSessionsConfirm === null &&
+            quickActionConfirm === null
+          ) {
+            openDeleteWorkspaceDialog(ws, true);
+            return;
+          }
+          showFlash(`${displayName(ws)}: ${deleteFailureMessage(failure)}`, { tone: "danger" });
         },
+      },
+    );
+  }
+
+  function openBulkDeleteDialog(targets: Workspace[]): void {
+    bulkDeleteConfirm = targets;
+    closeContextMenu();
+  }
+
+  function closeBulkDeleteDialog(): void {
+    bulkDeleteConfirm = null;
+  }
+
+  // Deletes without force, so the server keeps any workspace with
+  // uncommitted changes; those are reported rather than discarded. The
+  // dialog closes at once and each row disappears as its delete finishes.
+  function confirmBulkDelete(): void {
+    const targets = (bulkDeleteConfirm ?? []).filter(workspaceDeletable);
+    if (targets.length === 0) return;
+    bulkDeleteConfirm = null;
+    clearMultiSelection();
+    claimWorkspaceActions(targets, "delete");
+    for (const ws of targets) onWorkspaceDeletePendingChange?.(ws.id, ws.fleet_host_key, true);
+    runtime.runCommand(
+      Effect.forEach(
+        targets,
+        (ws) => Effect.result(deleteWorkspaceFromList(ws, false)).pipe(
+          Effect.map((result) => ({ ws, result })),
+        ),
+        { concurrency: 4 },
+      ).pipe(
+        Effect.flatMap((outcomes) =>
+          Effect.sync(() => {
+            requestApplicationWorkspaceRefresh();
+            const failures = outcomes.flatMap(({ ws, result }) =>
+              Result.isFailure(result) ? [`${displayName(ws)}: ${deleteFailureMessage(result.failure)}`] : [],
+            );
+            if (outcomes.some(({ ws, result }) => Result.isSuccess(result) && isSelectedWorkspace(ws))) {
+              navigate("/workspaces");
+            }
+            if (failures.length > 0) {
+              showFlash(
+                `Could not delete ${failures.length} of ${targets.length} workspaces. ${failures.join(" ")}`,
+                { tone: "danger" },
+              );
+            }
+          }),
+        ),
+      ),
+      {
+        operation: "delete workspaces",
+        safeContext: { count: targets.length },
+        onFailure: (failure) => showFlash(failureMessage(failure, "Delete failed."), { tone: "danger" }),
       },
     );
   }
@@ -1285,7 +1732,17 @@
   });
 </script>
 
-<div class="workspace-list-sidebar">
+{#snippet authorFilterMenu()}
+  <AuthorFilterMenu
+    options={authorOptions}
+    value={author}
+    loading={workspaceListStatus !== "loaded" && workspaces.length === 0}
+    onselect={(value) => (author = value)}
+  />
+{/snippet}
+
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="workspace-list-sidebar" onkeydown={selectAllOnShortcut}>
   <div class="sidebar-header">
     <span class="sidebar-header-label">Workspaces</span>
     <span class="sidebar-header-count">{sidebarCountLabel}</span>
@@ -1300,14 +1757,16 @@
     </IconButton>
     <div class="workspace-sort">
       <FilterDropdown
-        label="View"
-        detail={sortLabel}
-        active={viewBadgeCount > 0}
+        label="Filters"
+        title="Filter workspaces"
+        align="end"
+        detail={author || sortLabel}
         badgeCount={viewBadgeCount}
         sections={viewSections}
-        title="View workspace options"
-        minWidth="220px"
-        align="end"
+        resetLabel="Reset filters"
+        onReset={resetFilters}
+        minWidth="240px"
+        onOpenChange={setFiltersOpen}
       />
     </div>
     {#if isSidebarToggleEnabled && onCollapseSidebar}
@@ -1362,7 +1821,7 @@
           <PinIcon size={12} aria-hidden="true" />
         {/snippet}
         {#each pinnedWorkspaces as ws (workspaceRowKey(ws))}
-          {@render workspaceRow(ws, true)}
+          {@render workspaceRow(ws, true, pinnedWorkspaces.length > 1 ? pinnedReorderGroup : null)}
         {/each}
       </GroupedSidebarSection>
     {/if}
@@ -1372,6 +1831,7 @@
         !hasSearchQuery && collapsedGroups.includes(repoKey)}
       <GroupedSidebarSection
         label={repoLabel(items[0]!)}
+        isPrivate={items[0]!.repo?.private}
         count={items.length}
         {collapsed}
         onclick={() => toggleGroup(repoKey)}
@@ -1386,13 +1846,13 @@
           {/if}
         {/snippet}
         {#each items as ws (workspaceRowKey(ws))}
-          {@render workspaceRow(ws, false)}
+          {@render workspaceRow(ws, false, items.length > 1 ? repoReorderGroup(repoKey) : null)}
         {/each}
       </GroupedSidebarSection>
     {/each}
     {:else}
       {#each sortedFlat as ws (workspaceRowKey(ws))}
-        {@render workspaceRow(ws, true)}
+        {@render workspaceRow(ws, true, null)}
       {/each}
     {/if}
 
@@ -1407,7 +1867,7 @@
       </span>
     {/snippet}
 
-    {#snippet workspaceRow(ws: Workspace, showRepo: boolean)}
+    {#snippet workspaceRow(ws: Workspace, showRepo: boolean, reorderGroup: string | null)}
           {@const adds = ws.mr_additions}
           {@const dels = ws.mr_deletions}
           {@const ahead = ws.commits_ahead ?? 0}
@@ -1416,9 +1876,30 @@
           {@const agentState = agentStatePresentation(ws)}
           {@const sortTimestamp = workspaceListSortTimestamp(ws, sortMode)}
           {@const workspaceReadable = workspaceOperationAvailable(ws, "workspaceRead") && workspaceOperationAvailable(ws, "terminalAttach")}
+          {@const rowKey = workspaceRowKey(ws)}
+          {@const pullStatus = workspacePullStatus(ws)}
           <div
-            class={["ws-row", { selected: isSelectedWorkspace(ws) }]}
-            bind:this={rowEls[workspaceRowKey(ws)]}
+            class={["ws-row", {
+              selected: isSelectedWorkspace(ws),
+              "multi-selected": isMultiSelected(ws),
+              "context-target": contextMenuOpen && contextMenu !== null && workspaceRowKey(contextMenu.ws) === rowKey,
+              "reorder-source": reorderDrag?.lifted === true && reorderDrag.key === rowKey,
+              "reorder-drop-before": reorderDrop?.key === rowKey && reorderDrop.side === "before",
+              "reorder-drop-after": reorderDrop?.key === rowKey && reorderDrop.side === "after",
+            }]}
+            bind:this={rowEls[rowKey]}
+            draggable={reorderGroup ? "true" : undefined}
+            ondragstart={reorderGroup ? (e) => startReorder(e, ws, reorderGroup) : undefined}
+            ondragenter={(e) => overReorder(e, ws, reorderGroup)}
+            ondragover={(e) => overReorder(e, ws, reorderGroup)}
+            ondragleave={leaveReorder}
+            ondrop={reorderGroup ? (e) => dropReorder(e, reorderGroup) : undefined}
+            ondragend={endReorder}
+            aria-pressed={multiSelectedKeys.size > 0 ? isMultiSelected(ws) : undefined}
+            onmousedown={(e) => {
+              // Shift-click selects a range of rows, not the text between them.
+              if (e.shiftKey) e.preventDefault();
+            }}
             onclick={(e) => {
               // The PR/issue bubble is a focusable child button; let
               // its own click handler run without the row also
@@ -1428,7 +1909,7 @@
                 e.target.closest(".item-bubble")) {
                 return;
               }
-              openWorkspace(ws);
+              activateRow(e, ws);
             }}
             onkeydown={(e) => {
               // Ignore keydowns that originate inside a nested
@@ -1439,12 +1920,13 @@
               if (e.target !== e.currentTarget) return;
               if (e.key === "Enter" || e.key === " ") {
                 e.preventDefault();
-                openWorkspace(ws);
+                activateRow(e, ws);
+              } else if (e.key === "Escape" && multiSelectedKeys.size > 0) {
+                e.preventDefault();
+                clearMultiSelection();
               }
             }}
-            oncontextmenu={(e) => {
-              void openContextMenu(e, ws);
-            }}
+            oncontextmenu={(e) => openContextMenu(e, ws)}
             aria-disabled={!workspaceReadable}
             tabindex={workspaceReadable ? 0 : -1}
             role="button"
@@ -1505,6 +1987,7 @@
                       />
                     {/if}
                     <span class="repo-context-name">{repoLabel(ws)}</span>
+                    <RepoPrivateIcon isPrivate={ws.repo?.private} />
                   </span>
                 {/if}
                 <span class="branch-chip" title={ws.git_head_ref}>
@@ -1553,6 +2036,18 @@
                     {/if}
                   </span>
                 {/if}
+                {#if pullStatus?.hasIcons}
+                  <span class="pull-status">
+                    <PullStatusTokens
+                      reviewDecision={pullStatus.reviewDecision}
+                      mergeAfterCI={pullStatus.mergeAfterCI}
+                      mergeQueueLabel={pullStatus.mergeQueued ? "In merge queue" : undefined}
+                      bucketed={pullStatus.checks}
+                      conflict={pullStatus.conflict}
+                      commentCount={pullStatus.commentCount}
+                    />
+                  </span>
+                {/if}
                 {#if displayOptions.showDiffStats &&
                   ws.item_type === "pull_request" &&
                   ((adds ?? 0) > 0 || (dels ?? 0) > 0)}
@@ -1573,9 +2068,10 @@
                 <button
                   class={[
                     "item-bubble",
-                    itemStateClass(ws),
+                    itemState(ws),
                     ws.item_type === "kata_task" && "item-bubble--kata",
                   ]}
+                  style:--item-accent={workspaceItemAccent[itemState(ws)]}
                   onclick={(e) => handleItemBubbleClick(e, ws)}
                   disabled={!workspaceOperationAvailable(ws, "workspaceRead")}
                   onkeydown={(e) => {
@@ -1608,13 +2104,36 @@
             repository={repoLabel(ws)}
             branch={shortBranch(ws.git_head_ref)}
             truncationSelector=".ws-name"
+            details={hoverDetails}
           />
+          {#snippet hoverDetails()}
+            {@const details = workspaceHoverDetails(ws, showWorkspaceHostBadges ? workspaceHostName(ws) : undefined)}
+            {#each [details.item, details.workspace] as rows, group (group)}
+              {#if rows.length > 0}
+                <dl class="ws-hover-details">
+                  {#each rows as row (row.label)}
+                    <dt>{row.label}</dt>
+                    <dd>
+                      {#if row.diff}
+                        <DiffStats additions={row.diff.additions} deletions={row.diff.deletions} />
+                      {:else}
+                        <span class={`ws-hover-tone--${row.tone}`}>{row.value}</span>
+                      {/if}
+                      {#each row.notes ?? [] as note}
+                        <span class={["ws-hover-note", `ws-hover-tone--${note.tone}`]}>{note.text}</span>
+                      {/each}
+                    </dd>
+                  {/each}
+                </dl>
+              {/if}
+            {/each}
+          {/snippet}
     {/snippet}
     {#if workspaceListStatus === "loading" && workspaces.length === 0}
       <p class="filter-empty">Loading workspaces...</p>
     {:else if workspaceListStatus === "retrying" && workspaces.length === 0}
       <p class="filter-empty">Still loading workspaces. Retrying...</p>
-    {:else if visibleWorkspaces.length === 0 && hasSearchQuery}
+    {:else if visibleWorkspaces.length === 0 && (hasSearchQuery || author || closedPullRequestsOnly || selectedRepoValues.size > 0)}
       <p class="filter-empty">No workspaces match.</p>
     {:else if visibleWorkspaces.length === 0}
       <p class="filter-empty">No workspaces yet.</p>
@@ -1624,182 +2143,161 @@
 
 </div>
 
-{#if contextMenu}
-  {@const menuWorkspace = contextMenu.ws}
-  {@const localWorkspace = !isRemoteWorkspace(menuWorkspace)}
-  {@const itemURL = providerItemURL(menuWorkspace)}
-  {@const actionBusy = workspaceAction !== null}
-  {@const actionDisabled = actionBusy || workspaceActionsDisabled(menuWorkspace)}
-  <div
-    class="workspace-context-menu kit-filter-dropdown__panel"
-    bind:this={contextMenuEl}
-    style={contextMenuStyle}
-    role="menu"
-    aria-label="Workspace actions"
-    tabindex="-1"
-    oncontextmenu={(e) => e.preventDefault()}
-  >
-    <div class="workspace-context-heading">
-      <div class="workspace-context-title">
-        {displayName(menuWorkspace)}
-      </div>
-      <div class="workspace-context-meta">
-        {repoLabel(menuWorkspace)} · {shortBranch(menuWorkspace.git_head_ref)}
-      </div>
-    </div>
+{#snippet quickActionItems(targets: Workspace[], selectedCount: number)}
+  {#if quickActions.length > 0}
+    <MenuSeparator />
+    {#each quickActions as action (action.label)}
+      {@const localReason = quickActionDisabledReason(action, launchTargets)}
+      {@const eligible = localReason ? targets.filter(onOtherFleetMember) : targets}
+      {@const reason = eligible.length === 0 ? localReason || "Not available in these workspaces" : ""}
+      <MenuItem disabled={reason !== ""} textValue={action.label} onselect={() => chooseQuickAction(action, eligible)}>
+        {#snippet icon()}<ZapIcon size={14} />{/snippet}
+        {#snippet trailing()}{reason || quickActionAgentLabel(action)}{/snippet}
+        {selectedCount === 1
+          ? action.label
+          : eligible.length === selectedCount
+            ? `${action.label} in ${selectedCount} workspaces...`
+            : `${action.label} in ${eligible.length} of ${selectedCount} workspaces...`}
+      </MenuItem>
+    {/each}
+  {/if}
+{/snippet}
 
-    <button
-      class="kit-filter-dropdown__item active"
-      role="menuitem"
-      type="button"
-      onclick={() => togglePin(menuWorkspace)}
-    >
-      <PinIcon size={12} aria-hidden="true" />
-      <span class="kit-filter-dropdown__label">{isPinned(menuWorkspace) ? "Unpin workspace" : "Pin workspace"}</span>
-    </button>
-
-    <div class="kit-filter-dropdown__section-title">Sync branch</div>
-    {#if canPush(menuWorkspace)}
-      <button
-        class="kit-filter-dropdown__item active"
-        role="menuitem"
-        type="button"
-        disabled={actionDisabled}
-        onclick={() => {
-          void syncWorkspaceBranch(menuWorkspace, "push");
-        }}
+<Menu bind:open={contextMenuOpen} anchor={contextMenu?.anchor} returnFocus={contextMenu?.row} class="workspace-context-menu-root">
+  <MenuContent ariaLabel="Workspace actions" class="workspace-context-menu">
+    {#if contextMenu && multiSelectedWorkspaces.length > 1 && isMultiSelected(contextMenu.ws)}
+      {@const selectedCount = multiSelectedWorkspaces.length}
+      {@const deletable = multiSelectedWorkspaces.filter(workspaceDeletable)}
+      {@const writable = idleWorkspaces(multiSelectedWorkspaces).filter((ws) => !workspaceActionsDisabled(ws))}
+      {@const quickActionable = multiSelectedWorkspaces.filter(quickActionAvailable)}
+      <MenuItem
+        disabled={writable.length === 0}
+        onselect={() => openStopSessionsDialog(writable)}
       >
-        <span class="kit-filter-dropdown__dot filter-dot--success"></span>
-        <span class="kit-filter-dropdown__label">{workspaceActionMatches(menuWorkspace, "push") ? "Pushing..." : "Push branch"}</span>
-        <span class="workspace-context-detail">{syncActionDetail(menuWorkspace)}</span>
-      </button>
-    {:else if canPull(menuWorkspace)}
-      <button
-        class="kit-filter-dropdown__item active"
-        role="menuitem"
-        type="button"
-        disabled={actionDisabled}
-        onclick={() => {
-          void syncWorkspaceBranch(menuWorkspace, "pull");
-        }}
+        {#snippet icon()}<SquareIcon size={14} />{/snippet}
+        {writable.length === selectedCount
+          ? `Stop sessions in ${selectedCount} workspaces...`
+          : `Stop sessions in ${writable.length} of ${selectedCount} workspaces...`}
+      </MenuItem>
+      <MenuItem
+        disabled={writable.length === 0}
+        onselect={() => pullWorkspaceBranches(writable)}
       >
-        <span class="kit-filter-dropdown__dot filter-dot--warning"></span>
-        <span class="kit-filter-dropdown__label">{workspaceActionMatches(menuWorkspace, "pull") ? "Pulling..." : "Pull remote changes"}</span>
-        <span class="workspace-context-detail">{syncActionDetail(menuWorkspace)}</span>
-      </button>
-    {/if}
-    <button
-      class="kit-filter-dropdown__item active"
-      role="menuitem"
-      type="button"
-      disabled={actionDisabled}
-      onclick={() => {
-        void refreshWorkspaceStatus(menuWorkspace);
-      }}
-    >
-      <span class="kit-filter-dropdown__dot"></span>
-      <span class="kit-filter-dropdown__label">Refresh git status</span>
-    </button>
+        {#snippet icon()}<ArrowDownIcon size={14} />{/snippet}
+        {writable.length === selectedCount
+          ? `Pull remote changes in ${selectedCount} workspaces`
+          : `Pull remote changes in ${writable.length} of ${selectedCount} workspaces`}
+      </MenuItem>
+      {@render quickActionItems(quickActionable, selectedCount)}
+      <MenuSeparator />
+      <MenuItem
+        disabled={deletable.length === 0}
+        tone="danger"
+        onselect={() => openBulkDeleteDialog(deletable)}
+      >
+        {#snippet icon()}<Trash2Icon size={14} />{/snippet}
+        {deletable.length === selectedCount
+          ? `Delete ${selectedCount} workspaces...`
+          : `Delete ${deletable.length} of ${selectedCount} workspaces...`}
+      </MenuItem>
+      <MenuSeparator />
+      <MenuItem onselect={() => { clearMultiSelection(); closeContextMenu(); }}>
+        Clear selection
+      </MenuItem>
+    {:else if contextMenu}
+      {@const menuWorkspace = contextMenu.ws}
+      {@const localWorkspace = !isRemoteWorkspace(menuWorkspace)}
+      {@const itemURL = providerItemURL(menuWorkspace)}
+      {@const actionBusy = workspaceActionMatches(menuWorkspace)}
+      {@const actionDisabled = actionBusy || workspaceActionsDisabled(menuWorkspace)}
+      {@const deleteDisabled = actionBusy || !workspaceOperationAvailable(menuWorkspace, "workspaceWrite") || (isWorkspaceActionDisabled?.(menuWorkspace.id, menuWorkspace.fleet_host_key) ?? false)}
+      <MenuItem onselect={() => void togglePin(menuWorkspace)}>
+        {#snippet icon()}
+          {#if isPinned(menuWorkspace)}<PinOffIcon size={14} />{:else}<PinIcon size={14} />{/if}
+        {/snippet}
+        {isPinned(menuWorkspace) ? "Unpin workspace" : "Pin workspace"}
+      </MenuItem>
 
-    <div class="kit-filter-dropdown__divider"></div>
-    <button
-      class="kit-filter-dropdown__item active"
-      role="menuitem"
-      type="button"
-      disabled={actionBusy}
-      onclick={() => {
-        void copyMenuText(
-          shortBranch(menuWorkspace.git_head_ref),
-          "Copied branch name.",
-        );
-      }}
-    >
-      <span class="kit-filter-dropdown__dot"></span>
-      <span class="kit-filter-dropdown__label">Copy branch name</span>
-    </button>
-    {#if localWorkspace}
-      <button
-        class="kit-filter-dropdown__item active"
-        role="menuitem"
-        type="button"
+      <MenuSeparator />
+      {#if canPush(menuWorkspace)}
+        <MenuItem disabled={actionDisabled} onselect={() => void syncWorkspaceBranch(menuWorkspace, "push")}>
+          {#snippet icon()}<ArrowUpIcon size={14} />{/snippet}
+          {workspaceActionMatches(menuWorkspace, "push") ? "Pushing..." : "Push branch"}
+          {#snippet trailing()}{syncActionDetail(menuWorkspace)}{/snippet}
+        </MenuItem>
+      {:else if canPull(menuWorkspace)}
+        <MenuItem disabled={actionDisabled} onselect={() => void syncWorkspaceBranch(menuWorkspace, "pull")}>
+          {#snippet icon()}<ArrowDownIcon size={14} />{/snippet}
+          {workspaceActionMatches(menuWorkspace, "pull") ? "Pulling..." : "Pull remote changes"}
+          {#snippet trailing()}{syncActionDetail(menuWorkspace)}{/snippet}
+        </MenuItem>
+      {/if}
+      <MenuItem disabled={actionDisabled} onselect={() => void refreshWorkspaceStatus(menuWorkspace)}>
+        {#snippet icon()}<RefreshCwIcon size={14} />{/snippet}
+        Refresh git status
+      </MenuItem>
+
+      <MenuSeparator />
+      <MenuItem
         disabled={actionBusy}
-        onclick={() => {
-          void copyMenuText(
-            menuWorkspace.worktree_path,
-            "Copied worktree path.",
-          );
-        }}
+        onselect={() => void copyMenuText(shortBranch(menuWorkspace.git_head_ref), "Copied branch name.")}
       >
-        <span class="kit-filter-dropdown__dot"></span>
-        <span class="kit-filter-dropdown__label">Copy worktree path</span>
-      </button>
-      {#if !menuWorkspace.fleet_host_key?.startsWith("devbox:")}
-      <button
-        class="kit-filter-dropdown__item active"
-        role="menuitem"
-        type="button"
+        {#snippet icon()}<CopyIcon size={14} />{/snippet}
+        Copy branch name
+      </MenuItem>
+      {#if localWorkspace}
+        <MenuItem disabled={actionBusy} onselect={() => void copyMenuText(menuWorkspace.worktree_path, "Copied worktree path.")}>
+          {#snippet icon()}<CopyIcon size={14} />{/snippet}
+          Copy worktree path
+        </MenuItem>
+        {#if !menuWorkspace.fleet_host_key?.startsWith("devbox:")}
+          <MenuItem disabled={actionDisabled} onselect={() => void revealWorkspacePath(menuWorkspace)}>
+            {#snippet icon()}<FolderOpenIcon size={14} />{/snippet}
+            {workspaceActionMatches(menuWorkspace, "reveal") ? "Opening..." : revealLabel(menuWorkspace)}
+          </MenuItem>
+        {/if}
+      {/if}
+
+      {#if itemURL}
+        <MenuSeparator />
+        <MenuItem disabled={actionBusy} onselect={() => openProviderItem(menuWorkspace)}>
+          {#snippet icon()}<ExternalLinkIcon size={14} />{/snippet}
+          {providerLabel(menuWorkspace)}
+        </MenuItem>
+        <MenuItem disabled={actionBusy} onselect={() => copyProviderItemURL(menuWorkspace)}>
+          {#snippet icon()}<LinkIcon size={14} />{/snippet}
+          Copy item URL
+        </MenuItem>
+      {/if}
+
+      {#if quickActionAvailable(menuWorkspace)}
+        {@render quickActionItems([menuWorkspace], 1)}
+      {/if}
+      <MenuSeparator />
+      <MenuItem
         disabled={actionDisabled}
-        onclick={() => {
-          void revealWorkspacePath(menuWorkspace);
-        }}
+        onselect={() => openStopSessionsDialog([menuWorkspace])}
       >
-        <span class="kit-filter-dropdown__dot"></span>
-        <span class="kit-filter-dropdown__label">{workspaceActionMatches(menuWorkspace, "reveal") ? "Opening..." : revealLabel(menuWorkspace)}</span>
-      </button>
+        {#snippet icon()}<SquareIcon size={14} />{/snippet}
+        {workspaceActionMatches(menuWorkspace, "stop") ? "Stopping sessions..." : "Stop all sessions..."}
+      </MenuItem>
+      <MenuItem
+        disabled={deleteDisabled || menuWorkspace.status === "deleting"}
+        tone="danger"
+        onselect={() => openDeleteWorkspaceDialog(menuWorkspace)}
+      >
+        {#snippet icon()}<Trash2Icon size={14} />{/snippet}
+        {workspaceActionMatches(menuWorkspace, "delete") ? "Deleting..." : menuWorkspace.status === "deletion_failed" ? "Retry deletion..." : "Delete workspace..."}
+      </MenuItem>
+      {#if menuWorkspace.status === "deletion_failed"}
+        <MenuItem disabled={deleteDisabled} tone="danger" onselect={() => openDeleteWorkspaceDialog(menuWorkspace, true)}>
+          {#snippet icon()}<Trash2Icon size={14} />{/snippet}
+          Force delete workspace...
+        </MenuItem>
       {/if}
     {/if}
-
-    {#if itemURL}
-      <div class="kit-filter-dropdown__divider"></div>
-      <button
-        class="kit-filter-dropdown__item active"
-        role="menuitem"
-        type="button"
-        disabled={actionBusy}
-        onclick={() => openProviderItem(menuWorkspace)}
-      >
-        <span class="kit-filter-dropdown__dot"></span>
-        <span class="kit-filter-dropdown__label">{providerLabel(menuWorkspace)}</span>
-      </button>
-      <button
-        class="kit-filter-dropdown__item active"
-        role="menuitem"
-        type="button"
-        disabled={actionBusy}
-        onclick={() => copyProviderItemURL(menuWorkspace)}
-      >
-        <span class="kit-filter-dropdown__dot"></span>
-        <span class="kit-filter-dropdown__label">Copy item URL</span>
-      </button>
-    {/if}
-
-    <div class="kit-filter-dropdown__divider"></div>
-    <button
-      class="kit-filter-dropdown__item active workspace-context-danger"
-      role="menuitem"
-      type="button"
-      disabled={actionBusy || !workspaceOperationAvailable(menuWorkspace, "workspaceWrite") || menuWorkspace.status === "deleting" || (isWorkspaceActionDisabled?.(menuWorkspace.id, menuWorkspace.fleet_host_key) ?? false)}
-      onclick={() => {
-        openDeleteWorkspaceDialog(menuWorkspace);
-      }}
-    >
-      <span class="kit-filter-dropdown__dot filter-dot--danger"></span>
-      <span class="kit-filter-dropdown__label">{workspaceActionMatches(menuWorkspace, "delete") ? "Deleting..." : menuWorkspace.status === "deletion_failed" ? "Retry deletion..." : "Delete workspace..."}</span>
-    </button>
-    {#if menuWorkspace.status === "deletion_failed"}
-      <button
-        class="kit-filter-dropdown__item active workspace-context-danger"
-        role="menuitem"
-        type="button"
-        disabled={actionBusy || !workspaceOperationAvailable(menuWorkspace, "workspaceWrite") || (isWorkspaceActionDisabled?.(menuWorkspace.id, menuWorkspace.fleet_host_key) ?? false)}
-        onclick={() => openDeleteWorkspaceDialog(menuWorkspace, true)}
-      >
-        <span class="kit-filter-dropdown__dot filter-dot--danger"></span>
-        <span class="kit-filter-dropdown__label">Force delete workspace...</span>
-      </button>
-    {/if}
-  </div>
-{/if}
+  </MenuContent>
+</Menu>
 
 <ConfirmDialog
   open={deleteConfirmWorkspace !== null && hostVisible}
@@ -1811,12 +2309,53 @@
     ? "This discards uncommitted changes and removes the managed worktree and runtime sessions."
     : deleteConfirmWorkspace?.error_message ?? "This removes its managed worktree and runtime sessions."}
   confirmLabel={deleteConfirmForce ? "Force delete workspace" : deleteConfirmWorkspace?.status === "deletion_failed" ? "Retry deletion" : "Delete workspace"}
-  pendingLabel="Deleting…"
-  busy={deleteConfirmBusy}
   tone="danger"
   frameId="workspace-sidebar-delete"
   onCancel={closeDeleteWorkspaceDialog}
   onConfirm={() => void confirmDeleteWorkspaceFromList()}
+/>
+
+<ConfirmDialog
+  open={bulkDeleteConfirm !== null && hostVisible}
+  title={`Delete ${bulkDeleteConfirm?.length ?? 0} workspaces?`}
+  message={bulkDeleteConfirm ? workspaceListMessage("Delete", bulkDeleteConfirm) : ""}
+  hint="This removes their managed worktrees and runtime sessions. Workspaces with uncommitted changes are kept."
+  confirmLabel={`Delete ${bulkDeleteConfirm?.length ?? 0} workspaces`}
+  tone="danger"
+  frameId="workspace-sidebar-bulk-delete"
+  onCancel={closeBulkDeleteDialog}
+  onConfirm={() => void confirmBulkDelete()}
+/>
+
+<ConfirmDialog
+  open={stopSessionsConfirm !== null && hostVisible}
+  title={stopSessionsConfirm?.length === 1
+    ? "Stop all sessions?"
+    : `Stop sessions in ${stopSessionsConfirm?.length ?? 0} workspaces?`}
+  message={stopSessionsConfirm ? workspaceListMessage("Stop every session in", stopSessionsConfirm) : ""}
+  hint="Running agents, chats, and shells are stopped and their tabs close. The workspaces, their worktrees, and their terminals stay."
+  confirmLabel={stopSessionsConfirm?.length === 1
+    ? "Stop sessions"
+    : `Stop sessions in ${stopSessionsConfirm?.length ?? 0} workspaces`}
+  tone="danger"
+  frameId="workspace-sidebar-stop-sessions"
+  onCancel={() => { stopSessionsConfirm = null; }}
+  onConfirm={() => void confirmStopSessions()}
+/>
+
+<ConfirmDialog
+  open={quickActionConfirm !== null && hostVisible}
+  title={`Run "${quickActionConfirm?.action.label ?? ""}" in ${quickActionConfirm?.targets.length ?? 0} workspaces?`}
+  message={quickActionConfirm
+    ? workspaceListMessage(`Run "${quickActionConfirm.action.label}" in`, quickActionConfirm.targets)
+    : ""}
+  hint={quickActionConfirm
+    ? `${quickActionAgentLabel(quickActionConfirm.action)} starts in each workspace with the action's prompt.`
+    : ""}
+  confirmLabel={`Run in ${quickActionConfirm?.targets.length ?? 0} workspaces`}
+  frameId="workspace-sidebar-quick-action"
+  onCancel={() => { quickActionConfirm = null; }}
+  onConfirm={() => { if (quickActionConfirm) runQuickAction(quickActionConfirm.action, quickActionConfirm.targets); }}
 />
 
 <style>
@@ -1875,20 +2414,7 @@
     /* Claims the header's free space so the sort trigger (and the
      * collapse toggle after it) sit flush right. */
     margin-left: auto;
-    flex-shrink: 0;
-  }
-
-  .workspace-sort :global(.kit-filter-dropdown__btn) {
-    /* Borderless inside the 28px header rail; the dropdown trigger
-     * reads as header chrome rather than a standalone button. */
-    min-height: 22px;
-    padding: 2px 6px;
-    border-color: transparent;
-    background: transparent;
-  }
-
-  .workspace-sort :global(.kit-filter-dropdown__btn:hover:not(:disabled)) {
-    border-color: var(--border-muted);
+    min-width: 0;
   }
 
   .fleet-status {
@@ -1952,6 +2478,8 @@
     gap: var(--space-4);
     padding: var(--sidebar-row-padding, 10px 12px);
     border-bottom: 1px solid var(--sidebar-list-border-muted, var(--border-muted));
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
     border-left: 3px solid transparent;
     background: var(--sidebar-row-bg, var(--bg-surface));
     cursor: pointer;
@@ -1961,6 +2489,32 @@
 
   .ws-row:hover {
     background: var(--sidebar-row-hover-bg, var(--bg-surface-hover));
+  }
+
+  .ws-row.reorder-source {
+    opacity: 0.45;
+  }
+
+  /* Insertion line in the gap a dragged row would drop into. It spans the
+   * selection border and sits over the row's own bottom border. */
+  .ws-row.reorder-drop-before::before,
+  .ws-row.reorder-drop-after::after {
+    content: "";
+    position: absolute;
+    left: -3px;
+    right: 0;
+    height: 2px;
+    background: var(--accent-blue);
+    pointer-events: none;
+    z-index: 2;
+  }
+
+  .ws-row.reorder-drop-before::before {
+    top: -1px;
+  }
+
+  .ws-row.reorder-drop-after::after {
+    bottom: -1px;
   }
 
   .ws-row:focus-visible {
@@ -1975,6 +2529,16 @@
 
   .ws-row.selected:hover {
     background: var(--sidebar-row-hover-bg, var(--bg-surface-hover));
+  }
+
+  .ws-row.multi-selected,
+  .ws-row.multi-selected:hover {
+    background: color-mix(in srgb, var(--accent-blue) 14%, var(--sidebar-row-bg, var(--bg-surface)));
+  }
+
+  /* Marks the row a context menu acts on, as desktop file lists do. */
+  .ws-row.context-target {
+    box-shadow: inset 0 0 0 1px var(--accent-blue);
   }
 
   .ws-row-text {
@@ -2204,43 +2768,13 @@
       color 80ms ease;
   }
 
-  /* Bubble fills mix each accent toward pure white, and the ink toward
+  /* Bubble fills mix the state accent toward pure white, and the ink toward
      --bubble-ink, in both themes. kit-ui-check deliberately permits pure
      black/white shade constants inside color-mix — white here is a shade
      anchor, not a palette color. */
-  .item-bubble.open {
-    --bubble-bg: color-mix(in srgb, var(--accent-green) 70%, #ffffff);
-    --bubble-fg: color-mix(in srgb, var(--accent-green) 25%, var(--bubble-ink));
-  }
-
-  .item-bubble.merged {
-    --bubble-bg: color-mix(in srgb, var(--accent-purple) 70%, #ffffff);
-    --bubble-fg: color-mix(in srgb, var(--accent-purple) 25%, var(--bubble-ink));
-  }
-
-  .item-bubble.closed {
-    --bubble-bg: color-mix(in srgb, var(--accent-red) 70%, #ffffff);
-    --bubble-fg: color-mix(in srgb, var(--accent-red) 25%, var(--bubble-ink));
-  }
-
-  .item-bubble.draft {
-    /* Amber matches the app-wide draft treatment (PR list, detail state
-     * chip, design system) so a draft PR reads as draft here too, rather
-     * than as a muted/neutral pill indistinguishable from other states. */
-    --bubble-bg: color-mix(in srgb, var(--accent-amber) 70%, #ffffff);
-    --bubble-fg: color-mix(in srgb, var(--accent-amber) 25%, var(--bubble-ink));
-  }
-
-  /* Open issues use blue instead of the open/green PR treatment so an
-   * issue-backed workspace is distinguishable from a PR-backed one. */
-  .item-bubble.issue {
-    --bubble-bg: color-mix(in srgb, var(--accent-blue) 70%, #ffffff);
-    --bubble-fg: color-mix(in srgb, var(--accent-blue) 25%, var(--bubble-ink));
-  }
-
-  .item-bubble.kata {
-    --bubble-bg: color-mix(in srgb, var(--accent-blue) 70%, #ffffff);
-    --bubble-fg: color-mix(in srgb, var(--accent-blue) 25%, var(--bubble-ink));
+  .item-bubble {
+    --bubble-bg: color-mix(in srgb, var(--item-accent) 70%, #ffffff);
+    --bubble-fg: color-mix(in srgb, var(--item-accent) 25%, var(--bubble-ink));
   }
 
   /* Kata identity labels are short slugs/qualified IDs rather than a
@@ -2294,130 +2828,108 @@
     font-size: var(--font-size-2xs);
   }
 
-  .workspace-context-menu {
-    position: fixed;
+  /* The menu root only hosts context; it must not add a box to the layout. */
+  :global(.kit-menu.workspace-context-menu-root) {
+    display: contents;
+  }
+
+  :global(.kit-menu__content.workspace-context-menu) {
     min-width: 224px;
-    max-width: min(320px, calc(100vw - 16px));
-    background: var(--bg-surface);
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-sm);
-    box-shadow: var(--shadow-md);
-    z-index: var(--z-popover);
-    padding: 4px 0;
   }
 
-  .workspace-context-heading {
-    padding: 6px 12px 7px;
-    border-bottom: 1px solid var(--border-muted);
-    margin-bottom: 4px;
-  }
-
-  .workspace-context-title {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    color: var(--text-primary);
-    font-size: var(--font-size-xs);
-    font-weight: 600;
-  }
-
-  .workspace-context-meta {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    margin-top: 2px;
-    color: var(--text-muted);
-    font-family: var(--font-mono);
-    font-size: var(--font-size-2xs);
-  }
-
-  .kit-filter-dropdown__section-title {
-    padding: 4px 12px;
-    font-size: 0.9em;
-    font-weight: 600;
-    color: var(--text-muted);
-    text-transform: var(--label-transform, uppercase);
-    letter-spacing: var(--letter-spacing-label, 0.04em);
-  }
-
-  .kit-filter-dropdown__divider {
-    height: 1px;
-    background: var(--border-muted);
-    margin: 4px 8px;
-  }
-
-  .kit-filter-dropdown__item {
-    display: flex;
+  /* The status icons keep their width while the repo and branch shrink
+   * beside them. Whatever the shedding below still cannot fit is clipped at
+   * the text column, so no icon reaches the item column. */
+  .pull-status {
+    display: inline-flex;
     align-items: center;
-    gap: 8px;
-    width: 100%;
-    padding: 4px 12px;
-    font-size: var(--font-size-xs);
-    color: var(--text-secondary);
-    text-align: left;
-    cursor: pointer;
-    transition: background 0.08s;
-    background: transparent;
-    border: 0;
+    gap: 6px;
+    flex: 0 0 auto;
   }
 
-  .kit-filter-dropdown__item:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-  }
-
-  .kit-filter-dropdown__item:not(.active) {
-    opacity: 0.5;
-  }
-
-  .kit-filter-dropdown__item:disabled {
-    cursor: default;
-  }
-
-  .kit-filter-dropdown__dot {
-    width: 6px;
-    height: 6px;
-    border-radius: 50%;
-    flex-shrink: 0;
-    background: var(--border-muted);
-  }
-
-  .filter-dot--success {
-    background: var(--accent-green);
-  }
-
-  .filter-dot--warning {
-    background: var(--accent-amber);
-  }
-
-  .filter-dot--danger {
-    background: var(--accent-red);
-  }
-
-  .kit-filter-dropdown__label {
-    flex: 1;
-    min-width: 0;
+  .ws-row-meta:has(.pull-status) {
     overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
   }
 
-  .workspace-context-detail {
-    flex-shrink: 0;
+  /* The hover card's rows render in the title popover, which moves to the document body. */
+  :global(.ws-hover-details) {
+    display: grid;
+    /* One label width for both groups, so their values share a column. */
+    grid-template-columns: 6.25em minmax(0, 1fr);
+    gap: var(--space-1) var(--space-5);
+    margin: 0;
+    padding-top: var(--space-2);
+    border-top: 1px solid var(--border-muted);
+    font-size: var(--font-size-xs);
+    line-height: 1.35;
+  }
+
+  :global(.ws-hover-details dt) {
     color: var(--text-muted);
-    font-family: var(--font-mono);
-    font-size: var(--font-size-2xs);
   }
 
-  .workspace-context-danger {
+  :global(.ws-hover-details dd) {
+    margin: 0;
+    color: var(--text-primary);
+  }
+
+  :global(.ws-hover-details .ws-hover-tone--success) {
+    color: var(--accent-green);
+  }
+
+  :global(.ws-hover-details .ws-hover-tone--warning) {
+    color: var(--accent-amber);
+  }
+
+  :global(.ws-hover-details .ws-hover-tone--danger) {
     color: var(--accent-red);
+  }
+
+  :global(.ws-hover-details .ws-hover-tone--waiting) {
+    color: var(--accent-purple);
+  }
+
+  :global(.ws-hover-details .ws-hover-tone--info) {
+    color: var(--accent-blue);
+  }
+
+  :global(.ws-hover-details .ws-hover-note) {
+    display: block;
+  }
+
+  :global(.ws-hover-details .ws-hover-note.ws-hover-tone--neutral) {
+    color: var(--text-secondary);
   }
 
   /* Width-aware hiding: shed least-critical chrome first as the
    * rail narrows. Push state outranks diff stats because branch
    * hygiene matters more for "should I open this workspace?" than
-   * line counts. */
+   * line counts. A row with pull request status icons sheds its line
+   * counts sooner, since the icons need the room and the hover card
+   * always carries the counts. */
   @container workspace-rail (max-width: 260px) {
     .workspace-diff-stats {
+      display: none;
+    }
+  }
+
+  @container workspace-rail (max-width: 380px) {
+    .pull-status ~ .workspace-diff-stats {
+      display: none;
+    }
+  }
+
+  /* Narrower rails keep the states that block a merge: the comment count
+   * goes first, then the passed and skipped check counts of a pull request
+   * that also has failed or running checks. */
+  @container workspace-rail (max-width: 300px) {
+    .pull-status :global(.comment-indicator) {
+      display: none;
+    }
+  }
+
+  @container workspace-rail (max-width: 260px) {
+    .pull-status :global(.ci:has(.tok-red, .tok-amber) :is(.tok-green, .tok-muted)) {
       display: none;
     }
   }
@@ -2428,11 +2940,4 @@
     }
   }
 
-  /* The sort trigger collapses to its icon before the filter input
-   * is squeezed into uselessness. */
-  @container workspace-rail (max-width: 240px) {
-    .workspace-sort :global(.kit-filter-dropdown__trigger-label) {
-      display: none;
-    }
-  }
 </style>

@@ -3,10 +3,12 @@ import { Layer } from "effect";
 import { GeneratedApiLive } from "../api/generated-api.js";
 import { FleetSnapshotReadsLive } from "../api/fleet-snapshot.js";
 import { RepositoryReadsLive } from "../api/repository-reads.js";
+import { WorkspaceTargetMutationsLive } from "../api/workspace-targets.js";
 import type { GeneratedApi } from "../api/generated-api.js";
 import { EventSourceFactoryLive } from "../browser/event-source.js";
 import { BrowserObserversLive } from "../browser/observers.js";
 import { AnimationFramesLive } from "../browser/animation-frame.js";
+import { IdleCallbacksLive } from "../browser/idle.js";
 import { MicrotasksLive } from "../browser/microtask.js";
 import { LocalStorageLive, SessionStorageLive } from "../browser/storage.js";
 import { StreamingFetchLive } from "../browser/streaming-fetch.js";
@@ -34,6 +36,7 @@ import { WorkspaceRuntimeWorkflowLive } from "../components/terminal/workspace-r
 import { RepoSummaryWorkflowLive } from "../components/repositories/repo-summary-workflow.js";
 import { ToolingStatusWorkflowLive } from "../stores/tooling-status-workflow.js";
 import { ExternalContextWorkflowLive } from "../stores/external-context-workflow.svelte.js";
+import { makeTraceExportLayer } from "../instrumentation/traceExport.js";
 
 export function makeAppLiveLayer(generatedApiLayer: Layer.Layer<GeneratedApi>) {
   const browserBoundaryLive = Layer.mergeAll(
@@ -41,6 +44,7 @@ export function makeAppLiveLayer(generatedApiLayer: Layer.Layer<GeneratedApi>) {
     AnimationFramesLive,
     EventSourceFactoryLive,
     BrowserObserversLive,
+    IdleCallbacksLive,
     LocalStorageLive,
     MicrotasksLive,
     SessionStorageLive,
@@ -54,7 +58,7 @@ export function makeAppLiveLayer(generatedApiLayer: Layer.Layer<GeneratedApi>) {
   const startupLive = Layer.provideMerge(StartupWorkflowLive, browserBoundaryLive);
   const providerWorkflowsLive = Layer.mergeAll(
     FleetSnapshotReadsLive,
-    RepositoryReadsLive,
+    Layer.provideMerge(WorkspaceTargetMutationsLive, RepositoryReadsLive),
     PullsWorkflowLive,
     IssuesWorkflowLive,
     ActivityWorkflowLive,
@@ -77,7 +81,7 @@ export function makeAppLiveLayer(generatedApiLayer: Layer.Layer<GeneratedApi>) {
   );
   const applicationWorkflowsLive = Layer.mergeAll(SettingsWorkflowLive, providerWorkflowsLive);
 
-  return Layer.provideMerge(applicationWorkflowsLive, startupLive);
+  return Layer.merge(Layer.provideMerge(applicationWorkflowsLive, startupLive), makeTraceExportLayer());
 }
 
 export const AppLiveLayer = makeAppLiveLayer(GeneratedApiLive);

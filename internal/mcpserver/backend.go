@@ -5,19 +5,31 @@ import (
 	"time"
 
 	"go.kenn.io/forge/platform"
+	"go.kenn.io/forge/worklist"
 )
 
 // ProviderBackend owns provider data shared by every Forge node.
 type ProviderBackend interface {
 	ListRepositories(context.Context) ([]RepositorySummary, error)
+	// ResolveRepositoryRoute returns the active repository that currently
+	// occupies the route a caller named without a provider ID.
+	ResolveRepositoryRoute(context.Context, RepositoryIdentity) (RepositoryIdentity, error)
 	ListActivity(context.Context, ActivityQuery) (ActivityPage, error)
 	ListPulls(context.Context, ItemListQuery) ([]Pull, error)
 	ListIssues(context.Context, ItemListQuery) ([]Issue, error)
 	GetPull(context.Context, ItemIdentity) (PullDetail, error)
+	// GetPulls returns one detail per item, in order, resolving each
+	// repository once instead of once per pull.
+	GetPulls(context.Context, []ItemIdentity) ([]PullDetail, error)
 	GetIssue(context.Context, ItemIdentity) (IssueDetail, error)
 	GetPullStack(context.Context, ItemIdentity) (Stack, error)
-	ListWorkflowStates(context.Context, WorkflowQuery) (WorkflowPage, error)
-	SetWorkflowState(context.Context, ItemIdentity, WorkflowUpdate) (WorkflowMutation, error)
+
+	PutWorklist(context.Context, WorklistPut) (WorklistPutResult, error)
+	GetWorklist(context.Context, int64) (Worklist, error)
+	ListWorklists(context.Context, bool) ([]WorklistSummary, error)
+	DismissWorklist(context.Context, int64) (WorklistDismissal, error)
+	ClearWorklistMarks(context.Context, int64) (WorklistMarksCleared, error)
+	ImportWorklist(context.Context, string) (WorklistImportResult, error)
 }
 
 // LocalBackend owns data and execution that belong to the connected node.
@@ -34,6 +46,7 @@ type LocalBackend interface {
 	CreatePullWorkspace(context.Context, ItemIdentity, bool) (Workspace, error)
 	CreateIssueWorkspace(context.Context, ItemIdentity, bool) (Workspace, error)
 	CreateAdHocWorkspace(context.Context, RepositoryIdentity, string) (Workspace, error)
+	CreateKataWorkspace(context.Context, WorkspaceKataTarget) (Workspace, error)
 	LaunchWorkspaceRuntime(context.Context, string, string, string) (RuntimeSession, error)
 	GetWorkspaceRuntime(context.Context, string) (WorkspaceRuntime, error)
 	SubmitAgentMessage(context.Context, AgentMessageRequest) (AgentMessageResult, error)
@@ -115,6 +128,7 @@ type ActivityItem struct {
 	ItemState      string
 	Workspace      *WorkspaceRef
 	Author         string
+	CommitAuthor   string
 	ItemAuthor     string
 	CreatedAt      string
 	BodyPreview    string
@@ -133,12 +147,22 @@ type ActivityItem struct {
 }
 
 type ItemListQuery struct {
-	Label      string
+	// Numbers limits items within the repository filter; nil is unrestricted.
+	Numbers []int64
+	Label   string
+	// MergeQueue keeps only pull requests in a merge queue or removed from
+	// one and not queued again.
+	MergeQueue bool
+	// Roborev keeps only pull requests whose current head's roborev verdict
+	// is "findings" or "clean"; empty is unrestricted.
+	Roborev    string
 	Repository RepositoryIdentity
 	State      string
 	Text       string
-	Limit      int
-	Offset     int
+	// Semantic ranks by meaning: rows come back ordered by SearchScore.
+	Semantic bool
+	Limit    int
+	Offset   int
 }
 
 type WorkspaceRef struct {
@@ -161,12 +185,48 @@ type Pull struct {
 	URL             string
 	IsDraft         bool
 	Body            string
-	WorkflowStatus  string
 	LastActivityAt  time.Time
 	Repository      RepositoryIdentity
 	Workspace       *WorkspaceRef
 	DetailLoaded    bool
 	DetailFetchedAt string
+	SearchScore     *float32
+	// MergeQueue and MergeQueueRemoval are the pull request's place in its
+	// base branch's merge queue, or the queue's latest removal of it, as sync
+	// last read them. At most one is set.
+	MergeQueue        *MergeQueueEntry
+	MergeQueueRemoval *MergeQueueRemoval
+}
+
+// MergeQueueEntry is a pull request's place in its base branch's merge queue.
+type MergeQueueEntry struct {
+	Branch                      string `json:"branch"`
+	Position                    int    `json:"position" jsonschema:"1-based; 0 until synced"`
+	State                       string `json:"state"`
+	EnqueuedAt                  string `json:"enqueued_at"`
+	EstimatedTimeToMergeSeconds *int64 `json:"estimated_time_to_merge_seconds,omitempty"`
+	ObservedAt                  string `json:"observed_at"`
+}
+
+// MergeQueueRemoval is the merge queue's latest removal of a pull request
+// that it did not merge and that was not queued again.
+type MergeQueueRemoval struct {
+	Branch       string                  `json:"branch"`
+	RemovedAt    string                  `json:"removed_at"`
+	Reason       string                  `json:"reason"`
+	FailedChecks []MergeQueueFailedCheck `json:"failed_checks,omitempty"`
+}
+
+type MergeQueueFailedCheck struct {
+	Name string `json:"name"`
+	URL  string `json:"url,omitempty"`
+}
+
+// MergeQueueTarget is the merge queue that merging a pull request goes
+// through.
+type MergeQueueTarget struct {
+	Branch      string `json:"branch"`
+	MergeMethod string `json:"merge_method"`
 }
 
 type Issue struct {
@@ -176,12 +236,12 @@ type Issue struct {
 	Author          string
 	URL             string
 	Body            string
-	WorkflowStatus  string
 	LastActivityAt  time.Time
 	Repository      RepositoryIdentity
 	Workspace       *WorkspaceRef
 	DetailLoaded    bool
 	DetailFetchedAt string
+	SearchScore     *float32
 }
 
 // ItemIdentity names a PR or issue within a keyed repository. JSON encodes
@@ -199,6 +259,14 @@ type ItemIdentity struct {
 func (i ItemIdentity) MarshalJSON() ([]byte, error) {
 	type plain ItemIdentity
 	return platform.MarshalKeyedJSON(plain(i))
+}
+
+// Repository returns the identity of the repository that holds the item.
+func (i ItemIdentity) Repository() RepositoryIdentity {
+	return RepositoryIdentity{
+		Provider: i.Provider, PlatformHost: i.PlatformHost, Key: i.RepoKey,
+		RepoPath: i.Owner + "/" + i.Name, Owner: i.Owner, Name: i.Name,
+	}
 }
 
 func (i *ItemIdentity) UnmarshalJSON(data []byte) error {
@@ -224,13 +292,16 @@ type Check struct {
 }
 
 type PullDetail struct {
-	Pull            *Pull
-	Events          []DetailEvent
-	DetailLoaded    bool
-	DetailFetchedAt string
-	Workspace       *WorkspaceRef
-	Stack           *Stack
-	Checks          []Check
+	Pull *Pull
+	// MergeQueueTarget is set when merging the pull request adds it to its
+	// base branch's merge queue.
+	MergeQueueTarget *MergeQueueTarget
+	Events           []DetailEvent
+	DetailLoaded     bool
+	DetailFetchedAt  string
+	Workspace        *WorkspaceRef
+	Stack            *Stack
+	Checks           []Check
 }
 
 type IssueDetail struct {
@@ -239,7 +310,6 @@ type IssueDetail struct {
 	DetailLoaded    bool
 	DetailFetchedAt string
 	Workspace       *WorkspaceRef
-	Workflow        *WorkflowState
 }
 
 type Diff struct {
@@ -273,52 +343,126 @@ type StackMember struct {
 	IsDraft  bool
 }
 
-type WorkflowQuery struct {
-	Repository    RepositoryIdentity `json:"repository"`
-	ItemTypes     []string           `json:"item_types" nullable:"false"`
-	States        []string           `json:"states" nullable:"false"`
-	IncludeClosed bool               `json:"include_closed"`
-	Limit         int                `json:"limit"`
-	Cursor        string             `json:"cursor"`
+// WorklistPut creates a worklist when WorklistID is zero and replaces the
+// named worklist otherwise. WorkspaceID names the ACP workspace that wrote it.
+// LinkKey names the worklist link a new list comes from; a key already stored
+// returns that list instead of creating another.
+type WorklistPut struct {
+	WorklistID  int64             `json:"worklist_id,omitempty"`
+	Title       string            `json:"title"`
+	Recipe      string            `json:"recipe"`
+	CreatedBy   string            `json:"created_by"`
+	WorkspaceID string            `json:"workspace_id"`
+	LinkKey     string            `json:"link_key,omitempty"`
+	Items       []WorklistPutItem `json:"items" nullable:"false"`
 }
 
-type WorkflowPage struct {
-	Items      []WorkflowItem `json:"items" nullable:"false"`
-	NextCursor string         `json:"next_cursor"`
+type WorklistPutItem struct {
+	Item        ItemIdentity         `json:"item"`
+	Score       *int                 `json:"score,omitempty"`
+	Section     string               `json:"section"`
+	Note        string               `json:"note"`
+	Caveat      string               `json:"caveat"`
+	CaveatLevel worklist.CaveatLevel `json:"caveat_level"`
 }
 
-type WorkflowItem struct {
-	Identity       ItemIdentity       `json:"identity"`
-	Repository     RepositoryIdentity `json:"repository"`
-	Title          string             `json:"title"`
-	State          string             `json:"state"`
-	URL            string             `json:"url"`
-	Author         string             `json:"author"`
-	IsDraft        bool               `json:"is_draft"`
-	LastActivityAt string             `json:"last_activity_at"`
-	Workflow       WorkflowState      `json:"workflow"`
+type WorklistPutResult struct {
+	WorklistID int64 `json:"worklist_id"`
+	ItemCount  int   `json:"item_count"`
+	Created    bool  `json:"created"`
 }
 
-type WorkflowState struct {
-	Status        string `json:"status"`
-	UpdatedAt     string `json:"updated_at"`
-	UpdatedSource string `json:"updated_source"`
-	UpdatedActor  string `json:"updated_actor"`
-	UpdatedReason string `json:"updated_reason"`
+// WorklistImportResult names the list a worklist link created or reopened.
+// ItemCount and SkippedCount describe the link: the items Forge can show now
+// and the ones it skipped.
+type WorklistImportResult struct {
+	WorklistID   int64 `json:"worklist_id"`
+	ItemCount    int   `json:"item_count"`
+	SkippedCount int   `json:"skipped_count"`
 }
 
-type WorkflowUpdate struct {
-	Status         string `json:"status"`
-	ExpectedStatus string `json:"expected_status"`
-	Force          bool   `json:"force"`
-	Source         string `json:"source"`
-	Actor          string `json:"actor"`
-	Reason         string `json:"reason"`
+type WorklistSummary struct {
+	ID             int64  `json:"id"`
+	Title          string `json:"title"`
+	Recipe         string `json:"recipe"`
+	CreatedBy      string `json:"created_by"`
+	ItemCount      int    `json:"item_count"`
+	ChangedCount   int    `json:"changed_count"`
+	GoneCount      int    `json:"gone_count"`
+	HandledCount   int    `json:"handled_count"`
+	RemainingCount int    `json:"remaining_count"`
+	CreatedAt      string `json:"created_at"`
+	UpdatedAt      string `json:"updated_at"`
+	DismissedAt    string `json:"dismissed_at,omitempty"`
 }
 
-type WorkflowMutation struct {
-	PreviousStatus string        `json:"previous_status"`
-	State          WorkflowState `json:"state"`
+type Worklist struct {
+	ID          int64          `json:"id"`
+	Title       string         `json:"title"`
+	Recipe      string         `json:"recipe"`
+	CreatedBy   string         `json:"created_by"`
+	WorkspaceID string         `json:"workspace_id"`
+	CreatedAt   string         `json:"created_at"`
+	UpdatedAt   string         `json:"updated_at"`
+	DismissedAt string         `json:"dismissed_at,omitempty"`
+	Items       []WorklistItem `json:"items"`
+}
+
+// WorklistItem reports an item's recorded and live synced state. Live is nil
+// once the item is no longer a visible synced row.
+type WorklistItem struct {
+	Position    int                `json:"position"`
+	Item        ItemIdentity       `json:"item"`
+	Title       string             `json:"title"`
+	URL         string             `json:"url"`
+	Score       *int               `json:"score,omitempty"`
+	Section     string             `json:"section"`
+	Note        string             `json:"note"`
+	Caveat      string             `json:"caveat"`
+	CaveatLevel string             `json:"caveat_level"`
+	WrittenAt   string             `json:"written_at"`
+	Snapshot    WorklistItemState  `json:"snapshot"`
+	Live        *WorklistItemState `json:"live"`
+	Freshness   string             `json:"freshness"`
+	Changes     WorklistChanges    `json:"changes"`
+	// HandledAt is when the maintainer marked the item handled; nil when
+	// unhandled. It is independent of freshness.
+	HandledAt *string `json:"handled_at"`
+}
+
+type WorklistItemState struct {
+	State          string `json:"state"`
+	HeadSHA        string `json:"head_sha"`
+	CommentCount   int    `json:"comment_count"`
+	CIStatus       string `json:"ci_status"`
+	ReviewDecision string `json:"review_decision"`
+	LastActivityAt string `json:"last_activity_at,omitempty"`
+	// MergeQueued reports that the open pull request is in its merge queue;
+	// such an item is gone, as if merged, until the queue removes it.
+	MergeQueued bool `json:"merge_queued,omitempty"`
+}
+
+// WorklistChanges names what changed since the item was written. Paired
+// fields appear only when the values differ.
+type WorklistChanges struct {
+	StateFrom   string `json:"state_from,omitempty"`
+	StateTo     string `json:"state_to,omitempty"`
+	NewCommits  bool   `json:"new_commits"`
+	NewComments int    `json:"new_comments"`
+	CIFrom      string `json:"ci_from,omitempty"`
+	CITo        string `json:"ci_to,omitempty"`
+	ReviewFrom  string `json:"review_from,omitempty"`
+	ReviewTo    string `json:"review_to,omitempty"`
+}
+
+type WorklistDismissal struct {
+	WorklistID  int64  `json:"worklist_id"`
+	DismissedAt string `json:"dismissed_at"`
+}
+
+type WorklistMarksCleared struct {
+	WorklistID int64 `json:"worklist_id"`
+	Cleared    int   `json:"cleared"`
 }
 
 type LaunchTarget struct {
@@ -386,6 +530,7 @@ type InitialMessageRequest struct {
 }
 
 const (
+	ErrorCodeValidation                      = "validationError"
 	ErrorCodeWorkspaceAlreadyExists          = "workspaceAlreadyExists"
 	ErrorCodeInitialMessageInputModeNotReady = "initialMessageInputModeNotReady"
 )

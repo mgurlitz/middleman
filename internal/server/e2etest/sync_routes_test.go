@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/apiclient"
@@ -777,3 +777,8 @@ func writeGitHubListResponse(
 	w.Header().Set("ETag", etag)
 	_, _ = w.Write([]byte(`[]`))
 }
+
+var (
+	_ platform.IssueReader        = (*gitHubIndexListProvider)(nil)
+	_ platform.MergeRequestReader = (*gitHubIndexListProvider)(nil)
+)

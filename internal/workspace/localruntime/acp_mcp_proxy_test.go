@@ -1,7 +1,6 @@
 package localruntime
 
 import (
-	"context"
 	"encoding/json/v2"
 	"io"
 	"net/http"
@@ -79,7 +78,7 @@ func TestACPMCPRebindsAfterDaemonRestart(t *testing.T) {
 	options.AgentMCPURL, options.AgentMCPToken = secondUpstream.URL+"/agent-mcp", "second-token"
 	second := newACPTestManager(t, options)
 	require.NoError(t, second.RestoreRuntimeSessions(t.Context(), []RestoredRuntimeSession{{WorkspaceID: "workspace", SessionKey: info.Key, TargetKey: "chat", Kind: LaunchTargetACP, CWD: dir, CreatedAt: info.CreatedAt}}))
-	request = request.Clone(context.Background())
+	request = request.Clone(t.Context())
 	request.Body, err = request.GetBody()
 	require.NoError(t, err)
 	response, err = http.DefaultClient.Do(request)
@@ -95,4 +94,60 @@ func TestACPMCPRebindsAfterDaemonRestart(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, response.Body.Close())
 	assert.Equal(t, http.StatusUnauthorized, response.StatusCode)
+}
+
+func TestACPWithoutForgeToolsDoesNotReceiveCredentials(t *testing.T) {
+	require := require.New(t)
+	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
+	t.Setenv("KENN_FORGE_ACP_FIXTURE", "1")
+	dir := t.TempDir()
+	t.Setenv("KENN_FORGE_ACP_CONTINUE_DIR", dir)
+	executable, err := os.Executable()
+	require.NoError(err)
+	options := withTestPtyOwnerRuntime(t, Options{ACPSessionsDir: filepath.Join(dir, "acp"), ParkedDir: filepath.Join(dir, "parked"), AgentMCPURL: "http://127.0.0.1:1/mcp", AgentMCPToken: "must-not-reach-agent", Targets: ResolveLaunchTargets([]config.Agent{{Key: "limited", Protocol: "acp", DisableForgeTools: true, Command: []string{executable, "-test.run=^TestACPStdioHelper$"}}}, nil, nil)})
+	first := newACPTestManager(t, options)
+	info, err := first.Launch(t.Context(), "workspace", dir, "limited")
+	require.NoError(err)
+	raw, err := os.ReadFile(filepath.Join(dir, "mcp.json"))
+	require.NoError(err)
+	var servers []any
+	require.NoError(json.Unmarshal(raw, &servers))
+	require.Empty(servers, "a restricted target must receive no Forge tools or credentials")
+	// Parking terminates the owner. The next attach must launch a replacement
+	// and send a fresh session/load payload instead of reusing the old process.
+	require.NoError(first.Park(t.Context(), "workspace", info.Key))
+	require.NoError(os.Remove(filepath.Join(dir, "mcp.json")))
+	first.Shutdown()
+	second := newACPTestManager(t, options)
+	require.NoError(second.RestoreRuntimeSessions(t.Context(), []RestoredRuntimeSession{{WorkspaceID: "workspace", SessionKey: info.Key, TargetKey: "limited", Kind: LaunchTargetACP, CWD: dir, CreatedAt: info.CreatedAt}}))
+	chat, err := second.ACP("workspace", info.Key)
+	require.NoError(err)
+	require.NoError(chat.Command(ACPCommand{Type: "prompt", Text: "report tools", ID: "limited-tools"}))
+	raw, err = os.ReadFile(filepath.Join(dir, "mcp.json"))
+	require.NoError(err)
+	require.NoError(json.Unmarshal(raw, &servers))
+	require.Empty(servers, "the replacement must retain the Forge tools opt-out")
+	log, err := os.ReadFile(filepath.Join(dir, "sessions"))
+	require.NoError(err)
+	require.Equal("session/new\nsession/load\n", string(log))
+}
+
+func TestACPMCPProxyExplainsUnreachableDaemon(t *testing.T) {
+	// Keep the listener and abort the response; a closed port can be reused.
+	aborting := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) }))
+	t.Cleanup(aborting.Close)
+	proxy, err := newACPMCPProxy(ACPMCPBinding{URL: aborting.URL + "/mcp", Token: "daemon-token"}, "workspace", false)
+	require.NoError(t, err)
+	t.Cleanup(proxy.Close)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxy.URL(), strings.NewReader(`{"jsonrpc":"2.0","method":"tools/list","id":1}`))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer "+proxy.token)
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	body, err := io.ReadAll(response.Body)
+	require.NoError(t, err)
+	require.NoError(t, response.Body.Close())
+	assert.Equal(t, http.StatusBadGateway, response.StatusCode)
+	assert.Contains(t, string(body), "lost its connection to the Forge daemon (EOF)")
+	assert.Contains(t, string(body), "check whether it already took effect")
 }

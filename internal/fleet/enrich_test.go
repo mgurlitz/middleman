@@ -108,7 +108,7 @@ func projectLegacyFixture(
 		}
 		host.OperationAvailability = OperationAvailabilityFromState(
 			host.Diagnostics, commands, host.Reachable,
-			policyForHost(policy, host.ConfigKey),
+			policy,
 		)
 	}
 	_ = identity // The production projection owns the canonical identity now.
@@ -253,6 +253,11 @@ func TestHubEnrichesWorkspaceByStableProviderIdentity(t *testing.T) {
 		CreatedAt: now, UpdatedAt: now, LastActivityAt: now,
 	})
 	require.NoError(err)
+	_, err = database.UpsertIssue(t.Context(), &db.Issue{
+		RepoID: repoID, PlatformID: 7, Number: 7, Title: "Repair widget", Author: "bob",
+		State: "open", CreatedAt: now, UpdatedAt: now,
+	})
+	require.NoError(err)
 	aggregate := NeutralSnapshot{
 		ProtocolVersion: 3,
 		Projects: []RawProject{{
@@ -264,15 +269,26 @@ func TestHubEnrichesWorkspaceByStableProviderIdentity(t *testing.T) {
 		}},
 		Workspaces: []RawWorkspace{{
 			HostKey: "spoke-a", ID: "ws-7", Repository: repository,
-			ItemType: "pull_request", ItemNumber: 7,
+			ItemType: "pull_request", ItemNumber: 7, ItemAuthor: new("stale"),
+		}, {
+			HostKey: "spoke-a", ID: "ws-issue", Repository: repository,
+			ItemType: "issue", ItemNumber: 7,
+		}, {
+			HostKey: "spoke-a", ID: "ws-unsynced", Repository: repository,
+			ItemType: "pull_request", ItemNumber: 99, ItemAuthor: new("stale"),
 		}},
 	}
 
-	enriched, err := EnrichProviderState(t.Context(), database, aggregate)
+	enriched, err := EnrichProviderState(t.Context(), database, aggregate, nil)
 	require.NoError(err)
-	require.Len(enriched.Workspaces, 1)
+	require.Len(enriched.Workspaces, 3)
 	require.NotNil(enriched.Workspaces[0].MRTitle)
 	assert.Equal("Fix race", *enriched.Workspaces[0].MRTitle)
+	projected := buildWorkspaceSummaries(enriched.Workspaces, nil, "")
+	require.Len(projected, 3)
+	assert.Equal(new("dev"), projected[0].ItemAuthor)
+	assert.Equal(new("bob"), projected[1].ItemAuthor)
+	assert.Nil(projected[2].ItemAuthor)
 	require.Len(enriched.Worktrees, 1)
 	require.NotNil(enriched.Worktrees[0].PRTitle)
 	assert.Equal("Fix race", *enriched.Worktrees[0].PRTitle)
@@ -306,25 +322,234 @@ func TestHubEnrichesAdHocWorkspaceFromAssociatedPull(t *testing.T) {
 		}},
 	}
 
-	enriched, err := EnrichProviderState(t.Context(), database, aggregate)
+	enriched, err := EnrichProviderState(t.Context(), database, aggregate, nil)
 	require.NoError(err)
 	require.Len(enriched.Workspaces, 1)
 	require.NotNil(enriched.Workspaces[0].MRState)
 	assert.Equal("merged", *enriched.Workspaces[0].MRState)
 	require.NotNil(enriched.Workspaces[0].MRTitle)
 	assert.Equal("Add search", *enriched.Workspaces[0].MRTitle)
+	assert.Equal(new("dev"), enriched.Workspaces[0].ItemAuthor)
 }
 
-func TestBuildWorkspaceSummariesPreservesSourceVisibility(t *testing.T) {
+func TestHubEnrichesWorkspaceMergeStatus(t *testing.T) {
 	assert := assert.New(t)
-	workspaces := buildWorkspaceSummaries([]RawWorkspace{
-		{ID: "visible", SourceItemVisible: true},
-		{ID: "removed", SourceItemVisible: false},
-	}, nil, "")
+	require := require.New(t)
+	database := dbtest.Open(t)
+	repository := RepositoryIdentity{
+		Provider: "gitlab", PlatformHost: "gitlab.example", Key: platform.RepositoryIDKey(77),
+		Owner: "acme", Name: "widget",
+	}
+	repoID, err := reposeed.Seed(t.Context(), database, db.RepoIdentity{
+		Platform: repository.Provider, PlatformHost: repository.PlatformHost,
+		Key: repository.Key, Owner: repository.Owner, Name: repository.Name,
+	})
+	require.NoError(err)
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	for number, mergeable := range map[int]string{11: "DIRTY", 12: "clean"} {
+		_, err = database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
+			RepoID: repoID, PlatformID: int64(number), Number: number, Title: "Change",
+			State: db.MergeRequestStateOpen, HeadBranch: "change", BaseBranch: "main",
+			MergeableState: mergeable, CommentCount: number - 11,
+			CIChecksJSON: `[{"name":"unit","status":"completed","conclusion":"SUCCESS"}]`,
+			CreatedAt:    now, UpdatedAt: now, LastActivityAt: now,
+		})
+		require.NoError(err)
+	}
+	var asked []int
+	inFlight := func(repo db.Repo, number int) bool {
+		assert.Equal(repoID, repo.ID)
+		asked = append(asked, number)
+		return number == 12
+	}
 
-	require.Len(t, workspaces, 2)
-	assert.True(workspaces[0].SourceItemVisible)
-	assert.False(workspaces[1].SourceItemVisible)
+	enriched, err := EnrichProviderState(t.Context(), database, NeutralSnapshot{
+		Workspaces: []RawWorkspace{
+			{ID: "ws-conflict", Repository: repository, ItemType: "pull_request", ItemNumber: 11},
+			{ID: "ws-waiting", Repository: repository, ItemType: "pull_request", ItemNumber: 12},
+		},
+	}, inFlight)
+	require.NoError(err)
+
+	projected := buildWorkspaceSummaries(enriched.Workspaces, nil, "")
+	require.Len(projected, 2)
+	assert.Equal([]int{11, 12}, asked)
+	assert.Equal(new("dirty"), projected[0].MRMergeableState)
+	assert.Equal(new(false), projected[0].MRDeferredMergePending)
+	assert.Equal(new(false), projected[0].MRMergeQueued)
+	assert.Nil(projected[0].MRCommentCount, "a pull request without comments carries no count")
+	assert.Equal(new("clean"), projected[1].MRMergeableState)
+	assert.Equal(new(true), projected[1].MRDeferredMergePending, "the deferred merge worker holds this pull request")
+	assert.Equal(new(1), projected[1].MRCommentCount)
+	assert.Equal(
+		[]CheckDetail{{Name: "unit", Status: "completed", Conclusion: "success"}},
+		projected[1].MRChecks,
+	)
+}
+
+func TestHubEnrichesIssueAndTaskWorkspacesWithLinkedPullStatus(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	database := dbtest.Open(t)
+	repository := RepositoryIdentity{
+		Provider: "gitlab", PlatformHost: "gitlab.example", Key: platform.RepositoryIDKey(78),
+		Owner: "acme", Name: "widget",
+	}
+	repoID, err := reposeed.Seed(t.Context(), database, db.RepoIdentity{
+		Platform: repository.Provider, PlatformHost: repository.PlatformHost,
+		Key: repository.Key, Owner: repository.Owner, Name: repository.Name,
+	})
+	require.NoError(err)
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	_, err = database.UpsertIssue(t.Context(), &db.Issue{
+		RepoID: repoID, PlatformID: 5, Number: 5, Title: "Parser drops dates", Author: "bob",
+		State: "open", CreatedAt: now, UpdatedAt: now,
+	})
+	require.NoError(err)
+	_, err = database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
+		RepoID: repoID, PlatformID: 21, Number: 21, Title: "Fix date parsing", Author: "dev",
+		State: db.MergeRequestStateOpen, HeadBranch: "fix", BaseBranch: "main",
+		ReviewDecision: "CHANGES_REQUESTED", CIStatus: "failure", Additions: 9, AdditionsKnown: true,
+		CIChecksJSON: `[{"name":"lint","status":"completed","conclusion":"failure"}]`,
+		CreatedAt:    now, UpdatedAt: now, LastActivityAt: now,
+	})
+	require.NoError(err)
+
+	enriched, err := EnrichProviderState(t.Context(), database, NeutralSnapshot{
+		Workspaces: []RawWorkspace{
+			{ID: "ws-issue", Repository: repository, ItemType: "issue", ItemNumber: 5, AssociatedPRNumber: new(21)},
+			{ID: "ws-task", Repository: repository, ItemType: "kata_task", AssociatedPRNumber: new(21)},
+			{ID: "ws-issue-only", Repository: repository, ItemType: "issue", ItemNumber: 5},
+		},
+	}, nil)
+	require.NoError(err)
+
+	projected := buildWorkspaceSummaries(enriched.Workspaces, nil, "")
+	require.Len(projected, 3)
+	failing := []CheckDetail{{Name: "lint", Status: "completed", Conclusion: "failure"}}
+	issue, task, issueOnly := projected[0], projected[1], projected[2]
+	assert.Equal(new("Parser drops dates"), issue.MRTitle, "the issue keeps its own title")
+	assert.Equal(new("bob"), issue.ItemAuthor, "the issue keeps its own author")
+	assert.Equal(new("open"), issue.MRState)
+	assert.Nil(issue.MRIsDraft, "draft and line counts describe a pull request item only")
+	assert.Nil(issue.MRAdditions)
+	assert.Equal(new("changes_requested"), issue.MRReviewDecision)
+	assert.Equal(failing, issue.MRChecks)
+	assert.Equal(new(false), issue.MRMergeQueued)
+	assert.Nil(task.MRTitle, "a Kata task takes no title from its pull request")
+	assert.Nil(task.ItemAuthor)
+	assert.Equal(new("changes_requested"), task.MRReviewDecision)
+	assert.Equal(failing, task.MRChecks)
+	assert.Nil(issueOnly.MRReviewDecision, "an issue without a pull request has no pull request status")
+	assert.Nil(issueOnly.MRChecks)
+	assert.Nil(issueOnly.MRMergeQueued)
+}
+
+func TestHubEnrichmentReportsStackConflictOnWorkspacesAbove(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	database := dbtest.Open(t)
+	repository := RepositoryIdentity{
+		Provider: "github", PlatformHost: "github.com", Key: platform.RepositoryIDKey(79),
+		Owner: "acme", Name: "widget",
+	}
+	repoID, err := reposeed.Seed(t.Context(), database, db.RepoIdentity{
+		Platform: repository.Provider, PlatformHost: repository.PlatformHost,
+		Key: repository.Key, Owner: repository.Owner, Name: repository.Name,
+	})
+	require.NoError(err)
+	now := time.Date(2026, 8, 22, 12, 0, 0, 0, time.UTC)
+	pullIDs := make(map[int]int64)
+	for number, mergeable := range map[int]string{31: "dirty", 32: "clean", 33: "clean"} {
+		pullIDs[number], err = database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
+			RepoID: repoID, PlatformID: int64(number), Number: number, Title: "Change",
+			State: db.MergeRequestStateOpen, HeadBranch: "change", BaseBranch: "main",
+			MergeableState: mergeable, CreatedAt: now, UpdatedAt: now, LastActivityAt: now,
+		})
+		require.NoError(err)
+	}
+	stackID, err := database.UpsertStack(t.Context(), repoID, 31, "stack", false)
+	require.NoError(err)
+	require.NoError(database.ReplaceStackMembers(t.Context(), stackID, []db.StackMember{
+		{StackID: stackID, MergeRequestID: pullIDs[31], Position: 1},
+		{StackID: stackID, MergeRequestID: pullIDs[32], Position: 2},
+	}))
+
+	enriched, err := EnrichProviderState(t.Context(), database, NeutralSnapshot{
+		Workspaces: []RawWorkspace{
+			{ID: "ws-above", Repository: repository, ItemType: "pull_request", ItemNumber: 32},
+			{ID: "ws-above-issue", Repository: repository, ItemType: "kata_task", AssociatedPRNumber: new(32)},
+			{ID: "ws-unstacked", Repository: repository, ItemType: "pull_request", ItemNumber: 33},
+		},
+	}, nil)
+	require.NoError(err)
+
+	projected := buildWorkspaceSummaries(enriched.Workspaces, nil, "")
+	require.Len(projected, 3)
+	assert.Equal(new("dirty"), projected[0].MRMergeableState, "a conflict below blocks the pull request above it")
+	assert.Equal(new("dirty"), projected[1].MRMergeableState, "every workspace on the blocked pull request reports it")
+	assert.Equal(new("clean"), projected[2].MRMergeableState)
+}
+
+func TestHubEnrichmentReportsHubRepositoryPrivacy(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	database := dbtest.Open(t)
+	seed := func(key int64, name string) RepositoryIdentity {
+		identity := RepositoryIdentity{
+			Provider: "github", PlatformHost: "github.com", Key: platform.RepositoryIDKey(key),
+			Owner: "acme", Name: name,
+		}
+		_, err := reposeed.Seed(t.Context(), database, db.RepoIdentity{
+			Platform: identity.Provider, PlatformHost: identity.PlatformHost,
+			Key: identity.Key, Owner: identity.Owner, Name: identity.Name,
+		})
+		require.NoError(err)
+		return identity
+	}
+	private := seed(2001, "tools")
+	unreported := seed(2002, "docs")
+	entry, err := database.GetRepositoryByProviderID(t.Context(), private.ProviderIdentity())
+	require.NoError(err)
+	require.NotNil(entry)
+	require.NoError(database.UpdateRepoProviderObservation(
+		t.Context(), entry.Repository.ID, db.RepoProviderMetadata{Private: new(true)}, nil, nil,
+	))
+
+	enriched, err := EnrichProviderState(t.Context(), database, NeutralSnapshot{
+		Workspaces: []RawWorkspace{
+			{HostKey: "spoke-a", ID: "unknown", Repository: private, ItemType: "pull_request"},
+			{HostKey: "spoke-a", ID: "stale", Repository: private, ItemType: "pull_request", RepoPrivate: new(false)},
+			{HostKey: "spoke-a", ID: "unreported", Repository: unreported, ItemType: "pull_request", RepoPrivate: new(true)},
+		},
+	}, nil)
+	require.NoError(err)
+
+	require.Len(enriched.Workspaces, 3)
+	assert.Equal(new(true), enriched.Workspaces[0].RepoPrivate, "the hub fills a spoke's unknown privacy")
+	assert.Equal(new(true), enriched.Workspaces[1].RepoPrivate, "the hub replaces a spoke's stale privacy")
+	assert.Equal(new(true), enriched.Workspaces[2].RepoPrivate, "an unreported hub value keeps the spoke's")
+}
+
+func TestObserverRowsTakeAggregateRepositoryPrivacy(t *testing.T) {
+	assert := assert.New(t)
+	aggregate := []RawWorkspace{
+		{HostKey: "spoke-a", ID: "reported", RepoPrivate: new(true)},
+		{HostKey: "spoke-a", ID: "unreported"},
+	}
+	local := []RawWorkspace{
+		{ID: "reported", RepoPrivate: new(false)},
+		{ID: "unreported", RepoPrivate: new(false)},
+	}
+
+	got := replaceObserverWorkspaces(aggregate, local, "spoke-a", true)
+
+	byID := map[string]*bool{}
+	for _, workspace := range got {
+		byID[workspace.ID] = workspace.RepoPrivate
+	}
+	assert.Equal(new(true), byID["reported"])
+	assert.Equal(new(false), byID["unreported"])
 }
 
 func TestBuildEnrichedDerivesDistinctPerHostIDs(t *testing.T) {
@@ -437,31 +662,6 @@ func TestBuildEnrichedProjectMapPreservesNestedOwner(t *testing.T) {
 	)
 }
 
-// TestBuildEnrichedCarriesIsSynthesized proves the synthesized flag round-trips
-// from the raw project into the enriched ProjectSummary so consumers can treat
-// orphan-workspace projects as read-only.
-func TestBuildEnrichedCarriesIsSynthesized(t *testing.T) {
-	raw := legacyRawSnapshot{
-		Host: RawHost{Hostname: "studio", Platform: "linux"},
-		Projects: []RawProject{
-			{HostKey: "studio", ScopedKey: "repo:/a", Name: "a", RootPath: "/a"},
-			{
-				HostKey: "studio", ScopedKey: "repo:github:github.com:o/orphan",
-				Name: "o/orphan", PlatformRepo: "o/orphan", PlatformHost: "github.com",
-				DefaultBranch: "trunk", IsSynthesized: true,
-			},
-		},
-	}
-	require := require.New(t)
-	assert := assert.New(t)
-	got := projectLegacyFixture(raw, "studio", nil, RealCapabilityPolicy{}, DefaultIdentity())
-	require.Len(got.Projects, 2)
-	assert.False(got.Projects[0].IsSynthesized, "registered project is not synthesized")
-	assert.True(got.Projects[1].IsSynthesized, "synthesized flag must round-trip")
-	assert.Equal("trunk", got.Projects[1].DefaultBranch)
-	assert.Empty(got.Projects[1].RootPath, "synthesized project carries no root path")
-}
-
 func TestBuildEnrichedDefaultsEmptySessionBackendToLocalPTY(t *testing.T) {
 	raw := legacyRawSnapshot{
 		Host: RawHost{Hostname: "studio", Platform: "linux"},
@@ -546,59 +746,6 @@ func TestBuildEnrichedCarriesPREnrichment(t *testing.T) {
 	assert.Equal(9, *w.PRDeletions)
 	require.NotNil(w.PRCommentCount)
 	assert.Equal(4, *w.PRCommentCount)
-}
-
-// TestBuildEnrichedOmitsAbsentPREnrichment proves an unenriched worktree (no
-// linked PR detail) carries no enrichment pointers, so the omitempty JSON tags
-// drop the fields rather than emitting misleading zero/empty values.
-func TestBuildEnrichedOmitsAbsentPREnrichment(t *testing.T) {
-	raw := legacyRawSnapshot{
-		Host: RawHost{Hostname: "studio", Platform: "linux"},
-		Worktrees: []RawWorktree{{
-			HostKey: "studio", ScopedKey: "worktree:/a", ProjectKey: "repo:/a", Path: "/a",
-		}},
-	}
-	require := require.New(t)
-	assert := assert.New(t)
-	got := projectLegacyFixture(raw, "studio", nil, RealCapabilityPolicy{}, DefaultIdentity())
-	require.Len(got.Worktrees, 1)
-	w := got.Worktrees[0]
-	assert.Nil(w.PRReviewDecision)
-	assert.Nil(w.PRMergeable)
-	assert.Nil(w.PRAdditions)
-	assert.Nil(w.PRDeletions)
-	assert.Nil(w.PRCommentCount)
-}
-
-func TestBuildEnrichedSessionRuntimeKindAndFields(t *testing.T) {
-	cpu := 12.5
-	rss := 256
-	procs := 3
-	active := "2026-05-30T10:00:00Z"
-	raw := legacyRawSnapshot{
-		Host: RawHost{Hostname: "studio", Platform: "linux"},
-		Sessions: []RawSession{{
-			HostKey: "studio", ScopedKey: "session:s1", Status: "running",
-			RuntimeKind: "agent", SessionKind: "preset", Role: "driver",
-			ExecutableName: "claude", AgentKind: "claude",
-			CPUPercent: &cpu, ResidentMB: &rss, ProcessCount: &procs, LastActiveAt: &active,
-		}},
-	}
-	require := require.New(t)
-	assert := assert.New(t)
-	got := projectLegacyFixture(raw, "studio", nil, RealCapabilityPolicy{}, DefaultIdentity())
-	require.Len(got.Sessions, 1)
-	s := got.Sessions[0]
-	assert.Equal("agent", s.RuntimeKind, "runtimeKind carries the session intent")
-	assert.Equal("preset", s.SessionKind)
-	assert.Equal("driver", s.Role)
-	assert.Equal("claude", s.ExecutableName)
-	assert.Equal("claude", s.AgentKind)
-	require.NotNil(s.CPUPercent)
-	assert.InDelta(12.5, *s.CPUPercent, 0.0001)
-	require.NotNil(s.ResidentMB)
-	require.NotNil(s.ProcessCount)
-	require.NotNil(s.LastActiveAt)
 }
 
 func TestBuildEnrichedCarriesHostFields(t *testing.T) {
@@ -709,24 +856,6 @@ func TestBuildEnrichedReportsTmuxProbeDiagnosticsWithoutBlocks(t *testing.T) {
 	assert.Empty(remote.Diagnostics[1].BlocksOperations)
 }
 
-func TestRemoteHostVersionSurfaced(t *testing.T) {
-	v := "1.4.2"
-	raw := legacyRawSnapshot{
-		Host: RawHost{Hostname: "local", Platform: "linux"},
-		RemoteHosts: []RawRemoteHost{{
-			HostKey:   "studio",
-			Name:      "studio",
-			Reachable: true,
-			Version:   v,
-		}},
-	}
-	got := projectLegacyFixture(raw, "", nil, RealCapabilityPolicy{}, DefaultIdentity())
-	require.Len(t, got.Hosts, 2)
-	remote := got.Hosts[1]
-	require.NotNil(t, remote.Version)
-	assert.Equal(t, v, *remote.Version)
-}
-
 // TestBuildEnrichedNormalizesWorktreeTimestamps proves PRUpdatedAt and
 // LastPolledAt flow through the shared date normalizer like every other
 // timestamp: the canonical form carries millisecond precision (.000), so a
@@ -750,90 +879,4 @@ func TestBuildEnrichedNormalizesWorktreeTimestamps(t *testing.T) {
 	assert.Equal("2026-05-30T10:00:00.000Z", *w.PRUpdatedAt, "PRUpdatedAt must be canonicalized via the shared normalizer")
 	require.NotNil(w.LastPolledAt)
 	assert.Equal("2026-05-30T08:30:00.000Z", *w.LastPolledAt, "LastPolledAt must be canonicalized via the shared normalizer")
-}
-
-func TestBuildEnrichedCarriesRegistryID(t *testing.T) {
-	raw := legacyRawSnapshot{
-		Host: RawHost{Hostname: "studio", Platform: "linux"},
-		Projects: []RawProject{
-			{HostKey: "studio", ScopedKey: "repo:/a", Name: "a", RootPath: "/a", RegistryID: "prj_abc"},
-			{
-				HostKey: "studio", ScopedKey: "repo:github:github.com:o/orphan",
-				Name: "o/orphan", PlatformRepo: "o/orphan", PlatformHost: "github.com",
-				IsSynthesized: true,
-			},
-		},
-		Worktrees: []RawWorktree{
-			{HostKey: "studio", ScopedKey: "worktree:/a", ProjectKey: "repo:/a", Path: "/a", IsPrimary: true},
-			{HostKey: "studio", ScopedKey: "worktree:/a-feat", ProjectKey: "repo:/a", Path: "/a-feat", Branch: "feat", RegistryID: "wtr_xyz"},
-		},
-	}
-	require := require.New(t)
-	assert := assert.New(t)
-	got := projectLegacyFixture(raw, "studio", nil, RealCapabilityPolicy{}, DefaultIdentity())
-
-	require.Len(got.Projects, 2)
-	assert.Equal("prj_abc", got.Projects[0].RegistryID, "registered project carries its registry id")
-	assert.Empty(got.Projects[1].RegistryID, "synthesized project has no registry id")
-
-	require.Len(got.Worktrees, 2)
-	assert.Empty(got.Worktrees[0].RegistryID, "synthesized primary worktree has no registry id")
-	assert.Equal("wtr_xyz", got.Worktrees[1].RegistryID, "registered worktree carries its registry id")
-}
-
-// hostKeyedTestPolicy suppresses one op for one specific host key,
-// proving enrichment consults ForHost per remote host.
-type hostKeyedTestPolicy struct {
-	targetHostKey string
-}
-
-func (hostKeyedTestPolicy) Apply(map[string]HostOperationAvailability, bool) {}
-
-func (p hostKeyedTestPolicy) ForHost(hostKey string) AvailabilityPolicy {
-	if hostKey != p.targetHostKey {
-		return RealCapabilityPolicy{}
-	}
-	return HubReadOnlyPolicy{
-		Ops:    []string{OpRepositoryClone},
-		Reason: "unroutable host",
-	}
-}
-
-func TestBuildEnrichedAppliesHostKeyedPolicyPerHost(t *testing.T) {
-	caps := &Capabilities{Commands: CommandCapabilities{
-		WorktreeCreate: true, WorktreeDelete: true,
-		SessionEnsure: true, SessionKill: true,
-		RepositoryClone: true, ProjectAdd: true, ProjectRemove: true,
-	}}
-	raw := legacyRawSnapshot{
-		SchemaVersion: SchemaVersion,
-		Host:          RawHost{Hostname: "studio", Platform: "linux"},
-		Capabilities:  caps,
-		RemoteHosts: []RawRemoteHost{
-			{HostKey: "peer", Name: "peer", Reachable: true, Capabilities: caps},
-			{HostKey: "unroutable", Name: "unroutable", Reachable: true, Capabilities: caps},
-		},
-	}
-	require := require.New(t)
-	assert := assert.New(t)
-
-	got := projectLegacyFixture(
-		raw, "studio", nil,
-		hostKeyedTestPolicy{targetHostKey: "unroutable"},
-		DefaultIdentity(),
-	)
-	require.Len(got.Hosts, 3)
-
-	byKey := map[string]HostSummary{}
-	for _, h := range got.Hosts {
-		byKey[h.ConfigKey] = h
-	}
-	assert.True(byKey["studio"].OperationAvailability[OpRepositoryClone].Available,
-		"local host availability must not be suppressed")
-	assert.True(byKey["peer"].OperationAvailability[OpRepositoryClone].Available,
-		"routable peer must keep clone available")
-	suppressed := byKey["unroutable"].OperationAvailability[OpRepositoryClone]
-	assert.False(suppressed.Available, "unroutable host must suppress clone")
-	require.NotNil(suppressed.UnavailableReason)
-	assert.Equal("unroutable host", *suppressed.UnavailableReason)
 }

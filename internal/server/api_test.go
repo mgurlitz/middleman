@@ -19,7 +19,6 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -27,19 +26,19 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/creack/pty/v2"
-	gh "github.com/google/go-github/v92/github"
+	"github.com/creack/pty"
+	gh "github.com/google/go-github/v93/github"
 	shellquote "github.com/kballard/go-shellquote"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/platformdb"
 	"go.kenn.io/forge/internal/testutil/gitsafe"
 	serverfake "go.kenn.io/forge/internal/testutil/serverfake"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"golang.org/x/sync/semaphore"
 
 	"go.kenn.io/forge/internal/apiclient"
@@ -197,6 +196,8 @@ func setupTestServerWithMock(t *testing.T, mock *serverfake.MockGH) (*Server, *d
 func setupTestServerWithRepos(
 	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef,
 ) (*Server, *db.DB, *ghclient.Syncer) {
+	t.Helper()
+
 	return setupTestServerWithReposAndOptions(t, mock, repos, ServerOptions{})
 }
 
@@ -420,7 +421,7 @@ func TestAPIQueuedPRSyncRechecksRemovedUpstreamBeforeProviderCall(t *testing.T) 
 	firstStarted := make(chan struct{})
 	releaseFirst := make(chan struct{})
 	require.True(srv.syncevents.EnqueueDetailSyncOrRerun(
-		key, nil, func(context.Context) error {
+		key, nil, db.Repo{}, 0, func(context.Context) error {
 			close(firstStarted)
 			<-releaseFirst
 			return nil
@@ -1179,7 +1180,7 @@ func TestAPIReadyForReviewStampsMergeableStateAndCarriesReviewAndCI(t *testing.T
 			repoID, err := reposeed.Seed(t.Context(), database, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
 			require.NoError(err)
 			now := time.Now().UTC().Truncate(time.Second)
-			prID, err := database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
+			_, err = database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
 				RepoID:                   repoID,
 				PlatformID:               1001,
 				Number:                   1,
@@ -1202,7 +1203,6 @@ func TestAPIReadyForReviewStampsMergeableStateAndCarriesReviewAndCI(t *testing.T
 				LastActivityAt:           now,
 			})
 			require.NoError(err)
-			require.NoError(database.EnsureKanbanState(t.Context(), prID))
 
 			client := setupTestClient(t, srv)
 			resp, err := client.HTTP.MarkPullReadyForReviewWithResponse(t.Context(), &generated.MarkPullReadyForReviewRequestOptions{PathParams: &generated.MarkPullReadyForReviewPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1)}})
@@ -2001,34 +2001,6 @@ func TestAPIGitLabUnsupportedMutationsReturnCodedCapabilityErrors(t *testing.T) 
 			)
 		})
 	}
-}
-
-// TestAPIUnsupportedCapabilityEnvelope is the wire-level guarantee that
-// the gitlab capability gate emits an RFC 9457 envelope with a top-level
-// `code = "unsupportedCapability"` and `details.capability` carrying the
-// capability the route required. Frontend callers branch on `code`.
-func TestAPIUnsupportedCapabilityEnvelope(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	srv, _ := setupGitLabCapabilityServer(t)
-	require := require.New(t)
-	assert := assert.New(t)
-
-	rr := testutil.DoJSON(
-		t,
-		srv,
-		http.MethodPost,
-		"/api/v1/host/gitlab.example.com/pulls/gl/group/project/7/approve-workflows",
-		nil)
-
-	require.Equal(http.StatusConflict, rr.Code, rr.Body.String())
-
-	var problem serverfake.RawProblemDetail
-	require.NoError(json.NewDecoder(rr.Body).Decode(&problem))
-	assert.Equal("unsupportedCapability", problem.Code)
-	require.NotNil(problem.Details)
-	assert.Equal("workflow_approval", problem.Details["capability"])
-	assert.Equal("gitlab", problem.Details["provider"])
-	assert.Equal("gitlab.example.com", problem.Details["platformHost"])
 }
 
 func TestAPIDiffReviewDraftCRUDUsesLocalStorage(t *testing.T) {
@@ -4033,7 +4005,7 @@ func TestAPIApplyReviewSuggestionPreProviderValidationFailureDoesNotQueueDetailS
 	select {
 	case <-provider.MrFetchStarted:
 		require.Fail("pre-provider validation failure queued detail sync")
-	case <-time.After(100 * time.Millisecond): //nolint:kennlint // shows the event does not happen; validation rejects the request before any detail sync is queued
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; validation rejects the request before any detail sync is queued
 	}
 }
 
@@ -4261,7 +4233,7 @@ func TestAPIGetPullDetailIncludesAssociatedWorkspace(t *testing.T) {
 		Status:             "ready",
 	}))
 
-	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(int64(associatedPR))}})
+	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(associatedPR)}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode, string(resp.Body))
 	require.NotNil(resp.JSON200)
@@ -4416,13 +4388,24 @@ func TestWorkspaceActivitySearchKeepsSubjectsWithMatchingProviderEvents(t *testi
 			RepoID: repoID, ItemType: "pr", ItemNumber: matchedKey.ItemNumber,
 			Author: "reviewer", BodyPreview: "matches the search",
 		}},
-		true,
+		nil, nil, true, nil,
 	)
 
 	require.Len(got, 1)
 	assert.Equal(matchedKey.ItemNumber, got[0].ItemNumber)
 	require.NotNil(got[0].Workspace)
 	assert.Equal("ws-41", got[0].Workspace.ID)
+
+	// The matching event may be outside the event page while its parent is in the subject page.
+	got = srv.itemapi.WorkspaceActivityResponse(
+		&itemapi.ListActivityInput{},
+		db.ListActivityOpts{Search: "reviewer", Since: &since},
+		snapshot,
+		[]db.ActivityItem{{RepoID: repoID, ItemType: "pr", ItemNumber: 99}},
+		nil, nil, true, []db.ActivitySubject{{Subject: db.WorkspaceSubjectMetadata{Key: db.WorkspaceSubjectKey{RepoID: repoID, ItemType: "pr", ItemNumber: matchedKey.ItemNumber}}}},
+	)
+	require.Len(got, 1)
+	assert.Equal(matchedKey.ItemNumber, got[0].ItemNumber)
 }
 
 func TestWorkspaceActivitySearchExcludedTermOverridesMatchingProviderEvents(t *testing.T) {
@@ -4474,11 +4457,165 @@ func TestWorkspaceActivitySearchExcludedTermOverridesMatchingProviderEvents(t *t
 		db.ListActivityOpts{Search: "reviewer NOT excluded-author", Since: &since},
 		snapshot,
 		[]db.ActivityItem{providerEvent(keptKey), providerEvent(excludedKey)},
-		true,
+		nil, nil, true, nil,
 	)
 
 	require.Len(got, 1)
 	assert.Equal(keptKey.ItemNumber, got[0].ItemNumber)
+}
+
+func TestWorkspaceActivityHideDraftsDropsDraftPullRequests(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	assert := assert.New(t)
+	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	draftKey := db.WorkspaceSubjectKey{
+		RepoID: 7, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 41,
+	}
+	readyKey := db.WorkspaceSubjectKey{
+		RepoID: 7, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 42,
+	}
+	subject := func(key db.WorkspaceSubjectKey, isDraft bool) workspaceapi.SubjectActivity {
+		return workspaceapi.SubjectActivity{
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com",
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget",
+				Title: "Workspace work", Author: "alice", State: "open", IsDraft: isDraft,
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-" + strconv.Itoa(key.ItemNumber), Status: "ready"},
+			ActivityAt: &now,
+		}
+	}
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects: map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{
+			draftKey: subject(draftKey, true),
+			readyKey: subject(readyKey, false),
+		},
+	}
+	srv := wiredServer(&Server{
+		repoResolver: httpapi.NewRepositoryResolver(httpapi.RepositoryResolverDeps{}),
+		cfg: &config.Config{Activity: config.Activity{
+			UseWorkspaceActivityForRecency: true,
+		}},
+	})
+
+	got := srv.itemapi.WorkspaceActivityResponse(
+		&itemapi.ListActivityInput{},
+		db.ListActivityOpts{HideDrafts: true, Since: &since},
+		snapshot, nil, nil, nil, true, nil,
+	)
+
+	require.Len(got, 1)
+	assert.Equal(readyKey.ItemNumber, got[0].ItemNumber)
+}
+
+func TestWorkspaceActivityHideMergeQueuedDropsQueuedPullRequests(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	assert := assert.New(t)
+	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	queuedKey := db.WorkspaceSubjectKey{
+		RepoID: 7, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 41,
+	}
+	readyKey := db.WorkspaceSubjectKey{
+		RepoID: 7, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 42,
+	}
+	// This server's worker holds 43 for a merge after CI.
+	heldKey := db.WorkspaceSubjectKey{
+		RepoID: 7, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 43,
+	}
+	held := []db.RepoItemNumber{{RepoID: 7, Number: 43}}
+	subject := func(key db.WorkspaceSubjectKey, isQueued bool) workspaceapi.SubjectActivity {
+		return workspaceapi.SubjectActivity{
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com",
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget",
+				Title: "Workspace work", Author: "alice", State: "open", IsMergeQueued: isQueued,
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-" + strconv.Itoa(key.ItemNumber), Status: "ready"},
+			ActivityAt: &now,
+		}
+	}
+	// Merge queued is a pull request condition, so issue workspace activity passes both ways.
+	issueKey := db.WorkspaceSubjectKey{RepoID: 7, ItemType: db.WorkspaceItemTypeIssue, ItemNumber: 44}
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects: map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{
+			queuedKey: subject(queuedKey, true),
+			readyKey:  subject(readyKey, false),
+			heldKey:   subject(heldKey, false),
+			issueKey:  subject(issueKey, false),
+		},
+	}
+	srv := wiredServer(&Server{
+		repoResolver: httpapi.NewRepositoryResolver(httpapi.RepositoryResolverDeps{}),
+		cfg: &config.Config{Activity: config.Activity{
+			UseWorkspaceActivityForRecency: true,
+		}},
+	})
+
+	numbers := func(opts db.ListActivityOpts) []int {
+		opts.Since, opts.DeferredMergeItems = &since, held
+		got := srv.itemapi.WorkspaceActivityResponse(&itemapi.ListActivityInput{}, opts, snapshot, nil, nil, nil, true, nil)
+		out := []int{}
+		for _, subject := range got {
+			out = append(out, subject.ItemNumber)
+		}
+		return out
+	}
+
+	assert.ElementsMatch([]int{readyKey.ItemNumber, issueKey.ItemNumber}, numbers(db.ListActivityOpts{HideMergeQueued: true}))
+	assert.ElementsMatch([]int{queuedKey.ItemNumber, heldKey.ItemNumber, issueKey.ItemNumber},
+		numbers(db.ListActivityOpts{OnlyMergeQueued: true}))
+	require.Len(numbers(db.ListActivityOpts{}), 4)
+}
+
+// API callers get the same State and Bots filtering on workspace activity that the browser applies.
+func TestWorkspaceActivityAppliesStateAndBotFiltersBothWays(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	now := time.Date(2026, 8, 10, 12, 0, 0, 0, time.UTC)
+	since := now.Add(-time.Hour)
+	subject := func(number int, state, author string) (db.WorkspaceSubjectKey, workspaceapi.SubjectActivity) {
+		key := db.WorkspaceSubjectKey{RepoID: 7, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: number}
+		return key, workspaceapi.SubjectActivity{
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com",
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget",
+				Title: "Workspace work", Author: author, State: state,
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-" + strconv.Itoa(number), Status: "ready"},
+			ActivityAt: &now,
+		}
+	}
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects:      map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{},
+	}
+	for number, fields := range map[int][2]string{41: {"open", "alice"}, 42: {"merged", "bob"}, 43: {"open", "renovate[bot]"}} {
+		key, activity := subject(number, fields[0], fields[1])
+		snapshot.Subjects[key] = activity
+	}
+	srv := wiredServer(&Server{
+		repoResolver: httpapi.NewRepositoryResolver(httpapi.RepositoryResolverDeps{}),
+		cfg:          &config.Config{Activity: config.Activity{UseWorkspaceActivityForRecency: true}},
+	})
+	numbers := func(opts db.ListActivityOpts) []int {
+		opts.Since = &since
+		out := []int{}
+		for _, subject := range srv.itemapi.WorkspaceActivityResponse(&itemapi.ListActivityInput{}, opts, snapshot, nil, nil, nil, true, nil) {
+			out = append(out, subject.ItemNumber)
+		}
+		return out
+	}
+
+	assert.ElementsMatch([]int{42}, numbers(db.ListActivityOpts{OnlyClosedMerged: true}))
+	assert.ElementsMatch([]int{41, 43}, numbers(db.ListActivityOpts{HideClosedMerged: true}))
+	assert.ElementsMatch([]int{43}, numbers(db.ListActivityOpts{OnlyBots: true}))
+	assert.ElementsMatch([]int{41, 42}, numbers(db.ListActivityOpts{HideBots: true}))
 }
 
 func TestWorkspaceActivityAuthorMatchesTheSubjectInsteadOfProviderEventActors(t *testing.T) {
@@ -4527,7 +4664,7 @@ func TestWorkspaceActivityAuthorMatchesTheSubjectInsteadOfProviderEventActors(t 
 			RepoID: repoID, ItemType: "pr", ItemNumber: matchedKey.ItemNumber,
 			Author: "reviewer", ItemAuthor: "alice",
 		}},
-		true,
+		nil, nil, true, nil,
 	)
 
 	require.Len(byAuthor, 2)
@@ -4544,7 +4681,7 @@ func TestWorkspaceActivityAuthorMatchesTheSubjectInsteadOfProviderEventActors(t 
 			RepoID: repoID, ItemType: "pr", ItemNumber: matchedKey.ItemNumber,
 			Author: "reviewer", ItemAuthor: "alice",
 		}},
-		true,
+		nil, nil, true, nil,
 	)
 	require.Empty(byCommenter)
 }
@@ -4577,14 +4714,14 @@ func TestWorkspaceActivityProjectionUsesHubPolicy(t *testing.T) {
 	})
 
 	require.Empty(srv.itemapi.WorkspaceActivityResponse(
-		&itemapi.ListActivityInput{}, db.ListActivityOpts{}, snapshot, nil, false,
+		&itemapi.ListActivityInput{}, db.ListActivityOpts{}, snapshot, nil, nil, nil, false, nil,
 	))
 	require.Equal([]string{"provider author"}, srv.activityapi.ActivityAuthorsWithWorkspace(
 		[]string{"provider author"}, snapshot, db.ListActivityAuthorsOpts{}, false,
 	))
 
 	require.Len(srv.itemapi.WorkspaceActivityResponse(
-		&itemapi.ListActivityInput{}, db.ListActivityOpts{}, snapshot, nil, true,
+		&itemapi.ListActivityInput{}, db.ListActivityOpts{}, snapshot, nil, nil, nil, true, nil,
 	), 1)
 	require.ElementsMatch([]string{"provider author", "workspace owner"}, srv.activityapi.ActivityAuthorsWithWorkspace(
 		[]string{"provider author"}, snapshot, db.ListActivityAuthorsOpts{}, true,
@@ -4646,6 +4783,77 @@ func TestAPIActivityScopesFollowTrackedRepositoryIDAcrossRename(t *testing.T) {
 	}
 	require.NoError(json.Unmarshal(candidates.Body.Bytes(), &candidateBody))
 	assert.Equal([]string{"Rename Actor"}, candidateBody.Authors)
+}
+
+func TestAPIListActivityCarriesItemLabels(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	assert := assert.New(t)
+	srv, database, _ := setupTestServer(t)
+	srv.cfg = &config.Config{}
+	ctx := t.Context()
+	now := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+
+	repo, err := database.GetRepoByIdentity(
+		ctx, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"),
+	)
+	require.NoError(err)
+	require.NotNil(repo)
+	prID, err := database.UpsertMergeRequest(ctx, &db.MergeRequest{
+		RepoID: repo.ID, PlatformID: 801, Number: 801,
+		URL: "https://github.com/acme/widget/pull/801", Title: "Labeled change",
+		Author: "alice", State: db.MergeRequestStateOpen,
+		CreatedAt: now, UpdatedAt: now, LastActivityAt: now,
+	})
+	require.NoError(err)
+	issueID, err := database.UpsertIssue(ctx, &db.Issue{
+		RepoID: repo.ID, PlatformID: 802, Number: 801,
+		URL: "https://github.com/acme/widget/issues/801", Title: "Labeled issue",
+		Author: "bob", State: "open",
+		CreatedAt: now, UpdatedAt: now, LastActivityAt: now,
+	})
+	require.NoError(err)
+	_, err = database.UpsertMergeRequest(ctx, &db.MergeRequest{
+		RepoID: repo.ID, PlatformID: 803, Number: 803,
+		URL: "https://github.com/acme/widget/pull/803", Title: "Unlabeled change",
+		Author: "carol", State: db.MergeRequestStateOpen,
+		CreatedAt: now, UpdatedAt: now, LastActivityAt: now,
+	})
+	require.NoError(err)
+	// The pull request and the issue share a number, so a label read keyed only
+	// by repository and number would mix them up.
+	require.NoError(database.ReplaceMergeRequestLabels(ctx, repo.ID, prID, []db.Label{
+		{PlatformID: 11, Name: "bug", Color: "d73a4a", UpdatedAt: now},
+		{PlatformID: 12, Name: "ui", Color: "0e8a16", UpdatedAt: now},
+	}))
+	require.NoError(database.ReplaceIssueLabels(ctx, repo.ID, issueID, []db.Label{
+		{PlatformID: 13, Name: "docs", Color: "0075ca", UpdatedAt: now},
+	}))
+
+	since := now.Add(-time.Minute).Format(time.RFC3339)
+	feed := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?since="+url.QueryEscape(since), nil)
+	require.Equal(http.StatusOK, feed.Code, feed.Body.String())
+	var body itemapi.ActivityResponse
+	require.NoError(json.Unmarshal(feed.Body.Bytes(), &body))
+
+	labelNames := func(labels []db.Label) []string {
+		names := []string{}
+		for _, label := range labels {
+			names = append(names, label.Name)
+		}
+		return names
+	}
+	itemLabels := map[string][]string{}
+	for _, item := range body.Items {
+		itemLabels[item.ItemType+"#"+strconv.Itoa(item.ItemNumber)] = labelNames(item.Labels)
+	}
+	assert.Equal(map[string][]string{"pr#801": {"bug", "ui"}, "issue#801": {"docs"}, "pr#803": {}}, itemLabels)
+	subjectLabels := map[string][]string{}
+	for _, subject := range body.ItemActivity {
+		subjectLabels[subject.ItemType+"#"+strconv.Itoa(subject.ItemNumber)] = labelNames(subject.Labels)
+	}
+	assert.Equal(map[string][]string{"pr#801": {"bug", "ui"}, "issue#801": {"docs"}, "pr#803": {}}, subjectLabels)
+	assert.NotContains(feed.Body.String(), `"labels":null`)
 }
 
 func TestAPIListActivityIncludesNotificationSyncedBeforeRepo(t *testing.T) {
@@ -4815,6 +5023,8 @@ func setupWorkspaceServerFixture(
 	t *testing.T,
 	cfg *config.Config,
 ) workspaceServerFixture {
+	t.Helper()
+
 	return setupWorkspaceServerFixtureWithOptions(
 		t, cfg, ServerOptions{PtyOwnerInProcess: true},
 	)
@@ -4850,6 +5060,8 @@ func setupWorkspaceServerFixtureWithHostAndOptions(
 	options ServerOptions,
 	enableEnrichment ...bool,
 ) workspaceServerFixture {
+	t.Helper()
+
 	return setupWorkspaceServerFixtureWithMockHostAndOptions(
 		t, cfg, &serverfake.MockGH{}, platformHost, options, enableEnrichment...,
 	)
@@ -4915,6 +5127,7 @@ func setupWorkspaceServerFixtureWithMockHostAndOptions(
 	bareDir := filepath.Join(dir, "clones")
 	require.NoError(t, os.MkdirAll(bareDir, 0o755))
 	clones := gitclone.New(bareDir, nil)
+	t.Cleanup(clones.Wait)
 	bare, err := clones.ClonePathForContext(
 		gitclone.WithRepositoryIdentity(
 			t.Context(), platform.RepositoryIdentity{Key: serverfake.VerifiedGitHubRepoIdentity(platformHost, "acme", "widget").Key},
@@ -4987,7 +5200,8 @@ func cleanupWorkspaceServerFixtureArtifacts(
 	database *db.DB,
 ) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Runs from t.Cleanup, after t.Context() is canceled.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 30*time.Second)
 	defer cancel()
 	require.NoError(
 		t,
@@ -5043,7 +5257,8 @@ func cleanupWorkspaceServerFixtureTmuxSessions(
 ) {
 	t.Helper()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// Runs from t.Cleanup, after t.Context() is canceled.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(t.Context()), 5*time.Second)
 	defer cancel()
 	require.NoError(t, cleanupWorkspaceServerFixtureTmuxSessionsWithContext(
 		ctx, tmuxCommand, root,
@@ -5164,6 +5379,8 @@ func pathIsWithin(root string, path string) bool {
 	)
 }
 
+const workspaceSetupWait = 30 * time.Second
+
 func waitForWorkspaceReady(
 	t *testing.T,
 	ctx context.Context,
@@ -5183,15 +5400,17 @@ func waitForWorkspaceStatus(
 ) *generated.WorkspaceResponse {
 	t.Helper()
 
-	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	waitCtx, cancel := context.WithTimeout(ctx, workspaceSetupWait)
 	defer cancel()
 
 	ticker := time.NewTicker(25 * time.Millisecond)
 	defer ticker.Stop()
 
+	var lastBody []byte
 	for {
-		getResp, err := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-		require.NoError(t, err)
+		getResp, err := client.HTTP.GetWorkspaceWithResponse(waitCtx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
+		require.NoError(t, err, "workspace %s last response: %s", wsID, lastBody)
+		lastBody = getResp.Body
 		if getResp.StatusCode == http.StatusOK &&
 			getResp.JSON200 != nil &&
 			getResp.JSON200.Status == status {
@@ -5202,8 +5421,8 @@ func waitForWorkspaceStatus(
 		case <-waitCtx.Done():
 			require.NoError(
 				t, waitCtx.Err(),
-				"workspace %s never reached %q status",
-				wsID, status,
+				"workspace %s never reached %q status; last response: %s",
+				wsID, status, lastBody,
 			)
 		case <-ticker.C:
 		}
@@ -5352,7 +5571,7 @@ func TestWorkspaceServerFixtureCleansUpTmuxSessions(t *testing.T) {
 		}
 		client, _, _, _, _ := setupTestServerWithWorkspacesServer(t, cfg)
 
-		createReadyWorkspace(t, context.Background(), client)
+		createReadyWorkspace(t, t.Context(), client)
 	})
 
 	var killed bool
@@ -5389,10 +5608,10 @@ func TestCleanupWorkspaceServerFixtureArtifactsKeepsDeletingAfterError(
 
 	database := dbtest.Open(t)
 
-	manager := workspace.NewManager(database, filepath.Join(dir, "worktrees"))
+	manager := workspacetest.NewManager(t, database, filepath.Join(dir, "worktrees"))
 	manager.SetTmuxCommand([]string{script})
 	srv := wiredServer(&Server{workspaces: manager})
-	ctx := context.Background()
+	ctx := t.Context()
 	require.NoError(database.InsertWorkspace(ctx, &workspace.Workspace{
 		ID:              "ws-succeeds",
 		PlatformHost:    "github.com",
@@ -5477,7 +5696,7 @@ func TestWorkspaceRuntimeTargetsRefreshAfterSettingsUpdateE2E(t *testing.T) {
 	))
 	client, _, _, _, srv := setupTestServerWithWorkspacesServer(t, cfg)
 	srv.cfgPath = cfgPath
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	agents := []config.Agent{{
@@ -5522,7 +5741,7 @@ func TestWorkspaceCreatesPtyOwnerSessionWhenTmuxUnavailableE2E(t *testing.T) {
 	assert := assert.New(t)
 
 	fixture, dir, ptyOwnerDir := setupPtyOwnerWorkspaceFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 	cleanupPtyOwnerWorkspace(t, ptyOwnerDir, ws.TmuxSession)
 
@@ -5607,7 +5826,7 @@ func TestWorkspaceRuntimePtyOwnerPersistenceFailureRollsBackSessionE2E(t *testin
 	require := require.New(t)
 	assert := assert.New(t)
 	fixture, _, ptyOwnerDir := setupPtyOwnerWorkspaceFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 	cleanupPtyOwnerWorkspace(t, ptyOwnerDir, ws.TmuxSession)
 
@@ -5664,7 +5883,7 @@ func TestWorkspaceRuntimePtyOwnerShellReattachesAfterServerRestartE2E(t *testing
 	assert := assert.New(t)
 
 	fixture, dir, ptyOwnerDir := setupPtyOwnerWorkspaceFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 
 	originalShell := launchPlainShellRuntimeSession(t, ctx, fixture.client, ws.ID)
@@ -5685,7 +5904,7 @@ func TestWorkspaceRuntimePtyOwnerShellReattachesAfterServerRestartE2E(t *testing
 	))
 	t.Cleanup(func() {
 		_ = fixture.database.DeleteWorkspaceRuntimeSession(
-			context.Background(), ws.ID, staleTmuxKey,
+			context.WithoutCancel(t.Context()), ws.ID, staleTmuxKey,
 		)
 	})
 
@@ -5773,7 +5992,7 @@ func TestWorkspaceRuntimeUnavailablePtyOwnerSessionStaysUntilUserStopE2E(t *test
 	assert := assert.New(t)
 
 	fixture, dir, ptyOwnerDir := setupPtyOwnerWorkspaceFixture(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 	sessionKey := ws.ID + "_stale-shell"
 	createdAt := time.Date(2026, 6, 3, 12, 0, 0, 0, time.UTC)
@@ -5870,7 +6089,7 @@ func TestWorkspaceDeleteStopsPtyOwnerAgentAfterServerRestartE2E(t *testing.T) {
 	fixture := setupWorkspaceServerFixtureWithOptions(
 		t, cfg, ptyOwnerServerOptions(ptyOwnerDir),
 	)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 
 	launchResp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{TargetKey: "helper"}})
@@ -5954,7 +6173,7 @@ func cleanupPtyOwnerWorkspace(
 	t.Helper()
 	t.Cleanup(func() {
 		_ = (&ptyowner.Client{Root: ptyOwnerDir}).Stop(
-			context.Background(), session,
+			context.WithoutCancel(t.Context()), session,
 		)
 	})
 }
@@ -5967,7 +6186,7 @@ func TestWorkspaceRuntimeExistingSessionsAvailableWhenWorkspaceErroredE2E(t *tes
 	assert := assert.New(t)
 
 	client, database, _, _, _ := setupTestServerWithWorkspacesServer(t, nil)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -6012,7 +6231,7 @@ func TestWorkspaceRuntimeIncludesStoredRuntimeSessionsAfterReloadE2E(t *testing.
 	database := dbtest.Open(t)
 	serverfake.SeedPR(t, database, "acme", "widget", 1)
 	worktreeDir := filepath.Join(dir, "worktrees")
-	ownerMarker := workspace.NewManager(database, worktreeDir).TmuxOwnerMarker()
+	ownerMarker := workspacetest.NewManager(t, database, worktreeDir).TmuxOwnerMarker()
 	restoredSession := runtimeTmuxSessionNameForTest("0000000000000001", "helper")
 	require.NoError(os.WriteFile(tmuxPath, []byte("#!/bin/sh\n"+
 		"TMUX_TEST_OWNER_MARKER="+shellquote.Join(ownerMarker)+"\n"+
@@ -6044,7 +6263,7 @@ exit 0
 		Label:   "Helper",
 		Command: serverRuntimeHelperCommand("sleep"),
 	}}, Tmux: config.Tmux{Command: []string{tmuxPath}}}
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := &workspace.Workspace{
 		ID:              "0000000000000001",
 		PlatformHost:    "github.com",
@@ -6162,12 +6381,16 @@ exit 0
 		Tmux: config.Tmux{Command: []string{tmuxPath}},
 	}
 	client, database, _, _, srv := setupTestServerWithWorkspacesServerAndEnrichment(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	resp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
 		TargetKey: "helper",
 	}})
+	if resp != nil && (err != nil || resp.StatusCode != http.StatusOK) {
+		t.Logf("runtime launch status=%d context=%v error=%v response=%s",
+			resp.StatusCode, ctx.Err(), err, resp.Body)
+	}
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode)
 	require.NotNil(resp.JSON200)
@@ -6202,13 +6425,15 @@ exit 0
 	assert.Contains(newSession, srv.workspaces.TmuxOwnerMarker())
 
 	var listed *generated.WorkspaceResponse
-	require.Eventually(func() bool {
-		listResp, err := client.HTTP.ListWorkspacesWithResponse(ctx)
+	activityCtx, cancelActivity := context.WithTimeout(ctx, workspaceActivityWait)
+	defer cancelActivity()
+	activityTicker := time.NewTicker(50 * time.Millisecond)
+	defer activityTicker.Stop()
+	for {
+		listResp, err := client.HTTP.ListWorkspacesWithResponse(activityCtx)
 		require.NoError(err)
-		if listResp.StatusCode != http.StatusOK ||
-			listResp.JSON200 == nil || listResp.JSON200.Workspaces == nil {
-			return false
-		}
+		require.Equal(http.StatusOK, listResp.StatusCode)
+		require.NotNil(listResp.JSON200)
 		listed = nil
 		for i := range listResp.JSON200.Workspaces {
 			if listResp.JSON200.Workspaces[i].ID == ws.ID {
@@ -6216,10 +6441,17 @@ exit 0
 				break
 			}
 		}
-		return listed != nil && listed.TmuxWorking &&
+		if listed != nil && listed.TmuxWorking &&
 			listed.TmuxActivitySource == workspaceapi.TmuxActivitySourceTitle &&
-			listed.TmuxPaneTitle != nil
-	}, 5*time.Second, 10*time.Millisecond)
+			listed.TmuxPaneTitle != nil {
+			break
+		}
+		select {
+		case <-activityCtx.Done():
+			require.NoError(activityCtx.Err(), "runtime activity did not converge: %s", listResp.Body)
+		case <-activityTicker.C:
+		}
+	}
 	require.NotNil(listed)
 	assert.True(listed.TmuxWorking)
 	assert.Equal(workspaceapi.TmuxActivitySourceTitle, listed.TmuxActivitySource)
@@ -6250,7 +6482,7 @@ func TestWorkspaceResponseProbesStoredRuntimeTmuxSessionWithoutBaseE2E(
 	tmuxPath := filepath.Join(dir, "fake-tmux")
 	database := dbtest.Open(t)
 	worktreeDir := filepath.Join(dir, "worktrees")
-	ownerMarker := workspace.NewManager(database, worktreeDir).TmuxOwnerMarker()
+	ownerMarker := workspacetest.NewManager(t, database, worktreeDir).TmuxOwnerMarker()
 	require.NoError(os.WriteFile(tmuxPath, []byte("#!/bin/sh\n"+
 		"TMUX_RECORD="+shellquote.Join(record)+"\n"+
 		"TMUX_TEST_OWNER_MARKER="+shellquote.Join(ownerMarker)+"\n"+
@@ -6320,17 +6552,27 @@ exit 0
 	t.Cleanup(func() { serverfake.GracefulShutdown(t, srv) })
 	client := setupTestClient(t, srv)
 	var got *generated.WorkspaceResponse
-	require.Eventually(func() bool {
-		resp, err := client.HTTP.GetWorkspaceWithResponse(t.Context(), &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: ws.ID}})
+	activityCtx, cancelActivity := context.WithTimeout(t.Context(), workspaceActivityWait)
+	defer cancelActivity()
+	activityTicker := time.NewTicker(50 * time.Millisecond)
+	defer activityTicker.Stop()
+	for {
+		resp, err := client.HTTP.GetWorkspaceWithResponse(activityCtx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: ws.ID}})
 		require.NoError(err)
-		if resp.StatusCode != http.StatusOK || resp.JSON200 == nil {
-			return false
-		}
+		require.Equal(http.StatusOK, resp.StatusCode)
+		require.NotNil(resp.JSON200)
 		got = resp.JSON200
-		return got.TmuxWorking &&
+		if got.TmuxWorking &&
 			got.TmuxActivitySource == workspaceapi.TmuxActivitySourceTitle &&
-			got.TmuxPaneTitle != nil
-	}, 2*time.Second, 10*time.Millisecond)
+			got.TmuxPaneTitle != nil {
+			break
+		}
+		select {
+		case <-activityCtx.Done():
+			require.NoError(activityCtx.Err(), "stored runtime activity did not converge: %s", resp.Body)
+		case <-activityTicker.C:
+		}
+	}
 	require.NotNil(got)
 	assert.True(got.TmuxWorking)
 	assert.Equal(workspaceapi.TmuxActivitySourceTitle, got.TmuxActivitySource)
@@ -6399,7 +6641,7 @@ exit 0
 		Tmux: config.Tmux{Command: []string{tmuxPath}},
 	}
 	client, database, _, _, _ := setupTestServerWithWorkspacesServer(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -6564,7 +6806,7 @@ func TestWorkspaceRuntimeTmuxSessionsHashUnsafeTargetKeysE2E(
 		Tmux: config.Tmux{Command: []string{tmuxPath}},
 	}
 	client, database, _, _, _ := setupTestServerWithWorkspacesServer(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	var launched []generated.SessionInfo
@@ -6633,7 +6875,7 @@ func TestWorkspaceRuntimeStopClearsStoredWrappedAgentSessionAfterRuntimeForgetE2
 		Tmux: config.Tmux{Command: []string{tmuxPath}},
 	}
 	client, database, _, _, srv := setupTestServerWithWorkspacesServer(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -6716,10 +6958,10 @@ exit 0
 		Tmux: config.Tmux{Command: []string{tmuxPath}},
 	}
 	client, database, _, _, _ := setupTestServerWithWorkspacesServer(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 	t.Cleanup(func() {
-		_ = database.DeleteWorkspaceRuntimeSessions(context.Background(), ws.ID)
+		_ = database.DeleteWorkspaceRuntimeSessions(context.WithoutCancel(t.Context()), ws.ID)
 	})
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -6765,7 +7007,7 @@ func TestWorkspaceDeletionRecoversAcrossServerRestartE2E(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 	fixture := setupWorkspaceServerFixture(t, nil)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 
 	// Persist the same admission transition performed by DELETE immediately
@@ -6833,7 +7075,7 @@ func TestWorkspaceDeleteStopsRuntimeSessionsE2E(t *testing.T) {
 		Command: serverRuntimeHelperCommand("sleep"),
 	}}, Tmux: config.Tmux{AgentSessions: &disableTmuxAgentSessions}}
 	client, _, _, _, srv := setupTestServerWithWorkspacesServer(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -6867,7 +7109,7 @@ func TestWorkspaceDeleteDirtyKeepsRuntimeSessionsE2E(t *testing.T) {
 		Command: serverRuntimeHelperCommand("sleep"),
 	}}, Tmux: config.Tmux{AgentSessions: &disableTmuxAgentSessions}}
 	client, _, _, _, srv := setupTestServerWithWorkspacesServer(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -6983,7 +7225,7 @@ func TestWorkspaceListPrunesMissingTmuxSessionsE2E(t *testing.T) {
 		Tmux: config.Tmux{Command: []string{script}},
 	}
 	client, database, _, _, _ := setupTestServerWithWorkspacesServerAndEnrichment(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	require.NoError(database.InsertWorkspace(ctx, &db.Workspace{
 		ID:           "0000000000000002",
@@ -7049,7 +7291,7 @@ func TestWorkspaceRuntimePlainShellRecordsTmuxSessionE2E(t *testing.T) { //nolin
 		},
 	}
 	client, database, _, _, _ := setupTestServerWithWorkspacesServer(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	shell := launchPlainShellRuntimeSession(t, ctx, client, ws.ID)
@@ -7088,7 +7330,7 @@ func TestWorkspaceRuntimePlainShellRecordFailureCleansCreatedTmuxShellE2E(t *tes
 		},
 	}
 	fixture := setupWorkspaceServerFixture(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 	stateDir := os.Getenv("KENN_FORGE_FAKE_TMUX_STATE")
 	initialStateEntries, err := os.ReadDir(stateDir)
@@ -7101,7 +7343,7 @@ func TestWorkspaceRuntimePlainShellRecordFailureCleansCreatedTmuxShellE2E(t *tes
 	tx, err := fixture.database.WriteDB().BeginTx(ctx, &sql.TxOptions{})
 	require.NoError(err)
 	defer func() { _ = tx.Rollback() }()
-	recordCtx, cancel := context.WithCancel(context.Background())
+	recordCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	type launchResult struct {
 		response *generated.LaunchWorkspaceRuntimeSessionResp
@@ -7174,7 +7416,7 @@ func TestWorkspaceRuntimeRestoresTmuxShellAfterRestartE2E(t *testing.T) { //noli
 		},
 	}
 	fixture := setupWorkspaceServerFixture(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 
 	originalShell := launchPlainShellRuntimeSession(t, ctx, fixture.client, ws.ID)
@@ -7231,7 +7473,10 @@ func TestWorkspaceRuntimeRestoresTmuxShellAfterRestartE2E(t *testing.T) { //noli
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + originalShell.Key + "/terminal?cols=80&rows=24"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
@@ -7255,7 +7500,7 @@ func TestWorkspaceRuntimeRestoreKeepsStoredTmuxShellWithDifferentOwnerMarkerE2E(
 		},
 	}
 	fixture := setupWorkspaceServerFixture(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 
 	_ = launchPlainShellRuntimeSession(t, ctx, fixture.client, ws.ID)
@@ -7331,6 +7576,7 @@ func workspaceTerminalWriteRead(
 
 	conn, resp, err := workspaceTerminalDial(ctx, serverURL, workspaceID)
 	if err != nil && resp != nil && resp.Body != nil {
+		defer resp.Body.Close()
 		body, readErr := io.ReadAll(resp.Body)
 		require.NoError(t, readErr)
 		require.NoError(t, err, string(body))
@@ -7364,7 +7610,7 @@ func workspaceTerminalConnWriteRead(
 		if typ != websocket.MessageBinary {
 			continue
 		}
-		got.WriteString(string(data))
+		got.Write(data)
 		if strings.Contains(got.String(), needle) {
 			return
 		}
@@ -7417,7 +7663,7 @@ func TestWorkspaceRuntimeSessionTerminalTmuxBackedWebSocketE2E(
 		Tmux: config.Tmux{Command: tmuxCommand},
 	}
 	client, database, _, _, srv := setupTestServerWithWorkspacesServer(t, cfg)
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -7440,7 +7686,10 @@ func TestWorkspaceRuntimeSessionTerminalTmuxBackedWebSocketE2E(
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + session.Key +
 		"/terminal?cols=177&rows=41"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
@@ -7500,7 +7749,7 @@ func TestWorkspaceRuntimeSessionTerminalTmuxBackedWebSocketE2E(
 		if typ != websocket.MessageBinary {
 			continue
 		}
-		got.WriteString(string(data))
+		got.Write(data)
 		// tmux keeps one row for its status line by default, so the
 		// pane sees one fewer row than the attached terminal while
 		// preserving the requested column count.
@@ -7691,7 +7940,7 @@ case "$cmd" in
     [ -n "$session" ] && rm -f "$state_dir/$session.owner"
     [ -n "$session" ] && rm -f "$state_dir/$session.launch"
     ;;
-  capture-pane|list-clients|refresh-client|wait-for)
+  capture-pane|list-clients|refresh-client|wait-for|if-shell)
     ;;
   *)
     printf 'unsupported fake tmux command: %s\n' "$cmd" >&2
@@ -7767,24 +8016,6 @@ func TestServerRuntimeHelperProcess(t *testing.T) { //nolint:paralleltest // sub
 				fmt.Printf("size:%d:%d:%s", rows, cols, line)
 			}
 		}
-	case "pty-close-then-sleep":
-		// Simulate the systemd-run-wrapper window the bridge has to
-		// survive: PTY EOF observed (drainOutput exits) well before
-		// cmd.Wait returns. Ignoring SIGHUP keeps us alive when the
-		// runtime closes the PTY master in response to our slave
-		// close — without that, the kernel SIGHUPs the session leader
-		// and cmd.Wait returns alongside drainOutput, which hides the
-		// race we're trying to exercise. Closing stdin/stdout/stderr
-		// drops every slave fd; the master sees EOF immediately. The
-		// 2 s sleep gives the exit-frame promptness assertion clear
-		// daylight: a regression that gates on cmd.Wait would deliver
-		// at ~2 s, well past the test's promptness budget.
-		signal.Ignore(syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
-		_ = os.Stdin.Close()
-		_ = os.Stdout.Close()
-		_ = os.Stderr.Close()
-		time.Sleep(2 * time.Second)
-		os.Exit(7)
 	default:
 		os.Exit(2)
 	}
@@ -7809,6 +8040,7 @@ func TestServerPtyOwnerHelperProcess(t *testing.T) { //nolint:paralleltest // su
 	session := fs.String("session", "", "session name")
 	cwd := fs.String("cwd", "", "working directory")
 	commandJSON := fs.String("command-json", "", "JSON command argv")
+	fs.String("keep-env", "", "configured variable names the owner keeps")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
@@ -7819,16 +8051,18 @@ func TestServerPtyOwnerHelperProcess(t *testing.T) { //nolint:paralleltest // su
 		}
 	}
 	ownerCtx, cancel := testPtyOwnerParentContext(*serverPtyOwnerParentPID)
-	defer cancel()
 	if ownerCtx.Err() != nil {
+		cancel()
 		os.Exit(0)
 	}
-	if err := ptyowner.RunOwner(ownerCtx, ptyowner.Options{
+	err := ptyowner.RunOwner(ownerCtx, ptyowner.Options{
 		Root:    *root,
 		Session: *session,
 		Cwd:     *cwd,
 		Command: command,
-	}); err != nil && !errors.Is(err, context.Canceled) {
+	})
+	cancel()
+	if err != nil && !errors.Is(err, context.Canceled) {
 		os.Exit(1)
 	}
 	os.Exit(0)
@@ -9019,35 +9253,33 @@ func TestSyncIssueUntrackedRepoReturnsForbidden(t *testing.T) {
 	require.Contains(string(resp.Body), "not tracked")
 }
 
-func TestAPIPullFiltersMatchAnyBeforePagination(t *testing.T) {
+func TestAPIPullMergeQueueFilterKeepsQueuedAndRemovedPulls(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
-	srv, database, _ := setupTestServerWithMock(t, &serverfake.MockGH{AuthenticatedViewerLoginFn: func(context.Context) (string, error) { return "viewer", nil }})
+	srv, database, _ := setupTestServerWithMock(t, &serverfake.MockGH{})
 	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Second)
+	var repoID int64
 	for number := 1; number <= 4; number++ {
-		author := "other"
-		if number == 1 {
-			author = "viewer"
-		}
-		id := serverfake.SeedPR(t, database, "acme", "widget", number, serverfake.WithSeedPRAuthor(author), serverfake.WithSeedPRTimes(now, now, now.Add(time.Duration(number)*time.Minute)))
-		assignees := `["other"]`
-		if number == 2 {
-			assignees = `[]`
-		}
-		status := "success"
-		if number == 3 {
-			status = "failure"
-		}
-		_, err := database.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET assignees_json = ?, ci_status = ? WHERE id = ?", assignees, status, id)
+		id := serverfake.SeedPR(t, database, "acme", "widget", number, serverfake.WithSeedPRTimes(now, now, now.Add(time.Duration(number)*time.Minute)))
+		require.NoError(t, database.ReadDB().QueryRowContext(ctx, "SELECT repo_id FROM forge_merge_requests WHERE id = ?", id).Scan(&repoID))
+	}
+	states := []db.MergeQueueState{
+		{Number: 1, BaseBranch: "main", Enabled: true, Queued: true, Position: 2, State: "AWAITING_CHECKS", EnqueuedAt: new(now), ObservedAt: now},
+		{Number: 2, BaseBranch: "main", Enabled: true, RemovedAt: new(now), RemovalReason: "FAILED_CHECKS", ObservedAt: now},
+		// A pull request whose base branch has a queue it is not in.
+		{Number: 3, BaseBranch: "main", Enabled: true, ObservedAt: now},
+	}
+	for _, state := range states {
+		_, err := database.UpsertMergeQueueState(ctx, repoID, state)
 		require.NoError(t, err)
 	}
+
 	for _, tc := range []struct {
 		query string
 		want  []int
 	}{
-		{"involves_me=true&unassigned=true&attributes=failed_ci", []int{3, 2, 1}},
-		{"involves_me=true&unassigned=true&attributes=failed_ci&limit=2&offset=1", []int{2, 1}},
-		{"attributes=failed_ci,draft", []int{3}},
+		{"attributes=merge_queue", []int{2, 1}},
+		{"attributes=merge_queue&limit=1", []int{2}},
 	} {
 		t.Run(tc.query, func(t *testing.T) {
 			rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls?"+tc.query, nil)
@@ -9060,5 +9292,173 @@ func TestAPIPullFiltersMatchAnyBeforePagination(t *testing.T) {
 			}
 			assert.Equal(t, tc.want, numbers)
 		})
+	}
+}
+
+func TestAPIPullRoborevFilterAndVerdictFollowHeadReview(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	srv, database, _ := setupTestServerWithMock(t, &serverfake.MockGH{})
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	verdicts := map[int]string{
+		1: "**Verdict:** Changes require fixes for 2 findings.",
+		2: "**Verdict:** No findings at or above medium severity.",
+		3: "**Verdict:** Changes require fixes for 1 finding.",
+	}
+	for number := 1; number <= 4; number++ {
+		id := serverfake.SeedPR(t, database, "acme", "widget", number, serverfake.WithSeedPRTimes(now, now, now.Add(time.Duration(number)*time.Minute)))
+		head := fmt.Sprintf("%07d", number) + "0123456789abcdef0123456789abcdef0"
+		_, err := database.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET platform_head_sha = ? WHERE id = ?", head, id)
+		require.NoError(t, err)
+		verdict, ok := verdicts[number]
+		if !ok {
+			continue
+		}
+		reviewed := head[:7]
+		if number == 3 {
+			// PR 3's only review covers an earlier head.
+			reviewed = "fedcba9"
+		}
+		platformID := int64(number)
+		require.NoError(t, database.UpsertMREvents(ctx, []db.MREvent{{
+			MergeRequestID: id, PlatformID: &platformID, EventType: "issue_comment", Author: "roborev-ci[bot]",
+			Body:      "<!-- roborev-pr-comment -->\n## roborev: Combined Review (`" + reviewed + "`)\n\n" + verdict + "\n",
+			CreatedAt: now, DedupeKey: fmt.Sprintf("roborev-%d", number),
+		}}))
+	}
+
+	for _, tc := range []struct {
+		query string
+		want  []int
+	}{
+		{"attributes=roborev_findings", []int{1}},
+		{"attributes=roborev_clean", []int{2}},
+		{"attributes=roborev_findings,roborev_clean", []int{2, 1}},
+		{"attributes=roborev_findings,roborev_clean&limit=1&offset=1", []int{1}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls?"+tc.query, nil)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			var rows []pullapi.MergeRequestResponse
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &rows))
+			numbers := make([]int, 0, len(rows))
+			for _, row := range rows {
+				numbers = append(numbers, row.Number)
+			}
+			assert.Equal(t, tc.want, numbers)
+		})
+	}
+	t.Run("rows carry the head verdict", func(t *testing.T) {
+		rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls", nil)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		var rows []pullapi.MergeRequestResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &rows))
+		got := map[int]string{}
+		for _, row := range rows {
+			got[row.Number] = row.RoborevVerdict
+		}
+		assert.Equal(t, map[int]string{1: "findings", 2: "clean", 3: "", 4: ""}, got)
+	})
+}
+
+func TestAPIPullFiltersCombineSectionsBeforePagination(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	srv, database, _ := setupTestServerWithMock(t, &serverfake.MockGH{AuthenticatedViewerLoginFn: func(context.Context) (string, error) { return "viewer", nil }})
+	ctx := t.Context()
+	ids := make([]int64, 0, 4)
+	now := time.Now().UTC().Truncate(time.Second)
+	for number := 1; number <= 4; number++ {
+		author := "other"
+		if number == 1 || number == 3 {
+			author = "viewer"
+		}
+		id := serverfake.SeedPR(t, database, "acme", "widget", number, serverfake.WithSeedPRAuthor(author), serverfake.WithSeedPRTimes(now, now, now.Add(time.Duration(number)*time.Minute)))
+		ids = append(ids, id)
+		assignees := `["other"]`
+		if number == 2 {
+			assignees = `[]`
+		}
+		status := "success"
+		if number == 3 {
+			status = "failure"
+		}
+		checks := `[{"name":"test","status":"completed","conclusion":"success"}]`
+		if number == 4 {
+			checks = `[{"name":"test","status":"completed","conclusion":"success"},{"name":"lint","status":"in_progress","conclusion":""}]`
+		}
+		_, err := database.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET assignees_json = ?, ci_status = ?, ci_checks_json = ? WHERE id = ?", assignees, status, checks, id)
+		require.NoError(t, err)
+	}
+	pr, err := database.GetMergeRequest(ctx, "github", "github.com", "acme", "widget", 1)
+	require.NoError(t, err)
+	require.NoError(t, database.ReplaceMergeRequestLabels(ctx, pr.RepoID, ids[2], []db.Label{{PlatformID: 1, Name: "review", UpdatedAt: now}}))
+	require.NoError(t, database.SetStarred(ctx, "pr", pr.RepoID, 1))
+	stackID, err := database.UpsertStack(ctx, pr.RepoID, 1, "feature", false)
+	require.NoError(t, err)
+	require.NoError(t, database.ReplaceStackMembers(ctx, stackID, []db.StackMember{
+		{MergeRequestID: ids[2], Position: 1}, {MergeRequestID: ids[3], Position: 2},
+	}))
+	_, err = database.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET mergeable_state = 'dirty' WHERE id = ?", ids[2])
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		query string
+		want  []int
+	}{
+		{"involves_me=true&unassigned=true", []int{}},
+		{"unassigned=true&attributes=passed_ci", []int{2}},
+		{"involves_me=true&attributes=failed_ci,passed_ci&limit=1&offset=1", []int{1}},
+		{"attributes=failed_ci,draft", []int{}},
+		{"attributes=failed_ci,ready", []int{3}},
+		{"attributes=passed_ci", []int{2, 1}},
+		{"attributes=passed_ci,failed_ci", []int{3, 2, 1}},
+		{"involves_me=true&attributes=failed_ci&q=03", []int{3}},
+		{"state=all&involves_me=true&attributes=failed_ci&q=nonexistent", []int{}},
+		{"state=all&involves_me=true&attributes=failed_ci&label=review", []int{3}},
+		{"state=all&involves_me=true&attributes=passed_ci&starred=true", []int{1}},
+		{"state=closed&involves_me=true&attributes=failed_ci", []int{}},
+		{"state=all&involves_me=true&attributes=failed_ci,passed_ci&limit=1&offset=1", []int{1}},
+		{"state=all&attributes=merge_conflicts&limit=1&offset=1", []int{3}},
+		{"state=all&involves_me=true&attributes=merge_conflicts", []int{3}},
+		{"not_involves_me=true", []int{4, 2}},
+		{"assigned=true", []int{4, 3, 1}},
+		{"not_involves_me=true&assigned=true", []int{4}},
+		{"not_involves_me=true&unassigned=true", []int{2}},
+		{"involves_me=true&not_involves_me=true", []int{4, 3, 2, 1}},
+		{"unassigned=true&assigned=true", []int{4, 3, 2, 1}},
+		{"attributes=no_merge_conflicts", []int{2, 1}},
+		{"involves_me=true&attributes=no_merge_conflicts", []int{1}},
+		{"attributes=merge_conflicts,no_merge_conflicts", []int{4, 3, 2, 1}},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls?"+tc.query, nil)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			var rows []pullapi.MergeRequestResponse
+			require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &rows))
+			numbers := make([]int, 0, len(rows))
+			for _, row := range rows {
+				numbers = append(numbers, row.Number)
+			}
+			assert.Equal(t, tc.want, numbers)
+		})
+	}
+	t.Run("repeated attributes", func(t *testing.T) {
+		query := "state=all&involves_me=true&attributes=" + strings.Repeat("failed_ci,", 1000) + "passed_ci&limit=2&offset=1"
+		rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls?"+query, nil)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		var rows []pullapi.MergeRequestResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &rows))
+		require.Len(t, rows, 1)
+		assert.Equal(t, 1, rows[0].Number)
+	})
+	_, err = database.WriteDB().ExecContext(ctx, "UPDATE forge_merge_requests SET state = 'closed' WHERE id IN (?, ?)", ids[0], ids[2])
+	require.NoError(t, err)
+	for _, state := range []string{"closed", "all"} {
+		rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls?state="+state+"&involves_me=true&attributes=failed_ci,passed_ci&limit=1&offset=1", nil)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		var rows []pullapi.MergeRequestResponse
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &rows))
+		require.Len(t, rows, 1)
+		assert.Equal(t, 1, rows[0].Number, state)
 	}
 }

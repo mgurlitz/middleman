@@ -5,6 +5,8 @@ import type { PullRequest } from "../../api/types.js";
 import { HOST_STATE_KEY, STORES_KEY } from "../../context.js";
 import { __resetCIWarnings } from "../../utils/ci-buckets-warn.js";
 import { hashColor } from "@kenn-io/kit-ui";
+import { repositoryKeyFromWire } from "../../api/repository-key.js";
+import { finishPullMerge, pullMergeKey, startPullMerge } from "../../stores/pull-merges.svelte.js";
 import PullItem from "./PullItem.svelte";
 
 const mkPR = (overrides: Record<string, unknown>): PullRequest =>
@@ -14,7 +16,6 @@ const mkPR = (overrides: Record<string, unknown>): PullRequest =>
     Author: "x",
     State: "open",
     IsDraft: false,
-    KanbanStatus: "new",
     CIStatus: "",
     CIChecksJSON: "",
     MergeableState: "clean",
@@ -42,20 +43,21 @@ function setElementWidths(el: Element, widths: { scrollWidth: number; clientWidt
   Object.defineProperty(el, "clientWidth", { configurable: true, value: widths.clientWidth });
 }
 
-function renderItem(pr: PullRequest, useWorkspaceActivityForRecency = false): void {
+function renderItem(pr: PullRequest, useWorkspaceActivityForRecency = false, table = false): void {
   render(PullItem, {
     props: {
       pr,
       selected: false,
       showRepo: false,
       repoLabel: "o/n",
+      table,
       onclick: () => {},
     },
     context: new Map<symbol, unknown>([
       [
         STORES_KEY,
         {
-          pulls: { togglePRStar: vi.fn() },
+          pulls: { togglePRStar: vi.fn(), isTablePartShown: () => true },
           settings: { getWorkspaceSettings: () => ({ show_agent_status_in_lists: false }) },
           activity: { getUseWorkspaceActivityForRecency: () => useWorkspaceActivityForRecency },
         },
@@ -242,6 +244,39 @@ describe("PullItem CI cluster", () => {
 });
 
 describe("PullItem repository label", () => {
+  it.each([
+    ["private", true, 1],
+    ["public", false, 0],
+    ["unknown", undefined, 0],
+  ])("marks a %s repository only when the provider reported it private", (_label, reported, locks) => {
+    const pr = mkPR({
+      repo: {
+        provider: "github",
+        platform_host: "github.com",
+        owner: "acme",
+        name: "widgets",
+        repo_path: "acme/widgets",
+        private: reported,
+      },
+    });
+    render(PullItem, {
+      props: { pr, selected: false, showRepo: true, repoLabel: "acme/widgets", onclick: () => {} },
+      context: new Map<symbol, unknown>([
+        [
+          STORES_KEY,
+          {
+            pulls: { togglePRStar: vi.fn(), isTablePartShown: () => true },
+            settings: { getWorkspaceSettings: () => ({ show_agent_status_in_lists: false }) },
+            activity: { getUseWorkspaceActivityForRecency: () => false },
+          },
+        ],
+        [HOST_STATE_KEY, {}],
+      ]),
+    });
+
+    expect(screen.queryAllByRole("img", { name: "Private repository" })).toHaveLength(locks);
+  });
+
   it("keeps repo name color tied to repository identity when the display label changes", () => {
     const pr = mkPR({
       repo: {
@@ -264,7 +299,7 @@ describe("PullItem repository label", () => {
         [
           STORES_KEY,
           {
-            pulls: { togglePRStar: vi.fn() },
+            pulls: { togglePRStar: vi.fn(), isTablePartShown: () => true },
             settings: { getWorkspaceSettings: () => ({ show_agent_status_in_lists: false }) },
             activity: { getUseWorkspaceActivityForRecency: () => false },
           },
@@ -277,9 +312,46 @@ describe("PullItem repository label", () => {
       hashColor("github|github.com|acme/widgets"),
     );
   });
+
+  it("colors the table repo chip from the same provider-qualified key even when platform_repo_id is present", () => {
+    const pr = mkPR({
+      repo: {
+        provider: "github",
+        platform_host: "github.com",
+        platform_repo_id: 42,
+        owner: "acme",
+        name: "widgets",
+        repo_path: "acme/widgets",
+      },
+    });
+    render(PullItem, {
+      props: {
+        pr,
+        selected: false,
+        showRepo: true,
+        repoLabel: "widgets",
+        table: true,
+        onclick: () => {},
+      },
+      context: new Map<symbol, unknown>([
+        [
+          STORES_KEY,
+          {
+            pulls: { togglePRStar: vi.fn(), isTablePartShown: () => true },
+            settings: { getWorkspaceSettings: () => ({ show_agent_status_in_lists: false }) },
+            activity: { getUseWorkspaceActivityForRecency: () => false },
+          },
+        ],
+        [HOST_STATE_KEY, {}],
+      ]),
+    });
+
+    const chipStyle = document.querySelector(".repo-chip.repo-tag")?.getAttribute("style") ?? "";
+    expect(chipStyle).toContain("var(--accent-coral, #f34e3f)");
+  });
 });
 
-describe("PullItem kanban status", () => {
+describe("PullItem status indicators", () => {
   afterEach(() => {
     cleanup();
   });
@@ -359,29 +431,38 @@ describe("PullItem kanban status", () => {
     expect(screen.queryByLabelText("Changes requested")).toBeNull();
   });
 
-  it("never renders a status chip, regardless of kanban status or PR state", () => {
-    const cases = [
-      { State: "open", KanbanStatus: "new" },
-      { State: "open", KanbanStatus: "reviewing" },
-      { State: "closed", KanbanStatus: "reviewing" },
-      { State: "merged", KanbanStatus: "awaiting_merge" },
-    ];
+  it("shows the merge queue position while the PR is queued", () => {
+    renderItem(
+      mkPR({
+        merge_queue: {
+          position: 2,
+          state: "awaiting_checks",
+          enqueued_at: "2026-05-01T12:00:00Z",
+          observed_at: "2026-05-01T12:01:00Z",
+        },
+      }),
+    );
 
-    for (const overrides of cases) {
-      renderItem(
-        mkPR({
-          Title: "Cache widget details",
-          Author: "alice",
-          LastActivityAt: "2026-05-01T12:00:00Z",
-          repo_owner: "acme",
-          repo_name: "widgets",
-          ...overrides,
-        }),
-      );
+    const indicator = screen.getByLabelText("In merge queue, position 2");
+    expect(indicator.classList.contains("merge-queue-indicator--queued")).toBe(true);
+    expect(screen.queryByLabelText(/^Removed from merge queue/)).toBeNull();
+  });
 
-      expect(document.querySelector(".status-chip")).toBeNull();
-      cleanup();
-    }
+  it("shows the humanized removal reason when the merge queue removed the PR", () => {
+    renderItem(
+      mkPR({
+        merge_queue_removal: { removed_at: "2026-05-01T12:00:00Z", reason: "branch_protection_failure" },
+      }),
+    );
+
+    const indicator = screen.getByLabelText("Removed from merge queue: Branch protection failure");
+    expect(indicator.classList.contains("merge-queue-indicator--removed")).toBe(true);
+  });
+
+  it("hides the merge queue indicator when the PR has no queue state", () => {
+    renderItem(mkPR({}));
+
+    expect(screen.queryByLabelText(/merge queue/)).toBeNull();
   });
 });
 
@@ -389,49 +470,6 @@ describe("PullItem compact layout", () => {
   afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
-  });
-
-  it("renders the repo name inside the meta row with no separate repo row", () => {
-    render(PullItem, {
-      props: {
-        pr: mkPR({}),
-        selected: false,
-        showRepo: true,
-        repoLabel: "o/n",
-        onclick: () => {},
-      },
-      context: new Map<symbol, unknown>([
-        [
-          STORES_KEY,
-          {
-            pulls: { togglePRStar: vi.fn() },
-            settings: { getWorkspaceSettings: () => ({ show_agent_status_in_lists: false }) },
-            activity: { getUseWorkspaceActivityForRecency: () => false },
-          },
-        ],
-        [HOST_STATE_KEY, {}],
-      ]),
-    });
-
-    expect(document.querySelector(".meta-row .meta-left .repo-name")).not.toBeNull();
-    expect(document.querySelector(".kit-chip.repo-chip")).toBeNull();
-    expect(document.querySelector(".repo-row")).toBeNull();
-  });
-
-  it("renders label pills on the title line", () => {
-    renderItem(
-      mkPR({
-        labels: [
-          { name: "bug", color: "d73a4a" },
-          { name: "sync", color: "0075ca" },
-        ],
-      }),
-    );
-
-    expect(document.querySelectorAll(".title .kit-color-label")).toHaveLength(2);
-    expect(screen.getByText("bug")).toBeTruthy();
-    expect(screen.getByText("sync")).toBeTruthy();
-    expect(document.querySelector(".label-dots")).toBeNull();
   });
 
   it("caps label pills at two plus an overflow count on the title line", () => {
@@ -502,6 +540,50 @@ describe("PullItem compact layout", () => {
       expect(screen.queryByRole("tooltip")).toBeNull();
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+describe("PullItem table row", () => {
+  afterEach(() => cleanup());
+
+  it("identifies an open draft", () => {
+    renderItem(mkPR({ IsDraft: true }), false, true);
+    expect(screen.getByText("Draft")).toBeTruthy();
+  });
+
+  it("does not mark a ready PR as a draft", () => {
+    renderItem(mkPR({ IsDraft: false }), false, true);
+    expect(screen.queryByText("Draft")).toBeNull();
+  });
+
+  it.each(["merged", "closed"])("preserves the %s state when the draft flag is set", (state) => {
+    renderItem(mkPR({ State: state, IsDraft: true }), false, true);
+    expect(screen.getByText(state === "merged" ? "Merged" : "Closed")).toBeTruthy();
+    expect(screen.queryByText("Draft")).toBeNull();
+  });
+
+  it("shows a merge that is still pending", () => {
+    const pr = mkPR({
+      repo: {
+        provider: "github",
+        platform_host: "github.com",
+        platform_repo_id: 42,
+        owner: "o",
+        name: "n",
+        repo_path: "o/n",
+      },
+    });
+    const key = pullMergeKey(
+      { provider: "github", platformHost: "github.com", repositoryKey: repositoryKeyFromWire(pr.repo) },
+      pr.Number,
+    )!;
+    startPullMerge(key);
+    try {
+      renderItem(pr, false, true);
+      expect(screen.getByText("Merging")).toBeTruthy();
+    } finally {
+      finishPullMerge(key);
     }
   });
 });

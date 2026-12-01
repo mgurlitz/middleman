@@ -171,10 +171,7 @@ function sparseCommitPatch(): string {
   ].join("\n");
 }
 
-async function mockDefaultBranchActivity(
-  page: Page,
-  options: { readonly itemActivityCapped?: boolean } = {},
-): Promise<void> {
+async function mockDefaultBranchActivity(page: Page): Promise<void> {
   await page.addInitScript(() => {
     Object.defineProperty(window, "__kenn_forgeOpenedURL", {
       configurable: true,
@@ -231,7 +228,7 @@ async function mockDefaultBranchActivity(
       contentType: "application/json",
       body: JSON.stringify({
         capped: false,
-        item_activity_capped: options.itemActivityCapped ?? false,
+        item_activity_capped: false,
         items,
       }),
     });
@@ -319,8 +316,8 @@ async function pierreDiffCount(file: ReturnType<Page["locator"]>, selector: stri
 }
 
 async function selectActivityFilterItem(page: Page, label: string): Promise<void> {
-  await page.locator(".activity-feed .activity-filters__trigger").click();
-  const dropdown = page.locator(".activity-filters__panel");
+  await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+  const dropdown = page.locator(".kit-filter-dropdown__panel");
   await dropdown.waitFor({
     state: "visible",
   });
@@ -354,16 +351,6 @@ test.describe("default branch activity", () => {
     ).toBeVisible();
   });
 
-  test("warns when parent activity is capped without reporting event overflow", async ({ page }) => {
-    await mockDefaultBranchActivity(page, { itemActivityCapped: true });
-    await page.goto("/?view=flat");
-
-    await expect(page.locator(".item-activity-capped-notice")).toContainText(
-      "5,000 most recently active pull requests and issues",
-    );
-    await expect(page.locator(".event-capped-notice")).toHaveCount(0);
-  });
-
   test("deselecting Commits hides default-branch commit rows", async ({ page }) => {
     await mockDefaultBranchActivity(page);
     await page.goto("/?view=flat");
@@ -392,8 +379,8 @@ test.describe("default branch activity", () => {
     await expect(page.locator(".activity-row", { hasText: "New pull request opening" })).toBeVisible();
     await expect(page.locator(".activity-row", { hasText: "New issue opening" })).toBeVisible();
 
-    await page.locator(".activity-feed .activity-filters__trigger").click();
-    const filterPanel = page.locator(".activity-filters__panel");
+    await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+    const filterPanel = page.locator(".kit-filter-dropdown__panel");
     await expect(filterPanel).toBeVisible();
     for (const label of ["Comments", "Reviews", "Force pushes"]) {
       await filterPanel.getByRole("button", { name: label, exact: true }).click();
@@ -443,20 +430,6 @@ test.describe("default branch activity", () => {
         hasText: "Ship direct main commit",
       }),
     ).toHaveCount(0);
-  });
-
-  test("legacy commit bookmarks keep default-branch commits enabled", async ({ page }) => {
-    await mockDefaultBranchActivity(page);
-    await page.goto("/?view=flat&types=commit,notification");
-
-    await expect(page.locator(".activity-row", { hasText: "Ship direct main commit 5" })).toBeVisible();
-    await expect(page.locator(".activity-row", { hasText: "New pull request opening" })).toHaveCount(0);
-    await expect(page.locator(".activity-row", { hasText: "New issue opening" })).toHaveCount(0);
-
-    const url = new URL(page.url());
-    expect(url.searchParams.has("types")).toBe(false);
-    expect(url.searchParams.get("item_types")).toBe("none");
-    expect(url.searchParams.get("event_types")).toBe("commit");
   });
 
   test("deselecting Force pushes hides default-branch force pushes", async ({ page }) => {

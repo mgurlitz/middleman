@@ -5,18 +5,16 @@ run:
   build-tags:
     - integration
 linters:
+  enable:
+    - kennnolint
+    # A context rewrapped in a loop or closure lengthens on every pass.
+    - fatcontext
   settings:
     govet:
       disable:
         - shadow
         - fieldalignment
-    nolintlint:
-      # Disabled analyzers still have historical //nolint markers.
-      allow-unused: true
     usetesting:
-      # t.Context() is already canceled inside t.Cleanup, so shutdown
-      # helpers keep context.Background() or WithoutCancel(t.Context()).
-      context-background: false
       # Unix-socket fixtures need a short /tmp root; t.TempDir() is too long.
       os-temp-dir: false
       os-mkdir-temp: false
@@ -40,28 +38,14 @@ linters:
           msg: Direct go-github client construction belongs in internal/github or provider startup; use provider capabilities instead.
         - pattern: '^githubv4\.New(Client|EnterpriseClient)$'
           msg: Direct GitHub GraphQL client construction belongs in internal/github or provider startup; use provider capabilities instead.
+        - pattern: '^http\.DefaultTransport$'
+          msg: Wrap outgoing HTTP transports with tracing.HTTPTransport, or tracing.PeerHTTPTransport for Forge peers, so each call gets a client span.
     custom:
       kennlint:
         settings:
           # Schema CHECK constraints are an intentional SQLite invariant
           # (context/db-migrations.md). Historical migrations are immutable.
-          # sleeptest stays off until the polling-wait conversion in
-          # kenn-io/forge#1103 deletes it from this list.
-          disable: [sqlcheck, sleeptest]
-  disable:
-    # kenn-io/forge#1154. Do not add t.Parallel() in bulk; shared DB,
-    # httptest, and daemon fixtures race.
-    - tparallel
-    # kenn-io/forge#1152. unconvert, thelper, usestdlibvars, perfsprint,
-    # mirror, and gocritic. Almost all of the hits are in api_test.go.
-    - unconvert
-    - thelper
-    - usestdlibvars
-    - perfsprint
-    - mirror
-    - gocritic
-    # kenn-io/forge#1153. Do not close a successful websocket.Dial body.
-    - bodyclose
+          disable: [sqlcheck]
   exclusions:
     rules:
       - linters:
@@ -84,6 +68,11 @@ linters:
           - forbidigo
         path: kenn-forge\.go
         text: Direct go-github client construction belongs in internal/github or provider startup.
+      # Public provider libraries take the caller's transport; tests own theirs.
+      - linters:
+          - forbidigo
+        path: ^(internal/tracing/|platform/)|_test\.go$
+        text: Wrap outgoing HTTP transports with tracing.HTTPTransport
       - linters:
           - forbidigo
         path: internal/server/([a-z]+servertest/)?api_test\.go
@@ -93,7 +82,7 @@ linters:
       # the SPA/health outer mux (tools/nohttpmux/main.go::allowedRegistration).
       - linters:
           - kennlint
-        path: ^(cmd/kenn-forge-github-app/|internal/githubapp/githubapptest/|internal/profiler/profiler\.go$|internal/server/server\.go$)
+        path: ^(internal/cli/githubappcli/|internal/githubapp/githubapptest/|internal/profiler/profiler\.go$|internal/server/server\.go$)
         text: nohttpmux
       - linters:
           - noctx

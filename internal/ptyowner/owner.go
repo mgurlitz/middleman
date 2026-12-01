@@ -19,6 +19,7 @@ import (
 
 	gopty "github.com/aymanbagabas/go-pty"
 
+	"go.kenn.io/forge/internal/procutil"
 	"go.kenn.io/forge/internal/ptysize"
 )
 
@@ -40,6 +41,8 @@ type Options struct {
 	Command      []string
 	StripEnvVars []string
 	ExtraEnv     map[string]string
+	// onExit lets tests observe the completed owner exit transition.
+	onExit func()
 }
 
 type owner struct {
@@ -49,7 +52,7 @@ type owner struct {
 	cmd   *gopty.Cmd
 
 	mu                      sync.Mutex
-	outputBuffer            []byte
+	outputBuffer            boundedOutputBuffer
 	title                   string
 	titleParser             terminalTitleParser
 	subscribers             map[chan []byte]struct{}
@@ -71,7 +74,7 @@ type owner struct {
 	connSem                 chan struct{}
 }
 
-func RunOwner(ctx context.Context, opts Options) error {
+func RunOwner(ctx context.Context, opts Options) (runErr error) {
 	paths, err := NewSessionPaths(opts.Root, opts.Session)
 	if err != nil {
 		return err
@@ -97,7 +100,7 @@ func RunOwner(ctx context.Context, opts Options) error {
 
 	cmd := p.Command(command[0], command[1:]...)
 	cmd.Dir = opts.Cwd
-	cmd.Env = mergeEnvironment(
+	cmd.Env = procutil.MergeEnvironment(
 		sessionEnvironment(os.Environ(), opts.StripEnvVars), opts.ExtraEnv,
 	)
 	configureOwnerCommand(cmd)
@@ -119,7 +122,7 @@ func RunOwner(ctx context.Context, opts Options) error {
 		}
 	}
 	_ = os.Remove(paths.Socket)
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", paths.Socket)
+	listener, err := (&net.ListenConfig{}).Listen(ctx, "unix", paths.Socket)
 	if err != nil {
 		killOwnerProcess(cmd.Process)
 		_ = p.Close()
@@ -135,6 +138,7 @@ func RunOwner(ctx context.Context, opts Options) error {
 		return err
 	}
 	o := &owner{
+		outputBuffer:           newBoundedOutputBuffer(maxOutputReplay),
 		paths:                  paths,
 		pty:                    p,
 		cmd:                    cmd,
@@ -165,7 +169,9 @@ func RunOwner(ctx context.Context, opts Options) error {
 	}
 	defer os.Remove(paths.Socket)
 	defer removeSocketDir(paths)
-	defer os.RemoveAll(paths.Dir)
+	defer func() {
+		runErr = errors.Join(runErr, removeOwnerState(paths))
+	}()
 
 	go func() {
 		defer close(o.drainDone)
@@ -199,6 +205,9 @@ func RunOwner(ctx context.Context, opts Options) error {
 		<-o.done
 		return ctx.Err()
 	case <-o.done:
+		if opts.onExit != nil {
+			opts.onExit()
+		}
 		return o.waitAfterNaturalExit(ctx, acceptErr)
 	case err := <-acceptErr:
 		if errors.Is(err, net.ErrClosed) {
@@ -545,10 +554,7 @@ func (o *owner) broadcast(data []byte) {
 	if title, ok := o.titleParser.Update(chunk); ok {
 		o.title = title
 	}
-	o.outputBuffer = append(o.outputBuffer, chunk...)
-	if extra := len(o.outputBuffer) - maxOutputReplay; extra > 0 {
-		o.outputBuffer = append([]byte(nil), o.outputBuffer[extra:]...)
-	}
+	_, _ = o.outputBuffer.Write(chunk)
 	for ch := range o.subscribers {
 		select {
 		case ch <- chunk:
@@ -562,8 +568,8 @@ func (o *owner) broadcast(data []byte) {
 func (o *owner) subscribe() (<-chan []byte, func()) {
 	ch := make(chan []byte, 64)
 	o.mu.Lock()
-	if len(o.outputBuffer) > 0 {
-		ch <- append([]byte(nil), o.outputBuffer...)
+	if replay := o.outputBuffer.Bytes(); len(replay) > 0 {
+		ch <- replay
 	}
 	if o.exited || o.outputClosed {
 		close(ch)
@@ -586,7 +592,7 @@ func (o *owner) snapshotStatus() Status {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return Status{
-		Output: append([]byte(nil), o.outputBuffer...),
+		Output: o.outputBuffer.Bytes(),
 		Title:  o.title,
 	}
 }
@@ -655,6 +661,7 @@ func defaultShellCommand() []string {
 // sync so tmux-less and Windows hosts strip the same credentials from
 // panes as tmux-backed ones.
 var sessionVarPrefixes = []string{
+	"KENN_FORGE_ROBOREV_AUTH_KEY",
 	"KENN_FORGE_GITHUB_TOKEN",
 	"KENN_FORGE_GITLAB_TOKEN",
 	"KENN_FORGE_FORGEJO_TOKEN",

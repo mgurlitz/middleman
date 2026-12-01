@@ -21,6 +21,7 @@ type Handlers struct {
 	Now                                     *func() time.Time
 	ProviderDescriptorBeforeSnapshotForTest *func()
 	RepoResolver                            *httpapi.RepositoryResolver
+	StreamStop                              context.Context
 	Syncer                                  **ghclient.Syncer
 	WorkspaceAPI                            **workspaceapi.Handler
 	EnqueueIssueSync                        func(ctx context.Context, input *itemapi.IssueRepoNumberInput) (*itemapi.AcceptedOutput, error)
@@ -30,8 +31,9 @@ type Handlers struct {
 	GetRepoCommitDiff                       func(ctx context.Context, input *activityapi.GetRepoCommitDiffInput) (*activityapi.GetRepoCommitDiffOutput, error)
 	GetRepoCommitDiffOnHost                 func(ctx context.Context, input *activityapi.GetRepoCommitDiffHostInput) (*activityapi.GetRepoCommitDiffOutput, error)
 	ListRepoLabels                          func(ctx context.Context, input *itemapi.GetRepoInput) (*itemapi.ListRepoLabelsOutput, error)
+	ListRepoSecurityAlerts                  func(ctx context.Context, input *itemapi.GetRepoInput) (*itemapi.ListRepoSecurityAlertsOutput, error)
 	ResolveItem                             func(ctx context.Context, input *itemapi.ResolveItemInput) (*itemapi.ResolveItemOutput, error)
-	SyncIssue                               func(ctx context.Context, input *itemapi.IssueRepoNumberInput) (*itemapi.SyncIssueOutput, error)
+	SyncIssue                               func(ctx context.Context, input *itemapi.SyncIssueInput) (*itemapi.SyncIssueOutput, error)
 	SyncPR                                  func(ctx context.Context, input *itemapi.RepoNumberInput) (*itemapi.SyncPROutput, error)
 	SyncPRCI                                func(ctx context.Context, input *itemapi.RepoNumberInput) (*itemapi.SyncPRCIOutput, error)
 }

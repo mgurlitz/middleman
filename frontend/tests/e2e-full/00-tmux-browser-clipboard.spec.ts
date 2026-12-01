@@ -13,6 +13,7 @@ import {
   type Page,
 } from "@playwright/test";
 import { startIsolatedWorkspaceE2EServer, type IsolatedE2EServer } from "./support/e2eServer";
+import { insertTerminalText, trackTerminalReadiness, waitForTerminalInputReady } from "./support/terminalReadiness";
 
 type WorkspaceStatusResponse = {
   id: string;
@@ -51,6 +52,7 @@ type RuntimeAttachSpecResponse = {
 
 let clipboardProbeSequence = 0;
 const TERMINAL_OUTPUT_TIMEOUT_MS = 15_000;
+const initializedTmuxClients = new WeakMap<IsolatedE2EServer, Set<string>>();
 
 type InsecureOriginProxy = {
   origin: string;
@@ -257,6 +259,7 @@ async function openTerminalPanel(page: Page): Promise<Locator> {
   const container = page.locator(".terminal-panel.open .terminal-container");
   await expect(container).toBeVisible();
   await expect(container.locator("canvas, .xterm-screen").first()).toBeVisible();
+  await waitForTerminalInputReady(container);
   return container;
 }
 
@@ -297,6 +300,8 @@ function observeTerminalOutput(page: Page): {
     closed: boolean;
   }> = [];
   page.on("websocket", (socket) => {
+    const socketUrl = new URL(socket.url());
+    if (!socketUrl.pathname.includes("/runtime/sessions/") || !socketUrl.pathname.endsWith("/terminal")) return;
     const stream = {
       output: "",
       input: "",
@@ -306,7 +311,6 @@ function observeTerminalOutput(page: Page): {
       closed: false,
     };
     streams.push(stream);
-    const socketUrl = new URL(socket.url());
     const initialColumns = Number.parseInt(socketUrl.searchParams.get("cols") ?? "", 10);
     const initialRows = Number.parseInt(socketUrl.searchParams.get("rows") ?? "", 10);
     if (Number.isFinite(initialColumns) && initialColumns > 0) {
@@ -321,7 +325,6 @@ function observeTerminalOutput(page: Page): {
       stream.output = (stream.output + chunk).slice(-64 * 1024);
     });
     socket.on("framesent", ({ payload }) => {
-      let recognizedControl = false;
       if (typeof payload === "string") {
         try {
           const control = JSON.parse(payload) as {
@@ -330,7 +333,6 @@ function observeTerminalOutput(page: Page): {
             rows?: number;
           };
           if (control.type === "claim_resize" || control.type === "resize" || control.type === "refresh") {
-            recognizedControl = true;
             if (typeof control.cols === "number" && control.cols > 0) {
               stream.columns = control.cols;
             }
@@ -339,15 +341,15 @@ function observeTerminalOutput(page: Page): {
             }
           }
         } catch {
-          // Raw string terminal input is not a JSON control.
+          // Ignore malformed control frames, as the server does.
         }
+        // Text frames carry controls, including heartbeats; terminal input is binary.
+        return;
       }
-      if (!recognizedControl) {
-        const chunk = typeof payload === "string" ? payload : new TextDecoder().decode(payload);
-        stream.input = (stream.input + chunk).slice(-64 * 1024);
-        inputSequence += 1;
-        stream.lastInputSequence = inputSequence;
-      }
+      const chunk = new TextDecoder().decode(payload);
+      stream.input = (stream.input + chunk).slice(-64 * 1024);
+      inputSequence += 1;
+      stream.lastInputSequence = inputSequence;
     });
     socket.on("close", () => {
       stream.closed = true;
@@ -427,7 +429,7 @@ async function renderTerminalLink(
   marker: string,
 ): Promise<TerminalDimensions> {
   await container.locator(".xterm-helper-textarea").focus();
-  await page.keyboard.type(`clear; printf '${shellOctal(`${renderedText}\n${marker}\n`)}'`);
+  await insertTerminalText(page, `clear; printf '${shellOctal(`${renderedText}\n${marker}\n`)}'`);
   await page.keyboard.press("Enter");
   await expect.poll(() => output.includes(marker), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS }).toBe(true);
   await page.evaluate(
@@ -487,7 +489,8 @@ async function emitApplicationOsc52(
   const marker = "application osc52 complete";
   const payload = Buffer.from("application clipboard value", "utf8").toString("base64");
   await container.click({ position: { x: 10, y: 10 } });
-  await page.keyboard.type(`printf '${shellOctal(`\x1b]52;c;${payload}\x07${marker}\n`)}'`);
+  // Batch setup input so queued keystrokes cannot outlive clipboard authorization.
+  await insertTerminalText(page, `printf '${shellOctal(`\x1b]52;c;${payload}\x07${marker}\n`)}'`);
   await page.keyboard.press("Enter");
   await expect.poll(() => output.includes(marker), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS }).toBe(true);
 }
@@ -497,11 +500,11 @@ function sendDelayedTmuxClipboardWrite(server: IsolatedE2EServer, tmuxSession: s
   writeTmuxClientTTY(server, tmuxSession, new TextEncoder().encode(`\x1b]52;c;${payload}\x07`));
 }
 
-async function runClipboardGesture(page: Page, action: "read" | "write", text = ""): Promise<string> {
+async function setBrowserClipboard(page: Page, text: string): Promise<void> {
   clipboardProbeSequence += 1;
   const probeId = `kenn-forge-clipboard-probe-${clipboardProbeSequence}`;
   await page.evaluate(
-    ({ id, operation, value }) => {
+    ({ id, value }) => {
       const button = document.createElement("button");
       button.id = id;
       button.textContent = "clipboard probe";
@@ -514,10 +517,7 @@ async function runClipboardGesture(page: Page, action: "read" | "write", text = 
         "click",
         async () => {
           try {
-            button.dataset.result =
-              operation === "read"
-                ? await navigator.clipboard.readText()
-                : (await navigator.clipboard.writeText(value), "");
+            await navigator.clipboard.writeText(value);
             button.dataset.state = "done";
           } catch (error) {
             button.dataset.state = "error";
@@ -528,29 +528,21 @@ async function runClipboardGesture(page: Page, action: "read" | "write", text = 
       );
       document.body.appendChild(button);
     },
-    { id: probeId, operation: action, value: text },
+    { id: probeId, value: text },
   );
 
   const probe = page.locator(`#${probeId}`);
   await probe.click();
   await expect.poll(() => probe.getAttribute("data-state")).not.toBe("pending");
   const state = await probe.getAttribute("data-state");
-  const result = (await probe.getAttribute("data-result")) ?? "";
   const error = await probe.getAttribute("data-error");
   await probe.evaluate((element) => element.remove());
   if (state === "error") throw new Error(error ?? "clipboard gesture failed");
-  return result;
-}
-
-async function setBrowserClipboard(page: Page, text: string): Promise<void> {
-  await runClipboardGesture(page, "write", text);
 }
 
 async function readBrowserClipboard(page: Page): Promise<string> {
-  return runClipboardGesture(page, "read");
-}
-
-async function readBrowserClipboardWithoutFocus(page: Page): Promise<string> {
+  // Chromium tests grant clipboard-read permission. Reading without a click
+  // keeps terminal focus and authorization while its copy reply is in flight.
   return page.evaluate(() => navigator.clipboard.readText());
 }
 
@@ -618,7 +610,7 @@ async function renderMarker(
 ): Promise<TerminalDimensions> {
   await container.click({ position: { x: 10, y: 10 } });
   await container.locator(".xterm-helper-textarea").focus();
-  await page.keyboard.type(`clear; printf '${shellOctal(`${marker}#`)}\\n'`);
+  await insertTerminalText(page, `clear; printf '${shellOctal(`${marker}#`)}\\n'`);
   await page.keyboard.press("Enter");
   await expect.poll(() => output.includes(marker), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS }).toBe(true);
   // The Playwright WebSocket observer can see the marker before xterm has
@@ -646,9 +638,22 @@ async function enableTmuxMouseAndRenderMarker(
   tmuxSession: string,
   marker: string,
 ): Promise<TerminalDimensions> {
-  await container.click({ position: { x: 10, y: 10 } });
+  // renderMarker clicks the terminal. A setup click here could land within
+  // tmux's 300 ms click timeout and make that click a double-click. Tmux then
+  // copies the word under it, and a drag already under way when that copy
+  // arrives loses its clipboard authorization to it.
   await expect.poll(() => output.activeSocketCount(), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS }).toBeGreaterThan(0);
   await expect.poll(() => output.activeSocketHasDimensions(), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS }).toBe(true);
+  const client = runE2ETmuxCommand(server, ["list-clients", "-t", tmuxSession, "-F", "#{client_pid}"]);
+  let initialized = initializedTmuxClients.get(server);
+  if (!initialized?.has(client)) {
+    // Tmux's five-second capability timer can redraw and reset mouse tracking
+    // after an attach. Let it finish before exercising clipboard gestures.
+    await page.waitForTimeout(6000);
+    initialized ??= new Set<string>();
+    initialized.add(client);
+    initializedTmuxClients.set(server, initialized);
+  }
   runE2ETmuxCommand(server, ["set-option", "-g", "-t", tmuxSession, "mouse", "off"]);
   runE2ETmuxCommand(server, ["set-option", "-g", "-t", tmuxSession, "mouse", "on"]);
   await expect(container.locator(".xterm.enable-mouse-events")).toBeVisible();
@@ -671,7 +676,12 @@ async function copyMarkerWithTmuxBuffer(
     .toBeGreaterThan(osc52Count);
 }
 
-async function dragTerminalCells(page: Page, container: Locator, cellCount: number): Promise<void> {
+async function dragTerminalCells(
+  page: Page,
+  container: Locator,
+  output: ReturnType<typeof observeTerminalOutput>,
+  cellCount: number,
+): Promise<void> {
   const points = await container.evaluate((element, count) => {
     const screen = element.querySelector<HTMLElement>(".xterm-screen");
     const textarea = element.querySelector<HTMLElement>(".xterm-helper-textarea");
@@ -703,13 +713,20 @@ async function dragTerminalCells(page: Page, container: Locator, cellCount: numb
     };
   }, cellCount);
 
+  const copyModeCount = output.count("[0/");
   await page.mouse.move(points.start.x, points.start.y);
   await beginCapturedPointerGesture(page, container);
-  await page.mouse.move(points.end.x, points.end.y, { steps: 10 });
+  await page.mouse.move(points.end.x, points.end.y, { steps: 50 });
+  await expect.poll(() => output.count("[0/"), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS }).toBeGreaterThan(copyModeCount);
   await page.mouse.up();
 }
 
-async function clickTerminalWithPointerJitter(page: Page, container: Locator, horizontalJitter = 5): Promise<void> {
+async function clickTerminalWithPointerJitter(
+  page: Page,
+  container: Locator,
+  output: ReturnType<typeof observeTerminalOutput>,
+  horizontalJitter = 5,
+): Promise<void> {
   const start = await container.evaluate((element) => {
     const screen = element.querySelector<HTMLElement>(".xterm-screen");
     const textarea = element.querySelector<HTMLElement>(".xterm-helper-textarea");
@@ -725,10 +742,14 @@ async function clickTerminalWithPointerJitter(page: Page, container: Locator, ho
     };
   });
 
+  const copyModeCount = output.count("[0/");
   await page.mouse.move(start.x, start.y);
   await beginCapturedPointerGesture(page, container);
   // A physical focus click can slip a few pixels while the button is down.
   await page.mouse.move(start.x + horizontalJitter, start.y);
+  // Tmux drops clipboard output while its copy-mode redraw is pending.
+  // Observe that redraw on the socket before releasing the selection.
+  await expect.poll(() => output.count("[0/"), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS }).toBeGreaterThan(copyModeCount);
   await page.mouse.up();
 }
 
@@ -761,8 +782,11 @@ async function renderScrollMarkers(
   output: ReturnType<typeof observeTerminalOutput>,
 ): Promise<TerminalDimensions> {
   const lastMarker = "edge-scroll-080";
-  await container.click({ position: { x: 10, y: 10 } });
-  await page.keyboard.type("clear; i=1; while [ $i -le 80 ]; do printf 'edge-scroll-%03d\\n' \"$i\"; i=$((i+1)); done");
+  // A setup click can turn the following drag into tmux's double-click
+  // selection. Focus without sending an extra mouse report.
+  await container.locator(".xterm-helper-textarea").focus();
+  const command = "clear; i=1; while [ $i -le 80 ]; do printf 'edge-scroll-%03d\\n' \"$i\"; i=$((i+1)); done";
+  await page.keyboard.insertText(command);
   await page.keyboard.press("Enter");
   await expect.poll(() => output.includes(lastMarker), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS }).toBe(true);
   const dimensions = output.dimensionsForLatestInput();
@@ -772,7 +796,13 @@ async function renderScrollMarkers(
   return dimensions;
 }
 
-async function dragTerminalPastTop(page: Page, container: Locator, dimensions: TerminalDimensions): Promise<void> {
+async function dragTerminalPastTop(
+  page: Page,
+  container: Locator,
+  dimensions: TerminalDimensions,
+  server: IsolatedE2EServer,
+  tmuxSession: string,
+): Promise<void> {
   const points = await container.evaluate((element, { columns, rows }) => {
     const screen = element.querySelector<HTMLElement>(".xterm-screen");
     if (!screen) {
@@ -798,12 +828,33 @@ async function dragTerminalPastTop(page: Page, container: Locator, dimensions: T
 
   await page.mouse.move(points.start.x, points.start.y);
   await page.mouse.down();
+  await page.mouse.move(points.start.x, (points.start.y + points.end.y) / 2, { steps: 5 });
+  // Reset through tmux so a redraw cannot restore mouse tracking before the
+  // browser observes it. The reset removes xterm's active drag listener.
+  runE2ETmuxCommand(server, ["set-option", "-g", "-t", tmuxSession, "mouse", "off"]);
+  // Exercise the redraw that used to overwrite the direct TTY reset.
+  process.kill(
+    Number(runE2ETmuxCommand(server, ["list-clients", "-t", tmuxSession, "-F", "#{client_pid}"])),
+    "SIGWINCH",
+  );
+  await expect(container.locator(".xterm.enable-mouse-events")).toHaveCount(0);
+  runE2ETmuxCommand(server, ["set-option", "-g", "-t", tmuxSession, "mouse", "on"]);
+  await expect(container.locator(".xterm.enable-mouse-events")).toBeVisible();
   await page.mouse.move(points.end.x, points.end.y, { steps: 10 });
-  await page.waitForTimeout(7_000);
+  // Wait for the first marker to enter tmux's selection before releasing the drag.
+  await expect
+    .poll(() => runE2ETmuxCommand(server, ["display-message", "-p", "-t", tmuxSession, "#{copy_cursor_line}"]), {
+      timeout: TERMINAL_OUTPUT_TIMEOUT_MS,
+    })
+    .toContain("edge-scroll-001");
   await page.mouse.up();
 }
 
 test.describe.configure({ mode: "serial", timeout: 120_000 });
+
+test.beforeEach(({ page }) => {
+  trackTerminalReadiness(page);
+});
 
 test("detected terminal URLs disclose destinations and require a modified click", async ({ page }) => {
   test.skip(!hasCommand("git") || !hasCommand("tmux", ["-V"]), "git and tmux are required for the real workspace flow");
@@ -955,7 +1006,7 @@ test("insecure browser clipboard events and context menu work with tmux", async 
     const tmuxSession = await runningRuntimeTmuxSession(api, workspace.id);
     await copyMarkerWithTmuxBuffer(page, terminal, output, isolatedServer, tmuxSession, copyMarker);
     await clipboardPage.bringToFront();
-    await expect.poll(() => readBrowserClipboardWithoutFocus(clipboardPage), { timeout: 15_000 }).toBe(copyMarker);
+    await expect.poll(() => readBrowserClipboard(clipboardPage), { timeout: 15_000 }).toBe(copyMarker);
 
     await page.bringToFront();
     await enableTmuxMouseAndRenderMarker(page, terminal, output, isolatedServer, tmuxSession, "RIGHT_CLICK_MARKER");
@@ -1019,7 +1070,7 @@ for (const clipboardPolicy of ["external", "on"] as const) {
         await setBrowserClipboard(page, "trusted clipboard value");
         await emitApplicationOsc52(page, tabTerminal, output);
         if (clipboardPolicy === "on") {
-          await expect.poll(() => readBrowserClipboardWithoutFocus(page)).toBe("application clipboard value");
+          await expect.poll(() => readBrowserClipboard(page)).toBe("application clipboard value");
         } else {
           await page.waitForTimeout(250);
           expect(await readBrowserClipboard(page)).toBe("trusted clipboard value");
@@ -1027,7 +1078,7 @@ for (const clipboardPolicy of ["external", "on"] as const) {
 
         await setBrowserClipboard(page, "");
         await copyMarkerWithTmuxBuffer(page, tabTerminal, output, isolatedServer, tmuxSession, keyboardMarker);
-        await expect.poll(() => readBrowserClipboardWithoutFocus(page), { timeout: 15_000 }).toBe(keyboardMarker);
+        await expect.poll(() => readBrowserClipboard(page), { timeout: 15_000 }).toBe(keyboardMarker);
       }
     } finally {
       await api?.dispose();
@@ -1219,7 +1270,7 @@ test("PR comment copy survives 5px terminal focus jitter at default geometry", a
       .locator(".xterm-helper-textarea")
       .evaluate((element) => element.getBoundingClientRect().width);
     expect(cellWidth).toBeGreaterThan(5);
-    await clickTerminalWithPointerJitter(page, terminal);
+    await clickTerminalWithPointerJitter(page, terminal, output);
     await expect
       .poll(() => output.count("\x1b]52;"), { timeout: TERMINAL_OUTPUT_TIMEOUT_MS })
       .toBeGreaterThan(osc52Count);
@@ -1373,7 +1424,7 @@ test("tmux drag-copy reaches the clipboard in tab and inline hosts", async ({ pa
     const tmuxSession = await runningRuntimeTmuxSession(api, workspace.id);
     const tabMarker = "tab clipboard — marker\u00a0value";
     await enableTmuxMouseAndRenderMarker(page, tabTerminal, output, isolatedServer, tmuxSession, tabMarker);
-    await dragTerminalCells(page, tabTerminal, tabMarker.length);
+    await dragTerminalCells(page, tabTerminal, output, tabMarker.length);
     if (browserName === "firefox") {
       await expect.poll(() => fallbackWrites.some((write) => write.includes(tabMarker))).toBe(true);
       fallbackWrites.length = 0;
@@ -1400,7 +1451,17 @@ test("tmux drag-copy reaches the clipboard in tab and inline hosts", async ({ pa
     await expect(inlineTerminal.locator("canvas, .xterm-screen").first()).toBeVisible();
     const inlineMarker = "inline clipboard — marker\u00a0value";
     await enableTmuxMouseAndRenderMarker(page, inlineTerminal, output, isolatedServer, tmuxSession, inlineMarker);
-    await dragTerminalCells(page, inlineTerminal, inlineMarker.length);
+    const rowsBeforeResize = output.dimensionsForLatestInput()?.rows;
+    const mouseModesBeforeResize = output.count("\x1b[?1006h");
+    await inlineTerminal.evaluate((element) => {
+      (element as HTMLElement).style.height = "224px";
+    });
+    await expect.poll(() => output.dimensionsForLatestInput()?.rows).not.toBe(rowsBeforeResize);
+    await expect.poll(() => output.count("\x1b[?1006h")).toBeGreaterThan(mouseModesBeforeResize);
+    await page.evaluate(
+      () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))),
+    );
+    await dragTerminalCells(page, inlineTerminal, output, inlineMarker.length);
     if (browserName === "firefox") {
       await expect.poll(() => fallbackWrites.some((write) => write.includes(inlineMarker))).toBe(true);
     } else {
@@ -1412,45 +1473,66 @@ test("tmux drag-copy reaches the clipboard in tab and inline hosts", async ({ pa
   }
 });
 
-test("tmux drag-copy autoscrolls beyond the terminal edge", async ({ page, browserName }) => {
-  test.skip(!hasCommand("git") || !hasCommand("tmux", ["-V"]), "git and tmux are required for the real workspace flow");
-  let fallbackWrites: string[] = [];
-  if (browserName === "chromium") {
-    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
-  } else {
-    fallbackWrites = await interceptDeniedBrowserClipboard(page);
-  }
-
-  let isolatedServer: IsolatedE2EServer | null = null;
-  let api: APIRequestContext | null = null;
-  try {
-    isolatedServer = await startIsolatedWorkspaceE2EServer();
-    api = await playwrightRequest.newContext({
-      baseURL: isolatedServer.info.base_url,
-    });
-    const workspace = await createIssueWorkspace(api, 10);
-    const output = observeTerminalOutput(page);
-
-    await page.goto(`${isolatedServer.info.base_url}/terminal/${workspace.id}`);
-    const terminal = await openTerminalPanel(page);
-    const tmuxSession = await runningRuntimeTmuxSession(api, workspace.id);
-    await terminal.click({ position: { x: 10, y: 10 } });
-    runE2ETmuxCommand(isolatedServer, ["set-option", "-g", "-t", tmuxSession, "mouse", "on"]);
-    const dimensions = await renderScrollMarkers(page, terminal, output);
+for (const modeKeys of ["emacs", "vi"] as const) {
+  test(`tmux drag-copy autoscrolls beyond the terminal edge${modeKeys === "vi" ? " with vi keys" : ""}`, async ({
+    page,
+    browserName,
+  }) => {
+    test.skip(
+      !hasCommand("git") || !hasCommand("tmux", ["-V"]),
+      "git and tmux are required for the real workspace flow",
+    );
+    let fallbackWrites: string[] = [];
     if (browserName === "chromium") {
-      await setBrowserClipboard(page, "");
-    }
-    await dragTerminalPastTop(page, terminal, dimensions);
-    await expect.poll(() => output.inputIncludes("\x1b[<64;")).toBe(true);
-    await expect.poll(() => output.inputIncludes("\x1b[<0;1;1m")).toBe(true);
-    await expect.poll(() => output.includes("\x1b]52;"), { timeout: 10_000 }).toBe(true);
-    if (browserName === "firefox") {
-      await expect.poll(() => fallbackWrites.some((write) => write.includes("edge-scroll-001"))).toBe(true);
+      await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     } else {
-      await expect.poll(() => readBrowserClipboard(page)).toContain("edge-scroll-001");
+      fallbackWrites = await interceptDeniedBrowserClipboard(page);
     }
-  } finally {
-    await api?.dispose();
-    await isolatedServer?.stop();
-  }
-});
+
+    let isolatedServer: IsolatedE2EServer | null = null;
+    let api: APIRequestContext | null = null;
+    try {
+      isolatedServer = await startIsolatedWorkspaceE2EServer();
+      api = await playwrightRequest.newContext({
+        baseURL: isolatedServer.info.base_url,
+      });
+      const workspace = await createIssueWorkspace(api, 10);
+      const output = observeTerminalOutput(page);
+
+      await page.goto(`${isolatedServer.info.base_url}/terminal/${workspace.id}`);
+      const terminal = await openTerminalPanel(page);
+      const tmuxSession = await runningRuntimeTmuxSession(api, workspace.id);
+      runE2ETmuxCommand(isolatedServer, ["set-option", "-g", "-t", tmuxSession, "mouse", "on"]);
+      runE2ETmuxCommand(isolatedServer, ["set-option", "-w", "-t", tmuxSession, "mode-keys", modeKeys]);
+      // Release during a pending redraw, using the real server's copy binding.
+      // Waiting for the redraw in this test would hide lost clipboard delivery.
+      const keyTable = modeKeys === "vi" ? "copy-mode-vi" : "copy-mode";
+      const binding = runE2ETmuxCommand(isolatedServer, ["list-keys", "-T", keyTable, "MouseDragEnd1Pane"]);
+      const key = "MouseDragEnd1Pane ";
+      expect(binding).toContain(key);
+      runE2ETmuxCommand(isolatedServer, [
+        "bind-key",
+        "-T",
+        keyTable,
+        "MouseDragEnd1Pane",
+        `refresh-client ; ${binding.slice(binding.indexOf(key) + key.length)}`,
+      ]);
+      const dimensions = await renderScrollMarkers(page, terminal, output);
+      if (browserName === "chromium") {
+        await setBrowserClipboard(page, "");
+      }
+      await dragTerminalPastTop(page, terminal, dimensions, isolatedServer, tmuxSession);
+      await expect.poll(() => output.inputIncludes("\x1b[<64;")).toBe(true);
+      await expect.poll(() => output.inputIncludes("\x1b[<0;1;1m")).toBe(true);
+      await expect.poll(() => output.includes("\x1b]52;"), { timeout: 10_000 }).toBe(true);
+      if (browserName === "firefox") {
+        await expect.poll(() => fallbackWrites.some((write) => write.includes("edge-scroll-001"))).toBe(true);
+      } else {
+        await expect.poll(() => readBrowserClipboard(page)).toContain("edge-scroll-001");
+      }
+    } finally {
+      await api?.dispose();
+      await isolatedServer?.stop();
+    }
+  });
+}

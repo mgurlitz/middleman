@@ -6,6 +6,7 @@ import (
 
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/server/httpapi"
+	"go.kenn.io/forge/internal/server/pullapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/platform"
 )
@@ -22,14 +23,27 @@ type RepoCatalogResponse struct {
 	BitbucketRepositoryUUID uuid.UUID `json:"BitbucketRepositoryUUID,omitzero"`
 	Owner                   string
 	Name                    string
-	LastSyncStartedAt       *time.Time
-	LastSyncCompletedAt     *time.Time
-	LastSyncError           string
-	AllowSquashMerge        bool
-	AllowMergeCommit        bool
-	AllowRebaseMerge        bool
-	ViewerCanMerge          bool
-	CreatedAt               time.Time
+	// Private is absent until the provider reports the repository's privacy.
+	Private             *bool `json:"Private,omitempty"`
+	LastSyncStartedAt   *time.Time
+	LastSyncCompletedAt *time.Time
+	LastSyncError       string
+	AllowSquashMerge    bool
+	AllowMergeCommit    bool
+	AllowRebaseMerge    bool
+	ViewerCanMerge      bool
+	CreatedAt           time.Time
+}
+
+// RepoListItemResponse is one row of the repository list, with the stored open
+// pull request count the repository filter shows beside each repository.
+type RepoListItemResponse struct {
+	RepoCatalogResponse
+	// Archived marks a repository its provider reports archived. Live sync
+	// skips it, so LastSyncCompletedAt stops moving; archive collection keeps
+	// its history current.
+	Archived    bool `json:"Archived,omitempty"`
+	OpenPRCount int
 }
 
 type RepoResponse struct {
@@ -80,9 +94,40 @@ type RoborevConfiguredRepositoriesResponse struct {
 	Complete     bool                                  `json:"complete"`
 }
 
+type RepoSecurityScannerStatusResponse struct {
+	ScannerID       string `json:"scanner_id"`
+	ScannerName     string `json:"scanner_name"`
+	Kind            string `json:"kind"`
+	Source          string `json:"source"`
+	Status          string `json:"status"`
+	StatusReason    string `json:"status_reason,omitempty"`
+	OpenCount       int    `json:"open_count"`
+	LastSyncedAt    string `json:"last_synced_at,omitempty"`
+	LastAttemptedAt string `json:"last_attempted_at,omitempty"`
+}
+
+type RepoSecuritySummaryResponse struct {
+	Status            string                              `json:"status"`
+	StatusReason      string                              `json:"status_reason,omitempty"`
+	Stale             bool                                `json:"stale"`
+	Partial           bool                                `json:"partial"`
+	OpenCount         int                                 `json:"open_count"`
+	CriticalCount     int                                 `json:"critical_count"`
+	HighCount         int                                 `json:"high_count"`
+	MediumCount       int                                 `json:"medium_count"`
+	LowCount          int                                 `json:"low_count"`
+	UnknownCount      int                                 `json:"unknown_count"`
+	HighestSeverity   string                              `json:"highest_severity,omitempty"`
+	DistinctCVECount  int                                 `json:"distinct_cve_count"`
+	FixAvailableCount int                                 `json:"fix_available_count"`
+	LastSyncedAt      string                              `json:"last_synced_at,omitempty"`
+	Scanners          []RepoSecurityScannerStatusResponse `json:"scanners"`
+}
+
 type RepoSummaryResponse struct {
 	Repo                 httpapi.RepoRefResponse          `json:"repo"`
 	PlatformHost         string                           `json:"platform_host"`
+	WebURL               string                           `json:"web_url,omitempty"`
 	DefaultPlatformHost  string                           `json:"default_platform_host"`
 	Owner                string                           `json:"owner"`
 	Name                 string                           `json:"name"`
@@ -102,6 +147,7 @@ type RepoSummaryResponse struct {
 	TimelineUpdatedAt    string                           `json:"timeline_updated_at,omitempty"`
 	ActiveAuthors        []RepoSummaryAuthorResponse      `json:"active_authors"`
 	RecentIssues         []RepoSummaryIssueResponse       `json:"recent_issues"`
+	Security             *RepoSecuritySummaryResponse     `json:"security,omitempty"`
 	Operations           httpapi.RepoOperations           `json:"operations"`
 }
 
@@ -187,6 +233,11 @@ type RateLimitResourceStatus struct {
 	ResetAt   string `json:"reset_at"`
 	Known     bool   `json:"known"`
 	Requests  int    `json:"requests"`
+	// AttemptCost is the quota one archive request reserves in this window.
+	AttemptCost int `json:"attempt_cost,omitempty"`
+	// ArchiveReserved is archive spend reserved in this window that no
+	// response has confirmed yet; archive admission subtracts it from Remaining.
+	ArchiveReserved int `json:"archive_reserved,omitempty"`
 }
 
 // rateLimitHostStatus is one credential principal's provider-side quota on one
@@ -204,19 +255,27 @@ type RateLimitHostStatus struct {
 	GraphQL            RateLimitResourceStatus `json:"graphql"`
 }
 
-// localSyncCeilingStatus is kenn-forge's own hourly spend guard for one
+type LocalSyncSpendByKind struct {
+	Discovery        int `json:"discovery"`
+	WatchedPRRefresh int `json:"watched_pr_refresh"`
+	Detail           int `json:"detail"`
+	Archive          int `json:"archive"`
+}
+
+// LocalSyncCeilingStatus is kenn-forge's own hourly spend guard for one
 // principal. It is independent of provider quota: the ceiling can be reached
 // while GitHub still reports capacity, and it resets on its own clock.
 type LocalSyncCeilingStatus struct {
-	Provider        string `json:"provider"`
-	PlatformHost    string `json:"platform_host"`
-	RatePrincipal   string `json:"rate_principal"`
-	PrincipalLabel  string `json:"principal_label"`
-	Limit           int    `json:"limit"`
-	BackgroundLimit int    `json:"background_limit"`
-	Spent           int    `json:"spent"`
-	Remaining       int    `json:"remaining"`
-	ResetAt         string `json:"reset_at"`
+	Provider        string               `json:"provider"`
+	PlatformHost    string               `json:"platform_host"`
+	RatePrincipal   string               `json:"rate_principal"`
+	PrincipalLabel  string               `json:"principal_label"`
+	Limit           int                  `json:"limit"`
+	BackgroundLimit int                  `json:"background_limit"`
+	Spent           int                  `json:"spent"`
+	SpentByKind     LocalSyncSpendByKind `json:"spent_by_kind"`
+	Remaining       int                  `json:"remaining"`
+	ResetAt         string               `json:"reset_at"`
 }
 
 type RateLimitsResponse struct {
@@ -235,6 +294,7 @@ type ActivityResponse struct {
 	ItemActivityCapped             bool                               `json:"item_activity_capped"`
 	EventCursor                    string                             `json:"event_cursor"`
 	NextCursor                     string                             `json:"next_cursor,omitempty"`
+	NextSubjectCursor              string                             `json:"next_subject_cursor,omitempty"`
 }
 
 // activityRepoRefResponse carries only stable identity and current route
@@ -247,6 +307,7 @@ type ActivityRepoRefResponse struct {
 	RepoPath     string                 `json:"repo_path"`
 	Owner        string                 `json:"owner"`
 	Name         string                 `json:"name"`
+	Private      *bool                  `json:"private,omitempty"`
 }
 
 func (r ActivityRepoRefResponse) MarshalJSON() ([]byte, error) {
@@ -270,7 +331,9 @@ type ActivitySubjectResponse struct {
 	ItemURL             string                     `json:"item_url"`
 	ItemState           string                     `json:"item_state"`
 	ItemAuthor          string                     `json:"item_author,omitempty"`
+	Labels              []db.Label                 `json:"labels,omitempty" doc:"The pull request's or issue's current labels."`
 	Workspace           *workspaceapi.WorkspaceRef `json:"workspace,omitempty"`
+	HeadRepoKind        pullapi.HeadRepoKind       `json:"head_repo_kind,omitempty" enum:"same_repo,fork,unknown" doc:"Whether a pull request's head branch lives in its base repository or a fork; absent for issues and repository-level activity."`
 	ActivityAt          string                     `json:"activity_at" format:"date-time"`
 	EventLedgerRevision string                     `json:"event_ledger_revision"`
 }
@@ -286,7 +349,9 @@ type WorkspaceActivitySubjectResponse struct {
 	ItemURL      string                     `json:"item_url"`
 	ItemState    string                     `json:"item_state"`
 	ItemAuthor   string                     `json:"item_author,omitempty"`
+	Labels       []db.Label                 `json:"labels,omitempty" doc:"The pull request's or issue's current labels, when this server syncs its repository."`
 	Workspace    *workspaceapi.WorkspaceRef `json:"workspace,omitempty"`
+	HeadRepoKind pullapi.HeadRepoKind       `json:"head_repo_kind,omitempty" enum:"same_repo,fork,unknown" doc:"Whether a pull request's head branch lives in its base repository or a fork; absent for issues and when this server does not sync the repository."`
 	ActivityAt   string                     `json:"activity_at" format:"date-time"`
 }
 
@@ -308,7 +373,9 @@ type ActivityItemResponse struct {
 	ItemTitle          string                     `json:"item_title"`
 	ItemURL            string                     `json:"item_url"`
 	ItemState          string                     `json:"item_state"`
+	Labels             []db.Label                 `json:"labels,omitempty" doc:"The parent pull request's or issue's current labels; absent for repository-level activity."`
 	Workspace          *workspaceapi.WorkspaceRef `json:"workspace,omitempty"`
+	HeadRepoKind       pullapi.HeadRepoKind       `json:"head_repo_kind,omitempty" enum:"same_repo,fork,unknown" doc:"Whether the parent pull request's head branch lives in its base repository or a fork; absent for issues and repository-level activity."`
 	Author             string                     `json:"author"`
 	ItemAuthor         string                     `json:"item_author,omitempty"`
 	CreatedAt          string                     `json:"created_at"`
@@ -319,6 +386,7 @@ type ActivityItemResponse struct {
 	BeforeSHA          string                     `json:"before_sha,omitempty"`
 	AfterSHA           string                     `json:"after_sha,omitempty"`
 	AuthorName         string                     `json:"author_name,omitempty"`
+	CommitAuthor       string                     `json:"commit_author,omitempty"`
 	AuthorEmail        string                     `json:"author_email,omitempty"`
 	CommitterName      string                     `json:"committer_name,omitempty"`
 	CommitterEmail     string                     `json:"committer_email,omitempty"`
@@ -335,6 +403,7 @@ func RepoCatalog(repo db.Repo) RepoCatalogResponse {
 		PlatformHost:        repo.PlatformHost,
 		Owner:               repo.Owner,
 		Name:                repo.Name,
+		Private:             repo.Private,
 		LastSyncStartedAt:   repo.LastSyncStartedAt,
 		LastSyncCompletedAt: repo.LastSyncCompletedAt,
 		LastSyncError:       repo.LastSyncError,

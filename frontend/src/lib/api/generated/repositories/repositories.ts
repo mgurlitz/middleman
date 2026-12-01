@@ -13,6 +13,12 @@ import type {
   GetMarkdownImageOnHostPathParameters,
   GetMarkdownImageParams,
   GetMarkdownImagePathParameters,
+  GetMarkdownMediaHeaders,
+  GetMarkdownMediaOnHostHeaders,
+  GetMarkdownMediaOnHostParams,
+  GetMarkdownMediaOnHostPathParameters,
+  GetMarkdownMediaParams,
+  GetMarkdownMediaPathParameters,
   GetRepoBrowserAssetOnHostParams,
   GetRepoBrowserAssetOnHostPathParameters,
   GetRepoBrowserAssetParams,
@@ -39,6 +45,10 @@ import type {
   GetRepoCommitDiffPathParameters,
   GetRepoOnHostPathParameters,
   GetRepoPathParameters,
+  GetRepoWebUrlOnHostParams,
+  GetRepoWebUrlOnHostPathParameters,
+  GetRepoWebUrlParams,
+  GetRepoWebUrlPathParameters,
   ListRepoBrowserRefsOnHostParams,
   ListRepoBrowserRefsOnHostPathParameters,
   ListRepoBrowserRefsParams,
@@ -49,24 +59,30 @@ import type {
   ListRepoBrowserTreePathParameters,
   ListRepoLabelsOnHostPathParameters,
   ListRepoLabelsPathParameters,
+  ListRepoSecurityAlertsOnHostPathParameters,
+  ListRepoSecurityAlertsPathParameters,
   RepoBrowserBlobResponse,
   RepoBrowserCommitResponse,
   RepoBrowserHistoryResponse,
   RepoBrowserLastChangedResponse,
   RepoBrowserRefsResponse,
   RepoBrowserTreeResponse,
-  RepoCatalogResponse,
   RepoLabelsResponse,
+  RepoListItemResponse,
   RepoPreviewRequest,
   RepoPreviewResponse,
   RepoResponse,
+  RepoSecurityAlertsResponse,
   RepoSummaryResponse,
+  RepositoryWebURLResponse,
   ResolveItemResponse,
   ResolveRepoItemOnHostParams,
   ResolveRepoItemOnHostPathParameters,
   ResolveRepoItemParams,
   ResolveRepoItemPathParameters,
   SettingsResponse,
+  UntrackedOpenInputBody,
+  UntrackedRepoOpen,
 } from "../models";
 
 import { orvalFetch } from "../../runtime.ts";
@@ -125,7 +141,7 @@ export const getGetRepoBrowserAssetOnHostUrl = (
 };
 
 /**
- * Returns raw image bytes for a repository file. Asset reads require ref_type=commit with ref_sha set to a full 40-character commit SHA; branch and tag refs are rejected with mutable_ref_not_allowed.
+ * Returns raw image bytes for a repository file. Asset reads require ref_type=commit with ref_sha set to a full commit ID (40 hex characters for SHA-1 or 64 for SHA-256); branch and tag refs are rejected with mutable_ref_not_allowed.
  * @summary Get repository browser asset
  */
 export const getRepoBrowserAssetOnHost = async (
@@ -488,6 +504,55 @@ export const getMarkdownImageOnHost = async (
   });
 };
 
+export const getGetMarkdownMediaOnHostUrl = (
+  { platformHost, provider, owner, name }: GetMarkdownMediaOnHostPathParameters,
+  params?: GetMarkdownMediaOnHostParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/host/${encodeURIComponent(String(platformHost))}/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/markdown-media?${stringifiedParams}`
+    : `/host/${encodeURIComponent(String(platformHost))}/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/markdown-media`;
+};
+
+/**
+ * @summary Get markdown media
+ */
+export const getMarkdownMediaOnHost = async (
+  { platformHost, provider, owner, name }: GetMarkdownMediaOnHostPathParameters,
+  params?: GetMarkdownMediaOnHostParams,
+  headers?: GetMarkdownMediaOnHostHeaders,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<Blob> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<Blob>(getGetMarkdownMediaOnHostUrl({ platformHost, provider, owner, name }, params), {
+    ...options,
+    method: "GET",
+    headers: { ...headers, ...getHeaders(options?.headers) },
+  });
+};
+
 export const getResolveRepoItemOnHostUrl = (
   { platformHost, provider, owner, name, number }: ResolveRepoItemOnHostPathParameters,
   params?: ResolveRepoItemOnHostParams,
@@ -520,6 +585,67 @@ export const resolveRepoItemOnHost = async (
     {
       ...options,
       method: "POST",
+    },
+  );
+};
+
+export const getListRepoSecurityAlertsOnHostUrl = ({
+  platformHost,
+  provider,
+  owner,
+  name,
+}: ListRepoSecurityAlertsOnHostPathParameters) => {
+  return `/host/${encodeURIComponent(String(platformHost))}/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/security-alerts`;
+};
+
+/**
+ * @summary List repository security alerts
+ */
+export const listRepoSecurityAlertsOnHost = async (
+  { platformHost, provider, owner, name }: ListRepoSecurityAlertsOnHostPathParameters,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<RepoSecurityAlertsResponse> => {
+  return orvalFetch<RepoSecurityAlertsResponse>(
+    getListRepoSecurityAlertsOnHostUrl({ platformHost, provider, owner, name }),
+    {
+      ...options,
+      method: "GET",
+    },
+  );
+};
+
+export const getGetRepoWebUrlOnHostUrl = (
+  { platformHost, provider, owner, name }: GetRepoWebUrlOnHostPathParameters,
+  params?: GetRepoWebUrlOnHostParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/host/${encodeURIComponent(String(platformHost))}/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/web-url?${stringifiedParams}`
+    : `/host/${encodeURIComponent(String(platformHost))}/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/web-url`;
+};
+
+/**
+ * @summary Get repository web URL
+ */
+export const getRepoWebUrlOnHost = async (
+  { platformHost, provider, owner, name }: GetRepoWebUrlOnHostPathParameters,
+  params?: GetRepoWebUrlOnHostParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<RepositoryWebURLResponse> => {
+  return orvalFetch<RepositoryWebURLResponse>(
+    getGetRepoWebUrlOnHostUrl({ platformHost, provider, owner, name }, params),
+    {
+      ...options,
+      method: "GET",
     },
   );
 };
@@ -561,7 +687,7 @@ export const getGetRepoBrowserAssetUrl = (
 };
 
 /**
- * Returns raw image bytes for a repository file. Asset reads require ref_type=commit with ref_sha set to a full 40-character commit SHA; branch and tag refs are rejected with mutable_ref_not_allowed.
+ * Returns raw image bytes for a repository file. Asset reads require ref_type=commit with ref_sha set to a full commit ID (40 hex characters for SHA-1 or 64 for SHA-256); branch and tag refs are rejected with mutable_ref_not_allowed.
  * @summary Get repository browser asset
  */
 export const getRepoBrowserAsset = async (
@@ -901,6 +1027,55 @@ export const getMarkdownImage = async (
   });
 };
 
+export const getGetMarkdownMediaUrl = (
+  { provider, owner, name }: GetMarkdownMediaPathParameters,
+  params?: GetMarkdownMediaParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/markdown-media?${stringifiedParams}`
+    : `/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/markdown-media`;
+};
+
+/**
+ * @summary Get markdown media
+ */
+export const getMarkdownMedia = async (
+  { provider, owner, name }: GetMarkdownMediaPathParameters,
+  params?: GetMarkdownMediaParams,
+  headers?: GetMarkdownMediaHeaders,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<Blob> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<Blob>(getGetMarkdownMediaUrl({ provider, owner, name }, params), {
+    ...options,
+    method: "GET",
+    headers: { ...headers, ...getHeaders(options?.headers) },
+  });
+};
+
 export const getResolveRepoItemUrl = (
   { provider, owner, name, number }: ResolveRepoItemPathParameters,
   params?: ResolveRepoItemParams,
@@ -934,6 +1109,56 @@ export const resolveRepoItem = async (
   });
 };
 
+export const getListRepoSecurityAlertsUrl = ({ provider, owner, name }: ListRepoSecurityAlertsPathParameters) => {
+  return `/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/security-alerts`;
+};
+
+/**
+ * @summary List repository security alerts
+ */
+export const listRepoSecurityAlerts = async (
+  { provider, owner, name }: ListRepoSecurityAlertsPathParameters,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<RepoSecurityAlertsResponse> => {
+  return orvalFetch<RepoSecurityAlertsResponse>(getListRepoSecurityAlertsUrl({ provider, owner, name }), {
+    ...options,
+    method: "GET",
+  });
+};
+
+export const getGetRepoWebUrlUrl = (
+  { provider, owner, name }: GetRepoWebUrlPathParameters,
+  params?: GetRepoWebUrlParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/web-url?${stringifiedParams}`
+    : `/repo/${encodeURIComponent(String(provider))}/${encodeURIComponent(String(owner))}/${encodeURIComponent(String(name))}/web-url`;
+};
+
+/**
+ * @summary Get repository web URL
+ */
+export const getRepoWebUrl = async (
+  { provider, owner, name }: GetRepoWebUrlPathParameters,
+  params?: GetRepoWebUrlParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<RepositoryWebURLResponse> => {
+  return orvalFetch<RepositoryWebURLResponse>(getGetRepoWebUrlUrl({ provider, owner, name }, params), {
+    ...options,
+    method: "GET",
+  });
+};
+
 export const getListReposUrl = () => {
   return `/repos`;
 };
@@ -941,8 +1166,8 @@ export const getListReposUrl = () => {
 /**
  * @summary List repositories
  */
-export const listRepos = async (options?: Parameters<typeof orvalFetch>[1]): Promise<RepoCatalogResponse[]> => {
-  return orvalFetch<RepoCatalogResponse[]>(getListReposUrl(), {
+export const listRepos = async (options?: Parameters<typeof orvalFetch>[1]): Promise<RepoListItemResponse[]> => {
+  return orvalFetch<RepoListItemResponse[]>(getListReposUrl(), {
     ...options,
     method: "GET",
   });
@@ -962,8 +1187,16 @@ export const bulkAddRepos = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<SettingsResponse>(getBulkAddReposUrl(), {
     ...options,
@@ -987,8 +1220,16 @@ export const previewRepos = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<RepoPreviewResponse>(getPreviewReposUrl(), {
     ...options,
@@ -1009,5 +1250,54 @@ export const listRepoSummaries = async (options?: Parameters<typeof orvalFetch>[
   return orvalFetch<RepoSummaryResponse[]>(getListRepoSummariesUrl(), {
     ...options,
     method: "GET",
+  });
+};
+
+export const getListUntrackedRepoOpensUrl = () => {
+  return `/repos/untracked-opens`;
+};
+
+/**
+ * @summary List untracked repository opens
+ */
+export const listUntrackedRepoOpens = async (
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<UntrackedRepoOpen[]> => {
+  return orvalFetch<UntrackedRepoOpen[]>(getListUntrackedRepoOpensUrl(), {
+    ...options,
+    method: "GET",
+  });
+};
+
+export const getRecordUntrackedRepoOpenUrl = () => {
+  return `/repos/untracked-opens`;
+};
+
+/**
+ * @summary Record an untracked repository open
+ */
+export const recordUntrackedRepoOpen = async (
+  untrackedOpenInputBody: NonReadonly<UntrackedOpenInputBody>,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<void> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<void>(getRecordUntrackedRepoOpenUrl(), {
+    ...options,
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
+    body: JSON.stringify(untrackedOpenInputBody),
   });
 };

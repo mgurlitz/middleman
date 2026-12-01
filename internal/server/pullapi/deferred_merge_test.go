@@ -5,6 +5,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/db"
+	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/providerplane"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 )
@@ -49,6 +50,29 @@ func TestPendingDeferredMergeCheckKeysCapturesOnlyPendingChecks(t *testing.T) {
 		{App: "GitHub Actions", Name: "unit"},
 		{App: "Buildkite", Name: "integration"},
 	}, keys)
+}
+
+func TestDeferredMergeReleasesOnceAMissingRequiredCheckReportsAndPasses(t *testing.T) {
+	queued := mustDeferredMergeChecksJSON(t, []db.CICheck{
+		{App: "GitHub Actions", Name: "build", Status: "completed", Conclusion: "success"},
+		{Name: "deploy-gate", Status: "expected", Required: true, Origin: "required_rule"},
+		{App: "GitHub Actions", Name: "Gate", Status: "queued", Required: true, Origin: "workflow_run"},
+	})
+	keys, err := pendingDeferredMergeCheckKeys(queued)
+	require.NoError(t, err)
+
+	state, err := deferredMergeCheckState("pending", keys, queued)
+	require.NoError(t, err)
+	require.Equal(t, "pending", state, "the merge waits while the requirement is listed as missing")
+
+	reported := mustDeferredMergeChecksJSON(t, []db.CICheck{
+		{App: "GitHub Actions", Name: "build", Status: "completed", Conclusion: "success"},
+		{App: "Deploy App", Name: "deploy-gate", Status: "completed", Conclusion: "success", Required: true},
+		{App: "GitHub Actions", Name: "gate-job", Status: "completed", Conclusion: "success"},
+	})
+	state, err = deferredMergeCheckState("success", keys, reported)
+	require.NoError(t, err)
+	require.Equal(t, "passed", state)
 }
 
 func TestDeferredMergeCheckStateRequiresCapturedChecksToPass(t *testing.T) {
@@ -162,13 +186,13 @@ func TestClearDeferredMergeInFlightKeepsNewerHandle(t *testing.T) {
 	handler := New(Deps{})
 	key := "gitlab:gitlab.example.com:group/project#7"
 
-	stale, marked := handler.markDeferredMergeInFlight(key)
+	stale, marked := handler.markDeferredMergeInFlight(key, db.RepoItemNumber{})
 	require.True(marked)
 	// Terminal paths clear the key before broadcasting, so a new deferred
 	// merge can be queued before the old worker goroutine runs its deferred
 	// cleanup for the same key.
 	handler.clearDeferredMergeInFlight(key, stale)
-	current, marked := handler.markDeferredMergeInFlight(key)
+	current, marked := handler.markDeferredMergeInFlight(key, db.RepoItemNumber{})
 	require.True(marked)
 
 	// The old worker's deferred cleanup must not delete the newer handle;
@@ -194,7 +218,7 @@ func TestSpokePreparationTracksDeferredMergeUntilClearOrSupersede(t *testing.T) 
 
 	release, err := gate.BeginDeferredMerge(t.Context())
 	require.NoError(err)
-	handle, marked := handler.markDeferredMergeInFlight(key, release)
+	handle, marked := handler.markDeferredMergeInFlight(key, db.RepoItemNumber{}, release)
 	require.True(marked)
 	status, err := gate.Status(t.Context())
 	require.NoError(err)
@@ -206,10 +230,54 @@ func TestSpokePreparationTracksDeferredMergeUntilClearOrSupersede(t *testing.T) 
 
 	release, err = gate.BeginDeferredMerge(t.Context())
 	require.NoError(err)
-	_, marked = handler.markDeferredMergeInFlight(key, release)
+	_, marked = handler.markDeferredMergeInFlight(key, db.RepoItemNumber{}, release)
 	require.True(marked)
 	handler.supersedeDeferredMerge(key)
 	status, err = gate.Status(t.Context())
 	require.NoError(err)
 	require.Zero(status.ActiveDeferredMerges)
+}
+
+// TestDeferredMergeNextStepFollowsTheStateMachine covers the reachable inputs
+// of the deferred merge worker table in context/deferred-merge.md. Rules and
+// the queue are read only once CI passes, and the queue only when the rules
+// are not clear.
+func TestDeferredMergeNextStepFollowsTheStateMachine(t *testing.T) {
+	const (
+		clean      = ghclient.MergeRulesClear
+		blocked    = ghclient.MergeRulesBlocked
+		bypassable = ghclient.MergeRulesBlockedBypassable
+		unknown    = ""
+	)
+	type row struct {
+		ci      string
+		rules   string
+		queue   bool
+		consent bool
+		want    deferredMergeStep
+	}
+	var rows []row
+	for _, consent := range []bool{false, true} {
+		rows = append(rows,
+			row{"pending", unknown, false, consent, deferredMergeWaitForCI},
+			row{"failed", unknown, false, consent, deferredMergeFailCI},
+			row{"unknown", unknown, false, consent, deferredMergeFailCIUnavailable},
+			row{"passed", clean, false, consent, deferredMergeMerge},
+			row{"passed", blocked, true, consent, deferredMergeMerge},
+			row{"passed", bypassable, true, consent, deferredMergeMerge},
+			row{"passed", unknown, true, consent, deferredMergeMerge},
+			row{"passed", unknown, false, consent, deferredMergeRetryRules},
+		)
+	}
+	rows = append(rows,
+		row{"passed", blocked, false, false, deferredMergeFailNeedsBypass},
+		row{"passed", blocked, false, true, deferredMergeMerge},
+		row{"passed", bypassable, false, false, deferredMergeFailNeedsBypass},
+		row{"passed", bypassable, false, true, deferredMergeMerge},
+	)
+	for _, r := range rows {
+		got := deferredMergeNextStep(r.ci, r.rules, r.queue, r.consent)
+		require.Equal(t, r.want, got,
+			"ci=%s rules=%q queue=%t consent=%t", r.ci, r.rules, r.queue, r.consent)
+	}
 }

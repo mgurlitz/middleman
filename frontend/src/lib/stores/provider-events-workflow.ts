@@ -1,4 +1,17 @@
-import { Cause, Context, Deferred, Effect, Layer, Queue, Ref, Schema, Semaphore, Stream } from "effect";
+import {
+  Cause,
+  Clock,
+  Context,
+  Deferred,
+  Duration,
+  Effect,
+  Layer,
+  Queue,
+  Ref,
+  Schema,
+  Semaphore,
+  Stream,
+} from "effect";
 import { ApiProblemError, InvalidExternalPayload, TransientTransportError } from "../api/effect-errors.js";
 import { ProblemCodes, type ProblemCode } from "../api/problems.js";
 import { isTransientFailure, reconnectSchedule, transientRetrySchedule } from "../api/retry-policy.js";
@@ -68,6 +81,10 @@ export class WorkspaceDeletedEvent extends Schema.Class<WorkspaceDeletedEvent>("
   item_type: Schema.String,
 }) {}
 
+export class WorklistsChangedEvent extends Schema.Class<WorklistsChangedEvent>("WorklistsChangedEvent")({
+  worklist_id: Schema.Number,
+}) {}
+
 export class WorkspacePRRefreshQueuedEvent extends Schema.Class<WorkspacePRRefreshQueuedEvent>(
   "WorkspacePRRefreshQueuedEvent",
 )({
@@ -127,7 +144,7 @@ export class DeferredMergeCompletedEvent extends Schema.Class<DeferredMergeCompl
 )({
   ...providerItemFields,
   head_sha: Schema.String,
-  status: Schema.Literals(["merged", "failed"]),
+  status: Schema.Literals(["merged", "failed", "queued"]),
   merged: Schema.optionalKey(Schema.Boolean),
   sha: Schema.optionalKey(Schema.String),
   message: Schema.optionalKey(Schema.String),
@@ -139,11 +156,31 @@ export class DeferredMergeCompletedEvent extends Schema.Class<DeferredMergeCompl
 
 export class SyncStatusEvent extends Schema.Class<SyncStatusEvent>("SyncStatusEvent")({
   running: Schema.Boolean,
+  full_sync: Schema.optionalKey(
+    Schema.Struct({
+      instance_id: Schema.String,
+      settled_generation: Schema.Number,
+      successful_generation: Schema.Number,
+      last_error: Schema.optionalKey(Schema.String),
+    }),
+  ),
   current_repo: Schema.optionalKey(Schema.String),
   last_error: Schema.optionalKey(Schema.String),
   last_run_at: Schema.optionalKey(Schema.String),
   progress: Schema.optionalKey(Schema.String),
   detail_refresh_overdue: Schema.optionalKey(Schema.Number),
+  repo_errors: Schema.optionalKey(
+    Schema.mutable(
+      Schema.Array(
+        Schema.Struct({
+          repository: Schema.String,
+          host: Schema.String,
+          error: Schema.String,
+          since: Schema.String,
+        }),
+      ),
+    ),
+  ),
   relay: Schema.optionalKey(
     Schema.Struct({
       connected: Schema.Boolean,
@@ -200,7 +237,8 @@ export type ProviderEvent =
   | { readonly type: "pr_ci_refreshed"; readonly payload: PRCIRefreshedEvent }
   | { readonly type: "deferred_merge_completed"; readonly payload: DeferredMergeCompletedEvent }
   | { readonly type: "workflow_runs_changed"; readonly payload: WorkflowRunsChangedEvent }
-  | { readonly type: "workflow_dispatch_progress"; readonly payload: WorkflowDispatchProgressEvent };
+  | { readonly type: "workflow_dispatch_progress"; readonly payload: WorkflowDispatchProgressEvent }
+  | { readonly type: "worklists_changed"; readonly payload: WorklistsChangedEvent };
 
 export type ProviderEventsError = ApiProblemError | InvalidExternalPayload | TransientTransportError;
 
@@ -311,6 +349,7 @@ const providerEventTypes: ReadonlyArray<ProviderEventType> = [
   "deferred_merge_completed",
   "workflow_dispatch_progress",
   "workflow_runs_changed",
+  "worklists_changed",
 ];
 
 interface ProviderEventFrame {
@@ -408,6 +447,13 @@ const decodeProviderEvent = Effect.fn("ProviderEvents.decodeFrame")(function* (f
       return {
         type: frame.type,
         payload: yield* Schema.decodeUnknownEffect(WorkspaceDiffEvent)(payload).pipe(
+          Effect.mapError((cause) => invalidFrame(frame, cause)),
+        ),
+      } satisfies ProviderEvent;
+    case "worklists_changed":
+      return {
+        type: "worklists_changed",
+        payload: yield* Schema.decodeUnknownEffect(WorklistsChangedEvent)(payload).pipe(
           Effect.mapError((cause) => invalidFrame(frame, cause)),
         ),
       } satisfies ProviderEvent;
@@ -552,45 +598,112 @@ const providerEventSourceStream = (url: string) =>
     { bufferSize: 64, strategy: "dropping" },
   );
 
+// The server sends data_changed whenever any synced projection may have moved,
+// often several times a minute and in bursts. Each one refreshes every visible
+// list, so refresh at most once per interval. The interval matches the visible
+// list poll (`app-stores.svelte.ts::listAgentStatusPolling`), so it bounds how
+// stale a list can look after a change without adding reads beyond that cadence.
+// The first hint after a quiet interval still refreshes at once.
+export const DATA_CHANGED_REFRESH_INTERVAL = Duration.seconds(5);
+
+const dataChangedEvent: ProviderEvent = { type: "data_changed" };
+
+interface ConnectionAcknowledgement {
+  // Last event id the stream loop finished with, in server order.
+  readonly latest: string;
+  // True while a data_changed hint is not yet covered by a finished refresh;
+  // the checkpoint must not pass it, so a lost refresh replays on reconnect.
+  readonly held: boolean;
+  // Counts hints so a refresh can tell whether another arrived while it ran.
+  readonly hints: number;
+}
+
 export const providerEventsProgram = Effect.fn("ProviderEvents.run")(function* <Requirements>(
   options: ProviderEventsProgramOptions<Requirements>,
 ) {
   const checkpoint = yield* ProviderEventsCheckpoint;
   const lease = yield* checkpoint.acquire;
+  // Program-scoped so reconnect replays cannot bypass the refresh interval.
+  const nextDataChangedRefreshAt = yield* Ref.make(0);
   yield* notifyState(options.onState, "connecting");
+
+  const runConsequence = (event: ProviderEvent) =>
+    notifyEvent(options.onEvent, event).pipe(
+      Effect.retry({
+        schedule: transientRetrySchedule,
+        while: isRetryableProviderEventFailure,
+      }),
+      Effect.catchTag("ApiProblemError", (failure) =>
+        isRetryableProviderEventFailure(failure)
+          ? Effect.fail(failure)
+          : Effect.sync(() => options.onConsequenceFailure?.(failure, event)),
+      ),
+    );
+
+  // Runs one coalesced data_changed refresh per wake, no sooner than the
+  // interval after the previous one. A retryable failure fails the connection,
+  // which reconnects from the held checkpoint and replays the hint.
+  const refreshDataChanged = (ack: Ref.Ref<ConnectionAcknowledgement>, wake: Queue.Queue<void>) =>
+    Effect.forever(
+      Effect.gen(function* () {
+        yield* Queue.take(wake);
+        const wait = (yield* Ref.get(nextDataChangedRefreshAt)) - (yield* Clock.currentTimeMillis);
+        if (wait > 0) yield* Effect.sleep(Duration.millis(wait));
+        // Hints that arrived during the wait queue another wake, but the
+        // refresh below already covers them, so that wake finds nothing held.
+        const covered = yield* Ref.get(ack);
+        if (!covered.held) return;
+        yield* Ref.set(
+          nextDataChangedRefreshAt,
+          (yield* Clock.currentTimeMillis) + Duration.toMillis(DATA_CHANGED_REFRESH_INTERVAL),
+        );
+        yield* runConsequence(dataChangedEvent);
+        const accepted = yield* Ref.modify(ack, (current): [string, ConnectionAcknowledgement] =>
+          current.hints === covered.hints ? [current.latest, { ...current, held: false }] : [covered.latest, current],
+        );
+        if (accepted !== "") yield* lease.set(accepted, false);
+      }),
+    );
 
   const connectCycle = Effect.suspend(() => {
     let opened = false;
     const connectOnce = Effect.gen(function* () {
       const cursor = yield* lease.get;
       const url = resumeURL(options.url, cursor);
-      yield* Stream.runForEach(providerEventSourceStream(url), (signal) => {
+      const ack = yield* Ref.make<ConnectionAcknowledgement>({ latest: "", held: false, hints: 0 });
+      const wake = yield* Queue.dropping<void>(1);
+      const readStream = Stream.runForEach(providerEventSourceStream(url), (signal) => {
         if (signal._tag === "Open") {
           return Effect.sync(() => {
             opened = true;
           }).pipe(Effect.andThen(notifyState(options.onState, "connected")));
         }
         return Effect.gen(function* () {
-          if (signal.frame.lastEventId !== "" && !/^\d+$/.test(signal.frame.lastEventId)) {
+          const id = signal.frame.lastEventId;
+          if (id !== "" && !/^\d+$/.test(id)) {
             return yield* Effect.fail(invalidFrame(signal.frame, new Error("Event id is not numeric")));
           }
           const event = yield* decodeProviderEvent(signal.frame);
-          yield* notifyEvent(options.onEvent, event).pipe(
-            Effect.retry({
-              schedule: transientRetrySchedule,
-              while: isRetryableProviderEventFailure,
-            }),
-            Effect.catchTag("ApiProblemError", (failure) =>
-              isRetryableProviderEventFailure(failure)
-                ? Effect.fail(failure)
-                : Effect.sync(() => options.onConsequenceFailure?.(failure, event)),
-            ),
-          );
-          if (signal.frame.lastEventId !== "") {
-            yield* lease.set(signal.frame.lastEventId, event.type === "reconnect.stale");
+          if (event.type === "data_changed") {
+            yield* Ref.update(ack, (current) => ({
+              latest: id === "" ? current.latest : id,
+              held: true,
+              hints: current.hints + 1,
+            }));
+            yield* Queue.offer(wake, undefined);
+            return;
+          }
+          yield* runConsequence(event);
+          const held = yield* Ref.modify(ack, (current): [boolean, ConnectionAcknowledgement] => [
+            current.held,
+            id === "" ? current : { ...current, latest: id },
+          ]);
+          if (id !== "" && !held) {
+            yield* lease.set(id, event.type === "reconnect.stale");
           }
         });
       });
+      yield* Effect.raceFirst(readStream, refreshDataChanged(ack, wake));
     });
     return connectOnce.pipe(
       Effect.tapError((failure) =>

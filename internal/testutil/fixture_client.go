@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 
 	"go.kenn.io/forge/internal/db"
 	ghclient "go.kenn.io/forge/internal/github"
@@ -62,6 +62,7 @@ type FixtureClient struct {
 	mergePullRequestResult    *gh.PullRequestMergeResult
 	reviewSuggestionResult    *platform.AppliedReviewSuggestions
 	reviewSuggestionBaseSHA   string
+	reviewSuggestionError     error
 	issueCommentsGateMu       sync.Mutex
 	issueCommentsGate         chan struct{}
 }
@@ -127,6 +128,12 @@ func (c *FixtureClient) SetReviewSuggestionResult(
 	defer c.mu.Unlock()
 	c.reviewSuggestionResult = result
 	c.reviewSuggestionBaseSHA = baseSHA
+}
+
+func (c *FixtureClient) SetReviewSuggestionError(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.reviewSuggestionError = err
 }
 
 func repoKey(owner, repo string) string {
@@ -926,6 +933,21 @@ func (c *FixtureClient) ListWorkflowRunsForHeadSHA(
 	return cloneWorkflowRuns(runs), nil
 }
 
+// ListAllWorkflowRunsForHeadSHA returns no runs. Runs seeded with
+// SetWorkflowRuns only await approval, so they stay out of CI listing.
+func (c *FixtureClient) ListAllWorkflowRunsForHeadSHA(
+	context.Context, string, string, string,
+) ([]*gh.WorkflowRun, error) {
+	return nil, nil
+}
+
+// GetRequiredChecks returns no requirements.
+func (c *FixtureClient) GetRequiredChecks(
+	context.Context, string, string, string,
+) (platformgithub.RequiredChecks, error) {
+	return platformgithub.RequiredChecks{}, nil
+}
+
 // SetWorkflowRuns seeds action-required workflow runs for a repo/head SHA.
 func (c *FixtureClient) SetWorkflowRuns(owner, repo, headSHA string, runs []*gh.WorkflowRun) {
 	c.mu.Lock()
@@ -1124,6 +1146,10 @@ func (c *FixtureClient) ApplyReviewSuggestions(
 	input platform.ApplyReviewSuggestionsInput,
 ) (*platform.AppliedReviewSuggestions, error) {
 	c.mu.RLock()
+	if err := c.reviewSuggestionError; err != nil {
+		c.mu.RUnlock()
+		return nil, err
+	}
 	if c.reviewSuggestionResult == nil {
 		c.mu.RUnlock()
 		return nil, errFixtureReadOnly
@@ -1175,9 +1201,16 @@ func (c *FixtureClient) ConvertPullRequestToDraft(
 	return clonePullRequest(pr), nil
 }
 
+// MergePullRequestSync merges the seeded pull request like MergePullRequest.
+func (c *FixtureClient) MergePullRequestSync(
+	ctx context.Context, owner, repo string, number int, title, message, method, expectedHeadSHA string,
+) (*gh.PullRequestMergeResult, error) {
+	return c.MergePullRequest(ctx, owner, repo, number, title, message, method, expectedHeadSHA, false)
+}
+
 // MergePullRequest updates the seeded pull request unless a test configured a failure.
 func (c *FixtureClient) MergePullRequest(
-	_ context.Context, owner, repo string, number int, _, _, _, _ string,
+	_ context.Context, owner, repo string, number int, _, _, _, _ string, _ bool,
 ) (*gh.PullRequestMergeResult, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()

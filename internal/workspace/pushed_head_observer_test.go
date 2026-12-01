@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -25,6 +26,8 @@ type fakeRemoteHeadReader struct {
 	trackingErr      error
 	setUpstreamCalls []fakeSetUpstreamCall
 	setUpstreamErr   error
+	refs             map[string]string
+	refErr           error
 }
 
 type fakeSetUpstreamCall struct {
@@ -47,6 +50,14 @@ func (r *fakeRemoteHeadReader) UpstreamState(context.Context, string, string) (u
 func (r *fakeRemoteHeadReader) RemoteTrackingSHA(context.Context, string, string, string) (string, string, bool, error) {
 	r.trackingCalls++
 	return r.trackingSHA, r.trackingRef, r.trackingOK, r.trackingErr
+}
+
+func (r *fakeRemoteHeadReader) ReferenceSHA(_ context.Context, _ string, ref string) (string, bool, error) {
+	if r.refErr != nil {
+		return "", false, r.refErr
+	}
+	sha, ok := r.refs[ref]
+	return sha, ok, nil
 }
 
 func (r *fakeRemoteHeadReader) SetBranchUpstream(_ context.Context, dir, branch, remote, mergeRef string) error {
@@ -117,7 +128,7 @@ func newPushedHeadObserverForTest(
 	reader *fakeRemoteHeadReader,
 ) *PushedHeadObserver {
 	t.Helper()
-	observer := NewPushedHeadObserver(d)
+	observer := NewPushedHeadObserver(d, newWorkspaceTestManager(t, d, t.TempDir()))
 	observer.setGitReaderForTest(reader)
 	observer.setNowForTest(func() time.Time {
 		return time.Date(2026, 5, 20, 14, 15, 0, 0, time.UTC)
@@ -181,64 +192,64 @@ func TestPushedHeadObserverFirstObservationSkipsWhenProviderHeadMatches(t *testi
 func TestLaunchSpecPushedHeadObserverUsesHubCandidatesWithoutProviderItemRows(
 	t *testing.T,
 ) {
-	require := require.New(t)
-	assert := assert.New(t)
-	database := openTestDB(t)
-	seedRepo(t, database, "github.com", "acme", "widget")
-	insertPushedHeadWorkspace(
-		t, database, "ws-spoke-pr", db.WorkspaceItemTypePullRequest, 42, nil,
-	)
-	workspaceRow, err := database.GetWorkspace(t.Context(), "ws-spoke-pr")
-	require.NoError(err)
-	require.NotNil(workspaceRow)
-	issuedAt := time.Now().UTC()
-	require.NoError(database.PutWorkspaceLaunchSpec(
-		t.Context(), workspaceRow.ID, WorkspaceLaunchSpec{
-			Version: WorkspaceLaunchSpecVersion,
-			Repository: WorkspaceLaunchRepository{
-				Provider: "github", PlatformHost: "github.com",
-				Key: platform.RepositoryIDKey(testRepoID("acme", "widget")), Owner: "acme", Name: "widget",
-				CloneURL: "https://github.com/acme/widget.git", DefaultBranch: "main",
-			},
-			ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 42,
-			ItemKey: "42", GitHeadRef: workspaceRow.GitHeadRef,
-			Pull: &WorkspaceLaunchPull{
-				HeadBranch: workspaceRow.GitHeadRef, HeadRepoKind: "same_repo",
-				SnapshotRevision: 9,
-			},
-			SourceVisible: true, IssuedAt: issuedAt,
-			SourceVisibleUntil: issuedAt.Add(WorkspaceLaunchSpecVisibilityLease),
-		},
-	))
-	source := &staticPullCandidateSource{candidates: []db.MergeRequest{{
-		Number: 42, State: db.MergeRequestStateOpen,
-		HeadBranch:       workspaceRow.GitHeadRef,
-		HeadRepoCloneURL: "https://github.com/acme/widget.git",
-		PlatformHeadSHA:  "1111111",
-	}}}
-	reader := &fakeRemoteHeadReader{
-		branch: workspaceRow.GitHeadRef,
-		upstream: upstreamState{
-			hasTracking: true, remoteName: "origin",
-			branchName: workspaceRow.GitHeadRef,
-		},
-		trackingSHA: "2222222",
-		trackingRef: "refs/remotes/origin/" + workspaceRow.GitHeadRef,
-		trackingOK:  true,
-	}
-	manager := NewManager(database, t.TempDir())
-	observer := NewPushedHeadObserver(database, PRMonitorOptions{
-		LaunchSpecs: manager, PullCandidates: source,
-	})
-	observer.setGitReaderForTest(reader)
+	for _, tc := range []struct {
+		name               string
+		itemType           string
+		itemNumber         int
+		associatedPRNumber *int
+	}{
+		{name: "pull request", itemType: db.WorkspaceItemTypePullRequest, itemNumber: 42},
+		{name: "associated issue", itemType: db.WorkspaceItemTypeIssue, itemNumber: 7, associatedPRNumber: new(42)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			assert := assert.New(t)
+			database := openTestDB(t)
+			seedRepo(t, database, "github.com", "acme", "widget")
+			insertPushedHeadWorkspace(
+				t, database, "ws-spoke-pr", tc.itemType, tc.itemNumber, tc.associatedPRNumber,
+			)
+			workspaceRow, err := database.GetWorkspace(t.Context(), "ws-spoke-pr")
+			require.NoError(err)
+			require.NotNil(workspaceRow)
+			spec := pullLaunchSpecForWorkspace(workspaceRow, "same_repo", "")
+			spec.Repository.Key = platform.RepositoryIDKey(testRepoID("acme", "widget"))
+			if tc.itemType == db.WorkspaceItemTypeIssue {
+				spec.Pull = nil
+			}
+			require.NoError(database.PutWorkspaceLaunchSpec(t.Context(), workspaceRow.ID, *spec))
+			source := &staticPullCandidateSource{candidates: []db.MergeRequest{{
+				Number: 42, State: db.MergeRequestStateOpen,
+				HeadBranch:       workspaceRow.GitHeadRef,
+				HeadRepoCloneURL: "https://github.com/acme/widget.git",
+				PlatformHeadSHA:  "1111111",
+			}}}
+			reader := &fakeRemoteHeadReader{
+				branch: workspaceRow.GitHeadRef,
+				upstream: upstreamState{
+					hasTracking: true, remoteName: "origin",
+					branchName: workspaceRow.GitHeadRef,
+				},
+				trackingSHA: "2222222",
+				trackingRef: "refs/remotes/origin/" + workspaceRow.GitHeadRef,
+				trackingOK:  true,
+			}
+			manager := newWorkspaceTestManager(t, database, t.TempDir())
+			observer := NewPushedHeadObserver(database, manager, PRMonitorOptions{
+				LaunchSpecs: manager, PullCandidates: source,
+			})
+			observer.setGitReaderForTest(reader)
 
-	result, err := observer.RunOnce(t.Context())
-	require.NoError(err)
-	require.Len(result.HeadChanges, 1)
-	assert.Equal("ws-spoke-pr", result.HeadChanges[0].WorkspaceID)
-	assert.Equal("1111111", result.HeadChanges[0].OldSHA)
-	assert.Equal("2222222", result.HeadChanges[0].NewSHA)
-	assert.Equal(1, source.calls)
+			result, err := observer.RunOnce(t.Context())
+			require.NoError(err)
+			require.Len(result.HeadChanges, 1)
+			assert.Equal("ws-spoke-pr", result.HeadChanges[0].WorkspaceID)
+			assert.Equal("1111111", result.HeadChanges[0].OldSHA)
+			assert.Equal("2222222", result.HeadChanges[0].NewSHA)
+			assert.Zero(source.calls)
+			assert.Equal(1, source.getCalls)
+		})
+	}
 }
 
 func TestPushedHeadObserverFirstObservationEnqueuesWhenProviderHeadDiffers(t *testing.T) {
@@ -293,7 +304,7 @@ func TestPushedHeadObserverRetriesObservedSHAUntilProviderHeadMatches(t *testing
 		trackingOK:  true,
 	}
 	now := time.Date(2026, 5, 20, 14, 15, 0, 0, time.UTC)
-	observer := NewPushedHeadObserver(d)
+	observer := NewPushedHeadObserver(d, newWorkspaceTestManager(t, d, t.TempDir()))
 	observer.setGitReaderForTest(reader)
 	observer.setNowForTest(func() time.Time { return now })
 
@@ -357,7 +368,7 @@ func TestPushedHeadObserverStopsRetryingAfterSuccessfulRefreshStillDiffers(t *te
 		trackingOK:  true,
 	}
 	now := time.Date(2026, 5, 20, 14, 15, 0, 0, time.UTC)
-	observer := NewPushedHeadObserver(d)
+	observer := NewPushedHeadObserver(d, newWorkspaceTestManager(t, d, t.TempDir()))
 	observer.setGitReaderForTest(reader)
 	observer.setNowForTest(func() time.Time { return now })
 
@@ -404,7 +415,7 @@ func TestPushedHeadObserverRetriesNewSHAWhenEnqueueWasDropped(t *testing.T) {
 		trackingOK:  true,
 	}
 	now := time.Date(2026, 5, 20, 14, 15, 0, 0, time.UTC)
-	observer := NewPushedHeadObserver(d)
+	observer := NewPushedHeadObserver(d, newWorkspaceTestManager(t, d, t.TempDir()))
 	observer.setGitReaderForTest(reader)
 	observer.setNowForTest(func() time.Time { return now })
 
@@ -448,7 +459,7 @@ func TestPushedHeadObserverLateSuccessForOldSHADoesNotDisturbNewCycle(t *testing
 		trackingOK:  true,
 	}
 	now := time.Date(2026, 5, 20, 14, 15, 0, 0, time.UTC)
-	observer := NewPushedHeadObserver(d)
+	observer := NewPushedHeadObserver(d, newWorkspaceTestManager(t, d, t.TempDir()))
 	observer.setGitReaderForTest(reader)
 	observer.setNowForTest(func() time.Time { return now })
 
@@ -524,7 +535,7 @@ func TestPushedHeadObserverAssociatesIssueWorkspaceAndObservesHead(t *testing.T)
 	runWorkspaceTestGit(t, worktreePath, "remote", "set-url", "origin", "git@github.com:acme/widget.git")
 	insertMonitorWorkspace(t, d, worktreePath, nil)
 
-	observer := NewPushedHeadObserver(d)
+	observer := NewPushedHeadObserver(d, newWorkspaceTestManager(t, d, t.TempDir()))
 	observer.setNowForTest(func() time.Time {
 		return time.Date(2026, 5, 20, 14, 15, 0, 0, time.UTC)
 	})
@@ -586,7 +597,7 @@ func TestPushedHeadObserverRunOnceHealsAssociatedKataWorkspace(t *testing.T) {
 	require.NoError(err)
 	assert.False(before.hasTracking)
 
-	observer := NewPushedHeadObserver(d)
+	observer := NewPushedHeadObserver(d, newWorkspaceTestManager(t, d, t.TempDir()))
 	result, err := observer.RunOnce(ctx)
 	require.NoError(err)
 	assert.Empty(result.Associations)
@@ -840,4 +851,245 @@ func TestConfigureMissingUpstreamForRefreshMappedWorkspaces(t *testing.T) {
 			assert.Equal("refs/heads/feature/remote-head", reader.setUpstreamCalls[0].mergeRef)
 		})
 	}
+}
+
+type fakeHeadRefFetcher struct {
+	calls  []string
+	err    error
+	reader *fakeRemoteHeadReader
+	// fetchedSHA is what the merge-request head ref holds after a successful
+	// fetch; empty leaves the ref unchanged.
+	fetchedSHA string
+}
+
+func (f *fakeHeadRefFetcher) RefreshWorkspaceMergeRequestHeadRef(_ context.Context, ws *Workspace) error {
+	f.calls = append(f.calls, ws.ID)
+	if f.err != nil {
+		return f.err
+	}
+	if f.fetchedSHA != "" {
+		f.reader.refs["refs/pull/42/head"] = f.fetchedSHA
+	}
+	return nil
+}
+
+// runHeadRefPass runs one observer pass and then its reserved fetches, the
+// way the workspace handler does, and returns the workspaces whose ref was
+// fetched.
+func runHeadRefPass(t *testing.T, observer *PushedHeadObserver) []string {
+	t.Helper()
+	result, err := observer.RunOnce(t.Context())
+	require.NoError(t, err)
+	var fetched []string
+	for _, fetch := range result.HeadRefFetches {
+		if observer.FetchHeadRef(t.Context(), fetch) {
+			fetched = append(fetched, fetch.WorkspaceID)
+		}
+	}
+	return fetched
+}
+
+// A fork PR workspace has no upstream, so its counts come from the fetched
+// pull ref. When the synced provider head moves past that ref, the observer
+// must fetch it rather than leave pushed commits reading as unpushed.
+func TestPushedHeadObserverRefreshesStaleMergeRequestHeadRef(t *testing.T) {
+	forkHeadRepo := "https://github.com/contributor/widget.git"
+	newHarness := func(t *testing.T, localRef string) (
+		*PushedHeadObserver, *fakeRemoteHeadReader, *fakeHeadRefFetcher, *time.Time,
+	) {
+		t.Helper()
+		d := openTestDB(t)
+		repoID := seedRepo(t, d, "github.com", "acme", "widget")
+		seedMRWithPlatformHead(t, d, repoID, 42, "feature/remote-head", "2222222", forkHeadRepo)
+		insertPushedHeadWorkspace(t, d, "ws-fork", db.WorkspaceItemTypePullRequest, 42, nil)
+		reader := &fakeRemoteHeadReader{
+			branch: "feature/remote-head",
+			refs:   map[string]string{},
+		}
+		if localRef != "" {
+			reader.refs["refs/pull/42/head"] = localRef
+		}
+		fetcher := &fakeHeadRefFetcher{reader: reader}
+		observer := newPushedHeadObserverForTest(t, d, reader)
+		observer.setHeadRefFetcherForTest(fetcher)
+		now := time.Date(2026, 5, 20, 14, 15, 0, 0, time.UTC)
+		observer.setNowForTest(func() time.Time { return now })
+		return observer, reader, fetcher, &now
+	}
+
+	t.Run("fetches once when the ref lags the provider head", func(t *testing.T) {
+		assert := assert.New(t)
+		observer, reader, fetcher, _ := newHarness(t, "1111111")
+		fetcher.fetchedSHA = "2222222"
+
+		assert.Equal([]string{"ws-fork"}, runHeadRefPass(t, observer))
+		assert.Equal([]string{"ws-fork"}, fetcher.calls)
+		assert.Equal("2222222", reader.refs["refs/pull/42/head"])
+
+		assert.Empty(runHeadRefPass(t, observer))
+		assert.Len(fetcher.calls, 1, "a current ref needs no fetch")
+	})
+
+	t.Run("the pass reserves a fetch without running it", func(t *testing.T) {
+		assert := assert.New(t)
+		require := require.New(t)
+		observer, _, fetcher, now := newHarness(t, "1111111")
+
+		result, err := observer.RunOnce(t.Context())
+		require.NoError(err)
+		assert.Len(result.HeadRefFetches, 1)
+		assert.Empty(fetcher.calls, "a slow remote must not stall the serial pass")
+
+		*now = now.Add(2 * mergeRequestHeadFetchTimeout)
+		result, err = observer.RunOnce(t.Context())
+		require.NoError(err)
+		assert.Empty(result.HeadRefFetches, "an in-flight fetch is not reserved twice")
+	})
+
+	t.Run("fetches a missing ref", func(t *testing.T) {
+		observer, _, fetcher, _ := newHarness(t, "")
+
+		runHeadRefPass(t, observer)
+		require.Equal(t, []string{"ws-fork"}, fetcher.calls)
+	})
+
+	t.Run("leaves a current ref alone", func(t *testing.T) {
+		observer, _, fetcher, _ := newHarness(t, "2222222")
+
+		require.Empty(t, runHeadRefPass(t, observer))
+		require.Empty(t, fetcher.calls)
+	})
+
+	t.Run("skips a layout the observer cannot read", func(t *testing.T) {
+		observer, reader, fetcher, _ := newHarness(t, "")
+		reader.refErr = fmt.Errorf("%w: ref storage %q", errGitdirUnsupported, "reftable")
+
+		require.Empty(t, runHeadRefPass(t, observer))
+		require.Empty(t, fetcher.calls)
+		require.Empty(t, observer.failures, "an unreadable layout is skipped, not a failure")
+	})
+
+	t.Run("retries a fetch that did not converge after a cooldown", func(t *testing.T) {
+		assert := assert.New(t)
+		observer, reader, fetcher, now := newHarness(t, "1111111")
+
+		// The provider's pull ref still lags the push the sync recorded.
+		assert.Equal([]string{"ws-fork"}, runHeadRefPass(t, observer))
+		*now = now.Add(pushedHeadRefreshRetryInterval)
+		runHeadRefPass(t, observer)
+		assert.Len(fetcher.calls, 1, "a lagging provider ref is not refetched every interval")
+
+		fetcher.fetchedSHA = "2222222"
+		*now = now.Add(mergeRequestHeadNonconvergedRetryInterval)
+		assert.Equal([]string{"ws-fork"}, runHeadRefPass(t, observer))
+		assert.Len(fetcher.calls, 2)
+		assert.Equal("2222222", reader.refs["refs/pull/42/head"])
+	})
+
+	t.Run("retries a failed fetch after the retry interval", func(t *testing.T) {
+		assert := assert.New(t)
+		observer, _, fetcher, now := newHarness(t, "1111111")
+		fetcher.err = errors.New("network down")
+
+		assert.Empty(runHeadRefPass(t, observer))
+		*now = now.Add(pushedHeadRefreshRetryInterval / 2)
+		runHeadRefPass(t, observer)
+		assert.Len(fetcher.calls, 1, "retry waits for the interval")
+
+		fetcher.err = nil
+		fetcher.fetchedSHA = "2222222"
+		*now = now.Add(pushedHeadRefreshRetryInterval)
+		assert.Equal([]string{"ws-fork"}, runHeadRefPass(t, observer))
+		assert.Len(fetcher.calls, 2)
+	})
+}
+
+// A branch with an upstream reports counts against its tracking ref, so the
+// pull ref is irrelevant and must not cost a fetch.
+// Forge did not create an external worktree, so it changes nothing in its Git
+// configuration or refs.
+func TestPushedHeadObserverLeavesAnExternalWorktreeUnchanged(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	d := openTestDB(t)
+	repoID := seedRepo(t, d, "github.com", "acme", "widget")
+	seedMRWithPlatformHead(t, d, repoID, 42, "feature/remote-head", "2222222", "https://github.com/contributor/widget.git")
+	require.NoError(d.InsertWorkspace(t.Context(), &db.Workspace{
+		ID: "ws-external", Platform: "github", PlatformHost: "github.com", RepoOwner: "acme", RepoName: "widget",
+		ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 42, GitHeadRef: "feature/remote-head",
+		WorkspaceBranch: "feature/remote-head", WorktreePath: "/tmp/worktree", Status: "ready", ExternalWorktree: true,
+	}))
+	reader := &fakeRemoteHeadReader{
+		branch: "feature/remote-head", refs: map[string]string{"refs/pull/42/head": "1111111"},
+		trackingSHA: "2222222", trackingRef: "refs/remotes/origin/feature/remote-head", trackingOK: true,
+	}
+	fetcher := &fakeHeadRefFetcher{reader: reader}
+	observer := newPushedHeadObserverForTest(t, d, reader)
+	observer.setHeadRefFetcherForTest(fetcher)
+
+	assert.Empty(runHeadRefPass(t, observer))
+	assert.Empty(fetcher.calls)
+
+	healed, err := observer.configureMissingUpstream(t.Context(), &Workspace{
+		ID: "ws-external", Platform: "github", PlatformHost: "github.com", RepoOwner: "acme", RepoName: "widget",
+		ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 42, WorktreePath: "/tmp/worktree", ExternalWorktree: true,
+	}, db.MergeRequest{Number: 42, HeadBranch: "feature/remote-head", HeadRepoCloneURL: "https://github.com/acme/widget.git"},
+		"feature/remote-head", map[string]trackingLookup{})
+	require.NoError(err)
+	assert.False(healed)
+	assert.Empty(reader.setUpstreamCalls)
+}
+
+func TestPushedHeadObserverSkipsHeadRefFetchWithUpstream(t *testing.T) {
+	require := require.New(t)
+	d := openTestDB(t)
+	repoID := seedRepo(t, d, "github.com", "acme", "widget")
+	seedMRWithPlatformHead(t, d, repoID, 42, "feature/remote-head", "2222222", "")
+	insertPushedHeadWorkspace(t, d, "ws-pr", db.WorkspaceItemTypePullRequest, 42, nil)
+	reader := &fakeRemoteHeadReader{
+		branch: "feature/remote-head",
+		upstream: upstreamState{
+			hasTracking: true,
+			remoteName:  "origin",
+			branchName:  "feature/remote-head",
+		},
+		trackingSHA: "2222222",
+		trackingRef: "refs/remotes/origin/feature/remote-head",
+		trackingOK:  true,
+		refs:        map[string]string{"refs/pull/42/head": "1111111"},
+	}
+	fetcher := &fakeHeadRefFetcher{reader: reader}
+	observer := newPushedHeadObserverForTest(t, d, reader)
+	observer.setHeadRefFetcherForTest(fetcher)
+
+	result, err := observer.RunOnce(t.Context())
+	require.NoError(err)
+	require.Empty(result.HeadRefFetches)
+	require.Empty(fetcher.calls)
+}
+
+func TestPushedHeadObserverKnownPullFollowsOpenListFilter(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	d := openTestDB(t)
+	repoID := seedRepo(t, d, "github.com", "acme", "widget")
+	seedMRWithPlatformHead(t, d, repoID, 42, "feature/remote-head", "1111111", "")
+	// An unreadable unrelated PR makes a full open-list scan fail.
+	// The workspace must still observe its own known PR.
+	seedMRWithPlatformHead(t, d, repoID, 43, "feature/unrelated", "3333333", "")
+	_, err := d.WriteDB().ExecContext(t.Context(), `
+		UPDATE forge_merge_requests SET additions = 'unreadable'
+		WHERE repo_id = ? AND number = 43`, repoID)
+	require.NoError(err)
+	insertPushedHeadWorkspace(t, d, "ws-pr", db.WorkspaceItemTypePullRequest, 42, nil)
+	observer := newPushedHeadObserverForTest(t, d, &fakeRemoteHeadReader{
+		branch:      "feature/remote-head",
+		upstream:    upstreamState{hasTracking: true, remoteName: "origin", branchName: "feature/remote-head"},
+		trackingSHA: "2222222", trackingRef: "refs/remotes/origin/feature/remote-head", trackingOK: true,
+	})
+	result, err := observer.RunOnce(t.Context())
+	require.NoError(err)
+	require.Len(result.HeadChanges, 1)
+	assert.Equal("2222222", result.HeadChanges[0].NewSHA)
+	assert.Empty(observer.failures)
 }

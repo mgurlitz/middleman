@@ -14,7 +14,7 @@ func WithCommitOrderMetadata(metadataJSON string, listOrder int, stableOrder int
 	}
 	metadata["commit_order"] = listOrder
 	metadata["commit_order_key"] = stableOrder
-	encoded, err := json.Marshal(metadata)
+	encoded, err := json.Marshal(metadata, json.Deterministic(true))
 	if err != nil {
 		return metadataJSON
 	}
@@ -29,7 +29,7 @@ func NormalizeCommentVisibilityMetadata(visibility CommentVisibility) string {
 	if visibility.Reason != "" {
 		metadata["provider_hidden_reason"] = visibility.Reason
 	}
-	encoded, _ := json.Marshal(metadata)
+	encoded, _ := json.Marshal(metadata, json.Deterministic(true))
 	return string(encoded)
 }
 
@@ -38,4 +38,26 @@ func NormalizeCommentVisibilityMetadata(visibility CommentVisibility) string {
 type CommentVisibility struct {
 	Hidden bool
 	Reason string
+}
+
+func WithActorAccountType(metadataJSON, account string) string {
+	kind := accountType(account)
+	if kind == "" || kind == "unknown" {
+		return metadataJSON
+	}
+	metadata := map[string]any{}
+	if metadataJSON != "" {
+		if err := json.Unmarshal([]byte(metadataJSON), &metadata); err != nil {
+			return metadataJSON
+		}
+	}
+	if metadata == nil {
+		metadata = map[string]any{}
+	}
+	metadata["actor_account_type"] = string(kind)
+	encoded, err := json.Marshal(metadata, json.Deterministic(true))
+	if err != nil {
+		return metadataJSON
+	}
+	return string(encoded)
 }

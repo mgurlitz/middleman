@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode"
 
+	"go.kenn.io/kwt/worktree"
+
 	"go.kenn.io/forge/internal/apiclient/roborev"
 
 	"github.com/BurntSushi/toml"
@@ -835,7 +837,7 @@ type roborevRegistrationInventory struct {
 }
 
 func confirmRoborevRegistration(
-	ctx context.Context, endpoint, workspacePath string,
+	ctx context.Context, client *http.Client, endpoint, workspacePath string,
 ) error {
 	requestCtx, cancel := context.WithTimeout(ctx, repositoryHookCommandTimeout)
 	defer cancel()
@@ -843,7 +845,7 @@ func confirmRoborevRegistration(
 	if err != nil {
 		return fmt.Errorf("build Roborev registration request: %w", err)
 	}
-	response, err := (&http.Client{Timeout: repositoryHookCommandTimeout}).Do(request)
+	response, err := client.Do(request)
 	if err != nil {
 		return fmt.Errorf("confirm Roborev registration: %w", err)
 	}
@@ -875,13 +877,13 @@ func confirmRoborevRegistration(
 func (m *Manager) setupManagedRepositoryHooks(
 	ctx context.Context, commonDir string, ws *Workspace,
 ) error {
-	err := m.withRepoLockForGitDir(ctx, commonDir, func() error {
+	err := m.withRepoLockForGitDir(ctx, commonDir, func(_ *worktree.Scope) error {
 		checkpoint, err := m.setupManagedRepositoryHooksLocked(ctx, commonDir, ws)
 		if err != nil {
 			return err
 		}
 		if err := confirmRoborevRegistration(
-			ctx, m.roborevEndpoint, ws.WorktreePath,
+			ctx, m.roborevClient, m.roborevEndpoint, ws.WorktreePath,
 		); err != nil {
 			return errors.Join(err, checkpoint.restore())
 		}

@@ -16,10 +16,15 @@ import (
 
 const MaxSpokePreparationResponseBytes = 1 << 20
 
+type SpokePreparationConflict struct {
+	db.ProviderStateConflict
+	Description string `json:"description"`
+}
+
 type SpokePreparationReport struct {
 	ReadyLaunchSpecs       int                        `json:"ready_launch_specs"`
 	Unprepared             []db.UnpreparedWorkspace   `json:"unprepared" nullable:"false"`
-	HandoffConflicts       []db.ProviderStateConflict `json:"handoff_conflicts" nullable:"false"`
+	HandoffConflicts       []SpokePreparationConflict `json:"handoff_conflicts" nullable:"false"`
 	HandoffErrors          []string                   `json:"handoff_errors" nullable:"false"`
 	InFlightProviderWrites int                        `json:"in_flight_provider_writes"`
 	ActiveDeferredMerges   int                        `json:"active_deferred_merges"`
@@ -147,7 +152,7 @@ func (s *Handlers) ReconcileSpokePreparationProjects(
 		}
 		seen[route] = struct{}{}
 		var descriptor providerplane.RepositoryDescriptor
-		httpRequest, requestErr := generated.NewFederationGetRepositoryDescriptorRequest(ctx, "https://hub.invalid/api/v1", &generated.FederationGetRepositoryDescriptorRequestOptions{Body: &generated.RepositoryDescriptorRequest{Provider: route.Provider, PlatformHost: route.PlatformHost, Owner: route.Owner, Name: route.Name}})
+		httpRequest, requestErr := generated.NewFederationGetRepositoryDescriptorRequest(ctx, "https://hub.invalid/api/v1", &generated.FederationGetRepositoryDescriptorRequestOptions{Body: &generated.RepositoryDescriptorRequest{Provider: route.Provider, PlatformHost: route.PlatformHost, Owner: optionalProviderQuery(route.Owner), Name: optionalProviderQuery(route.Name)}})
 		if err := spokePreparationProviderJSON(ctx, client, federationauth.ScopeProviderRead, httpRequest, requestErr, &descriptor); err != nil {
 			report.HandoffErrors = append(report.HandoffErrors,
 				fmt.Sprintf("resolve project %s repository: %v", project.ID, err))
@@ -189,20 +194,22 @@ func (s *Handlers) HandoffSpokeProviderState(
 			receipt.ContentDigest == record.ContentDigest {
 			continue
 		}
+		repo := record.ReviewDraft.Repository
+		description := fmt.Sprintf("review draft for %s/%s #%d on %s (%s)", repo.Owner, repo.Name, record.ReviewDraft.PullNumber, repo.PlatformHost, repo.Provider)
 		httpRequest, requestErr := providerStateImportRequest(ctx, record)
 		var result db.ProviderStateImportResult
 		if err := spokePreparationProviderJSON(ctx, client, federationauth.ScopeProviderHandoff, httpRequest, requestErr, &result); err != nil {
 			report.HandoffErrors = append(report.HandoffErrors,
-				fmt.Sprintf("handoff %s %s: %v", record.Kind, record.SourceKey, err))
+				fmt.Sprintf("handoff %s: %v", description, err))
 			continue
 		}
 		if result.Conflict != nil {
-			report.HandoffConflicts = append(report.HandoffConflicts, *result.Conflict)
+			report.HandoffConflicts = append(report.HandoffConflicts, SpokePreparationConflict{ProviderStateConflict: *result.Conflict, Description: description})
 			continue
 		}
 		if strings.TrimSpace(result.Receipt) == "" {
 			report.HandoffErrors = append(report.HandoffErrors,
-				fmt.Sprintf("handoff %s %s returned no receipt", record.Kind, record.SourceKey))
+				fmt.Sprintf("handoff %s returned no receipt", description))
 			continue
 		}
 		if err := s.Db.RecordSpokePreparationReceipt(ctx, db.SpokePreparationReceipt{
@@ -211,7 +218,7 @@ func (s *Handlers) HandoffSpokeProviderState(
 			HubReceipt:    result.Receipt, ImportedAt: (*s.Now)().UTC(),
 		}); err != nil {
 			report.HandoffErrors = append(report.HandoffErrors,
-				fmt.Sprintf("record %s %s receipt: %v", record.Kind, record.SourceKey, err))
+				fmt.Sprintf("record receipt for %s: %v", description, err))
 		}
 	}
 }
@@ -237,40 +244,29 @@ func SpokePreparationHubProblem(err error) error {
 }
 
 func providerStateImportRequest(ctx context.Context, record db.ProviderStateRecord) (*http.Request, error) {
-	if record.Kind == db.ProviderStateReviewDraft {
-		var body *generated.FederationImportReviewDraftBody
-		if draft := record.ReviewDraft; draft != nil {
-			body = &generated.FederationImportReviewDraftBody{
-				Repository: generated.ProviderStateRepository{Provider: draft.Repository.Provider, PlatformHost: draft.Repository.PlatformHost, PlatformRepoID: wireRepoID(draft.Repository.Key), BitbucketRepositoryUUID: wireRepoUUID(draft.Repository.Key), Owner: draft.Repository.Owner, Name: draft.Repository.Name}, PullNumber: int64(draft.PullNumber), Body: draft.Body, Action: draft.Action,
-				Comments: make([]generated.ProviderStateReviewComment, 0, len(draft.Comments)),
-			}
-			for _, comment := range draft.Comments {
-				item := generated.ProviderStateReviewComment{
-					Body: comment.Body, Path: comment.Path, OldPath: optionalProviderQuery(comment.OldPath), Side: comment.Side,
-					StartSide: optionalProviderQuery(comment.StartSide), Line: int64(comment.Line), LineType: comment.LineType,
-					DiffHeadSha: comment.DiffHeadSHA, CommitSha: comment.CommitSHA,
-				}
-				if comment.StartLine != nil {
-					item.StartLine = new(int64(*comment.StartLine))
-				}
-				if comment.OldLine != nil {
-					item.OldLine = new(int64(*comment.OldLine))
-				}
-				if comment.NewLine != nil {
-					item.NewLine = new(int64(*comment.NewLine))
-				}
-				body.Comments = append(body.Comments, item)
-			}
+	var body *generated.FederationImportReviewDraftBody
+	if draft := record.ReviewDraft; draft != nil {
+		body = &generated.FederationImportReviewDraftBody{
+			Repository: generated.ProviderStateRepository{Provider: draft.Repository.Provider, PlatformHost: draft.Repository.PlatformHost, PlatformRepoID: wireRepoID(draft.Repository.Key), BitbucketRepositoryUUID: wireRepoUUID(draft.Repository.Key), Owner: draft.Repository.Owner, Name: draft.Repository.Name}, PullNumber: int64(draft.PullNumber), Body: draft.Body, Action: draft.Action,
+			Comments: make([]generated.ProviderStateReviewComment, 0, len(draft.Comments)),
 		}
-		return generated.NewFederationImportReviewDraftRequest(ctx, "https://hub.invalid/api/v1", &generated.FederationImportReviewDraftRequestOptions{Body: body})
-	}
-	var body *generated.FederationImportWorkflowStateBody
-	if state := record.WorkflowState; state != nil {
-		body = &generated.FederationImportWorkflowStateBody{
-			Repository: generated.ProviderStateRepository{Provider: state.Repository.Provider, PlatformHost: state.Repository.PlatformHost, PlatformRepoID: wireRepoID(state.Repository.Key), BitbucketRepositoryUUID: wireRepoUUID(state.Repository.Key), Owner: state.Repository.Owner, Name: state.Repository.Name}, ItemType: generated.ProviderStateWorkflowPayloadItemType(state.ItemType),
-			ItemNumber: int64(state.ItemNumber), Status: state.Status,
-			UpdatedSource: optionalProviderQuery(state.UpdatedSource), UpdatedActor: optionalProviderQuery(state.UpdatedActor), UpdatedReason: optionalProviderQuery(state.UpdatedReason),
+		for _, comment := range draft.Comments {
+			item := generated.ProviderStateReviewComment{
+				Body: comment.Body, Path: comment.Path, OldPath: optionalProviderQuery(comment.OldPath), Side: comment.Side,
+				StartSide: optionalProviderQuery(comment.StartSide), Line: int64(comment.Line), LineType: comment.LineType,
+				DiffHeadSha: comment.DiffHeadSHA, CommitSha: comment.CommitSHA,
+			}
+			if comment.StartLine != nil {
+				item.StartLine = new(int64(*comment.StartLine))
+			}
+			if comment.OldLine != nil {
+				item.OldLine = new(int64(*comment.OldLine))
+			}
+			if comment.NewLine != nil {
+				item.NewLine = new(int64(*comment.NewLine))
+			}
+			body.Comments = append(body.Comments, item)
 		}
 	}
-	return generated.NewFederationImportWorkflowStateRequest(ctx, "https://hub.invalid/api/v1", &generated.FederationImportWorkflowStateRequestOptions{Body: body})
+	return generated.NewFederationImportReviewDraftRequest(ctx, "https://hub.invalid/api/v1", &generated.FederationImportReviewDraftRequestOptions{Body: body})
 }

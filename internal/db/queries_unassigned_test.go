@@ -2,6 +2,8 @@ package db
 
 import (
 	"fmt"
+	"maps"
+	"slices"
 	"testing"
 	"time"
 
@@ -84,6 +86,33 @@ func TestUnassignedFiltersPullsIssuesAndActivityBeforeLimit(t *testing.T) {
 		{RepoID: repoID, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 1}: {},
 		{RepoID: repoID, ItemType: WorkspaceItemTypeIssue, ItemNumber: 3}:       {},
 	}, workspaceKeys)
+
+	// The opposite filters keep every row their filter drops, repository-level commits included.
+	require.NoError(d.UpsertBranchCommits(ctx, []BranchCommit{{
+		RepoID: repoID, BranchName: "main", CommitSHA: "abc123", AuthorName: "dev",
+		AuthoredAt: base.Add(10 * time.Minute), CommittedAt: base.Add(10 * time.Minute), Subject: "direct push",
+	}}))
+	subjects := func(opts ListActivityOpts) []string {
+		opts.Limit = 100
+		rows, err := d.ListActivity(ctx, opts)
+		require.NoError(err)
+		seen := map[string]struct{}{}
+		for _, row := range rows {
+			seen[fmt.Sprintf("%s:%d", row.ItemType, row.ItemNumber)] = struct{}{}
+		}
+		return slices.Sorted(maps.Keys(seen))
+	}
+	viewer := []RepoViewerLogin{{RepoID: repoID, Login: "reviewer"}}
+	assert.Equal([]string{"issue:3", "pr:1"}, subjects(ListActivityOpts{Unassigned: true}))
+	assert.Equal([]string{":0", "issue:4", "pr:2", "pr:5"}, subjects(ListActivityOpts{Assigned: true}))
+	assert.Equal([]string{"pr:1", "pr:2", "pr:5"}, subjects(ListActivityOpts{ViewerLogins: viewer}))
+	assert.Equal([]string{":0", "issue:3", "issue:4"},
+		subjects(ListActivityOpts{ViewerLogins: viewer, ViewerUninvolved: true}))
+
+	newestAssigned, err := d.ListActivity(ctx, ListActivityOpts{Assigned: true, ItemTypes: []string{"issue"}, Limit: 1})
+	require.NoError(err)
+	require.Len(newestAssigned, 1)
+	assert.Equal(4, newestAssigned[0].ItemNumber, "the filter applies before the limit")
 }
 
 func TestListUnassignedWorkspaceSubjectKeysSupportsLargeSetsAndHidesRemovedItems(t *testing.T) {
@@ -128,7 +157,7 @@ func TestListUnassignedWorkspaceSubjectKeysSupportsLargeSetsAndHidesRemovedItems
 	}, got)
 }
 
-func TestInclusionFiltersMatchAnySelectedOption(t *testing.T) {
+func TestInvolvementAndUnassignedFiltersBothApply(t *testing.T) {
 	t.Parallel()
 	d := openTestDB(t)
 	ctx := t.Context()
@@ -138,10 +167,10 @@ func TestInclusionFiltersMatchAnySelectedOption(t *testing.T) {
 		pr := testMR(repoID, number, withMRActivity(baseTime().Add(time.Duration(number)*time.Minute)))
 		issue := testIssue(repoID, number, withIssueActivity(baseTime().Add(time.Duration(number)*time.Minute)))
 		pr.AssigneesJSON, issue.AssigneesJSON = `["other"]`, `["other"]`
-		if number == 1 {
+		if number <= 2 {
 			pr.Author, issue.Author = "viewer", "viewer"
 		}
-		if number == 2 {
+		if number >= 2 {
 			pr.AssigneesJSON, issue.AssigneesJSON = `[]`, `[]`
 		}
 		insertTestMRWithOptions(t, d, pr)
@@ -149,22 +178,22 @@ func TestInclusionFiltersMatchAnySelectedOption(t *testing.T) {
 	}
 	pulls, err := d.ListMergeRequests(ctx, ListMergeRequestsOpts{ViewerLogins: viewer, Unassigned: true, Limit: 2})
 	require.NoError(t, err)
-	require.Len(t, pulls, 2)
-	assert.Equal(t, []int{2, 1}, []int{pulls[0].Number, pulls[1].Number})
+	require.Len(t, pulls, 1)
+	assert.Equal(t, 2, pulls[0].Number)
 	issues, err := d.ListIssues(ctx, ListIssuesOpts{ViewerLogins: viewer, Unassigned: true, Limit: 2})
 	require.NoError(t, err)
-	require.Len(t, issues, 2)
-	assert.Equal(t, []int{2, 1}, []int{issues[0].Number, issues[1].Number})
+	require.Len(t, issues, 1)
+	assert.Equal(t, 2, issues[0].Number)
 	activity, err := d.ListActivity(ctx, ListActivityOpts{ViewerLogins: viewer, Unassigned: true, Limit: 4})
 	require.NoError(t, err)
-	require.Len(t, activity, 4)
+	require.Len(t, activity, 2)
 	for _, item := range activity {
-		assert.Contains(t, []int{1, 2}, item.ItemNumber)
+		assert.Equal(t, 2, item.ItemNumber)
 	}
 	projection, err := d.ListCollapsedActivityProjection(ctx, ListActivityProjectionOpts{ViewerLogins: viewer, Unassigned: true, Limit: 4, SubjectLimit: 4})
 	require.NoError(t, err)
-	require.Len(t, projection.Subjects, 4)
+	require.Len(t, projection.Subjects, 2)
 	for _, subject := range projection.Subjects {
-		assert.Contains(t, []int{1, 2}, subject.Subject.Key.ItemNumber)
+		assert.Equal(t, 2, subject.Subject.Key.ItemNumber)
 	}
 }

@@ -1,6 +1,7 @@
-import { getFiletypeFromFileName, parsePatchFiles, processFile } from "@pierre/diffs";
+import { parsePatchFiles, processFile } from "@pierre/diffs";
 import type { FileContents, FileDiffMetadata, ThemeTypes } from "@pierre/diffs";
 import type { DiffFile } from "../../api/types.js";
+import { fileLanguage } from "./file-language.js";
 import { syntaxHighlightingDisabledForAutomation } from "./pierre-worker-pool.js";
 
 interface ParsePierreFileDiffOptions {
@@ -193,7 +194,7 @@ function withRenderMetadata(
             file.patch,
             `${syntheticPatchFiles.has(file) ? "synthetic" : "provider"}-diff:${file.status}:${file.old_path || ""}`,
           )),
-    lang: meta.lang ?? getFiletypeFromFileName(file.path),
+    lang: meta.lang ?? fileLanguage(file.path, [...meta.deletionLines, ...meta.additionLines].join("")),
   };
 }
 
@@ -446,7 +447,9 @@ function sparsePatchContents(file: DiffFile): {
 
 function joinSparseLines(lines: string[]): string {
   while (lines.length > 0 && lines[lines.length - 1] == null) lines.pop();
-  return lines.map((line) => line ?? "").join("\n");
+  // Pierre splits after each newline, so a joined blank last line would vanish.
+  // Array.from visits the holes between hunks, which map would skip.
+  return Array.from(lines, (line) => `${line ?? ""}\n`).join("");
 }
 
 function fileContentsWithName(file: FileContents, name: string, cacheIdentity: string): FileContents {

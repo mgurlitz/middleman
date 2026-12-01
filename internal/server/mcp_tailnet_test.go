@@ -1,6 +1,8 @@
 package server
 
 import (
+	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -20,7 +22,7 @@ import (
 
 func tailnetMCPInitialize(
 	t *testing.T, url string, decorate func(*http.Request),
-) *http.Response {
+) int {
 	t.Helper()
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url+"/mcp", strings.NewReader(
 		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{`+
@@ -35,8 +37,8 @@ func tailnetMCPInitialize(
 	}
 	response, err := http.DefaultClient.Do(request)
 	require.NoError(t, err)
-	t.Cleanup(func() { response.Body.Close() })
-	return response
+	defer response.Body.Close()
+	return response.StatusCode
 }
 
 // newTailnetMCPTestServer serves the main listener on loopback with a public
@@ -64,7 +66,7 @@ func newMainMCPTestServer(
 	publicHost := "forge.example.ts.net:" + bind.Port
 	srv := New(dbtest.Open(t), nil, nil, "/", &config.Config{
 		Host: "127.0.0.1", Port: port, AllowedHosts: []string{publicHost},
-	}, ServerOptions{DaemonAccess: access})
+	}, ServerOptions{DaemonAccess: access, MCPURL: "http://127.0.0.1:" + bind.Port + "/mcp"})
 	if withMCP {
 		mcp, err := mcpserver.New(mcpserver.Options{Backend: srv.MCPBackend(), Version: "test"})
 		require.NoError(t, err)
@@ -100,7 +102,7 @@ func TestTailnetMCPAcceptsAllowedTailscaleServeUserWithoutBearer(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			response := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
+			status := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
 				request.Host = publicHost
 				if test.login != "" {
 					request.Header.Set("Tailscale-User-Login", test.login)
@@ -112,7 +114,7 @@ func TestTailnetMCPAcceptsAllowedTailscaleServeUserWithoutBearer(t *testing.T) {
 					request.Header.Set("Origin", test.origin)
 				}
 			})
-			assert.Equal(t, test.expected, response.StatusCode)
+			assert.Equal(t, test.expected, status)
 		})
 	}
 }
@@ -126,11 +128,11 @@ func TestTailnetMCPRequiresTailscaleIdentityMode(t *testing.T) {
 	t.Cleanup(func() { _ = mcp.Close() })
 	srv.SetTailnetMCPHandler(mcp.TailnetHTTPHandler())
 
-	response := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
+	status := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
 		request.Header.Set("Tailscale-User-Login", "user@example.com")
 	})
 
-	assert.Equal(t, http.StatusUnauthorized, response.StatusCode)
+	assert.Equal(t, http.StatusUnauthorized, status)
 }
 
 func TestMainListenerMCPAcceptsDaemonBearer(t *testing.T) {
@@ -156,7 +158,7 @@ func TestMainListenerMCPAcceptsDaemonBearer(t *testing.T) {
 			}
 			for _, test := range tests {
 				t.Run(test.name, func(t *testing.T) {
-					response := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
+					status := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
 						request.Host = publicHost
 						if test.header != "" {
 							request.Header.Set("Authorization", test.header)
@@ -165,7 +167,7 @@ func TestMainListenerMCPAcceptsDaemonBearer(t *testing.T) {
 							request.Header.Set("Origin", test.origin)
 						}
 					})
-					assert.Equal(t, test.expected, response.StatusCode)
+					assert.Equal(t, test.expected, status)
 				})
 			}
 		})
@@ -175,23 +177,23 @@ func TestMainListenerMCPAcceptsDaemonBearer(t *testing.T) {
 func TestMainListenerMCPRejectsBearerWhenDaemonTokenEmpty(t *testing.T) {
 	ts, publicHost := newMainMCPTestServer(t, authapi.DaemonAccessOptions{}, true)
 
-	response := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
+	status := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
 		request.Host = publicHost
 		request.Header.Set("Authorization", "Bearer ")
 	})
 
-	assert.Equal(t, http.StatusUnauthorized, response.StatusCode)
+	assert.Equal(t, http.StatusUnauthorized, status)
 }
 
 func TestMainListenerMCPRejectsDisallowedHostBeforeBearer(t *testing.T) {
 	ts, _ := newMainMCPTestServer(t, authapi.DaemonAccessOptions{Token: "local-secret"}, true)
 
-	response := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
+	status := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
 		request.Host = "rebound.example:80"
 		request.Header.Set("Authorization", "Bearer local-secret")
 	})
 
-	assert.Equal(t, http.StatusForbidden, response.StatusCode)
+	assert.Equal(t, http.StatusForbidden, status)
 }
 
 func TestMainListenerMCPAcceptsDaemonBearerUnderBasePath(t *testing.T) {
@@ -216,19 +218,19 @@ func TestMainListenerMCPAcceptsDaemonBearerUnderBasePath(t *testing.T) {
 	})
 	rejected := tailnetMCPInitialize(t, ts.URL+"/forge", nil)
 
-	assert.Equal(t, http.StatusOK, accepted.StatusCode)
-	assert.Equal(t, http.StatusUnauthorized, rejected.StatusCode)
+	assert.Equal(t, http.StatusOK, accepted)
+	assert.Equal(t, http.StatusUnauthorized, rejected)
 }
 
 func TestMainListenerMCPWithoutHandlerReturnsNotFound(t *testing.T) {
 	ts, publicHost := newMainMCPTestServer(t, authapi.DaemonAccessOptions{Token: "local-secret"}, false)
 
-	response := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
+	status := tailnetMCPInitialize(t, ts.URL, func(request *http.Request) {
 		request.Host = publicHost
 		request.Header.Set("Authorization", "Bearer local-secret")
 	})
 
-	assert.Equal(t, http.StatusNotFound, response.StatusCode)
+	assert.Equal(t, http.StatusNotFound, status)
 }
 
 func newSharedPortMCPTestServer(
@@ -280,7 +282,7 @@ func TestMainListenerMCPAppliesCompanionPolicyWhenSharingPort(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			response := tailnetMCPInitialize(t, ts.URL+"/forge", func(request *http.Request) {
+			status := tailnetMCPInitialize(t, ts.URL+"/forge", func(request *http.Request) {
 				if test.host != "" {
 					request.Host = test.host
 				}
@@ -288,7 +290,7 @@ func TestMainListenerMCPAppliesCompanionPolicyWhenSharingPort(t *testing.T) {
 					request.Header.Set(name, value)
 				}
 			})
-			assert.Equal(t, test.expected, response.StatusCode)
+			assert.Equal(t, test.expected, status)
 		})
 	}
 }
@@ -299,7 +301,64 @@ func TestMainListenerSharedMCPWorksWithTrustedReverseProxy(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	ts, _, _ := newSharedPortMCPTestServer(t, true)
 
-	response := tailnetMCPInitialize(t, ts.URL+"/forge", nil)
+	status := tailnetMCPInitialize(t, ts.URL+"/forge", nil)
 
-	assert.Equal(t, http.StatusOK, response.StatusCode)
+	assert.Equal(t, http.StatusOK, status)
+}
+
+func TestDaemonPingAdvertisesMCPOnTheCallersOrigin(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	withMCP, publicHost := newTailnetMCPTestServer(t)
+	withoutMCP, withoutMCPHost := newMainMCPTestServer(t, authapi.DaemonAccessOptions{
+		Token: "local-secret", RequireAPIAuth: true,
+		TailscaleServeEnabled: true,
+		TailscaleServeUsers:   []string{"user@example.com"},
+	}, false)
+	_, loopbackPort, err := net.SplitHostPort(withMCP.Listener.Addr().String())
+	require.NoError(t, err)
+
+	tests := []struct {
+		name     string
+		server   *httptest.Server
+		host     string
+		proto    string
+		expected string
+	}{
+		{
+			name: "Tailscale Serve", server: withMCP, host: publicHost, proto: "https",
+			expected: "https://" + publicHost + "/mcp",
+		},
+		{
+			name: "plain HTTP tailnet host", server: withMCP, host: publicHost,
+			expected: "http://" + publicHost + "/mcp",
+		},
+		{
+			name: "loopback caller", server: withMCP, host: "127.0.0.1:" + loopbackPort,
+			expected: "http://127.0.0.1:" + loopbackPort + "/mcp",
+		},
+		{
+			name: "main listener without MCP", server: withoutMCP, host: withoutMCPHost, proto: "https",
+			expected: "http://127.0.0.1:" + strings.TrimPrefix(withoutMCPHost, "forge.example.ts.net:") + "/mcp",
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, test.server.URL+"/api/ping", nil)
+			require.NoError(t, err)
+			request.Host = test.host
+			request.Header.Set("Authorization", "Bearer local-secret")
+			if test.proto != "" {
+				request.Header.Set("X-Forwarded-Proto", test.proto)
+			}
+			response, err := http.DefaultClient.Do(request)
+			require.NoError(t, err)
+			defer response.Body.Close()
+			require.Equal(t, http.StatusOK, response.StatusCode)
+			var ping struct {
+				MCPURL string `json:"mcp_url"`
+			}
+			require.NoError(t, json.NewDecoder(response.Body).Decode(&ping))
+			assert.Equal(t, test.expected, ping.MCPURL)
+		})
+	}
 }

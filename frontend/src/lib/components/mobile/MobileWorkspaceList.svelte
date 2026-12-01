@@ -1,7 +1,9 @@
 <script lang="ts">
+  import RepoPrivateIcon from "../shared/RepoPrivateIcon.svelte";
+  import { workspaceAuthorOptions, workspaceMatchesAuthor } from "../terminal/workspace-author-filter.js";
   import QuerySearchInput from "../shared/QuerySearchInput.svelte";
   import MobileNavMenu from "./MobileNavMenu.svelte";
-  import { copyToClipboard, DiffStats, formatRelativeTime, formatTimestamp, Modal, Spinner, StatusDot, Toggle, type StatusDotStatus } from "@kenn-io/kit-ui";
+  import { copyToClipboard, DiffStats, formatRelativeTime, formatTimestamp, Modal, overlayScrollbars, Spinner, StatusDot, Toggle, Typeahead, type StatusDotStatus } from "@kenn-io/kit-ui";
   import { buildCanonicalProviderItemURL } from "../../utils/item-reference.js";
   import MoreHorizontalIcon from "@lucide/svelte/icons/ellipsis";
   import PlusIcon from "@lucide/svelte/icons/plus";
@@ -24,12 +26,10 @@
   import { openNewWorkspaceDialog } from "../../stores/new-workspace.svelte.js";
   import { showFlash } from "../../stores/flash.svelte.js";
   import { pushModalFrame } from "../../stores/keyboard/modal-stack.svelte.js";
-  import { notifyWorkspaceDeleted } from "../../stores/workspace-host.svelte.js";
   import ConfirmDialog from "../shared/ConfirmDialog.svelte";
   import {
     WorkspaceListWorkflow,
     makeWorkspaceRefreshHub,
-    removeWorkspaceListEntry,
     workspaceListLifecycle,
     type WorkspaceListSnapshot,
   } from "../terminal/workspace-list-workflow.js";
@@ -58,9 +58,12 @@
     sortMobileWorkspaces,
     workspaceMatchesMobileSearch,
   } from "./mobile-workspace-list.js";
+  import { deleteMobileWorkspace } from "./mobile-workspace-delete.js";
+  import { workspaceItemAccent, workspaceItemState } from "../terminal/workspace-item-state.js";
   import { repositoryKeyFromWire } from "../../api/repository-key.js";
 
   type HostSummary = GeneratedHostSummary;
+  type WorkspaceAction = "push" | "pull" | "refresh" | "reveal" | "delete";
 
   interface Props {
     onOpen: (workspaceId: string, hostKey?: string) => void;
@@ -79,22 +82,26 @@
   let fleetError = $state<string | null>(null);
   let listStatus = $state<"loading" | "retrying" | "loaded">("loading");
   let searchQuery = $state("");
+  let author = $state("");
   let sortMode = $state<WorkspaceListSort>(loadWorkspaceListSort());
   let displayOptions = $state<WorkspaceListDisplayOptions>(loadWorkspaceListDisplayOptions());
   let viewOpen = $state(false);
   let actionsWorkspace = $state<WorkspaceListItem | null>(null);
   let deleteWorkspace = $state<WorkspaceListItem | null>(null);
   let deleteForce = $state(false);
-  let actionBusy = $state<string | null>(null);
+  // The action running in each busy row, so one row's work never blocks another's.
+  let busyActions = $state.raw<ReadonlyMap<string, WorkspaceAction>>(new Map());
 
+  const authorOptions = $derived(workspaceAuthorOptions(workspaces));
   const filtered = $derived(
-    workspaces.filter((workspace) => workspaceMatchesMobileSearch(workspace, searchQuery)),
+    workspaces.filter((workspace) => workspaceMatchesAuthor(workspace, author) && workspaceMatchesMobileSearch(workspace, searchQuery)),
   );
   const groups = $derived(groupMobileWorkspaces(filtered, displayOptions.showOrgNames));
   const flat = $derived(
     sortMode === "repo" ? [] : sortMobileWorkspaces(filtered, sortMode),
   );
   const viewBadgeCount = $derived(
+    Number(Boolean(author)) + Number(Boolean(searchQuery.trim())) +
     Number(sortMode !== defaultWorkspaceListSort) +
       Number(displayOptions.showOrgNames !== defaultWorkspaceListDisplayOptions.showOrgNames) +
       Number(displayOptions.showDiffStats !== defaultWorkspaceListDisplayOptions.showDiffStats),
@@ -193,7 +200,26 @@
     saveWorkspaceListDisplayOptions(displayOptions);
   }
 
+  function rowKey(workspace: WorkspaceListItem): string {
+    return `${workspace.fleet_host_key ?? "local"}:${workspace.id}`;
+  }
+
+  function rowBusy(workspace: WorkspaceListItem): boolean {
+    return busyActions.has(rowKey(workspace));
+  }
+
+  function claimRow(workspace: WorkspaceListItem, action: WorkspaceAction): void {
+    busyActions = new Map(busyActions).set(rowKey(workspace), action);
+  }
+
+  function releaseRow(workspace: WorkspaceListItem): void {
+    const next = new Map(busyActions);
+    next.delete(rowKey(workspace));
+    busyActions = next;
+  }
+
   function status(workspace: WorkspaceListItem): StatusDotStatus {
+    if (busyActions.get(rowKey(workspace)) === "delete") return "working";
     if (workspaceMerging(workspace)) return "working";
     if (workspace.agent_state === "working" || workspace.tmux_working || workspace.status === "creating") {
       return "working";
@@ -205,6 +231,7 @@
   }
 
   function statusLabel(workspace: WorkspaceListItem): string {
+    if (busyActions.get(rowKey(workspace)) === "delete") return "Deleting workspace";
     if (workspaceMerging(workspace)) return "Merging";
     if (workspace.agent_state === "approval") return "Agent waiting for approval";
     if (workspace.agent_state === "input") return "Agent waiting for input";
@@ -255,16 +282,7 @@
   }
 
   function itemAccent(workspace: WorkspaceListItem): string {
-    if (mobileWorkspaceLinkedItem(workspace)?.itemType === "issue") {
-      return workspace.mr_state === "closed" ? "var(--accent-red)" : "var(--accent-blue)";
-    }
-    // An issue workspace's mr_state describes the issue, not its associated
-    // PR, so the PR's lifecycle is unknown here.
-    if (workspace.item_type === "issue") return "var(--text-muted)";
-    if (workspace.mr_state === "merged") return "var(--accent-purple)";
-    if (workspace.mr_state === "closed") return "var(--accent-red)";
-    if (workspace.mr_is_draft) return "var(--accent-amber)";
-    return "var(--accent-green)";
+    return workspaceItemAccent[workspaceItemState(workspace, mobileWorkspaceLinkedItem(workspace)?.itemType ?? "pr")];
   }
 
   function providerItemURL(workspace: WorkspaceListItem): string | null {
@@ -302,10 +320,10 @@
 
   function runWorkspaceAction(
     workspace: WorkspaceListItem,
-    action: "push" | "pull" | "refresh" | "reveal",
+    action: Exclude<WorkspaceAction, "delete">,
   ): void {
-    if (actionBusy || workspaceActionsDisabled(workspace)) return;
-    actionBusy = `${workspace.fleet_host_key ?? "local"}:${workspace.id}:${action}`;
+    if (rowBusy(workspace) || workspaceActionsDisabled(workspace)) return;
+    claimRow(workspace, action);
     const hostKey = workspace.fleet_host_key;
     const command = hostKey
       ? executeOpaqueGeneratedApiRequest<unknown>(`${action} mobile Fleet workspace`, (client, signal) => {
@@ -331,8 +349,8 @@
         Effect.tap(() => Effect.sync(refreshWorkspaces.request)),
         Effect.ensuring(
           Effect.sync(() => {
-            actionBusy = null;
-            actionsWorkspace = null;
+            releaseRow(workspace);
+            if (actionsWorkspace && rowKey(actionsWorkspace) === rowKey(workspace)) actionsWorkspace = null;
           }),
         ),
       ),
@@ -344,56 +362,27 @@
     );
   }
 
+  // The confirmation closes as soon as the delete starts so other rows stay
+  // usable; the row shows that it is deleting until the server answers.
   function confirmDelete(): void {
     const workspace = deleteWorkspace;
-    if (!workspace || actionBusy || !workspaceOperationAvailable(workspace, "workspaceWrite")) return;
+    if (!workspace || rowBusy(workspace) || !workspaceOperationAvailable(workspace, "workspaceWrite")) return;
     const force = deleteForce;
-    actionBusy = `${workspace.fleet_host_key ?? "local"}:${workspace.id}:delete`;
+    claimRow(workspace, "delete");
+    closeDeleteConfirmation();
     const hostKey = workspace.fleet_host_key;
-    const command = hostKey
-      ? executeOpaqueGeneratedApiRequest<unknown>("delete mobile Fleet workspace", (client, signal) =>
-          (hostKey.startsWith("devbox:") ? client.DevboxesService.deleteDevboxWorkspace({ connectionId: hostKey.slice(7),  id: workspace.id },
-            force ? { force: true } : undefined,
-            { signal },
-          ) : client.FleetService.deleteFleetWorkspace(
-            { hostKey, id: workspace.id },
-            force ? { force: true } : undefined,
-            { signal },
-          )),
-        ).pipe(Effect.asVoid)
-      : executeGeneratedApiRequest("delete mobile workspace", (client, signal) =>
-          client.WorkspacesService.deleteWorkspace(
-            { id: workspace.id },
-            force ? { force: true } : undefined,
-            { signal },
-          ),
-        ).pipe(Effect.asVoid);
     appRuntime.runCommand(
-      command.pipe(
-        Effect.tap(() => removeWorkspaceListEntry(workspace.id, hostKey)),
+      deleteMobileWorkspace(workspace, force).pipe(
         Effect.tap(() =>
           Effect.sync(() => {
-            notifyWorkspaceDeleted(workspace.id, hostKey, {
-              provider: workspace.repo?.provider ?? "",
-              platformHost: workspace.platform_host,
-              owner: workspace.repo_owner,
-              name: workspace.repo_name,
-              repoPath: workspace.repo?.repo_path ?? `${workspace.repo_owner}/${workspace.repo_name}`,
-              number: workspace.item_number,
-              itemType: workspace.item_type,
-            });
             workspaces = workspaces.filter(
               (candidate) => candidate.id !== workspace.id || candidate.fleet_host_key !== hostKey,
             );
-            deleteWorkspace = null;
-            deleteForce = false;
             refreshWorkspaces.request();
           }),
         ),
         Effect.ensuring(
-          Effect.sync(() => {
-            actionBusy = null;
-          }),
+          Effect.sync(() => releaseRow(workspace)),
         ),
       ),
       {
@@ -401,14 +390,17 @@
         safeContext: { workspaceId: workspace.id, remote: Boolean(hostKey) },
         onFailure: (failure) => {
           const problem = failure instanceof ApiProblemError ? failure.problem : undefined;
-          if (!force && problem?.code === ProblemCodes.worktreeDirty) {
+          // Offer force only when no other confirmation is open, so a late
+          // refusal never swaps the workspace a pending confirmation names.
+          if (!force && problem?.code === ProblemCodes.worktreeDirty && deleteWorkspace === null) {
             deleteWorkspace = workspace;
             deleteForce = true;
             return;
           }
-          deleteWorkspace = null;
-          deleteForce = false;
-          showFlash(failureMessage(failure, "Delete failed."), { tone: "danger" });
+          showFlash(
+            `${mobileWorkspaceDisplayName(workspace)}: ${failureMessage(failure, "Delete failed.")}`,
+            { tone: "danger" },
+          );
         },
       },
     );
@@ -432,7 +424,7 @@
       !workspaceOperationAvailable(workspace, "workspaceWrite");
   }
 
-  function runSheetAction(action: "push" | "pull" | "refresh" | "reveal"): void {
+  function runSheetAction(action: Exclude<WorkspaceAction, "delete">): void {
     if (actionsWorkspace) runWorkspaceAction(actionsWorkspace, action);
   }
 
@@ -455,7 +447,6 @@
   }
 
   function closeDeleteConfirmation(): void {
-    if (actionBusy?.endsWith(":delete")) return;
     deleteWorkspace = null;
     deleteForce = false;
   }
@@ -502,10 +493,10 @@
       <button
         class="mobile-workspace-list__view"
         type="button"
-        aria-label="View workspace options"
+        aria-label="Workspace filters"
         onclick={() => (viewOpen = true)}
       >
-        View
+        Filters
         {#if viewBadgeCount > 0}<span>{viewBadgeCount}</span>{/if}
       </button>
       <button
@@ -539,7 +530,7 @@
     </div>
   {/if}
 
-  <div class="mobile-workspace-list__scroll">
+  <div class="mobile-workspace-list__scroll" {@attach overlayScrollbars({ axis: "y" })}>
     {#if listStatus !== "loaded" && workspaces.length === 0}
       <div class="mobile-workspace-list__state">
         <Spinner size={18} />
@@ -547,13 +538,12 @@
       </div>
     {:else if filtered.length === 0}
       <div class="mobile-workspace-list__state">
-        <strong>{searchQuery.trim() ? "No matching workspaces" : "No workspaces yet"}</strong>
-        <span>{searchQuery.trim() ? "Try a repository, branch, title, or item number." : "Create one to start a terminal session."}</span>
+        <strong>{searchQuery.trim() || author ? "No matching workspaces" : "No workspaces yet"}</strong>
       </div>
     {:else if sortMode === "repo"}
       {#each groups as group (group.key)}
         <section class="mobile-workspace-group">
-          <h2>{group.label}<span>{group.items.length}</span></h2>
+          <h2><span>{group.label}<RepoPrivateIcon isPrivate={group.items[0]?.repo?.private} /></span><span class="mobile-workspace-group__count">{group.items.length}</span></h2>
           {#each group.items as workspace (`${workspace.fleet_host_key ?? "local"}:${workspace.id}`)}
             {@render workspaceRow(workspace, false)}
           {/each}
@@ -596,7 +586,7 @@
       <span class="mobile-workspace-row__meta">
         {#if workspace.fleet_host_key}<em>{workspace.fleet_host_key}</em>{/if}
         {#if showRepository}
-          <span>{displayOptions.showOrgNames ? `${workspace.repo_owner}/${workspace.repo_name}` : workspace.repo_name}</span>
+          <span>{displayOptions.showOrgNames ? `${workspace.repo_owner}/${workspace.repo_name}` : workspace.repo_name}<RepoPrivateIcon isPrivate={workspace.repo?.private} /></span>
         {/if}
         <code>{workspace.git_head_ref.replace(/^refs\/heads\//, "")}</code>
         {#if displayOptions.showDiffStats && workspace.mr_additions !== null && workspace.mr_additions !== undefined}
@@ -640,18 +630,32 @@
 
 {#if viewOpen}
   <Modal
-    title="View workspaces"
-    ariaLabel="View workspace options"
-    closeLabel="Close View options"
+    title="Workspace filters"
+    ariaLabel="Workspace filters"
+    closeLabel="Close filters"
     width="min(100%, 38rem)"
     maxWidth="100%"
     onclose={() => (viewOpen = false)}
   >
     <div class="mobile-sheet-content">
       <fieldset>
+        <legend>Author</legend>
+        <Typeahead
+          options={authorOptions}
+          value={author}
+          fallbackLabel={author || "Anyone"}
+          placeholder="Filter authors"
+          title="Filter by PR or issue author"
+          allowClear
+          clearLabel="Anyone"
+          onselect={(value) => { author = value; }}
+        />
+      </fieldset>
+      <fieldset>
         <legend>Sort and group</legend>
         {#each workspaceListSortOptions as option (option.value)}
           <label>
+            <!-- kit-ui-check-ignore: each sort option has a title and a description, which RadioGroup cannot show -->
             <input type="radio" name="workspace-sort" value={option.value} checked={sortMode === option.value} onchange={() => setSort(option.value)} />
             <span><strong>{option.value === "activity" ? "Terminal activity" : option.label}</strong><small>{option.description}</small></span>
           </label>
@@ -665,6 +669,15 @@
           <span><strong>Show PR diff stats</strong><small>Show additions and deletions on linked pull requests.</small></span>
         </Toggle>
       </div>
+      {#if viewBadgeCount > 0}
+        <button type="button" onclick={() => {
+          author = "";
+          searchQuery = "";
+          setSort(defaultWorkspaceListSort);
+          displayOptions = { ...defaultWorkspaceListDisplayOptions };
+          saveWorkspaceListDisplayOptions(displayOptions);
+        }}>Reset filters</button>
+      {/if}
     </div>
   </Modal>
 {/if}
@@ -682,11 +695,11 @@
     <div class="mobile-sheet-content mobile-sheet--actions">
       <small class="mobile-sheet__branch">{actionsWorkspace.git_head_ref}</small>
       <div class="mobile-sheet__action-list">
-        {#if canPush(actionsWorkspace)}<button type="button" disabled={actionBusy !== null || workspaceActionsDisabled(actionsWorkspace)} onclick={() => runSheetAction("push")}>Push branch</button>{/if}
-        {#if canPull(actionsWorkspace)}<button type="button" disabled={actionBusy !== null || workspaceActionsDisabled(actionsWorkspace)} onclick={() => runSheetAction("pull")}>Pull remote changes</button>{/if}
-        <button type="button" disabled={actionBusy !== null || workspaceActionsDisabled(actionsWorkspace)} onclick={() => runSheetAction("refresh")}>Refresh workspace</button>
+        {#if canPush(actionsWorkspace)}<button type="button" disabled={rowBusy(actionsWorkspace) || workspaceActionsDisabled(actionsWorkspace)} onclick={() => runSheetAction("push")}>Push branch</button>{/if}
+        {#if canPull(actionsWorkspace)}<button type="button" disabled={rowBusy(actionsWorkspace) || workspaceActionsDisabled(actionsWorkspace)} onclick={() => runSheetAction("pull")}>Pull remote changes</button>{/if}
+        <button type="button" disabled={rowBusy(actionsWorkspace) || workspaceActionsDisabled(actionsWorkspace)} onclick={() => runSheetAction("refresh")}>Refresh workspace</button>
         {#if !actionsWorkspace.fleet_host_key?.startsWith("devbox:")}
-          <button type="button" disabled={actionBusy !== null || workspaceActionsDisabled(actionsWorkspace)} onclick={() => runSheetAction("reveal")}>Reveal worktree</button>
+          <button type="button" disabled={rowBusy(actionsWorkspace) || workspaceActionsDisabled(actionsWorkspace)} onclick={() => runSheetAction("reveal")}>Reveal worktree</button>
         {/if}
         <button type="button" onclick={() => copySheetValue("branch")}>Copy branch name</button>
         <button type="button" onclick={() => copySheetValue("path")}>Copy worktree path</button>
@@ -694,9 +707,9 @@
           <button type="button" onclick={() => openSheetProviderItem(itemURL)}>Open item on provider</button>
           <button type="button" onclick={() => copyText(itemURL, "Copied item URL.")}>Copy item URL</button>
         {/if}
-        <button class="danger" type="button" disabled={actionBusy !== null || !workspaceOperationAvailable(actionsWorkspace, "workspaceWrite") || actionsWorkspace.status === "deleting"} onclick={() => promptSheetDelete(false)}>{actionsWorkspace.status === "deletion_failed" ? "Retry deletion…" : "Delete workspace…"}</button>
+        <button class="danger" type="button" disabled={rowBusy(actionsWorkspace) || !workspaceOperationAvailable(actionsWorkspace, "workspaceWrite") || actionsWorkspace.status === "deleting"} onclick={() => promptSheetDelete(false)}>{actionsWorkspace.status === "deletion_failed" ? "Retry deletion…" : "Delete workspace…"}</button>
         {#if actionsWorkspace.status === "deletion_failed"}
-          <button class="danger" type="button" disabled={actionBusy !== null || !workspaceOperationAvailable(actionsWorkspace, "workspaceWrite")} onclick={() => promptSheetDelete(true)}>Force delete workspace…</button>
+          <button class="danger" type="button" disabled={rowBusy(actionsWorkspace) || !workspaceOperationAvailable(actionsWorkspace, "workspaceWrite")} onclick={() => promptSheetDelete(true)}>Force delete workspace…</button>
         {/if}
       </div>
     </div>
@@ -711,8 +724,6 @@
     ? "This discards uncommitted changes and removes the managed worktree and runtime sessions."
     : deleteWorkspace?.error_message ?? "This removes its managed worktree and runtime sessions."}
   confirmLabel={deleteForce ? "Force delete workspace" : deleteWorkspace?.status === "deletion_failed" ? "Retry deletion" : "Delete workspace"}
-  pendingLabel="Deleting…"
-  busy={actionBusy?.endsWith(":delete") ?? false}
   tone="danger"
   frameId="mobile-workspace-delete"
   onCancel={closeDeleteConfirmation}
@@ -733,7 +744,7 @@
   .mobile-workspace-list__state { min-height: 12rem; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 0.5rem; padding: 2rem; color: var(--text-muted); text-align: center; font-size: var(--font-size-md); }
   .mobile-workspace-list__state strong { color: var(--text-primary); }
   .mobile-workspace-group h2 { min-height: 2.5rem; display: flex; align-items: center; justify-content: space-between; margin: 0; padding: 0.5rem 0.875rem; color: var(--text-muted); border-bottom: thin solid var(--border-muted); background: var(--bg-inset); font-size: var(--font-size-sm); font-weight: 700; letter-spacing: var(--letter-spacing-label, 0.055em); text-transform: var(--label-transform, uppercase); }
-  .mobile-workspace-group h2 span { font-family: var(--font-mono); font-weight: 500; }
+  .mobile-workspace-group__count { font-family: var(--font-mono); font-weight: 500; }
   .mobile-workspace-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: stretch; border-bottom: thin solid var(--border-default); background: var(--bg-surface); }
   .mobile-workspace-row:focus-within { box-shadow: inset 0 0 0 1px var(--accent-blue); }
   .mobile-workspace-row button { border: 0; color: inherit; background: transparent; font: inherit; }

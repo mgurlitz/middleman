@@ -7,9 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
+	"slices"
 	"strings"
-	"testing"
 	"time"
 
 	"go.kenn.io/forge/internal/db"
@@ -22,19 +21,59 @@ const (
 	envPrefix            = "KENN_FORGE"
 	InstallIDMetadataKey = "telemetry.install_id"
 	installedAtKey       = "telemetry.install_created_at"
-	postHogAPIKey        = "phc_AzHd9YvuHR7M5poKzC6eW654d3SgKyBdoQPuwkWhimUf"
 	postHogEndpoint      = "https://us.i.posthog.com"
 )
 
 // HeartbeatInterval is how often a running daemon reports daemon_active.
 const HeartbeatInterval = 24 * time.Hour
 
+const (
+	repoCount0To5    = "0-5"
+	repoCount6To20   = "6-20"
+	repoCount21To100 = "21-100"
+	repoCountOver100 = "over-100"
+)
+
+// RepoCountBucket groups tracked repository counts into fixed telemetry ranges.
+func RepoCountBucket(count int) string {
+	switch {
+	case count <= 5:
+		return repoCount0To5
+	case count <= 20:
+		return repoCount6To20
+	case count <= 100:
+		return repoCount21To100
+	default:
+		return repoCountOver100
+	}
+}
+
 var ErrUnsupportedEvent = errors.New("unsupported telemetry event")
+
+const (
+	SyncSourceMergeRequests = "merge_requests"
+	SyncSourceIssues        = "issues"
+	SyncSourceChecks        = "checks"
+	SyncReasonRateLimited   = "rate_limited"
+	SyncReasonAuth          = "auth"
+	SyncReasonNotFound      = "not_found"
+	SyncReasonOther         = "other"
+)
+
+var syncSources = []string{SyncSourceMergeRequests, SyncSourceIssues, SyncSourceChecks}
+
+// SyncSources returns the sources reported by full sync passes.
+func SyncSources() []string { return slices.Clone(syncSources) }
+
+var syncReasons = []string{SyncReasonRateLimited, SyncReasonAuth, SyncReasonNotFound, SyncReasonOther}
+
+// SyncReasons returns failure reasons in descending priority order.
+func SyncReasons() []string { return slices.Clone(syncReasons) }
 
 var screenNames = []string{
 	"activity", "actions", "repos", "repo-browser", "pulls", "issues", "docs",
 	"workspaces", "terminal", "workspace-item", "settings", "project-intake",
-	"design-system", "onboarding",
+	"design-system", "onboarding", "worklists", "queues",
 }
 
 var screenFilter = posthog.AllowStringValues(screenNames...)
@@ -45,7 +84,47 @@ func SessionDuration(value any) (any, bool) {
 	return durationFilter(value)
 }
 
+var requiredProperties = map[string]map[string]bool{
+	"sync_failed":      {"sync_source": true, "reason": true},
+	"search_empty":     {"surface": true},
+	"error_shown":      {"surface": true, "kind": true},
+	"screen_viewed":    {"screen": true},
+	"session_ended":    {"duration_bucket": true},
+	"pr_viewed":        {"provider": true, "surface": true},
+	"workspace_opened": {"item_type": true, "surface": true},
+}
+
+func stringValuesOrOther(values ...string) posthog.PropertyFilter {
+	filter := posthog.AllowStringValues(values...)
+	return func(value any) (any, bool) {
+		if allowed, ok := filter(value); ok {
+			return allowed, true
+		}
+		return "other", true
+	}
+}
+
 var allowedEvents = map[string]map[string]posthog.PropertyFilter{
+	"search_empty": {
+		"surface": posthog.AllowStringValues("web"),
+	},
+	"error_shown": {
+		"surface": posthog.AllowStringValues("web"),
+		"kind":    stringValuesOrOther("pr_viewed", "workspace_opened"),
+	},
+	"sync_failed": {
+		"sync_source": posthog.AllowStringValues(syncSources...),
+		"reason":      stringValuesOrOther(syncReasons...),
+	},
+	"setup_finished": {},
+	"pr_viewed": {
+		"provider": posthog.AllowStringValues("github", "gitlab", "forgejo", "gitea", "bitbucket"),
+		"surface":  posthog.AllowStringValues("web"),
+	},
+	"workspace_opened": {
+		"item_type": posthog.AllowStringValues("pull_request", "issue", "kata_task", "adhoc"),
+		"surface":   posthog.AllowStringValues("web"),
+	},
 	"screen_viewed": {
 		"screen":  screenFilter,
 		"surface": posthog.AllowStringValues("web"),
@@ -58,7 +137,7 @@ var allowedEvents = map[string]map[string]posthog.PropertyFilter{
 		"duration_bucket": durationFilter,
 	},
 	"daemon_active": {
-		"repo_count": posthog.AllowNumber,
+		"repo_count": posthog.AllowStringValues(repoCount0To5, repoCount6To20, repoCount21To100, repoCountOver100),
 	},
 }
 
@@ -86,19 +165,10 @@ var newKitReporter = func(opts posthog.Options, options ...posthog.Option) (Clie
 	return posthog.NewReporter(opts, options...)
 }
 
-// EnabledFromEnv requires explicit opt-in and preserves kit's process and
-// environment opt-outs. Either opt-out overrides an opt-in.
+// EnabledFromEnv requires recorded consent or TELEMETRY_ENABLED=1. Setting
+// TELEMETRY_ENABLED=0 or KENN_FORGE_TELEMETRY_ENABLED=0 vetoes reporting.
 func EnabledFromEnv() bool {
-	optedIn := func(name string) bool {
-		switch strings.ToLower(strings.TrimSpace(os.Getenv(name))) {
-		case "1", "true", "yes", "on":
-			return true
-		default:
-			return false
-		}
-	}
-	return posthog.EnabledFromEnv(envPrefix) &&
-		(optedIn(EnabledEnv) || optedIn(posthog.PrefixedEnabledEnv(envPrefix)))
+	return posthog.EnabledFromEnv(envPrefix)
 }
 
 func EventAllowed(event string) bool {
@@ -111,14 +181,12 @@ func UIEventAllowed(event string) bool {
 	return EventAllowed(event) && sourceForEvent(strings.TrimSpace(event)) == "backend"
 }
 
+// NewReporter reports to PostHog only when release builds set the project
+// key at link time; other builds get a reporter that sends nothing.
 func NewReporter(opts Options) (*Reporter, error) {
-	if testing.Testing() {
-		return DisabledReporter(), nil
-	}
 	return newReporter(opts, time.Now())
 }
 
-// newReporter is NewReporter without the go test guard.
 func newReporter(opts Options, now time.Time) (*Reporter, error) {
 	if !enabledInBuild() || !EnabledFromEnv() {
 		return DisabledReporter(), nil
@@ -136,7 +204,7 @@ func newReporter(opts Options, now time.Time) (*Reporter, error) {
 	}
 
 	base := posthog.Options{
-		APIKey:      postHogAPIKey,
+		Logger:      slog.New(slog.DiscardHandler),
 		Endpoint:    postHogEndpoint,
 		Application: applicationSlug,
 		EnvPrefix:   envPrefix,
@@ -153,7 +221,11 @@ func newReporter(opts Options, now time.Time) (*Reporter, error) {
 	}
 	backendOpts := base
 	backendOpts.Source = "backend"
-	backendOptions := append(kitAllowedEvents("backend"), posthog.WithDailyEvent("screen_viewed", "screen", posthog.NewDailyClaims(opts.DailyClaimsPath)))
+	claims := posthog.NewDailyClaims(opts.DailyClaimsPath)
+	backendOptions := append(kitAllowedEvents("backend"),
+		posthog.WithDailyEvent("screen_viewed", "screen", claims),
+		posthog.WithDailyEvent("pr_viewed", "provider", claims),
+		posthog.WithDailyEvent("workspace_opened", "item_type", claims))
 	backend, err := newKitReporter(backendOpts, backendOptions...)
 	if err != nil {
 		return nil, errors.Join(err, daemon.Close())
@@ -170,7 +242,7 @@ func kitAllowedEvents(source string) []posthog.Option {
 		}
 		allowed := make([]posthog.AllowedProperty, 0, len(properties))
 		for name, filter := range properties {
-			if name == "screen" || name == "duration_bucket" {
+			if requiredProperties[event][name] {
 				allowed = append(allowed, posthog.RequireProperty(name, filter))
 			} else {
 				allowed = append(allowed, posthog.AllowProperty(name, filter))
@@ -232,7 +304,7 @@ func (r *Reporter) Report(ctx context.Context, event string, properties map[stri
 }
 
 func sourceForEvent(event string) string {
-	if event == "daemon_active" {
+	if event == "daemon_active" || event == "sync_failed" || event == "setup_finished" {
 		return "daemon"
 	}
 	return "backend"

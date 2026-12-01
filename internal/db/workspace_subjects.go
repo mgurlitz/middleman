@@ -6,6 +6,11 @@ import (
 	"fmt"
 )
 
+const workspaceSubjectKeysSQL = `SELECT CAST(json_extract(value, '$.repo_id') AS INTEGER),
+	json_extract(value, '$.item_type'),
+	CAST(json_extract(value, '$.item_number') AS INTEGER)
+	FROM json_each(?)`
+
 func (d *DB) ListWorkspaceSubjectMetadata(
 	ctx context.Context,
 	keys []WorkspaceSubjectKey,
@@ -33,15 +38,13 @@ func (d *DB) ListWorkspaceSubjectMetadata(
 	if err != nil {
 		return nil, fmt.Errorf("encode workspace subject metadata request: %w", err)
 	}
-	query := `WITH requested(repo_id, item_type, item_number) AS (
-			SELECT CAST(json_extract(value, '$.repo_id') AS INTEGER),
-			       json_extract(value, '$.item_type'),
-			       CAST(json_extract(value, '$.item_number') AS INTEGER)
-			FROM json_each(?)
-		)
+	// No held pull requests, so the condition binds no arguments.
+	var noArgs []any
+	query := `WITH requested(repo_id, item_type, item_number) AS (` + workspaceSubjectKeysSQL + `)
 		SELECT q.repo_id, q.item_type, q.item_number,
-		       r.platform, r.platform_host, r.platform_repo_id, r.bitbucket_repository_uuid, r.owner, r.name, r.repo_path,
-		       p.title, p.state, p.url, p.author
+		       r.platform, r.platform_host, r.platform_repo_id, r.bitbucket_repository_uuid, r.owner, r.name, r.repo_path, r.is_private,
+		       p.title, p.state, p.url, p.author, p.is_draft,
+		       ` + mergeQueuedCondition("p", nil, &noArgs) + `
 		FROM requested q
 		JOIN forge_repos r ON r.id = q.repo_id AND r.lifecycle_state = 'active'
 		JOIN forge_merge_requests p
@@ -55,8 +58,8 @@ func (d *DB) ListWorkspaceSubjectMetadata(
 		)
 		UNION ALL
 		SELECT q.repo_id, q.item_type, q.item_number,
-		       r.platform, r.platform_host, r.platform_repo_id, r.bitbucket_repository_uuid, r.owner, r.name, r.repo_path,
-		       i.title, i.state, i.url, i.author
+		       r.platform, r.platform_host, r.platform_repo_id, r.bitbucket_repository_uuid, r.owner, r.name, r.repo_path, r.is_private,
+		       i.title, i.state, i.url, i.author, 0, 0
 		FROM requested q
 		JOIN forge_repos r ON r.id = q.repo_id AND r.lifecycle_state = 'active'
 		JOIN forge_issues i
@@ -70,8 +73,8 @@ func (d *DB) ListWorkspaceSubjectMetadata(
 		)
 		UNION ALL
 		SELECT q.repo_id, q.item_type, q.item_number,
-		       r.platform, r.platform_host, r.platform_repo_id, r.bitbucket_repository_uuid, r.owner, r.name, r.repo_path,
-		       '', '', '', ''
+		       r.platform, r.platform_host, r.platform_repo_id, r.bitbucket_repository_uuid, r.owner, r.name, r.repo_path, r.is_private,
+		       '', '', '', '', 0, 0
 		FROM requested q
 		JOIN forge_repos r ON r.id = q.repo_id AND r.lifecycle_state = 'active'
 		WHERE NOT EXISTS (
@@ -104,7 +107,7 @@ func (d *DB) ListWorkspaceSubjectMetadata(
 		if err := rows.Scan(
 			&item.Key.RepoID, &item.Key.ItemType, &item.Key.ItemNumber,
 			&item.Platform, &item.PlatformHost, keyID, keyUUID, &item.RepoOwner, &item.RepoName,
-			&item.RepoPath, &item.Title, &item.State, &item.URL, &item.Author,
+			&item.RepoPath, &item.RepoPrivate, &item.Title, &item.State, &item.URL, &item.Author, &item.IsDraft, &item.IsMergeQueued,
 		); err != nil {
 			return nil, fmt.Errorf("scan workspace subject metadata: %w", err)
 		}

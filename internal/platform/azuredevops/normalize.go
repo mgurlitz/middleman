@@ -177,12 +177,25 @@ func NormalizeRepository(host, org, requestedProject string, repo repositoryDTO)
 	}
 	return platform.Repository{
 		Ref:           ref,
-		Private:       strings.EqualFold(strings.TrimSpace(repo.Project.Visibility), "private"),
+		Private:       normalizeProjectVisibility(repo.Project.Visibility),
 		Archived:      repo.IsDisabled || repo.IsInMaintenance,
 		DefaultBranch: defaultBranch,
 		WebURL:        webURL,
 		CloneURL:      cloneURL,
 		UpdatedAt:     updatedAt,
+	}
+}
+
+func normalizeProjectVisibility(visibility string) *bool {
+	switch strings.ToLower(strings.TrimSpace(visibility)) {
+	case "private":
+		v := true
+		return &v
+	case "public":
+		v := false
+		return &v
+	default:
+		return nil
 	}
 }
 

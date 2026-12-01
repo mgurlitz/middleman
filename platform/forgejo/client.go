@@ -144,8 +144,9 @@ func (c *Client) ServerVersion(ctx context.Context) (string, error) {
 	var version string
 	err := c.transport.withRequestContext(ctx, func() error {
 		var err error
-		version, _, err = c.api.ServerVersion()
-		return err
+		var resp *forgejosdk.Response
+		version, resp, err = c.api.ServerVersion()
+		return forgejoHTTPError(resp, err)
 	})
 	return version, err
 }
@@ -229,3 +230,9 @@ func (t *rateTrackingTransport) RoundTrip(req *http.Request) (*http.Response, er
 	}
 	return resp, err
 }
+
+var (
+	_ platform.AuthenticatedUserResolver      = (*Client)(nil)
+	_ platform.DiffReviewDraftMutator         = (*Client)(nil)
+	_ platform.MergeRequestReviewThreadReader = (*Client)(nil)
+)

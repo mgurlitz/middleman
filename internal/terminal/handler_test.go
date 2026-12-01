@@ -6,11 +6,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/creack/pty/v2"
+	"github.com/creack/pty"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -18,6 +19,7 @@ import (
 	"go.kenn.io/forge/internal/ptyowner"
 	"go.kenn.io/forge/internal/terminalwebsocket"
 	"go.kenn.io/forge/internal/testutil/dbtest"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace"
 )
 
@@ -28,7 +30,7 @@ func openTestDB(t *testing.T) *db.DB {
 
 func TestHandlerWorkspaceNotFound(t *testing.T) {
 	d := openTestDB(t)
-	mgr := workspace.NewManager(d, t.TempDir())
+	mgr := workspacetest.NewManager(t, d, t.TempDir())
 	h := &Handler{Workspaces: mgr}
 
 	req := httptest.NewRequestWithContext(t.Context(),
@@ -49,7 +51,7 @@ func TestHandlerWorkspaceNotReady(t *testing.T) {
 	d := openTestDB(t)
 	wtDir := t.TempDir()
 
-	mgr := workspace.NewManager(d, wtDir)
+	mgr := workspacetest.NewManager(t, d, wtDir)
 	ws := &workspace.Workspace{
 		ID: "ws-creating", Platform: "github", PlatformHost: "github.com",
 		RepoOwner: "acme", RepoName: "widget",
@@ -77,25 +79,92 @@ func TestHandlerWorkspaceNotReady(t *testing.T) {
 	assert.Contains(rec.Body.String(), "not ready")
 }
 
-func TestHandlerRejectsConcurrentWorkspaceTerminals(t *testing.T) {
+func TestHandlerSharesAttachmentsAndExcludesIdleStop(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
-
 	h := &Handler{}
-	release, err := h.claimTerminalSlot("ws-1")
+	phone, err := h.claimTerminalSlot("ws-1", false)
 	require.NoError(err)
-	assert.NotNil(release)
+	desktop, err := h.claimTerminalSlot("ws-1", false)
+	require.NoError(err)
+	assert.Equal(2, h.active["ws-1"].attachments)
 
-	release2, err := h.claimTerminalSlot("ws-1")
+	stop, err := h.claimTerminalSlot("ws-1", true)
 	require.Error(err)
-	assert.Nil(release2)
-
-	release()
-
-	release3, err := h.claimTerminalSlot("ws-1")
+	assert.Nil(stop)
+	phone()
+	phone()
+	assert.Equal(1, h.active["ws-1"].attachments, "release is idempotent")
+	stop, err = h.claimTerminalSlot("ws-1", true)
+	require.Error(err)
+	assert.Nil(stop, "one remaining attachment still prevents idle stop")
+	desktop()
+	assert.Empty(h.active)
+	stop, err = h.claimTerminalSlot("ws-1", true)
 	require.NoError(err)
-	assert.NotNil(release3)
-	release3()
+	attach, err := h.claimTerminalSlot("ws-1", false)
+	require.Error(err)
+	assert.Nil(attach)
+	stop()
+	stop()
+	assert.Empty(h.active)
+	reattach, err := h.claimTerminalSlot("ws-1", false)
+	require.NoError(err)
+	reattach()
+	assert.Empty(h.active)
+}
+
+type blockingStopPtyOwnerClient struct {
+	workspace.PtyOwnerClient
+	started chan struct{}
+	release chan struct{}
+}
+
+func (c *blockingStopPtyOwnerClient) Stop(ctx context.Context, _ string) error {
+	close(c.started)
+	select {
+	case <-c.release:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func TestStopUnattachedTerminalReservesOnlyWorkspaceSlot(t *testing.T) {
+	require := require.New(t)
+	client := &blockingStopPtyOwnerClient{started: make(chan struct{}), release: make(chan struct{})}
+	unblock := sync.OnceFunc(func() { close(client.release) })
+	t.Cleanup(unblock)
+	mgr := workspacetest.NewManager(t, nil, t.TempDir())
+	mgr.SetPtyOwnerClient(client)
+	h := &Handler{Workspaces: mgr}
+	ws := &db.Workspace{ID: "ws-1", TerminalBackend: workspace.TerminalBackendPtyOwner}
+	done := make(chan error, 1)
+	go func() { done <- h.StopUnattachedTerminal(t.Context(), ws) }()
+	require.Eventually(func() bool {
+		select {
+		case <-client.started:
+			return true
+		default:
+			return false
+		}
+	}, 5*time.Second, time.Millisecond)
+
+	require.True(h.mu.TryLock(), "stopping a terminal must release the shared admission lock")
+	h.mu.Unlock()
+	release, err := h.claimTerminalSlot(ws.ID, false)
+	require.Error(err)
+	require.Nil(release)
+	releaseOther, err := h.claimTerminalSlot("ws-2", false)
+	require.NoError(err)
+	releaseOther()
+	require.NoError(h.StopUnattachedTerminal(t.Context(), ws))
+
+	unblock()
+	require.NoError(<-done)
+	release, err = h.claimTerminalSlot(ws.ID, false)
+	require.NoError(err)
+	release()
 }
 
 func TestTmuxAttachCommandForcesUTF8(t *testing.T) {
@@ -116,7 +185,7 @@ func TestHandlerAttachesPtyOwnerTerminal(t *testing.T) {
 	require := require.New(t)
 
 	d := openTestDB(t)
-	mgr := workspace.NewManager(d, t.TempDir())
+	mgr := workspacetest.NewManager(t, d, t.TempDir())
 	ownerRoot := t.TempDir()
 	mgr.SetPtyOwnerClient(&ptyowner.Client{Root: ownerRoot})
 	ws := &workspace.Workspace{
@@ -147,12 +216,12 @@ func TestHandlerAttachesPtyOwnerTerminal(t *testing.T) {
 	}()
 	require.Eventually(func() bool {
 		return (&ptyowner.Client{Root: ownerRoot}).Ping(
-			context.Background(), ws.TmuxSession,
+			t.Context(), ws.TmuxSession,
 		) == nil
 	}, 2*time.Second, 20*time.Millisecond)
 	t.Cleanup(func() {
 		_ = (&ptyowner.Client{Root: ownerRoot}).Stop(
-			context.Background(), ws.TmuxSession,
+			context.WithoutCancel(t.Context()), ws.TmuxSession,
 		)
 		select {
 		case <-ownerDone:
@@ -167,14 +236,17 @@ func TestHandlerAttachesPtyOwnerTerminal(t *testing.T) {
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
 
+	terminalURL := "ws" + strings.TrimPrefix(server.URL, "http") +
+		"/api/v1/workspaces/" + ws.ID + "/terminal"
 	conn, resp, err := websocket.Dial(
-		t.Context(),
-		"ws"+strings.TrimPrefix(server.URL, "http")+
-			"/api/v1/workspaces/"+ws.ID+"/terminal",
+		t.Context(), terminalURL,
 		&websocket.DialOptions{
 			CompressionMode: websocket.CompressionContextTakeover,
 		},
 	)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 	require.Contains(
@@ -183,6 +255,13 @@ func TestHandlerAttachesPtyOwnerTerminal(t *testing.T) {
 	)
 
 	require.Contains(readWebSocketUntil(t, conn, "ready"), "ready")
+	second, secondResp, err := websocket.Dial(t.Context(), terminalURL, nil)
+	if err != nil && secondResp != nil && secondResp.Body != nil {
+		_ = secondResp.Body.Close()
+	}
+	require.NoError(err)
+	defer second.Close(websocket.StatusNormalClosure, "done")
+	require.Contains(readWebSocketUntil(t, second, "ready"), "ready")
 	require.NoError(conn.Write(
 		t.Context(), websocket.MessageText,
 		[]byte(terminalwebsocket.HeartbeatMessage),
@@ -206,6 +285,11 @@ func TestHandlerAttachesPtyOwnerTerminal(t *testing.T) {
 		[]byte("printf 'got:hello size:'; stty size\n"),
 	))
 	require.Contains(readWebSocketUntil(t, conn, "got:hello size:33 101"), "got:hello size:33 101")
+	require.Contains(readWebSocketUntil(t, second, "got:hello size:33 101"), "got:hello size:33 101")
+	require.NoError(conn.Close(websocket.StatusNormalClosure, "phone detached"))
+	require.NoError(second.Write(t.Context(), websocket.MessageBinary,
+		[]byte("printf 'after:%s\\n' first-close\n")))
+	require.Contains(readWebSocketUntil(t, second, "after:first-close"), "after:first-close")
 }
 
 func TestHandleControlAppliesResizeClaim(t *testing.T) {
@@ -258,9 +342,12 @@ func TestWSToPTYAnswersHeartbeat(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	conn, _, err := websocket.Dial(
+	conn, resp, err := websocket.Dial(
 		ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil,
 	)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	require.NoError(conn.Write(
 		ctx, websocket.MessageText,
@@ -280,14 +367,24 @@ func TestProcessExitCode(t *testing.T) {
 	assert.Equal(-1, processExitCode(errors.New("wait failed")))
 }
 
-func TestParseGeometryFallsBack(t *testing.T) {
-	req := httptest.NewRequestWithContext(t.Context(),
-		http.MethodGet, "/?cols=bad&rows=0", nil,
-	)
-	geometry := parseGeometry(req)
-	assert := assert.New(t)
-	assert.Equal(120, geometry.Cols)
-	assert.Equal(30, geometry.Rows)
+func TestParseGeometryPreservesResizeAuthority(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+		cols, rows  int
+	}{
+		{name: "inactive attachment"},
+		{name: "invalid dimensions", query: "?cols=bad&rows=0"},
+		{name: "visible attachment", query: "?cols=91&rows=27", cols: 91, rows: 27},
+		{name: "partial dimensions", query: "?cols=91", cols: 91},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/"+tc.query, nil)
+			geometry := parseGeometry(req)
+			assert := assert.New(t)
+			assert.Equal(tc.cols, geometry.Cols)
+			assert.Equal(tc.rows, geometry.Rows)
+		})
+	}
 }
 
 func readWebSocketUntil(
@@ -317,4 +414,33 @@ func readWebSocketUntil(
 			return builder.String()
 		}
 	}
+}
+
+func TestHandlerDesktopCanAttachWhilePhoneOwnsWorkspace(t *testing.T) {
+	require := require.New(t)
+	d := openTestDB(t)
+	mgr := workspacetest.NewManager(t, d, t.TempDir())
+	ws := &workspace.Workspace{
+		ID: "shared-workspace", Platform: "github", PlatformHost: "github.com",
+		RepoOwner: "acme", RepoName: "widget",
+		ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 42,
+		GitHeadRef: "feature/test", WorktreePath: t.TempDir(),
+		TmuxSession: "forge-shared-workspace", Status: "ready", TerminalBackend: workspace.TerminalBackendTmux,
+	}
+	require.NoError(d.InsertWorkspace(t.Context(), ws))
+	handler := &Handler{Workspaces: mgr}
+	// The phone already owns a claim. Exercise desktop admission without
+	// needing a websocket or subprocess; rejection precedes both backend paths.
+	releasePhone, err := handler.claimTerminalSlot(ws.ID, false)
+	require.NoError(err)
+	defer releasePhone()
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"/ws/v1/workspaces/"+ws.ID+"/terminal", nil)
+	request.SetPathValue("id", ws.ID)
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, request)
+	require.Equal(http.StatusUpgradeRequired, recorder.Code,
+		"desktop must reach websocket upgrade while phone remains attached: %s", recorder.Body.String())
+	require.Contains(recorder.Body.String(), `Connection header "" does not contain Upgrade`)
+	require.Equal(1, handler.active[ws.ID].attachments, "the rejected handshake releases only its own claim")
 }

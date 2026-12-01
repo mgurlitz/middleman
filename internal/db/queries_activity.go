@@ -4,12 +4,44 @@ import (
 	"context"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// activityPullAttributeClause keeps rows whose pull request matches every selected PR filter.
+// Issue, repository, and other non-PR rows always pass. A pull request that has not synced
+// cannot be shown to match, so only a selection made purely of exclusions keeps it.
+func activityPullAttributeClause(
+	attributes []string, hideDrafts, hideMergeQueued, onlyMergeQueued bool, held, workspaces []RepoItemNumber, args *[]any,
+) string {
+	selected := slices.Clone(attributes)
+	// A required choice wins over the saved hide choice in the same section.
+	if hideDrafts && !slices.Contains(selected, "draft") {
+		selected = append(selected, "not_draft")
+	}
+	if onlyMergeQueued {
+		selected = append(selected, "merge_queued")
+	} else if hideMergeQueued {
+		selected = append(selected, "not_merge_queued")
+	}
+	cond := filterSectionsCondition(pullAttributeSections(selected, held, workspaces, args)...)
+	if cond == "" {
+		return ""
+	}
+	matched := "(repo_id, item_number) IN (SELECT p.repo_id, p.number FROM forge_merge_requests p WHERE " + cond + ")"
+	onlyExclusions := !slices.ContainsFunc(selected, func(attribute string) bool {
+		return !slices.Contains([]string{"not_draft", "not_approved", "no_merge_conflicts", "not_merge_queued", "no_workspace", "not_fork"}, attribute)
+	})
+	if onlyExclusions {
+		matched += " OR (repo_id, item_number) NOT IN (SELECT p.repo_id, p.number FROM forge_merge_requests p)"
+	}
+	return "(item_type != 'pr' OR " + matched + ")"
+}
 
 // prActivityAtExpr is a pull request's provider-event recency: opening, the
 // newest ledger event the feed can render, reopen, merge, or close, whichever
@@ -39,6 +71,20 @@ func issueActivityAtExpr(issue string) string {
 			"ORDER BY e.created_at DESC LIMIT 1), %[1]s.created_at), "+
 			"COALESCE(%[1]s.closed_at, %[1]s.created_at))",
 		issue)
+}
+
+// activityWindowCondition seeks a raise-only superset; callers retain exact recency.
+func activityWindowCondition(alias string, since time.Time, args *[]any) string {
+	*args = append(*args, since)
+	return alias + ".activity_signal_at >= ?"
+}
+
+func activitySubjectFrom(table, alias, index string, windowed bool) string {
+	if windowed {
+		return "forge_repos r CROSS JOIN " + table + " " + alias + " INDEXED BY " + index +
+			" ON " + alias + ".repo_id = r.id AND r.lifecycle_state = 'active'"
+	}
+	return table + " " + alias + " JOIN forge_repos r ON " + alias + ".repo_id = r.id AND r.lifecycle_state = 'active'"
 }
 
 // activityNotificationAtExpr returns the newest visible notification for one
@@ -95,14 +141,8 @@ func (d *DB) ListActivity(
 	return listActivityWithQueryer(ctx, d.roStmts, opts)
 }
 
-func listActivityWithQueryer(
-	ctx context.Context, queryer queryer, opts ListActivityOpts,
-) ([]ActivityItem, error) {
-	limit := opts.Limit
-	if limit <= 0 {
-		limit = 50
-	}
-
+// activityEventsFrom builds the filtered event union shared by feed and subject reads.
+func activityEventsFrom(opts ListActivityOpts) (string, []any) {
 	var whereClauses []string
 	var args []any
 
@@ -122,10 +162,7 @@ func listActivityWithQueryer(
 		}
 	}
 	if opts.AllowedRepoIDs != nil {
-		cond := activityRepoIDCondition(opts.AllowedRepoIDs, &args)
-		if cond == "" {
-			cond = "0 = 1"
-		}
+		cond := repoIDCondition("repo_id", opts.AllowedRepoIDs, &args)
 		whereClauses = append(whereClauses, cond)
 	}
 
@@ -153,14 +190,27 @@ func listActivityWithQueryer(
 			"("+strings.Join(itemTypeClauses, " OR ")+")")
 	}
 
-	if cond, condArgs := ParseSearchQuery(opts.Search).sqlCondition(
+	searchQuery := ParseSearchQuery(opts.Search)
+	searchIdentityCondition := ""
+	searchNamedColumn, searchEmptyColumn := "", ""
+	searchPRColumn, searchBranchColumn := "", ""
+	searchArgsPerTerm := 13
+	if !searchQuery.Empty() {
+		searchIdentityCondition = " OR LOWER(search_commit_author) LIKE ?"
+		searchNamedColumn, searchEmptyColumn = ", '' AS search_commit_author", ", ''"
+		searchPRColumn = ", CASE WHEN r.platform = 'github' AND e.event_type = 'commit' THEN " +
+			activityPRCommitIdentitySQL() + " ELSE '' END"
+		searchBranchColumn = ", CASE WHEN r.platform = 'github' THEN " + activityBranchCommitIdentitySQL("bc.repo_id", "bc.commit_sha", "CASE WHEN bc.author_name != '' THEN NULLIF(ce.author, '') END", "''") + " ELSE '' END"
+		searchArgsPerTerm++
+	}
+	if cond, condArgs := searchQuery.sqlCondition(
 		"(item_type IN ('pr', 'issue') AND LOWER('#' || item_number || ' ' || item_title) LIKE ?) OR "+
 			"LOWER(item_title) LIKE ? OR LOWER(body_preview) LIKE ? OR LOWER(branch_name) LIKE ? OR "+
 			"LOWER(commit_sha) LIKE ? OR LOWER(before_sha) LIKE ? OR LOWER(after_sha) LIKE ? OR "+
 			"LOWER(author) LIKE ? OR LOWER(item_author) LIKE ? OR "+
 			"LOWER(author_name) LIKE ? OR LOWER(author_email) LIKE ? OR "+
-			"LOWER(committer_name) LIKE ? OR LOWER(committer_email) LIKE ?",
-		13, lowerLikePattern,
+			"LOWER(committer_name) LIKE ? OR LOWER(committer_email) LIKE ?"+searchIdentityCondition,
+		searchArgsPerTerm, lowerLikePattern,
 	); cond != "" {
 		whereClauses = append(whereClauses, cond)
 		args = append(args, condArgs...)
@@ -170,14 +220,26 @@ func listActivityWithQueryer(
 		whereClauses = append(whereClauses, "LOWER(item_author) = LOWER(?)")
 		args = append(args, opts.Author)
 	}
-	if opts.HideClosedMerged {
+	if opts.OnlyClosedMerged {
+		whereClauses = append(whereClauses,
+			"((source = 'ntf' AND subject_state IN ('closed', 'merged')) OR "+
+				"(source != 'ntf' AND item_state IN ('closed', 'merged')))")
+	} else if opts.HideClosedMerged {
 		whereClauses = append(whereClauses,
 			"((source = 'ntf' AND (subject_state = '' OR subject_state NOT IN ('closed', 'merged'))) OR "+
 				"(source != 'ntf' AND item_state NOT IN ('closed', 'merged')))")
 	}
-	if opts.HideBots {
+	if opts.OnlyBots {
+		whereClauses = append(whereClauses, "NOT "+activityNotBotCondition("author"))
+	} else if opts.HideBots {
 		whereClauses = append(whereClauses, activityNotBotCondition("author"))
 	}
+	if cond := activityPullAttributeClause(
+		opts.PullAttributes, opts.HideDrafts, opts.HideMergeQueued, opts.OnlyMergeQueued, opts.DeferredMergeItems, opts.WorkspaceItems, &args,
+	); cond != "" {
+		whereClauses = append(whereClauses, cond)
+	}
+	whereClauses = append(whereClauses, opts.clauses(&args)...)
 	if opts.HideDefaultBranch {
 		whereClauses = append(whereClauses,
 			"activity_type NOT IN ('default_branch_commit', 'default_branch_force_push')")
@@ -196,28 +258,38 @@ func listActivityWithQueryer(
 	}
 	if opts.DirectProjectionOnly {
 		directConditions := []string{"parent_id IS NULL"}
-		if opts.HideBots {
+		// Events whose parent the bot filter hides from the projection stay visible on their own.
+		if opts.OnlyBots {
+			directConditions = append(directConditions, activityNotBotCondition("item_author"))
+		} else if opts.HideBots {
 			directConditions = append(directConditions,
 				"NOT "+activityNotBotCondition("item_author"))
 		}
 		whereClauses = append(whereClauses,
 			"("+strings.Join(directConditions, " OR ")+")")
 	}
-	var inclusion []string
 	if opts.Unassigned {
-		inclusion = append(inclusion, activityUnassignedCondition())
+		whereClauses = append(whereClauses, activityUnassignedCondition())
+	}
+	if opts.Assigned {
+		whereClauses = append(whereClauses, notCondition(activityUnassignedCondition()))
 	}
 	if opts.ViewerLogins != nil {
-		inclusion = append(inclusion, activityInvolvementCondition(opts.ViewerLogins, &args))
-	}
-	if len(inclusion) > 0 {
-		whereClauses = append(whereClauses, "("+strings.Join(inclusion, " OR ")+")")
+		involvement := activityInvolvementCondition(opts.ViewerLogins, &args)
+		if opts.ViewerUninvolved {
+			involvement = notCondition(involvement)
+		}
+		whereClauses = append(whereClauses, involvement)
 	}
 
 	// Time window filter.
 	if opts.Since != nil {
 		whereClauses = append(whereClauses, "created_at >= ?")
 		args = append(args, *opts.Since)
+	}
+	if opts.createdBefore != nil {
+		whereClauses = append(whereClauses, "created_at < ?")
+		args = append(args, *opts.createdBefore)
 	}
 
 	if opts.BeforeTime != nil {
@@ -292,7 +364,7 @@ func listActivityWithQueryer(
 			       '', '',
 			       NULL, NULL,
 			       COALESCE(NULLIF(mr.url, ''), NULLIF(iss.url, ''), n.web_url),
-			       COALESCE(mr.state, iss.state, '')
+			       COALESCE(mr.state, iss.state, '')` + searchEmptyColumn + `
 			FROM forge_notification_items n
 			JOIN forge_repos r
 			       ON r.lifecycle_state = 'active'
@@ -320,19 +392,12 @@ func listActivityWithQueryer(
 			      )` + notificationScope
 	}
 
-	// The page is materialized before parent recency is derived so the ledger
-	// lookup runs once per returned row rather than once per candidate row.
-	query := fmt.Sprintf(`
-		WITH page AS MATERIALIZED (
-		SELECT activity_type, source, source_id, repo_id, platform, platform_host,
-		       platform_repo_id, bitbucket_repository_uuid, repo_path, repo_owner, repo_name,
-		       item_type, item_number, item_title,
-		       item_url, item_state, author, item_author,
-		       created_at, parent_id, body_preview,
-		       branch_name, commit_sha, before_sha, after_sha,
-		       author_name, author_email, committer_name, committer_email,
-		       authored_at, committed_at, activity_url,
-		       subject_state
+	// Seek events before parents for windowed feeds; let SQLite order unwindowed and thread reads.
+	parentJoin := "CROSS JOIN"
+	if opts.Since == nil || opts.ParentItemNumber != 0 {
+		parentJoin = "JOIN"
+	}
+	fromSQL := fmt.Sprintf(`
 		FROM (
 			SELECT 'new_pr' AS activity_type,
 			       'pr' AS source, p.id AS source_id,
@@ -351,7 +416,7 @@ func listActivityWithQueryer(
 			       '' AS committer_name, '' AS committer_email,
 			       NULL AS authored_at, NULL AS committed_at,
 			       '' AS activity_url,
-			       '' AS subject_state
+			       '' AS subject_state%[4]s
 			FROM forge_merge_requests p
 			JOIN forge_repos r ON p.repo_id = r.id AND r.lifecycle_state = 'active'
 			WHERE NOT EXISTS (
@@ -375,7 +440,7 @@ func listActivityWithQueryer(
 			       '', '',
 			       NULL, NULL,
 			       '',
-			       ''
+			       ''%[5]s
 			FROM forge_issues i
 			JOIN forge_repos r ON i.repo_id = r.id AND r.lifecycle_state = 'active'
 			WHERE NOT EXISTS (
@@ -404,10 +469,10 @@ func listActivityWithQueryer(
 			       '', '',
 			       NULL, NULL,
 			       '',
-			       ''
+			       ''%[6]s
 			FROM forge_mr_events e
-			JOIN forge_merge_requests p ON e.merge_request_id = p.id
-			JOIN forge_repos r ON p.repo_id = r.id AND r.lifecycle_state = 'active'
+			JOIN forge_repos r ON e.repo_id = r.id AND r.lifecycle_state = 'active'
+			%[8]s forge_merge_requests p ON e.merge_request_id = p.id AND p.repo_id = e.repo_id
 			WHERE e.event_type IN (
 				'issue_comment', 'review', 'commit', 'force_push', 'iteration', 'merged')
 			  AND NOT EXISTS (
@@ -431,10 +496,10 @@ func listActivityWithQueryer(
 			       '', '',
 			       NULL, NULL,
 			       '',
-			       ''
+			       ''%[5]s
 			FROM forge_issue_events e
-			JOIN forge_issues i ON e.issue_id = i.id
-			JOIN forge_repos r ON i.repo_id = r.id AND r.lifecycle_state = 'active'
+			JOIN forge_repos r ON e.repo_id = r.id AND r.lifecycle_state = 'active'
+			%[8]s forge_issues i ON e.issue_id = i.id AND i.repo_id = e.repo_id
 			WHERE e.event_type = 'issue_comment'
 			  AND NOT EXISTS (
 			      SELECT 1 FROM forge_archive_items ai
@@ -459,7 +524,7 @@ func listActivityWithQueryer(
 			       substr(bc.committer_email, 1, %[1]d),
 			       bc.authored_at, bc.committed_at,
 			       '',
-			       ''
+			       ''%[7]s
 			FROM forge_branch_commits bc
 			JOIN forge_repos r ON bc.repo_id = r.id AND r.lifecycle_state = 'active'
 			UNION ALL
@@ -476,38 +541,151 @@ func listActivityWithQueryer(
 			       '', '',
 			       NULL, NULL,
 			       '',
-			       ''
+			       ''%[5]s
 			FROM forge_branch_force_pushes bfp
 			JOIN forge_repos r ON bfp.repo_id = r.id AND r.lifecycle_state = 'active'
 			%[3]s
 		) unified
-		%[2]s
-		ORDER BY created_at DESC, source DESC, source_id DESC
-		LIMIT ?
-		)
+		%[2]s`,
+		branchCommitIdentityMaxBytes, where, notificationUnion,
+		searchNamedColumn, searchEmptyColumn, searchPRColumn, searchBranchColumn, parentJoin)
+
+	queryArgs := make([]any, 0, len(notificationArgs)+len(args))
+	queryArgs = append(queryArgs, notificationArgs...)
+	queryArgs = append(queryArgs, args...)
+	return fromSQL, queryArgs
+}
+
+func activityEventsQuery(opts ListActivityOpts) (string, []any) {
+	from, args := activityEventsFrom(opts)
+	return from + " ORDER BY created_at DESC, source DESC, source_id DESC LIMIT ?", append(args, activityLimit(opts.Limit))
+}
+
+// activityEventCursorWithQueryer returns the cursor of the newest event the
+// feed would list for opts, or "" when there is none. It selects only the sort
+// key, so SQLite skips the event bodies and display columns a full row needs.
+func activityEventCursorWithQueryer(
+	ctx context.Context, queryer queryer, opts ListActivityOpts,
+) (string, error) {
+	opts.Limit = 1
+	cursors, err := readNewestActivity(ctx, queryer, opts, queryActivityEventCursorWithQueryer)
+	if err != nil || len(cursors) == 0 {
+		return "", err
+	}
+	return cursors[0], nil
+}
+
+func queryActivityEventCursorWithQueryer(
+	ctx context.Context, queryer queryer, opts ListActivityOpts,
+) ([]string, error) {
+	fromSQL, args := activityEventsQuery(opts)
+	rows, err := queryer.QueryContext(ctx, "SELECT created_at, source, source_id "+fromSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("activity event cursor: %w", err)
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, fmt.Errorf("activity event cursor rows: %w", err)
+		}
+		return nil, nil
+	}
+	var createdAtStr, source string
+	var sourceID int64
+	if err := rows.Scan(&createdAtStr, &source, &sourceID); err != nil {
+		return nil, fmt.Errorf("scan activity event cursor: %w", err)
+	}
+	createdAt, err := parseDBTime(createdAtStr)
+	if err != nil {
+		return nil, fmt.Errorf("parse activity event cursor created_at %q: %w", createdAtStr, err)
+	}
+	return []string{EncodeCursor(createdAt, source, sourceID)}, nil
+}
+
+func listActivityWithQueryer(
+	ctx context.Context, queryer queryer, opts ListActivityOpts,
+) ([]ActivityItem, error) {
+	return readNewestActivity(ctx, queryer, opts, queryActivityWithQueryer)
+}
+
+func activityLimit(limit int) int {
+	if limit <= 0 {
+		return 50
+	}
+	return limit
+}
+
+func readNewestActivity[T any](ctx context.Context, q queryer, opts ListActivityOpts, read func(context.Context, queryer, ListActivityOpts) ([]T, error)) ([]T, error) {
+	hi := time.Now().UTC()
+	if opts.BeforeTime != nil {
+		hi = *opts.BeforeTime
+	}
+	if opts.AtOrBeforeTime != nil && (opts.BeforeTime == nil || opts.AtOrBeforeTime.Before(hi)) {
+		hi = *opts.AtOrBeforeTime
+	}
+	cut := hi.Add(-24 * time.Hour)
+	if opts.ParentItemNumber != 0 || (opts.Since != nil && !opts.Since.Before(cut)) || (opts.AfterTime != nil && !opts.AfterTime.Before(cut)) {
+		return read(ctx, q, opts)
+	}
+	recent := opts
+	recent.Since = &cut
+	items, err := read(ctx, q, recent)
+	if err != nil || len(items) >= activityLimit(opts.Limit) {
+		return items, err
+	}
+	opts.createdBefore = &cut
+	opts.Limit = activityLimit(opts.Limit) - len(items)
+	older, err := read(ctx, q, opts)
+	if err != nil {
+		return nil, err
+	}
+	return append(items, older...), nil
+}
+
+func queryActivityWithQueryer(
+	ctx context.Context, queryer queryer, opts ListActivityOpts,
+) ([]ActivityItem, error) {
+	fromSQL, queryArgs := activityEventsQuery(opts)
+	// Materialize the page before deriving parent recency and display identity
+	// so those lookups run once per returned row rather than per candidate row.
+	query := fmt.Sprintf(`
+		WITH page AS MATERIALIZED (
 		SELECT activity_type, source, source_id, repo_id, platform, platform_host,
 		       platform_repo_id, bitbucket_repository_uuid, repo_path, repo_owner, repo_name,
 		       item_type, item_number, item_title,
 		       item_url, item_state, author, item_author,
+		       created_at, parent_id, body_preview,
+		       branch_name, commit_sha, before_sha, after_sha,
+		       author_name, author_email, committer_name, committer_email,
+		       authored_at, committed_at, activity_url,
+		       subject_state
+		%[1]s
+		)
+		SELECT activity_type, source, source_id, repo_id, platform, platform_host,
+		       platform_repo_id, bitbucket_repository_uuid, repo_path, repo_owner, repo_name,
+		       (SELECT r.is_private FROM forge_repos r WHERE r.id = page.repo_id),
+		       item_type, item_number, item_title,
+		       item_url, item_state, author, item_author,
 		       created_at,
 		       CASE item_type
-		           WHEN 'pr' THEN (SELECT %[4]s FROM forge_merge_requests p WHERE p.id = page.parent_id)
-		           WHEN 'issue' THEN (SELECT %[5]s FROM forge_issues i WHERE i.id = page.parent_id)
+		           WHEN 'pr' THEN (SELECT %[2]s FROM forge_merge_requests p WHERE p.id = page.parent_id)
+		           WHEN 'issue' THEN (SELECT %[3]s FROM forge_issues i WHERE i.id = page.parent_id)
 		       END AS item_last_activity_at,
 		       body_preview,
 		       branch_name, commit_sha, before_sha, after_sha,
 		       author_name, author_email, committer_name, committer_email,
 		       authored_at, committed_at, activity_url,
-		       subject_state
+		       subject_state, CASE
+		           WHEN page.source = 'pre' AND page.platform = 'github' AND page.activity_type = 'commit' THEN COALESCE((
+		               SELECT %[4]s
+		               FROM forge_mr_events e WHERE e.id = page.source_id
+		           ), '')
+		           WHEN page.source = 'bc' AND page.platform = 'github' THEN %[5]s ELSE '' END AS commit_author
 		FROM page
 		ORDER BY created_at DESC, source DESC, source_id DESC`,
-		branchCommitIdentityMaxBytes, where, notificationUnion,
-		prActivityAtExpr("p"), issueActivityAtExpr("i"))
-
-	queryArgs := make([]any, 0, len(notificationArgs)+len(args)+1)
-	queryArgs = append(queryArgs, notificationArgs...)
-	queryArgs = append(queryArgs, args...)
-	queryArgs = append(queryArgs, limit)
+		fromSQL, prActivityAtExpr("p"), issueActivityAtExpr("i"),
+		activityPRCommitIdentitySQL(),
+		activityBranchCommitIdentitySQL("page.repo_id", "page.commit_sha", "CASE WHEN page.author_name != '' THEN NULLIF(ce.author, '') END", "''"))
 
 	rows, err := queryer.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
@@ -527,7 +705,7 @@ func listActivityWithQueryer(
 			&it.ActivityType, &it.Source, &it.SourceID,
 			&it.RepoID,
 			&it.Platform, &it.PlatformHost, keyID, keyUUID, &it.RepoPath,
-			&it.RepoOwner, &it.RepoName,
+			&it.RepoOwner, &it.RepoName, &it.RepoPrivate,
 			&it.ItemType, &it.ItemNumber, &it.ItemTitle,
 			&it.ItemURL, &it.ItemState, &it.Author, &it.ItemAuthor,
 			&createdAtStr, &itemLastActivityAtStr, &it.BodyPreview,
@@ -535,7 +713,7 @@ func listActivityWithQueryer(
 			&it.AuthorName, &it.AuthorEmail,
 			&it.CommitterName, &it.CommitterEmail,
 			&authoredAtStr, &committedAtStr, &it.ActivityURL,
-			&it.SubjectState,
+			&it.SubjectState, &it.CommitAuthor,
 		); err != nil {
 			return nil, fmt.Errorf("scan activity item: %w", err)
 		}
@@ -588,7 +766,33 @@ func (d *DB) ListActivitySubjects(
 	return listActivitySubjectsWithQueryer(ctx, d.roStmts, opts)
 }
 
+// Rereads the whole window rather than joining two reads, which a sync between them could make disagree.
+// Search measured slower when split; SQL compares a non-UTC Since as text.
 func listActivitySubjectsWithQueryer(
+	ctx context.Context, queryer queryer, opts ListActivitySubjectsOpts,
+) ([]ActivitySubject, error) {
+	hi := time.Now().UTC()
+	if opts.Before != nil {
+		before, err := parseDBTime(opts.Before.ActivityAt)
+		if err != nil {
+			return queryActivitySubjects(ctx, queryer, opts)
+		}
+		hi = before
+	}
+	cut := hi.Add(-24 * time.Hour)
+	if opts.Search != "" || opts.Since == nil || !opts.Since.Before(cut) || opts.Since.Location() != time.UTC {
+		return queryActivitySubjects(ctx, queryer, opts)
+	}
+	recent := opts
+	recent.Since = &cut
+	subjects, err := queryActivitySubjects(ctx, queryer, recent)
+	if err != nil || len(subjects) >= activityLimit(opts.Limit) {
+		return subjects, err
+	}
+	return queryActivitySubjects(ctx, queryer, opts)
+}
+
+func queryActivitySubjects(
 	ctx context.Context, queryer queryer, opts ListActivitySubjectsOpts,
 ) ([]ActivitySubject, error) {
 	limit := opts.Limit
@@ -614,10 +818,7 @@ func listActivitySubjectsWithQueryer(
 		}
 	}
 	if opts.AllowedRepoIDs != nil {
-		cond := activityRepoIDCondition(opts.AllowedRepoIDs, &args)
-		if cond == "" {
-			cond = "0 = 1"
-		}
+		cond := repoIDCondition("repo_id", opts.AllowedRepoIDs, &args)
 		whereClauses = append(whereClauses, cond)
 	}
 	if len(opts.ItemTypes) > 0 {
@@ -635,76 +836,70 @@ func listActivitySubjectsWithQueryer(
 			whereClauses = append(whereClauses, "("+strings.Join(itemTypeClauses, " OR ")+")")
 		}
 	}
-	// Included terms match the subject's own fields or any of its events
-	// (SearchMatchedSubjectKeys); excluded terms reject the subject by its own
-	// fields so one unrelated comment cannot resurface an excluded item.
-	searchQuery := ParseSearchQuery(opts.Search)
-	const subjectSearchTerm = "LOWER('#' || item_number || ' ' || item_title) LIKE ? OR " +
-		"LOWER(item_title) LIKE ? OR LOWER(item_author) LIKE ?"
-	if len(searchQuery.Include) > 0 {
-		includeCond, includeArgs := SearchQuery{Include: searchQuery.Include}.sqlCondition(
-			subjectSearchTerm, 3, lowerLikePattern)
-		searchClauses := []string{includeCond}
-		args = append(args, includeArgs...)
-
-		matchedSubjectPlaceholders := make([]string, 0, len(opts.SearchMatchedSubjectKeys))
-		seenMatchedSubjects := make(map[WorkspaceSubjectKey]struct{}, len(opts.SearchMatchedSubjectKeys))
-		for _, key := range opts.SearchMatchedSubjectKeys {
-			if key.ItemType != "pr" && key.ItemType != "issue" {
-				continue
-			}
-			if _, seen := seenMatchedSubjects[key]; seen {
-				continue
-			}
-			seenMatchedSubjects[key] = struct{}{}
-			matchedSubjectPlaceholders = append(matchedSubjectPlaceholders, "(?, ?, ?)")
-			args = append(args, key.RepoID, key.ItemType, key.ItemNumber)
-		}
-		if len(matchedSubjectPlaceholders) > 0 {
-			searchClauses = append(searchClauses,
-				"(repo_id, item_type, item_number) IN ("+
-					strings.Join(matchedSubjectPlaceholders, ", ")+")")
-		}
-		whereClauses = append(whereClauses, "("+strings.Join(searchClauses, " OR ")+")")
+	searchClauses, err := activitySubjectSearchClauses(opts, &args)
+	if err != nil {
+		return nil, err
 	}
-	if len(searchQuery.Exclude) > 0 {
-		excludeCond, excludeArgs := SearchQuery{Exclude: searchQuery.Exclude}.sqlCondition(
-			subjectSearchTerm, 3, lowerLikePattern)
-		whereClauses = append(whereClauses, excludeCond)
-		args = append(args, excludeArgs...)
-	}
+	whereClauses = append(whereClauses, searchClauses...)
 	if opts.Author != "" {
 		whereClauses = append(whereClauses, "LOWER(item_author) = LOWER(?)")
 		args = append(args, opts.Author)
 	}
-	if opts.HideClosedMerged {
+	if opts.OnlyClosedMerged {
+		whereClauses = append(whereClauses, "item_state IN ('closed', 'merged')")
+	} else if opts.HideClosedMerged {
 		whereClauses = append(whereClauses, "item_state NOT IN ('closed', 'merged')")
 	}
-	if opts.HideBots {
+	if opts.OnlyBots {
+		whereClauses = append(whereClauses, "NOT "+activityNotBotCondition("item_author"))
+	} else if opts.HideBots {
 		whereClauses = append(whereClauses, activityNotBotCondition("item_author"))
 	}
-	var inclusion []string
+	if cond := activityPullAttributeClause(
+		opts.PullAttributes, opts.HideDrafts, opts.HideMergeQueued, opts.OnlyMergeQueued, opts.DeferredMergeItems, opts.WorkspaceItems, &args,
+	); cond != "" {
+		whereClauses = append(whereClauses, cond)
+	}
+	whereClauses = append(whereClauses, opts.clauses(&args)...)
 	if opts.Unassigned {
-		inclusion = append(inclusion, activityUnassignedCondition())
+		whereClauses = append(whereClauses, activityUnassignedCondition())
+	}
+	if opts.Assigned {
+		whereClauses = append(whereClauses, notCondition(activityUnassignedCondition()))
 	}
 	if opts.ViewerLogins != nil {
-		inclusion = append(inclusion, activityInvolvementCondition(opts.ViewerLogins, &args))
-	}
-	if len(inclusion) > 0 {
-		whereClauses = append(whereClauses, "("+strings.Join(inclusion, " OR ")+")")
+		involvement := activityInvolvementCondition(opts.ViewerLogins, &args)
+		if opts.ViewerUninvolved {
+			involvement = notCondition(involvement)
+		}
+		whereClauses = append(whereClauses, involvement)
 	}
 	if opts.Since != nil {
 		whereClauses = append(whereClauses, "activity_at >= ?")
 		args = append(args, *opts.Since)
+	}
+	if opts.Before != nil {
+		whereClauses = append(whereClauses, "(activity_at, repo_id, item_type, item_number) < (?, ?, ?, ?)")
+		args = append(args, opts.Before.ActivityAt, opts.Before.RepoID, opts.Before.ItemType, opts.Before.ItemNumber)
 	}
 
 	where := ""
 	if len(whereClauses) > 0 {
 		where = "WHERE " + strings.Join(whereClauses, " AND ")
 	}
+	// Window prefilters precede the outer WHERE in the SQL, so their arguments
+	// go first.
+	prWindow, issueWindow := "", ""
+	var windowArgs []any
+	if opts.Since != nil {
+		prWindow = activityWindowCondition("p", *opts.Since, &windowArgs) + " AND "
+		issueWindow = activityWindowCondition("i", *opts.Since, &windowArgs) + " AND "
+	}
+	args = append(windowArgs, args...)
 	query := `
 		SELECT repo_id, platform, platform_host, platform_repo_id, bitbucket_repository_uuid, repo_path,
 		       repo_owner, repo_name,
+		       (SELECT pr.is_private FROM forge_repos pr WHERE pr.id = repo_id),
 		       item_type, item_number, item_title, item_url, item_state,
 		       item_author, activity_at, event_ledger_revision
 		FROM (
@@ -715,9 +910,8 @@ func listActivitySubjectsWithQueryer(
 			       p.url AS item_url, p.state AS item_state, p.author AS item_author,
 			       ` + prActivitySubjectAtExpr("p", opts.ExcludeNotificationRecency) + ` AS activity_at,
 			       ` + prEventLedgerRevisionExpr("p") + ` AS event_ledger_revision
-			FROM forge_merge_requests p
-			JOIN forge_repos r ON p.repo_id = r.id AND r.lifecycle_state = 'active'
-			WHERE NOT EXISTS (
+			FROM ` + activitySubjectFrom("forge_merge_requests", "p", "idx_mr_repo_signal", opts.Since != nil) + `
+			WHERE ` + prWindow + `NOT EXISTS (
 			    SELECT 1 FROM forge_archive_items ai
 			    WHERE ai.repo_id = p.repo_id
 			      AND ai.item_type = 'merge_request'
@@ -730,9 +924,8 @@ func listActivitySubjectsWithQueryer(
 			       'issue', i.number, i.title, i.url, i.state, i.author,
 			       ` + issueActivitySubjectAtExpr("i", opts.ExcludeNotificationRecency) + `,
 			       ` + issueEventLedgerRevisionExpr("i") + `
-			FROM forge_issues i
-			JOIN forge_repos r ON i.repo_id = r.id AND r.lifecycle_state = 'active'
-			WHERE NOT EXISTS (
+			FROM ` + activitySubjectFrom("forge_issues", "i", "idx_issues_repo_signal", opts.Since != nil) + `
+			WHERE ` + issueWindow + `NOT EXISTS (
 			    SELECT 1 FROM forge_archive_items ai
 			    WHERE ai.repo_id = i.repo_id
 			      AND ai.item_type = 'issue'
@@ -764,6 +957,7 @@ func listActivitySubjectsWithQueryer(
 			&subject.Subject.RepoPath,
 			&subject.Subject.RepoOwner,
 			&subject.Subject.RepoName,
+			&subject.Subject.RepoPrivate,
 			&subject.Subject.Key.ItemType,
 			&subject.Subject.Key.ItemNumber,
 			&subject.Subject.Title,
@@ -775,6 +969,7 @@ func listActivitySubjectsWithQueryer(
 		); err != nil {
 			return nil, fmt.Errorf("scan activity subject: %w", err)
 		}
+		subject.activityAtRaw = activityAt
 		subject.ActivityAt, err = parseDBTime(activityAt)
 		if err != nil {
 			return nil, fmt.Errorf("parse activity subject activity_at %q: %w", activityAt, err)
@@ -787,6 +982,53 @@ func listActivitySubjectsWithQueryer(
 	return subjects, nil
 }
 
+// activitySubjectSearchClauses restricts subjects to opts.Keys and to the
+// search. Included terms match the subject's own fields or any of its events
+// in the filtered event union; excluded terms reject the subject by its own
+// fields so one unrelated comment cannot resurface an excluded item.
+func activitySubjectSearchClauses(opts ListActivitySubjectsOpts, args *[]any) ([]string, error) {
+	var clauses []string
+	if opts.Keys != nil {
+		cond, err := activitySubjectKeysCondition(opts.Keys, args)
+		if err != nil {
+			return nil, err
+		}
+		clauses = append(clauses, cond)
+	}
+	searchQuery := ParseSearchQuery(opts.Search)
+	const subjectSearchTerm = "LOWER('#' || item_number || ' ' || item_title) LIKE ? OR " +
+		"LOWER(item_title) LIKE ? OR LOWER(item_author) LIKE ?"
+	if len(searchQuery.Include) > 0 {
+		includeCond, includeArgs := SearchQuery{Include: searchQuery.Include}.sqlCondition(
+			subjectSearchTerm, 3, lowerLikePattern)
+		searchClauses := []string{includeCond}
+		*args = append(*args, includeArgs...)
+		if opts.SearchEventOpts != nil {
+			from, eventArgs := activityEventsFrom(*opts.SearchEventOpts)
+			searchClauses = append(searchClauses, "(repo_id, item_type, item_number) IN (SELECT repo_id, item_type, item_number "+from+")")
+			*args = append(*args, eventArgs...)
+		}
+		clauses = append(clauses, "("+strings.Join(searchClauses, " OR ")+")")
+	}
+	if len(searchQuery.Exclude) > 0 {
+		excludeCond, excludeArgs := SearchQuery{Exclude: searchQuery.Exclude}.sqlCondition(
+			subjectSearchTerm, 3, lowerLikePattern)
+		clauses = append(clauses, excludeCond)
+		*args = append(*args, excludeArgs...)
+	}
+	return clauses, nil
+}
+
+// activitySubjectKeysCondition matches the outer subject columns against keys.
+func activitySubjectKeysCondition(keys []WorkspaceSubjectKey, args *[]any) (string, error) {
+	payload, err := json.Marshal(keys)
+	if err != nil {
+		return "", fmt.Errorf("encode activity subject keys: %w", err)
+	}
+	*args = append(*args, string(payload))
+	return "(repo_id, item_type, item_number) IN (" + workspaceSubjectKeysSQL + ")", nil
+}
+
 // ListActivityAuthors returns the distinct, non-empty PR and issue authors
 // available in an activity scope. Candidates mirror Activity recency: opening,
 // rendered ledger events, merge, close, and notifications, so every parent the
@@ -797,6 +1039,10 @@ func listActivitySubjectsWithQueryer(
 func (d *DB) ListActivityAuthors(
 	ctx context.Context, opts ListActivityAuthorsOpts,
 ) ([]string, error) {
+	return listActivityAuthorsWithQueryer(ctx, d.roStmts, opts)
+}
+
+func listActivityAuthorsWithQueryer(ctx context.Context, queryer queryer, opts ListActivityAuthorsOpts) ([]string, error) {
 	var whereClauses []string
 	var args []any
 
@@ -806,10 +1052,7 @@ func (d *DB) ListActivityAuthors(
 		}
 	}
 	if opts.AllowedRepoIDs != nil {
-		cond := activityRepoIDCondition(opts.AllowedRepoIDs, &args)
-		if cond == "" {
-			cond = "0 = 1"
-		}
+		cond := repoIDCondition("repo_id", opts.AllowedRepoIDs, &args)
 		whereClauses = append(whereClauses, cond)
 	}
 	if opts.Since != nil {
@@ -862,6 +1105,13 @@ func (d *DB) ListActivityAuthors(
 			      )` + notificationScope
 	}
 
+	prWindow, issueWindow := "", ""
+	var windowArgs []any
+	if opts.Since != nil {
+		prWindow = activityWindowCondition("p", *opts.Since, &windowArgs) + " AND "
+		issueWindow = activityWindowCondition("i", *opts.Since, &windowArgs) + " AND "
+	}
+
 	// One candidate per parent is enough: only its latest activity can affect
 	// author eligibility, ordering, or casing. Avoid ranking every ledger event.
 	query := fmt.Sprintf(`
@@ -869,9 +1119,8 @@ func (d *DB) ListActivityAuthors(
 			SELECT r.id AS repo_id, r.platform, r.platform_host, r.owner AS repo_owner,
 			       r.name AS repo_name, r.repo_path_key,
 			       p.author, %[3]s AS created_at
-			FROM forge_merge_requests p
-			JOIN forge_repos r ON p.repo_id = r.id AND r.lifecycle_state = 'active'
-			WHERE NOT EXISTS (
+			FROM `+activitySubjectFrom("forge_merge_requests", "p", "idx_mr_repo_signal", opts.Since != nil)+`
+			WHERE %[5]sNOT EXISTS (
 			    SELECT 1 FROM forge_archive_items ai
 			    WHERE ai.repo_id = p.repo_id
 			      AND ai.item_type = 'merge_request'
@@ -881,9 +1130,8 @@ func (d *DB) ListActivityAuthors(
 			UNION ALL
 			SELECT r.id, r.platform, r.platform_host, r.owner, r.name, r.repo_path_key,
 			       i.author, %[4]s
-			FROM forge_issues i
-			JOIN forge_repos r ON i.repo_id = r.id AND r.lifecycle_state = 'active'
-			WHERE NOT EXISTS (
+			FROM `+activitySubjectFrom("forge_issues", "i", "idx_issues_repo_signal", opts.Since != nil)+`
+			WHERE %[6]sNOT EXISTS (
 			    SELECT 1 FROM forge_archive_items ai
 			    WHERE ai.repo_id = i.repo_id
 			      AND ai.item_type = 'issue'
@@ -912,12 +1160,15 @@ func (d *DB) ListActivityAuthors(
 		strings.Join(whereClauses, " AND "),
 		prActivityAtExpr("p"),
 		issueActivityAtExpr("i"),
+		prWindow,
+		issueWindow,
 	)
 
-	queryArgs := make([]any, 0, len(notificationArgs)+len(args))
+	queryArgs := make([]any, 0, len(windowArgs)+len(notificationArgs)+len(args))
+	queryArgs = append(queryArgs, windowArgs...)
 	queryArgs = append(queryArgs, notificationArgs...)
 	queryArgs = append(queryArgs, args...)
-	rows, err := d.roQueryContext(ctx, query, queryArgs...)
+	rows, err := queryer.QueryContext(ctx, query, queryArgs...)
 	if err != nil {
 		return nil, fmt.Errorf("list activity authors: %w", err)
 	}
@@ -980,24 +1231,52 @@ func activityRepoFilterCondition(filters []RepoFilter, args *[]any) string {
 	return "(" + strings.Join(groups, " OR ") + ")"
 }
 
-func activityRepoIDCondition(repoIDs []int64, args *[]any) string {
-	placeholders := make([]string, 0, len(repoIDs))
-	seen := make(map[int64]struct{}, len(repoIDs))
+// repoIDCondition binds the repository IDs as one JSON array so a large
+// tracked set cannot exceed SQLite's bound-variable limit.
+func repoIDCondition(column string, repoIDs []int64, args *[]any) string {
+	if repoIDs == nil {
+		return ""
+	}
+	ids := make([]byte, 0, len(repoIDs)*8+2)
+	ids = append(ids, '[')
 	for _, repoID := range repoIDs {
 		if repoID <= 0 {
 			continue
 		}
-		if _, ok := seen[repoID]; ok {
-			continue
+		if len(ids) > 1 {
+			ids = append(ids, ',')
 		}
-		seen[repoID] = struct{}{}
-		placeholders = append(placeholders, "?")
-		*args = append(*args, repoID)
+		ids = strconv.AppendInt(ids, repoID, 10)
 	}
-	if len(placeholders) == 0 {
+	if len(ids) == 1 {
+		return "0 = 1"
+	}
+	*args = append(*args, string(append(ids, ']')))
+	return column + " IN (SELECT value FROM json_each(?))"
+}
+
+func repoItemCondition(alias string, items []RepoItemNumber, args *[]any) string {
+	if items == nil {
 		return ""
 	}
-	return "repo_id IN (" + strings.Join(placeholders, ",") + ")"
+	if len(items) == 0 {
+		return "0 = 1"
+	}
+	encoded := make([]byte, 0, len(items)*16+2)
+	encoded = append(encoded, '[')
+	for i, item := range items {
+		if i > 0 {
+			encoded = append(encoded, ',')
+		}
+		encoded = append(encoded, '[')
+		encoded = strconv.AppendInt(encoded, item.RepoID, 10)
+		encoded = append(encoded, ',')
+		encoded = strconv.AppendInt(encoded, int64(item.Number), 10)
+		encoded = append(encoded, ']')
+	}
+	*args = append(*args, string(append(encoded, ']')))
+	return "(" + alias + ".repo_id, " + alias + ".number) IN (" +
+		"SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?))"
 }
 
 // activityNotificationRepoFilterCondition scopes the notification union to
@@ -1057,6 +1336,33 @@ func EncodeCursor(
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
+// EncodeActivitySubjectCursor identifies the last subject in a page.
+func EncodeActivitySubjectCursor(subject ActivitySubject) string {
+	key := subject.Subject.Key
+	raw := fmt.Sprintf("%s|%d|%s|%d", subject.activityAtRaw, key.RepoID, key.ItemType, key.ItemNumber)
+	return base64.RawURLEncoding.EncodeToString([]byte(raw))
+}
+
+func DecodeActivitySubjectCursor(cursor string) (ActivitySubjectCursor, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(cursor)
+	if err != nil {
+		return ActivitySubjectCursor{}, fmt.Errorf("decode subject cursor: %w", err)
+	}
+	parts := strings.Split(string(raw), "|")
+	if len(parts) != 4 {
+		return ActivitySubjectCursor{}, errors.New("invalid subject cursor")
+	}
+	repoID, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil {
+		return ActivitySubjectCursor{}, fmt.Errorf("invalid subject cursor repo_id: %w", err)
+	}
+	number, err := strconv.Atoi(parts[3])
+	if err != nil {
+		return ActivitySubjectCursor{}, fmt.Errorf("invalid subject cursor item number: %w", err)
+	}
+	return ActivitySubjectCursor{ActivityAt: parts[0], RepoID: repoID, ItemType: parts[2], ItemNumber: number}, nil
+}
+
 // DecodeCursor parses an opaque cursor string into its components.
 func DecodeCursor(cursor string) (
 	time.Time, string, int64, error,
@@ -1092,4 +1398,29 @@ func DecodeCursor(cursor string) (
 
 func lowerLikePattern(term string) string {
 	return "%" + strings.ToLower(term) + "%"
+}
+
+// The cached author records original authorship even when the actor is a committer.
+func activityCommitAuthorSQL(alias string) string {
+	return "NULLIF(" + alias + ".commit_author, '')"
+}
+
+// activityPRCommitIdentitySQL is a pull request commit event's display
+// identity: the cached commit author, or the event actor.
+func activityPRCommitIdentitySQL() string {
+	return "COALESCE(" + activityCommitAuthorSQL("e") + ", e.author)"
+}
+
+// Resolve only the candidate's exact repository and SHA through the commit index.
+func activityBranchCommitIdentitySQL(repoID, sha, actor, fallback string) string {
+	metadata := activityCommitAuthorSQL("ce")
+	return fmt.Sprintf(`COALESCE((
+	    SELECT COALESCE(%[1]s, %[4]s)
+	    FROM forge_mr_events ce
+	    JOIN forge_merge_requests p ON p.id = ce.merge_request_id
+	    WHERE ce.event_type = 'commit' AND ce.summary = %[2]s
+	      AND p.repo_id = %[3]s
+	      AND (%[1]s IS NOT NULL OR %[4]s IS NOT NULL)
+	    ORDER BY p.detail_fetched_at DESC, ce.id DESC LIMIT 1
+	), %[5]s)`, metadata, sha, repoID, actor, fallback)
 }

@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/shurcooL/githubv4"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -165,6 +165,7 @@ func TestRefreshGitHubNativeStackCacheStopsAfterTargetIsFoundOrPassed(t *testing
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			assert := assert.New(t)
 			require := require.New(t)
 			database := openTestDB(t)
@@ -275,6 +276,7 @@ func TestRefreshGitHubNativeStackCacheRefetchesUnobservableMembersOnSchedule(t *
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			assert := assert.New(t)
 			require := require.New(t)
 			database := openTestDB(t)
@@ -336,6 +338,7 @@ func TestRefreshGitHubNativeStackCacheExpiresConfirmationsReusedByNotModified(t 
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			assert := assert.New(t)
 			require := require.New(t)
 			database := openTestDB(t)
@@ -465,7 +468,7 @@ func TestRunOnceWithdrawsAgedNativeStacksFromProjectionInput(t *testing.T) {
 	syncer.now = func() time.Time { return clock }
 	syncer.SetPreferGitHubNativeStacks(true)
 	var results []RepoSyncResult
-	syncer.SetOnSyncCompleted(func(got []RepoSyncResult) { results = got })
+	syncer.SetOnRepoSynced(func(got []RepoSyncResult) { results = got })
 
 	syncer.RunOnce(t.Context())
 	require.Len(results, 1)
@@ -662,14 +665,18 @@ func TestRunOnceDropsNativeStacksDisabledDuringSync(t *testing.T) {
 	syncer.SetPreferGitHubNativeStacks(true)
 	// Model the user turning the preview off while this sync is still running.
 	client.onPage = func() { syncer.SetPreferGitHubNativeStacks(false) }
-	var results []RepoSyncResult
-	syncer.SetOnSyncCompleted(func(got []RepoSyncResult) { results = got })
+	var repoResults, passResults []RepoSyncResult
+	syncer.SetOnRepoSynced(func(got []RepoSyncResult) { repoResults = got })
+	syncer.SetOnSyncCompleted(func(got []RepoSyncResult) { passResults = got })
 
 	syncer.RunOnce(t.Context())
 
-	require.Len(results, 1)
-	assert.Nil(results[0].GitHubNativeStacks,
+	require.Len(repoResults, 1)
+	require.Len(passResults, 1)
+	assert.Nil(repoResults[0].GitHubNativeStacks,
 		"a result captured under the enabled preference must not project after it is disabled")
+	assert.Nil(passResults[0].GitHubNativeStacks,
+		"the end-of-pass reconciliation must drop the superseded result too")
 }
 
 func TestRunOnceKeepsRESTHintsWhenGraphQLRejectsNativeStackFields(t *testing.T) {
@@ -730,7 +737,7 @@ func TestRunOnceKeepsRESTHintsWhenGraphQLRejectsNativeStackFields(t *testing.T) 
 	})
 	syncer.SetPreferGitHubNativeStacks(true)
 	var results []RepoSyncResult
-	syncer.SetOnSyncCompleted(func(got []RepoSyncResult) { results = got })
+	syncer.SetOnRepoSynced(func(got []RepoSyncResult) { results = got })
 
 	syncer.RunOnce(t.Context())
 
@@ -832,7 +839,7 @@ func TestRunOncePublishesConfirmedNativeStackNumbers(t *testing.T) {
 	)
 	syncer.SetPreferGitHubNativeStacks(true)
 	var results []RepoSyncResult
-	syncer.SetOnSyncCompleted(func(got []RepoSyncResult) { results = got })
+	syncer.SetOnRepoSynced(func(got []RepoSyncResult) { results = got })
 
 	syncer.RunOnce(t.Context())
 
@@ -872,7 +879,7 @@ func TestSetPreferGitHubNativeStacksWaitsForStackProjection(t *testing.T) {
 	select {
 	case <-swapped:
 		assert.Fail("preference swapped while a projection held the lock")
-	case <-time.After(50 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the running projection holds the preference lock until release
+	case <-time.After(50 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the running projection holds the preference lock until release
 	}
 	assert.False(syncer.PrefersGitHubNativeStacks(),
 		"the projection must observe a stable preference for its whole run")
@@ -998,7 +1005,7 @@ func TestRunOncePersistsPullRequestsWhenHintIsUnclaimed(t *testing.T) {
 	syncer.now = func() time.Time { return now }
 	syncer.SetPreferGitHubNativeStacks(true)
 	var results []RepoSyncResult
-	syncer.SetOnSyncCompleted(func(got []RepoSyncResult) { results = got })
+	syncer.SetOnRepoSynced(func(got []RepoSyncResult) { results = got })
 
 	syncer.RunOnce(t.Context())
 

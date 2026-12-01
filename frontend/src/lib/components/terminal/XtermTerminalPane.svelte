@@ -2,9 +2,12 @@
   import { Deferred, Effect, Queue } from "effect";
   import { getAppRuntime } from "../../app/runtime-context.js";
   import { makeAnimationFrameScheduler, nextAnimationFrame } from "../../browser/animation-frame.js";
+  import { documentVisible } from "../../browser/document-visible.svelte.js";
   import { observeResize } from "../../browser/observers.js";
   import { getStores } from "../../context.js";
   import { showFlash } from "../../stores/flash.svelte.js";
+  import { isColorEReader, isDark, isEReader } from "../../stores/theme.svelte.js";
+  import { terminalAppearance } from "./terminal-appearance.js";
   import { Terminal } from "@xterm/xterm";
   import type { ILinkHandler } from "@xterm/xterm";
   import { FitAddon } from "@xterm/addon-fit";
@@ -13,6 +16,7 @@
   import { WebLinksAddon } from "@xterm/addon-web-links";
   import { WebglAddon } from "@xterm/addon-webgl";
   import "@xterm/xterm/css/xterm.css";
+  import "./terminal-fonts.css";
   import { workspaceTmuxWebSocketPath } from "../../api/workspace-runtime.js";
   import { createWorkspaceSwitchPaneTimer } from "../../instrumentation/workspaceSwitchTiming.js";
   import { traceHeadersForRequest } from "../../instrumentation/traceContext.js";
@@ -23,11 +27,8 @@
     makeTerminalClipboardWriter,
     type TerminalClipboardWriter,
   } from "./terminalClipboardWriter.js";
-  import {
-    buildTerminalFontFamily,
-    primaryTerminalFontFamily,
-  } from "./terminalFontFamily.js";
-  import { createInitialFocusIntent } from "./terminal-focus.js";
+  import { buildTerminalFontFamily } from "./terminalFontFamily.js";
+  import { createInitialFocusIntent, focusIsSacred } from "./terminal-focus.js";
   import { supportsReplayBoundary } from "./terminalReplayBoundary.js";
   import {
     clearSharedTerminalTextureAtlas,
@@ -100,6 +101,11 @@
 
   let containerEl: HTMLElement;
   let terminal: Terminal | null = $state(null);
+  const appearance = $derived(
+    terminalAppearance(
+      isColorEReader() ? "e-reader-color" : isEReader() ? "e-reader" : isDark() ? "dark" : "light",
+    ),
+  );
   let hoveredTerminalLink: string | null = $state(null);
   let fitAddon: FitAddon | null = null;
   let imageAddon: ImageAddon | null = null;
@@ -138,6 +144,7 @@
   let pointerOrigin: { clientX: number; clientY: number } | null = null;
   let lastTouchGesturePoint: { clientX: number; clientY: number } | null = null;
   let explicitFocusRequested = false;
+  let softFocusRequested = false;
   const encoder = new TextEncoder();
   let clipboardWriter: TerminalClipboardWriter | undefined;
   let mouseDragAutoscroll: TmuxMouseDragAutoscroll | undefined;
@@ -149,12 +156,24 @@
   // observe when focus moved during the wait.
   const focusIntent = createInitialFocusIntent();
 
-  export function focus(): void {
+  export function focus(opts?: { soft?: boolean }): void {
+    const soft = opts?.soft === true;
     if (terminal !== null) {
+      if (soft && focusIsSacred(document.activeElement)) return;
       terminal.focus();
       return;
     }
-    explicitFocusRequested = true;
+    if (soft) softFocusRequested = true;
+    else explicitFocusRequested = true;
+  }
+
+  /** The live xterm appearance; contrast is not observable through WebGL output. */
+  export function appearanceOptions(): { background: string | undefined; minimumContrastRatio: number } | null {
+    if (!terminal) return null;
+    return {
+      background: terminal.options.theme?.background,
+      minimumContrastRatio: terminal.options.minimumContrastRatio ?? 1,
+    };
   }
 
   export function sendInput(data: string): boolean {
@@ -219,9 +238,10 @@
   }
 
   const TERMINAL_SMOOTH_SCROLL_DURATION = 0;
-  const TERMINAL_MINIMUM_CONTRAST_RATIO = 4.5;
   const TERMINAL_FONT_WAIT_MS = 300;
-  const TERMINAL_FONT_LOAD_GLYPHS = "0MWim@#";
+  // The Powerline arrow (U+E0B0) also loads MesloLGS NF's extended face,
+  // which holds the prompt icons.
+  const TERMINAL_FONT_LOAD_GLYPHS = "0MWim@#\ue0b0";
   const TERMINAL_SEQUENCE_CANCEL = new Uint8Array([0x18]);
   const POINTER_SELECTION_INTENT_MIN_PX = 4;
 
@@ -508,10 +528,7 @@
     generation: number,
   ): Promise<void> {
     try {
-      const paths: string[] = [];
-      for (const image of images) {
-        paths.push(await uploadTerminalPasteImage(image, fleetHostKey));
-      }
+      const paths = await Promise.all(images.map((image) => uploadTerminalPasteImage(image, fleetHostKey)));
       if (!terminalSessionIsCurrent(session, generation)) {
         showFlash("Images uploaded, but the terminal disconnected before their paths could be pasted.", {
           tone: "danger",
@@ -647,7 +664,10 @@
   }
 
   function initialStatusMessage(status: string | undefined): string {
-    return status === "exited" ? "Process exited" : "Session unavailable";
+    if (status === "exited") return "Process exited";
+    // Showing a stopped agent resumes it under a new generation, which mounts
+    // a fresh pane.
+    return status === "parked" ? "Starting…" : "Session unavailable";
   }
 
   function defaultTerminalFontFamily(): string {
@@ -696,7 +716,7 @@
     replayBoundary: boolean,
   ): string {
     const sep = url.includes("?") ? "&" : "?";
-    const resizeActive = resizeAuthorityRegionSize() !== null ? "1" : "0";
+    const resizeActive = sentResizeActive ? "1" : "0";
     const { traceparent, baggage } = traceHeadersForRequest();
     let sizeParams = size ? `cols=${size.cols}&rows=${size.rows}&` : "";
     if (size?.pixelWidth && size.pixelHeight) {
@@ -1109,7 +1129,10 @@
         const replayBoundary = terminalSupportsReplayBoundary();
         sentResizeActive = null;
         resizeReady = !replayBoundary;
-        const claimedSize = resizeAuthorityRegionSize();
+        // A pane in a hidden browser tab connects without the claim, so its
+        // reconnect after an idle stop cannot start a stopped shell. onOpen
+        // claims as before once the socket attaches.
+        const claimedSize = documentVisible() ? resizeAuthorityRegionSize() : null;
         sentResizeActive = claimedSize !== null;
         const geometry = claimedSize
           ? terminalGeometry(terminal.cols, terminal.rows)
@@ -1203,6 +1226,12 @@
   $effect(syncRendererState);
 
   $effect(() => {
+    if (!terminal) return;
+    terminal.options.theme = appearance.theme;
+    terminal.options.minimumContrastRatio = appearance.minimumContrastRatio;
+  });
+
+  $effect(() => {
     syncImageAddon(terminalGraphics);
   });
 
@@ -1278,11 +1307,7 @@
 
       function startTerminal(): void {
       const term = new Terminal({
-        theme: {
-          background: "#0d1117",
-          foreground: "#c9d1d9",
-          cursor: "#58a6ff",
-        },
+        theme: appearance.theme,
         // The ligatures addon registers a character joiner, which xterm
         // exposes as proposed API. This is constructor-only and must be on
         // before a user enables ligatures at runtime.
@@ -1296,7 +1321,7 @@
         letterSpacing: terminalLetterSpacing,
         lineHeight: terminalLineHeight,
         linkHandler: terminalLinkHandler,
-        minimumContrastRatio: TERMINAL_MINIMUM_CONTRAST_RATIO,
+        minimumContrastRatio: appearance.minimumContrastRatio,
         rescaleOverlappingGlyphs: true,
         scrollOnEraseInDisplay: true,
         smoothScrollDuration: TERMINAL_SMOOTH_SCROLL_DURATION,
@@ -1357,8 +1382,20 @@
       // async, so creation autofocus only moves focus when the mount-time context
       // is still current and isn't a dialog/menu/input.
       const focusExplicitly = explicitFocusRequested;
+      const focusSoftly = softFocusRequested;
       explicitFocusRequested = false;
-      if (active && !disabled && (focusExplicitly || (autoFocus && focusIntent.shouldFocus()))) term.focus();
+      softFocusRequested = false;
+      const activeEl = document.activeElement;
+      const softFocusStillAvailable =
+        focusSoftly &&
+        !focusIsSacred(activeEl) &&
+        (activeEl === null ||
+          activeEl === document.body ||
+          activeEl.contains(containerEl) ||
+          containerEl.contains(activeEl));
+      if (active && !disabled && (focusExplicitly || softFocusStillAvailable || (autoFocus && focusIntent.shouldFocus()))) {
+        term.focus();
+      }
 
       term.onData((data: string) => {
         if (disabled) return;
@@ -1401,21 +1438,26 @@
         return yield* Effect.never;
       }
 
-      // Loading only the selected terminal face avoids making xterm wait
-      // for unrelated page fonts. The bound keeps terminal construction
-      // moving when the face is slow or unavailable; a late completion
-      // then repairs the fallback metrics once, provided the pane lives.
-      const fontDescriptor = `${terminalFontSize}px ${primaryTerminalFontFamily(terminalFontFamily)}`;
+      // Loading only the terminal's own font stack avoids making xterm wait
+      // for unrelated page fonts. The whole stack loads, not just its first
+      // family: a custom font falls back to the bundled MesloLGS NF for
+      // prompt icons it lacks. The bound keeps terminal construction moving
+      // when a face is slow or unavailable; a late completion then repairs
+      // the fallback metrics once, provided the pane lives. The bold faces
+      // load too: a family with separate weight files would otherwise cache
+      // fallback bold glyphs in the renderer's texture atlas. Every request
+      // settles before the outcome is decided, so one failure does not hide
+      // a later success.
+      const fontDescriptor = `${terminalFontSize}px ${terminalFontFamily}`;
+      // async turns a synchronous SyntaxError for a bad descriptor into a
+      // rejection that allSettled records.
+      const loadFont = async (descriptor: string) => fontSet.load(descriptor, TERMINAL_FONT_LOAD_GLYPHS);
       const fontCompletion = yield* Deferred.make<"loaded" | "failed">();
       yield* Effect.forkScoped(
-        Effect.tryPromise({
-          try: () => fontSet.load(fontDescriptor, TERMINAL_FONT_LOAD_GLYPHS),
-          catch: (cause) => cause,
-        }).pipe(
-          Effect.match({
-            onFailure: () => FONT_FAILED,
-            onSuccess: () => FONT_LOADED,
-          }),
+        Effect.promise(() => Promise.allSettled([loadFont(fontDescriptor), loadFont(`bold ${fontDescriptor}`)])).pipe(
+          Effect.map((results) =>
+            results.some((result) => result.status === "fulfilled") ? FONT_LOADED : FONT_FAILED,
+          ),
           Effect.flatMap((result) => Deferred.succeed(fontCompletion, result)),
         ),
       );

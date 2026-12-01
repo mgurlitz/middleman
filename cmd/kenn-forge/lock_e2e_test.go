@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -29,9 +30,16 @@ import (
 	"go.kenn.io/forge/internal/testutil/dbtest"
 )
 
-// buildForge compiles the kenn-forge binary into a per-test temp dir
-// and returns the absolute path. The build runs once per test via
-// t.TempDir.
+var (
+	forgeBuildDir   string // Owned and removed by TestMain.
+	forgeBuildMu    sync.Mutex
+	forgeBuildCache = make(map[string]struct {
+		path string
+		err  error
+	})
+)
+
+// buildForge uses buildForgeWithLDFlags to share the default test binary.
 func buildForge(t *testing.T) string {
 	t.Helper()
 	return buildForgeWithLDFlags(t, "")
@@ -51,21 +59,31 @@ func buildForgeWithLDFlags(t *testing.T, ldflags string) string {
 	if testing.Short() {
 		t.Skip("test builds and launches a real kenn-forge daemon")
 	}
-	binDir := t.TempDir()
-	binPath := filepath.Join(binDir, "kenn-forge")
-	if runtime.GOOS == "windows" {
-		binPath += ".exe"
+	forgeBuildMu.Lock()
+	defer forgeBuildMu.Unlock()
+	build, ok := forgeBuildCache[ldflags]
+	if !ok {
+		binDir, err := os.MkdirTemp(forgeBuildDir, "forge-")
+		build.err = err
+		if err == nil {
+			build.path = filepath.Join(binDir, "kenn-forge")
+			if runtime.GOOS == "windows" {
+				build.path += ".exe"
+			}
+			args := []string{"build", "-o", build.path}
+			if ldflags != "" {
+				args = append(args, "-ldflags="+ldflags)
+			}
+			args = append(args, ".")
+			cmd := procutil.Command("go", args...)
+			cmd.Stdout = os.Stderr
+			cmd.Stderr = os.Stderr
+			build.err = cmd.Run()
+		}
+		forgeBuildCache[ldflags] = build
 	}
-	args := []string{"build", "-o", binPath}
-	if ldflags != "" {
-		args = append(args, "-ldflags="+ldflags)
-	}
-	args = append(args, ".")
-	cmd := procutil.Command("go", args...)
-	cmd.Stdout = os.Stderr
-	cmd.Stderr = os.Stderr
-	require.NoError(t, cmd.Run(), "go build ./cmd/kenn-forge")
-	return binPath
+	require.NoError(t, build.err, "go build ./cmd/kenn-forge")
+	return build.path
 }
 
 func runDaemonLifecycle(bin string, args ...string) (string, string, error) {
@@ -90,7 +108,11 @@ func killDaemonRecords(store daemon.RuntimeStore) {
 			continue
 		}
 		if process, err := os.FindProcess(record.PID); err == nil {
-			_ = process.Kill()
+			if err := process.Kill(); err == nil {
+				// Windows termination is asynchronous; wait before removing the binary.
+				_, _ = process.Wait()
+			}
+			_ = process.Release()
 		}
 	}
 }
@@ -270,7 +292,7 @@ func TestDaemonStartSerializesConfigMoveBeforeRuntimePublicationE2E(t *testing.T
 	gatePath := filepath.Join(root, "runtime-publish-gate")
 	require.NoError(os.WriteFile(gatePath, []byte("hold\n"), 0o600))
 	bin := buildForgeWithLDFlags(
-		t, "-X main.runtimePublishGatePath="+gatePath,
+		t, fmt.Sprintf(`-X "main.runtimePublishGatePath=%s"`, gatePath),
 	)
 
 	firstDataDir := filepath.Join(root, "first-data")
@@ -306,7 +328,7 @@ func TestDaemonStartSerializesConfigMoveBeforeRuntimePublicationE2E(t *testing.T
 	select {
 	case result := <-secondDone:
 		require.FailNow("second start bypassed config lifecycle lock", result.stderr)
-	case <-time.After(250 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the first start holds the config lifecycle lock until the gate file is removed
+	case <-time.After(250 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the first start holds the config lifecycle lock until the gate file is removed
 	}
 	require.NoError(os.Remove(gatePath))
 
@@ -471,7 +493,7 @@ func TestDaemonStartPreservesUnauthenticatedLiveRuntimeE2E(t *testing.T) {
 	dataDir := fixture.dataDir("data")
 	fixture.writeConfig(dataDir)
 
-	lockHandle, err := runtimelock.Acquire(dataDir)
+	lockHandle, err := runtimelock.Acquire(t.Context(), dataDir)
 	require.NoError(err)
 	t.Cleanup(func() {
 		assert.NoError(lockHandle.Release())
@@ -1175,6 +1197,27 @@ func TestDaemonRestartIgnoresUnrelatedLegacyRuntimeE2E(t *testing.T) {
 	assert.True(daemon.ProcessAlive(second.PID))
 }
 
+// TestDaemonStartReportsChildStartupFailureE2E protects start failure
+// reporting. If start stops watching the launched child, a child that dies on
+// startup leaves the caller waiting out the whole start deadline and reporting
+// only a context deadline instead of why the daemon died.
+func TestDaemonStartReportsChildStartupFailureE2E(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	fixture := newDaemonLifecycleFixture(t, buildForge(t))
+	occupied, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	require.NoError(err)
+	t.Cleanup(func() { _ = occupied.Close() })
+	port := occupied.Addr().(*net.TCPAddr).Port
+	writeMinimalConfig(t, fixture.configPath, fixture.dataDir("data"), port)
+
+	_, stderr, err := fixture.run("start")
+
+	require.Error(err)
+	assert.Contains(stderr, "background daemon exited before it was ready")
+	assert.Contains(stderr, fmt.Sprintf("listen on 127.0.0.1:%d", port))
+}
+
 func TestDaemonRestartRejectsMovedLegacyRuntimeE2E(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -1318,7 +1361,7 @@ func TestStartupLockCollisionAndStatus(t *testing.T) {
 	port := reserveFreePort(t)
 	writeMinimalConfig(t, cfgPath, dataDir, port)
 
-	startupLock, err := runtimelock.Acquire(dataDir)
+	startupLock, err := runtimelock.Acquire(t.Context(), dataDir)
 	require.NoError(err)
 	startupLockReleased := false
 	t.Cleanup(func() {

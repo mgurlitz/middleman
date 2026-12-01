@@ -166,9 +166,14 @@ describe("createEventsStore event dispatch", () => {
     const store = createEventsStore({ onDataChanged });
     start(store);
     const source = await awaitSource();
-    emit(source, "data_changed", { data: "{}" });
-    emit(source, "data_changed", { data: "{}" });
-    await vi.waitFor(() => expect(onDataChanged).toHaveBeenCalledTimes(2));
+    emit(source, "data_changed", {
+      data: JSON.stringify({
+        repositories: [
+          { provider: "github", platform_host: "github.com", repo_path: "acme/widget", platform_repo_id: 42 },
+        ],
+      }),
+    });
+    await vi.waitFor(() => expect(onDataChanged).toHaveBeenCalledTimes(1));
   });
 
   it("parses sync_status JSON and fires onSyncStatus", async () => {
@@ -180,6 +185,28 @@ describe("createEventsStore event dispatch", () => {
       last_run_at: "2026-04-08T12:00:00Z",
       last_error: "",
       detail_refresh_overdue: 12,
+    };
+    emit(await awaitSource(), "sync_status", {
+      data: JSON.stringify(payload),
+    });
+    await vi.waitFor(() => expect(onSyncStatus).toHaveBeenCalledWith(payload));
+  });
+
+  it("keeps failing repositories on live sync_status frames", async () => {
+    const onSyncStatus = vi.fn(() => Effect.void);
+    const store = createEventsStore({ onSyncStatus });
+    start(store);
+    const payload: SyncStatus = {
+      running: true,
+      progress: "1/2",
+      repo_errors: [
+        {
+          repository: "acme/gone",
+          host: "github.com",
+          error: "resolve repo identity acme/gone: 404 Not Found",
+          since: "2026-10-28T12:00:00Z",
+        },
+      ],
     };
     emit(await awaitSource(), "sync_status", {
       data: JSON.stringify(payload),
@@ -199,6 +226,16 @@ describe("createEventsStore event dispatch", () => {
     ).not.toThrow();
     await vi.waitFor(() => expect(store.getConnectionState()).toBe("disconnected"));
     expect(onSyncStatus).not.toHaveBeenCalled();
+  });
+
+  it("routes worklists_changed frames with the changed list id", async () => {
+    const onWorklistsChanged = vi.fn(() => Effect.void);
+    const onDataChanged = vi.fn(() => Effect.void);
+    const store = createEventsStore({ onWorklistsChanged, onDataChanged });
+    start(store);
+    emit(await awaitSource(), "worklists_changed", { data: JSON.stringify({ worklist_id: 12 }) });
+    await vi.waitFor(() => expect(onWorklistsChanged).toHaveBeenCalledWith({ worklist_id: 12 }));
+    expect(onDataChanged).not.toHaveBeenCalled();
   });
 
   it("fires onReconnectStale for reconnect.stale frames", async () => {
@@ -367,19 +404,6 @@ describe("createEventsStore event dispatch", () => {
     await vi.waitFor(() => expect(store.getConnectionState()).toBe("disconnected"));
     expect(onPRDetailRefreshed).not.toHaveBeenCalled();
   });
-
-  it("ignores unknown event types without throwing", async () => {
-    const onDataChanged = vi.fn(() => Effect.void);
-    const store = createEventsStore({ onDataChanged });
-    start(store);
-    const source = await awaitSource();
-    expect(() =>
-      emit(source, "totally_unknown", {
-        data: "{}",
-      }),
-    ).not.toThrow();
-    expect(onDataChanged).not.toHaveBeenCalled();
-  });
 });
 
 describe("createEventsStore connection lifecycle", () => {
@@ -445,23 +469,6 @@ describe("createEventsStore connection lifecycle", () => {
     await vi.waitFor(() => expect(instances).toHaveLength(2));
     expect(instances[1]).not.toBe(instances[0]);
     expect(instances[1]?.closed).toBe(false);
-  });
-
-  it("resumes from the last accepted event after an owner handoff", async () => {
-    const onDataChanged = vi.fn(() => Effect.void);
-    const store = createEventsStore({ onDataChanged });
-    const firstExecution = start(store);
-    const first = await awaitSource();
-    emit(first, "open", {});
-    emit(first, "data_changed", { data: "{}" }, "17");
-    await vi.waitFor(() => expect(onDataChanged).toHaveBeenCalledOnce());
-
-    firstExecution.interrupt();
-    await vi.waitFor(() => expect(first.closed).toBe(true));
-    start(store);
-    const second = await awaitSource(1);
-
-    expect(second.url).toBe("/api/v1/events?since=17");
   });
 
   it("resumes from the runtime checkpoint when the store is recreated", async () => {

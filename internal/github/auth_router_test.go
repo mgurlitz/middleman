@@ -4,13 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/config"
@@ -29,6 +31,11 @@ type routeRecordingClient struct {
 	snapshotToken  string
 	userSource     tokenauth.Source
 	userToken      string
+}
+
+func (c *routeRecordingClient) UpdatePullRequestBranch(_ context.Context, owner, repo string, number int, head string) error {
+	c.calls = append(c.calls, fmt.Sprintf("update-branch:%s/%s:%d:%s", owner, repo, number, head))
+	return nil
 }
 
 func (c *routeRecordingClient) GetRepository(
@@ -58,6 +65,15 @@ func (c *routeRecordingClient) GetMarkdownImage(
 	c.calls = append(c.calls, "markdown-image:"+owner+"/"+repo+":"+sourceURL)
 	return platform.MarkdownImage{
 		Content: []byte(c.marker), ContentType: "image/png",
+	}, nil
+}
+
+func (c *routeRecordingClient) OpenMarkdownMedia(
+	_ context.Context, owner, repo, sourceURL, byteRange string,
+) (platform.MarkdownMedia, error) {
+	c.calls = append(c.calls, "markdown-media:"+owner+"/"+repo+":"+sourceURL+":"+byteRange)
+	return platform.MarkdownMedia{
+		Body: io.NopCloser(strings.NewReader(c.marker)), ContentType: "video/mp4", ContentLength: -1,
 	}, nil
 }
 
@@ -214,6 +230,44 @@ func TestGitHubProviderRoutesMarkdownImagesByRepositoryCredential(t *testing.T) 
 	assert.Empty(fallback.calls)
 }
 
+func TestGitHubProviderRoutesMarkdownMediaByRepositoryCredential(t *testing.T) {
+	t.Parallel()
+
+	assert := assert.New(t)
+	require := require.New(t)
+	const source = "https://github.com/user-attachments/assets/2222"
+	fallback := &routeRecordingClient{marker: "fallback"}
+	exact := &routeRecordingClient{marker: "exact"}
+	router, err := NewHostRouter(
+		"github.com",
+		&Route{Key: RouteKey{Host: "github.com"}, Client: fallback},
+		&Route{
+			Key:    RouteKey{Host: "github.com", Owner: "acme", Name: "widget"},
+			Client: exact,
+		},
+	)
+	require.NoError(err)
+	routed, err := NewRoutedClient(router)
+	require.NoError(err)
+	provider := newTestGitHubProvider(t, "github.com", routed)
+
+	require.True(provider.Capabilities().ReadMarkdownMedia,
+		"a routed GitHub host must keep markdown video playback")
+
+	media, err := provider.OpenMarkdownMedia(t.Context(), platform.RepoRef{
+		Platform: platform.KindGitHub, Host: "github.com",
+		Owner: "acme", Name: "widget", RepoPath: "acme/widget",
+	}, source, "bytes=0-0")
+	require.NoError(err)
+	defer media.Body.Close()
+
+	body, err := io.ReadAll(media.Body)
+	require.NoError(err)
+	assert.Equal("exact", string(body))
+	assert.Equal([]string{"markdown-media:acme/widget:" + source + ":bytes=0-0"}, exact.calls)
+	assert.Empty(fallback.calls)
+}
+
 // Display-name enrichment runs inside repository sync, so it must use the
 // repository's credential. An owner-scoped or App-only configuration has no
 // host fallback route, and billing the lookup to a fallback identity would also
@@ -328,14 +382,15 @@ func TestSyncerRateSnapshotScopesAppRouteToOwner(t *testing.T) { //nolint:parall
 		ReadIdentity: IdentityKey{Host: "github.com", Principal: "installation:2"},
 	})
 	require.NoError(err)
-	syncer := &Syncer{
-		clients: registryFromGitHubClients(map[string]Client{"github.com": client}),
+	syncer := withProviderHosts(&Syncer{
+		clients:                  registryFromGitHubClients(map[string]Client{"github.com": client}),
+		rateLimitSnapshotRefresh: make(map[string]time.Time),
+	}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
 		rateTrackers: map[string]*RateTracker{
 			RateBucketKey("github", "github.com", "installation:2"): tracker,
 		},
-		rateLimitSnapshotRefresh: make(map[string]time.Time),
-	}
+	})
 
 	syncer.RefreshRateLimitSnapshots(t.Context())
 
@@ -415,6 +470,10 @@ func TestHostRouterReturnsSafeMissingRouteError(t *testing.T) {
 	require.Error(err)
 	require.ErrorContains(err, "ghe.example.com")
 	require.ErrorContains(err, "private-org")
+	_, err = router.ReadIdentityForRepo("private-org", "repo")
+	require.ErrorContains(err, "private-org/repo")
+	require.ErrorContains(err, "ghe.example.com")
+	require.ErrorContains(err, "config.toml and restart Forge")
 }
 
 // routedNativeStackClient is a route client that also serves the preview stack
@@ -503,6 +562,14 @@ func TestRoutedClientDelegatesByRepositoryOwnerAndFallback(t *testing.T) {
 	require.NoError(err)
 	client, err := NewRoutedClient(router)
 	require.NoError(err)
+	provider := newTestGitHubProvider(t, "github.com", client)
+	require.True(provider.Capabilities().UpdateBranch)
+	require.NoError(provider.UpdateBranch(t.Context(), platform.RepoRef{
+		Platform: platform.KindGitHub, Host: "github.com", Owner: "ACME", Name: "WIDGET",
+	}, 7, "reviewed-head"))
+	assert.Equal([]string{"update-branch:ACME/WIDGET:7:reviewed-head"}, exactClient.calls)
+	assert.Empty(ownerClient.calls)
+	assert.Empty(fallbackClient.calls)
 
 	repo, err := client.GetRepository(t.Context(), "ACME", "WIDGET")
 	require.NoError(err)
@@ -859,9 +926,9 @@ func TestSyncerFetcherForSelectsRepositoryRoute(t *testing.T) {
 		&Route{Key: RouteKey{Host: "github.com", Owner: "acme"}, Fetcher: ownerFetcher},
 	)
 	require.NoError(err)
-	syncer := &Syncer{
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
-	}
+	})
 
 	assert.Same(ownerFetcher, syncer.fetcherFor(RepoRef{
 		Owner: "ACME", Name: "widget", PlatformHost: "github.com",
@@ -895,7 +962,7 @@ func TestSyncerSelectsIdentityScopedTrackersAndBudgetsForRepo(t *testing.T) {
 	budget123 := NewSyncBudget(100)
 	budget456 := NewSyncBudget(100)
 	appBudget := NewSyncBudget(100)
-	syncer := &Syncer{
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
 		rateTrackers: map[string]*RateTracker{
 			RateBucketKey("github", "github.com", "user:123"):         rest123,
@@ -913,7 +980,7 @@ func TestSyncerSelectsIdentityScopedTrackersAndBudgetsForRepo(t *testing.T) {
 			RateBucketKey("github", "github.com", "user:456"):         budget456,
 			RateBucketKey("github", "github.com", "installation:789"): appBudget,
 		},
-	}
+	})
 	repoA := RepoRef{Owner: "org-a", Name: "one", PlatformHost: "github.com"}
 	repoB := RepoRef{Owner: "org-b", Name: "two", PlatformHost: "github.com"}
 	repoC := RepoRef{Owner: "org-c", Name: "three", PlatformHost: "github.com"}
@@ -968,12 +1035,12 @@ func TestSyncerDoesNotFallBackToReadTrackerWithoutWriteIdentity(t *testing.T) {
 	)
 	require.NoError(err)
 	appREST := NewRateTracker(database, "github.com", "installation:789", "rest")
-	syncer := &Syncer{
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
 		rateTrackers: map[string]*RateTracker{
 			RateBucketKey("github", "github.com", "installation:789"): appREST,
 		},
-	}
+	})
 	repo := RepoRef{Owner: "org-app", Name: "one", PlatformHost: "github.com"}
 
 	_, ok := syncer.WriteRateTrackerForRepo(repo, "rest")
@@ -992,7 +1059,9 @@ func TestSyncerNotificationAdmissionRejectsMissingWriteIdentity(t *testing.T) {
 		&Route{Key: RouteKey{Host: "github.com", Owner: "org-app"}, ReadIdentity: appIdentity},
 	)
 	require.NoError(err)
-	syncer := &Syncer{routers: map[string]*HostRouter{"github.com": router}}
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
+		routers: map[string]*HostRouter{"github.com": router},
+	})
 
 	err = syncer.ensureNotificationBudget(
 		RepoRef{Owner: "org-app", Name: "one", PlatformHost: "github.com"},
@@ -1018,7 +1087,7 @@ func TestSyncerNotificationAdmissionUsesRepositoryWriteIdentity(t *testing.T) {
 	writeBudget := NewSyncBudget(1)
 	writeBudgetWindow, spent := writeBudget.TrySpend(1)
 	require.True(spent)
-	syncer := &Syncer{
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
 		writeRateTrackers: map[string]*RateTracker{
 			RateBucketKey("github", "github.com", "user:123"): writeRT,
@@ -1026,7 +1095,7 @@ func TestSyncerNotificationAdmissionUsesRepositoryWriteIdentity(t *testing.T) {
 		budgets: map[string]*SyncBudget{
 			RateBucketKey("github", "github.com", "user:123"): writeBudget,
 		},
-	}
+	})
 
 	err = syncer.ensureNotificationBudget(
 		RepoRef{Owner: "org-a", Name: "one", PlatformHost: "github.com"},
@@ -1035,7 +1104,7 @@ func TestSyncerNotificationAdmissionUsesRepositoryWriteIdentity(t *testing.T) {
 	require.Error(err)
 	require.ErrorContains(err, "sync budget exhausted")
 
-	writeBudget.Refund(writeBudgetWindow, 1)
+	writeBudget.refundKind(writeBudgetWindow, 1, SyncSpendDetail)
 	writeRT.UpdateFromRate(Rate{
 		Limit: 5000, Remaining: 0, Reset: time.Now().Add(time.Hour),
 	})
@@ -1063,13 +1132,13 @@ func TestSyncerNotificationIdentityAdmissionUsesSplitCredentials(t *testing.T) {
 	require.NoError(err)
 	readBudget := NewSyncBudget(0)
 	writeBudget := NewSyncBudget(10)
-	syncer := &Syncer{
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
 		budgets: map[string]*SyncBudget{
 			RateBucketKey("github", "github.com", "installation:789"): readBudget,
 			RateBucketKey("github", "github.com", "user:123"):         writeBudget,
 		},
-	}
+	})
 	repo := RepoRef{Owner: "org-a", Name: "one", PlatformHost: "github.com"}
 
 	err = syncer.ensureNotificationIdentityBudget(
@@ -1079,10 +1148,12 @@ func TestSyncerNotificationIdentityAdmissionUsesSplitCredentials(t *testing.T) {
 
 	readBudget = NewSyncBudget(10)
 	writeBudget = NewSyncBudget(0)
-	syncer.budgets = map[string]*SyncBudget{
-		RateBucketKey("github", "github.com", "installation:789"): readBudget,
-		RateBucketKey("github", "github.com", "user:123"):         writeBudget,
-	}
+	syncer.updateHosts(func(state *providerHostState) {
+		state.budgets = map[string]*SyncBudget{
+			RateBucketKey("github", "github.com", "installation:789"): readBudget,
+			RateBucketKey("github", "github.com", "user:123"):         writeBudget,
+		}
+	})
 	err = syncer.ensureNotificationIdentityBudget(
 		repo, &routeRecordingClient{},
 	)
@@ -1090,25 +1161,31 @@ func TestSyncerNotificationIdentityAdmissionUsesSplitCredentials(t *testing.T) {
 
 	readBudget = NewSyncBudget(10)
 	writeBudget = NewSyncBudget(10)
-	syncer.budgets = map[string]*SyncBudget{
-		RateBucketKey("github", "github.com", "installation:789"): readBudget,
-		RateBucketKey("github", "github.com", "user:123"):         writeBudget,
-	}
+	syncer.updateHosts(func(state *providerHostState) {
+		state.budgets = map[string]*SyncBudget{
+			RateBucketKey("github", "github.com", "installation:789"): readBudget,
+			RateBucketKey("github", "github.com", "user:123"):         writeBudget,
+		}
+	})
 	readTracker := NewRateTracker(
 		database, "github.com", "installation:789", "rest",
 	)
 	readTracker.UpdateFromRate(Rate{
 		Limit: 5000, Remaining: 0, Reset: time.Now().Add(time.Hour),
 	})
-	syncer.rateTrackers = map[string]*RateTracker{
-		RateBucketKey("github", "github.com", "installation:789"): readTracker,
-	}
+	syncer.updateHosts(func(state *providerHostState) {
+		state.rateTrackers = map[string]*RateTracker{
+			RateBucketKey("github", "github.com", "installation:789"): readTracker,
+		}
+	})
 	err = syncer.ensureNotificationIdentityBudget(
 		repo, &routeRecordingClient{},
 	)
 	require.ErrorContains(err, "rate reserve exhausted")
 
-	syncer.rateTrackers = nil
+	syncer.updateHosts(func(state *providerHostState) {
+		state.rateTrackers = nil
+	})
 	registry := NewQuotaRegistry()
 	registry.UpdateSnapshot(readIdentity, QuotaResourceREST, Rate{
 		Limit: 5000, Remaining: RateReserveBuffer,
@@ -1155,15 +1232,16 @@ func TestSyncerRefreshesRateSnapshotsPerIdentityRoute(t *testing.T) {
 		},
 	)
 	require.NoError(err)
-	syncer := &Syncer{
-		clients: registryFromGitHubClients(map[string]Client{"github.com": client123}),
+	syncer := withProviderHosts(&Syncer{
+		clients:                  registryFromGitHubClients(map[string]Client{"github.com": client123}),
+		rateLimitSnapshotRefresh: make(map[string]time.Time),
+	}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
 		rateTrackers: map[string]*RateTracker{
 			RateBucketKey("github", "github.com", "user:123"): rest123,
 			RateBucketKey("github", "github.com", "user:456"): rest456,
 		},
-		rateLimitSnapshotRefresh: make(map[string]time.Time),
-	}
+	})
 
 	syncer.RefreshRateLimitSnapshots(t.Context())
 
@@ -1193,14 +1271,15 @@ func TestSyncerRateSnapshotTriesHealthyRouteForSharedIdentity(t *testing.T) {
 		&Route{Key: RouteKey{Host: "github.com", Owner: "org-b"}, Client: healthy, ReadIdentity: identity},
 	)
 	require.NoError(err)
-	syncer := &Syncer{
-		clients: registryFromGitHubClients(map[string]Client{"github.com": healthy}),
+	syncer := withProviderHosts(&Syncer{
+		clients:                  registryFromGitHubClients(map[string]Client{"github.com": healthy}),
+		rateLimitSnapshotRefresh: make(map[string]time.Time),
+	}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
 		rateTrackers: map[string]*RateTracker{
 			RateBucketKey("github", "github.com", "user:123"): rest,
 		},
-		rateLimitSnapshotRefresh: make(map[string]time.Time),
-	}
+	})
 
 	syncer.RefreshRateLimitSnapshots(t.Context())
 
@@ -1236,8 +1315,10 @@ func TestSyncerRefreshesWriteOnlyIdentityRateSnapshot(t *testing.T) {
 		},
 	)
 	require.NoError(err)
-	syncer := &Syncer{
-		clients: registryFromGitHubClients(map[string]Client{"github.com": appClient}),
+	syncer := withProviderHosts(&Syncer{
+		clients:                  registryFromGitHubClients(map[string]Client{"github.com": appClient}),
+		rateLimitSnapshotRefresh: make(map[string]time.Time),
+	}, providerHostState{
 		routers: map[string]*HostRouter{"github.com": router},
 		rateTrackers: map[string]*RateTracker{
 			RateBucketKey("github", "github.com", "installation:789"): appREST,
@@ -1248,8 +1329,7 @@ func TestSyncerRefreshesWriteOnlyIdentityRateSnapshot(t *testing.T) {
 		writeGQLRateTrackers: map[string]*RateTracker{
 			RateBucketKey("github", "github.com", "user:123"): userGQL,
 		},
-		rateLimitSnapshotRefresh: make(map[string]time.Time),
-	}
+	})
 
 	syncer.RefreshRateLimitSnapshots(t.Context())
 
@@ -1314,10 +1394,10 @@ func TestSyncerAppPauseDoesNotDelayPATIdentityOnSameHost(t *testing.T) {
 	appRT := NewRateTracker(database, "github.com", "installation:789", "rest")
 	userRT := NewRateTracker(database, "github.com", "user:456", "rest")
 	appRT.UpdateFromRate(Rate{Limit: 5000, Remaining: 0, Reset: time.Now().Add(time.Hour)})
-	syncer := &Syncer{
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
 		routers:      map[string]*HostRouter{"github.com": router},
 		rateTrackers: map[string]*RateTracker{appBucket: appRT, userBucket: userRT},
-	}
+	})
 
 	eligible := syncer.repoEligibility([]RepoRef{
 		{Owner: "org-app", Name: "one", PlatformHost: "github.com"},
@@ -1341,7 +1421,9 @@ func TestSyncerCadenceKeysAreIdentityScoped(t *testing.T) {
 		&Route{Key: RouteKey{Host: "github.com", Owner: "org-c"}, ReadIdentity: identity456},
 	)
 	require.NoError(err)
-	syncer := &Syncer{routers: map[string]*HostRouter{"github.com": router}}
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
+		routers: map[string]*HostRouter{"github.com": router},
+	})
 
 	keyA, err := syncer.bucketKeyForRepo(RepoRef{Owner: "org-a", Name: "one", PlatformHost: "github.com"}, false)
 	require.NoError(err)
@@ -1591,7 +1673,9 @@ func TestPublishResolvedRepositoryClearsDisplacedCredentialAlias(t *testing.T) {
 	router.RegisterRepoCredentialAlias("acme", "widget",
 		RouteKey{Host: "github.com", Owner: "acme", Name: "old-widget"}, platform.RepositoryIDKey(1001))
 
-	syncer := &Syncer{routers: map[string]*HostRouter{"github.com": router}}
+	syncer := withProviderHosts(&Syncer{}, providerHostState{
+		routers: map[string]*HostRouter{"github.com": router},
+	})
 	replacement := RepoRef{
 		Platform: platform.KindGitHub, PlatformHost: "github.com",
 		Owner: "acme", Name: "widget", Key: platform.RepositoryIDKey(1002),

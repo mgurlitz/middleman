@@ -48,10 +48,12 @@ const selectedPR: PullRequestRouteRef = {
 class ResizeObserverMock {
   constructor(private callback: ResizeObserverCallback) {}
 
-  observe(): void {
+  observe(target: Element): void {
     this.callback(
       [
         {
+          // Real entries always name their element; the sidebar layout's width binding reads it.
+          target,
           contentRect: { width: observedWidth.value },
         } as ResizeObserverEntry,
       ],
@@ -98,6 +100,8 @@ function renderPRListView(options: RenderPRListViewOptions = {}) {
   const detailStore = {
     getDetail: detailBox.get,
     loadDetail: vi.fn(async () => undefined),
+    beginDetailVisit: vi.fn(),
+    endDetailVisit: vi.fn(),
   };
 
   return {
@@ -128,6 +132,31 @@ function renderPRListView(options: RenderPRListViewOptions = {}) {
     }),
   };
 }
+
+describe("PRListView visit recording", () => {
+  it("counts cached Files visits again after leaving the selection", async () => {
+    const ref = selectedPR;
+    const view = renderPRListView({
+      selectedPR: ref,
+      detailTab: "files",
+      detailPresentation: "focused",
+      detail: pullDetailFixture(undefined),
+    });
+    expect(view.detailStore.beginDetailVisit).toHaveBeenCalledOnce();
+    await view.rerender({
+      selectedPR: { ...ref, provider: "gh", platformHost: undefined },
+      detailTab: "files",
+      detailPresentation: "focused",
+      hideSidebar: true,
+    });
+    expect(view.detailStore.endDetailVisit).not.toHaveBeenCalled();
+    await view.rerender({ selectedPR: null, detailTab: "files", detailPresentation: "focused", hideSidebar: true });
+    expect(view.detailStore.endDetailVisit).toHaveBeenCalledOnce();
+    await view.rerender({ selectedPR: ref, detailTab: "files", detailPresentation: "focused", hideSidebar: true });
+    expect(view.detailStore.beginDetailVisit).toHaveBeenCalledTimes(2);
+    view.unmount();
+  });
+});
 
 describe("PRListView detail panes", () => {
   beforeEach(() => {
@@ -198,6 +227,18 @@ describe("PRListView detail panes", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Jump to diff" }));
 
     expect(onDetailTabChange).toHaveBeenCalledWith("files", { replace: false });
+  });
+
+  it("routes pane detail diff jumps through the controlled tab callback", async () => {
+    const onDetailTabChange = vi.fn();
+    const navigate = vi.fn();
+    renderPRListView({ detailTab: "conversation", onDetailTabChange, navigate });
+    await tick();
+
+    await fireEvent.click(screen.getByRole("button", { name: "Jump to diff" }));
+
+    expect(onDetailTabChange).toHaveBeenCalledWith("files", { replace: false });
+    expect(navigate).not.toHaveBeenCalled();
   });
 
   it("pushes history on a pane tab click while the panes share a leaf", async () => {

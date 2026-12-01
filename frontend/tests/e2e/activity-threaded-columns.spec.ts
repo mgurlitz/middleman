@@ -1,5 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
 
+import { mockPullFixture } from "../../src/test/mockApiFetch";
 import { mockApi, mockSettings as defaultSettings } from "./support/mockApi";
 
 const REPO = {
@@ -199,9 +200,188 @@ test.describe("threaded activity columns", () => {
 
     // Toggle "Hide org name" via Filters.
     await page.getByRole("button", { name: "Filters", exact: true }).click();
-    await page.locator(".activity-filters__item", { hasText: "Hide org name" }).click();
+    await page.locator(".kit-filter-dropdown__item", { hasText: "Hide org name" }).click();
     await page.keyboard.press("Escape");
 
     await expect(repoLabel).toHaveText("widgets");
   });
+
+  test("the rail beside an open item keeps each row on one line under column headers", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await mockSettings(page);
+    const title = "Improve cache refresh across repositories and background tasks";
+    await mockActivity(page, [
+      itemEvent({
+        id: "evt-long",
+        number: 1200,
+        type: "new_pr",
+        author: "user-a",
+        authorName: "User A",
+        createdAt: "2026-04-27T12:00:00Z",
+        title,
+      }),
+    ]);
+    await page.addInitScript(() => {
+      localStorage.setItem("kenn-forge:groupingMode", "flat");
+      localStorage.setItem("kenn-forge-activity-pane-width", "615");
+    });
+    await page.goto("/?view=threaded");
+
+    // Opening an item turns the list into a rail beside it.
+    const row = page.locator(".item-row").filter({ hasText: title });
+    await row.click();
+    const view = page.locator(".threaded-view");
+    await expect.poll(async () => Math.round((await view.boundingBox())!.width)).toBe(615);
+    await page.evaluate(() => document.fonts.ready);
+
+    await expect(page.locator(".item-table-headers")).toBeVisible();
+    const titleBox = (await row.locator(".cell--title").boundingBox())!;
+    const titleMid = titleBox.y + titleBox.height / 2;
+    for (const cell of [".cell--type", ".cell--repo", ".cell--author", ".cell--time", ".cell--link"]) {
+      const box = (await row.locator(cell).boundingBox())!;
+      expect(box.y, cell).toBeLessThan(titleMid);
+      expect(box.y + box.height, cell).toBeGreaterThan(titleMid);
+    }
+    // Repo and Author keep their full text; the title is the cell that gives way.
+    await expect(row.locator(".repo-chip__label")).toHaveText("acme/widgets");
+    expect(await row.locator(".repo-chip__label").evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(false);
+    expect(await row.locator(".cell--author").evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(false);
+  });
+
+  test("dragging the rail restyles the rail, not every row in it", async ({ page, browser, browserName }) => {
+    // Chromium's trace counts the elements each style pass touches.
+    test.skip(browserName !== "chromium", "style recalculation counts come from Chromium tracing");
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await mockSettings(page);
+    const rows = 40;
+    await mockActivity(
+      page,
+      Array.from({ length: rows }, (_, index) =>
+        itemEvent({
+          id: `evt-${index}`,
+          number: 1000 + index,
+          type: "new_pr",
+          author: "user-a",
+          authorName: "User A",
+          createdAt: `2026-04-27T12:${String(index).padStart(2, "0")}:00Z`,
+          title: `Pull request number ${index}`,
+        }),
+      ),
+    );
+    await page.addInitScript(() => localStorage.setItem("kenn-forge:groupingMode", "flat"));
+    await page.goto("/?view=threaded");
+    await page.locator(".item-row").first().click();
+    const handle = page.getByRole("separator", { name: "Resize Activity rail" });
+    await expect(handle).toBeVisible();
+    await expect(page.locator(".item-row")).toHaveCount(rows);
+
+    const box = (await handle.boundingBox())!;
+    const x = box.x + box.width / 2;
+    const y = box.y + 100;
+    await page.mouse.move(x, y);
+    await page.mouse.down();
+    await browser.startTracing(page, { categories: ["devtools.timeline"] });
+    for (let step = 1; step <= 5; step++) {
+      await page.mouse.move(x + step * 10, y);
+      await page.evaluate(() => new Promise(requestAnimationFrame));
+    }
+    const trace = JSON.parse((await browser.stopTracing()).toString()) as {
+      traceEvents: { name: string; args?: { elementCount?: number } }[];
+    };
+    await page.mouse.up();
+
+    const restyled = trace.traceEvents
+      .filter((event) => event.name === "UpdateLayoutTree")
+      .map((event) => event.args?.elementCount ?? 0);
+    expect(restyled.length).toBeGreaterThan(0);
+    // Each row is several elements, so restyling every row would touch hundreds.
+    expect(Math.max(...restyled)).toBeLessThan(rows);
+  });
+
+  test("uses the same repo chip color across the PRs table and Activity threaded/flat views", async ({ page }) => {
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await mockSettings(page);
+    const repoWithId = { ...REPO, platform_repo_id: 42 };
+    const pull = {
+      ...mockPullFixture(42),
+      Title: "Align repo chip colors",
+      repo: { ...mockPullFixture(42).repo, platform_repo_id: 42 },
+    };
+    await page.route("**/api/v1/pulls**", async (route) => {
+      if (new URL(route.request().url()).pathname !== "/api/v1/pulls") return route.fallback();
+      await route.fulfill({ json: [pull] });
+    });
+    await mockActivity(page, [
+      {
+        ...itemEvent({
+          id: "evt-color-pr",
+          number: 42,
+          type: "comment",
+          author: "alice",
+          authorName: "Alice",
+          createdAt: "2026-04-27T12:00:00Z",
+          title: pull.Title,
+        }),
+        repo: repoWithId,
+      },
+      {
+        ...branchCommit({
+          id: "evt-color-branch",
+          author: "alice",
+          authorName: "Alice",
+          createdAt: "2026-04-27T11:55:00Z",
+          bodyPreview: "Direct main commit",
+          sha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
+        }),
+        repo: repoWithId,
+      },
+    ]);
+    await page.addInitScript(() => {
+      localStorage.setItem("kenn-forge:pullListLayout", "table");
+      localStorage.setItem("kenn-forge:groupingMode", "flat");
+      localStorage.setItem("kenn-forge-sidebar-width", "900");
+    });
+
+    const readChipColors = async (selector: string) =>
+      page
+        .locator(selector)
+        .first()
+        .evaluate((el) => {
+          const style = getComputedStyle(el);
+          return { color: style.color, backgroundColor: style.backgroundColor };
+        });
+
+    await page.goto("/pulls");
+    await expect(page.locator(".pull-item--table .repo-chip").first()).toBeVisible();
+    const prChip = await readChipColors(".pull-item--table .repo-chip");
+
+    await page.goto("/?view=threaded");
+    await expect(page.locator(".item-row:not(.branch-activity-row) .repo-chip").first()).toBeVisible();
+    const threadedItemChip = await readChipColors(".item-row:not(.branch-activity-row) .repo-chip");
+    const threadedBranchChip = await readChipColors(".branch-activity-row .repo-chip");
+
+    await page.goto("/?view=flat");
+    await expect(page.locator(".activity-row .repo-chip").first()).toBeVisible();
+    const flatChip = await readChipColors(".activity-row .repo-chip");
+
+    expect(threadedItemChip).toEqual(prChip);
+    expect(threadedBranchChip).toEqual(prChip);
+    expect(flatChip).toEqual(prChip);
+  });
+
+  for (const width of [320, 360]) {
+    test(`flat Activity at ${width}px keeps the time and link inside the window`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 800 });
+      await mockApi(page);
+      await page.addInitScript(() => localStorage.setItem("kenn-forge:groupingMode", "flat"));
+      await page.goto("/?desktop=1&view=flat");
+      const table = page.locator(".activity-table");
+      await expect(table.locator(".cell--time").first()).toBeVisible();
+      for (const cell of [".cell--time", ".cell--link"]) {
+        const box = (await table.locator(cell).first().boundingBox())!;
+        expect(box.x + box.width, cell).toBeLessThanOrEqual(width);
+      }
+      expect(await table.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+    });
+  }
 });

@@ -122,12 +122,16 @@ func CapabilityEnabled(caps ProviderCapabilitiesResponse, capability string) boo
 		return caps.StateMutation
 	case "merge_mutation":
 		return caps.MergeMutation
+	case "merge_queue_mutation":
+		return caps.MergeQueueMutation
 	case "review_mutation":
 		return caps.ReviewMutation
 	case "workflow_approval":
 		return caps.WorkflowApproval
 	case "workflow_dispatch":
 		return caps.WorkflowDispatch
+	case "update_branch":
+		return caps.UpdateBranch
 	case "ready_for_review":
 		return caps.ReadyForReview
 	case "draft_mutation":
@@ -138,6 +142,8 @@ func CapabilityEnabled(caps ProviderCapabilitiesResponse, capability string) boo
 		return caps.ReadLabels
 	case "read_markdown_images":
 		return caps.ReadMarkdownImages
+	case "read_markdown_media":
+		return caps.ReadMarkdownMedia
 	case "read_workflows":
 		return caps.ReadWorkflows
 	case "read_workflow_runs":
@@ -263,6 +269,7 @@ func (r *RepositoryResolver) Ref(repo db.Repo) RepoRefResponse {
 		Owner:         repo.Owner,
 		Name:          repo.Name,
 		DefaultBranch: repo.DefaultBranch,
+		Private:       repo.Private,
 		Capabilities:  r.Capabilities(platform.Kind(provider), host),
 	}
 }
@@ -281,6 +288,16 @@ func (r *RepositoryResolver) RefFromParts(
 
 func (r *RepositoryResolver) CapabilitiesForRepo(repo db.Repo) ProviderCapabilitiesResponse {
 	return r.Capabilities(ProviderKind(repo), ProviderHost(repo))
+}
+
+// HasSecurityAlertCapability reports whether the repository's live provider
+// advertises provider-native security alert scanning.
+func (r *RepositoryResolver) HasSecurityAlertCapability(repo db.Repo) bool {
+	if r == nil || r.providerCapabilities == nil {
+		return false
+	}
+	caps, err := r.providerCapabilities(ProviderKind(repo), ProviderHost(repo))
+	return err == nil && caps.ReadSecurityAlerts
 }
 
 // Capabilities returns only facts reported by the live provider registry. A
@@ -312,13 +329,17 @@ func ProviderCapabilitiesFromPlatform(caps platform.Capabilities) ProviderCapabi
 		ReadWorkflowRuns:            caps.ReadWorkflowRuns,
 		ReadLabels:                  caps.ReadLabels,
 		ReadMarkdownImages:          caps.ReadMarkdownImages,
+		ReadMarkdownMedia:           caps.ReadMarkdownMedia,
 		ReadAuthenticatedUser:       caps.ReadAuthenticatedUser,
 		CommentMutation:             caps.CommentMutation,
 		StateMutation:               caps.StateMutation,
 		MergeMutation:               caps.MergeMutation,
+		MergeQueueMutation:          caps.MergeQueueMutation,
+		MergeCredentialRules:        caps.MergeCredentialRules,
 		ReviewMutation:              caps.ReviewMutation,
 		WorkflowApproval:            caps.WorkflowApproval,
 		WorkflowDispatch:            caps.WorkflowDispatch,
+		UpdateBranch:                caps.UpdateBranch,
 		ReadyForReview:              caps.ReadyForReview,
 		DraftMutation:               caps.DraftMutation,
 		IssueMutation:               caps.IssueMutation,

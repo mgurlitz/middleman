@@ -41,15 +41,19 @@ function pullDetail(): PullDetail {
     workflow_dispatch: true,
     read_labels: true,
     read_markdown_images: true,
+    read_markdown_media: true,
     read_authenticated_user: true,
     comment_mutation: false,
     state_mutation: true,
     merge_mutation: true,
+    merge_queue_mutation: false,
+    merge_credential_rules: false,
     label_mutation: true,
     assignee_mutation: false,
     reviewer_mutation: false,
     review_mutation: true,
     workflow_approval: false,
+    update_branch: false,
     ready_for_review: false,
     draft_mutation: false,
     issue_mutation: false,
@@ -87,6 +91,7 @@ function pullDetail(): PullDetail {
     set_assignees: unavailable,
     set_reviewers: unavailable,
     submit_review: { available: true },
+    update_branch: unavailable,
     update_content: unavailable,
   };
   const repo: PullDetail["repo"] = {
@@ -122,6 +127,7 @@ function pullDetail(): PullDetail {
       RepoID: 1,
       PlatformID: 42,
       PlatformExternalID: "PR_42",
+      merge_rules: "",
       Number: 42,
       URL: "https://github.com/acme/widgets/pull/42",
       Title: "Add browser regression coverage",
@@ -150,7 +156,6 @@ function pullDetail(): PullDetail {
       ClosedAt: null,
       MergeableState: "clean",
       DetailFetchedAt: "2026-08-28T12:00:00Z",
-      KanbanStatus: "reviewing",
       Starred: false,
       labels: [],
     },
@@ -187,7 +192,7 @@ afterEach(async () => {
   catalogClaimed = false;
 });
 
-async function renderWorkflowDetail() {
+async function renderWorkflowDetail(phoneShell = false) {
   const state = $state<{ detail: PullDetail; loading: boolean; syncing: boolean; error: string | null }>({
     detail: pullDetail(),
     loading: false,
@@ -244,7 +249,6 @@ async function renderWorkflowDetail() {
     isDetailSyncing: () => state.syncing,
     getDetailLoaded: () => true,
     getDiscussionLoaded: () => true,
-    updateKanbanState: vi.fn(),
     setPullState: vi.fn(),
     toggleDetailPRStar: vi.fn(),
     updatePRContent: vi.fn(),
@@ -284,6 +288,7 @@ async function renderWorkflowDetail() {
     props: {
       runtime,
       detailProps,
+      phoneShell,
     },
     context: new Map<symbol, unknown>([
       [
@@ -293,6 +298,7 @@ async function renderWorkflowDetail() {
           pulls: { loadPulls: vi.fn() },
           activity: { loadActivity: vi.fn() },
           detailActivityView: createDetailActivityViewStore(),
+          events: { subscribeWorkspaceEvents: () => () => undefined },
           settings,
           workflowActions,
         },
@@ -337,6 +343,29 @@ describe("PullDetail provider workflow actions", () => {
     } finally {
       await page.viewport(viewport.width, viewport.height);
     }
+  });
+
+  it("hides the sync spinner during a short sync and reveals it during a long one", async () => {
+    const { state, wrapper } = await renderWorkflowDetail();
+    await vi.waitFor(() => expect(visibleButton("Run workflow")).not.toBeNull(), WAIT);
+
+    state.syncing = true;
+    await tick();
+    const indicator = wrapper.querySelector<HTMLElement>(".sync-indicator")!;
+    expect(indicator).not.toBeNull();
+    // Step the real CSS animation to fixed times so slow runners cannot race it.
+    const [reveal] = indicator.getAnimations();
+    expect(reveal).toBeDefined();
+    reveal!.pause();
+    const opacityAt = (ms: number) => {
+      reveal!.currentTime = ms;
+      return Number(getComputedStyle(indicator).opacity);
+    };
+
+    expect(opacityAt(0)).toBe(0);
+    expect(opacityAt(350)).toBe(0);
+    expect(opacityAt(1_000)).toBe(1);
+    wrapper.remove();
   });
 
   it("keeps review menus usable across compact and phone layouts", async () => {
@@ -412,6 +441,85 @@ describe("PullDetail provider workflow actions", () => {
     }, WAIT);
   });
 
+  it("opens the phone workflow menu as a modal inside the viewport", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(390, 844);
+    try {
+      const { detailProps, wrapper } = await renderWorkflowDetail();
+      detailProps.phonePresentation = true;
+      wrapper.style.width = "390px";
+      await vi.waitFor(
+        () => expect(wrapper.querySelector(".phone-actions-grid .workflow-actions-control")).not.toBeNull(),
+        WAIT,
+      );
+
+      await page.getByRole("button", { name: "Run workflow" }).click();
+      const dialog = page.getByRole("dialog", { name: "GitHub Actions" });
+      await dialog.getByRole("button", { name: "Close" }).click();
+      await expect.element(dialog).not.toBeInTheDocument();
+
+      await page.getByRole("button", { name: "Run workflow" }).click();
+      await expect.element(dialog).toHaveAttribute("aria-modal", "true");
+      const rect = dialog.element().getBoundingClientRect();
+      expect(rect.left).toBeGreaterThanOrEqual(0);
+      expect(rect.right).toBeLessThanOrEqual(window.innerWidth);
+      expect(rect.bottom).toBeLessThanOrEqual(window.innerHeight);
+
+      await dialog.getByRole("button", { name: "Release" }).click();
+      await expect.element(dialog).not.toBeInTheDocument();
+      await vi.waitFor(() => expect(document.querySelector("input[aria-label='Git ref']")).not.toBeNull(), WAIT);
+      wrapper.remove();
+    } finally {
+      await page.viewport(viewport.width, viewport.height);
+    }
+  });
+
+  it("keeps the phone-shell review modal on top and its actions inside the panel at 320px", async () => {
+    const viewport = { width: window.innerWidth, height: window.innerHeight };
+    await page.viewport(320, 700);
+    try {
+      // A workspace's linked PR renders the desktop action layout inside the
+      // phone shell, so the form opens from the Actions menu's stacking layer.
+      const { state, wrapper } = await renderWorkflowDetail(true);
+      state.detail.repo.capabilities.supported_review_actions = ["comment", "request_changes"];
+      wrapper.style.width = "180px";
+      await vi.waitFor(() => expect(visibleButton("Actions")).not.toBeNull(), WAIT);
+      visibleButton("Actions")!.click();
+      await vi.waitFor(() => expect(visibleButton("Approve")).not.toBeNull(), WAIT);
+      visibleButton("Approve")!.click();
+
+      const dialog = page.getByRole("dialog", { name: "Submit pull request review" });
+      await expect.element(dialog).toHaveAttribute("aria-modal", "true");
+      const panel = dialog.element().getBoundingClientRect();
+      const overlay = dialog.element().closest(".kit-modal-overlay")!;
+      const uncovered: string[] = [];
+      for (let y = 5; y < window.innerHeight; y += 20) {
+        for (let x = 5; x < window.innerWidth; x += 20) {
+          if (!overlay.contains(document.elementFromPoint(x, y))) uncovered.push(`${x},${y}`);
+        }
+      }
+      expect(uncovered).toEqual([]);
+
+      const actions = ["Cancel", "Request changes", "Approve"].map((name) =>
+        dialog.getByRole("button", { name, exact: true }).element().getBoundingClientRect(),
+      );
+      for (const rect of actions) {
+        expect(rect.left).toBeGreaterThanOrEqual(panel.left);
+        expect(rect.right).toBeLessThanOrEqual(panel.right);
+      }
+      for (const [index, rect] of actions.entries()) {
+        for (const other of actions.slice(index + 1)) {
+          const overlaps =
+            rect.left < other.right && other.left < rect.right && rect.top < other.bottom && other.top < rect.bottom;
+          expect(overlaps).toBe(false);
+        }
+      }
+      wrapper.remove();
+    } finally {
+      await page.viewport(viewport.width, viewport.height);
+    }
+  });
+
   it("compacts workflow dispatch with the measured action rows before anything collapses", async () => {
     const { wrapper } = await renderWorkflowDetail();
 
@@ -469,7 +577,9 @@ describe("PullDetail provider workflow actions", () => {
     }, WAIT);
 
     workflowTrigger!.click();
-    wrapper.style.width = "180px";
+    // Narrow enough to collapse into the Actions menu, wide enough that a
+    // control left at its natural width would leave a gap inside it.
+    wrapper.style.width = "320px";
     await vi.waitFor(() => {
       expect(document.querySelector(".pull-detail-content--actions-menu")).not.toBeNull();
       expect(visibleActionsTriggers()).toHaveLength(1);
@@ -494,6 +604,11 @@ describe("PullDetail provider workflow actions", () => {
       );
       expect(menu!.textContent).toContain("GitHub Actions");
       expect(visibleActionsTriggers()).toHaveLength(1);
+      // Every menu control spans the same width, the create split included.
+      const closeRect = visibleButton("Close")!.getBoundingClientRect();
+      const splitRect = visibleButton("Create Workspace")!.closest(".workspace-create-split")!.getBoundingClientRect();
+      expect(Math.abs(splitRect.left - closeRect.left)).toBeLessThanOrEqual(1);
+      expect(Math.abs(splitRect.right - closeRect.right)).toBeLessThanOrEqual(1);
     }, WAIT);
 
     wrapper.remove();

@@ -9,23 +9,10 @@ import (
 	"strings"
 )
 
-// ListPRsForStackDetection returns non-closed PRs for a repo (open + merged).
-func (d *DB) ListPRsForStackDetection(ctx context.Context, repoID int64) ([]MergeRequest, error) {
-	return d.listPRsForStacks(ctx, repoID, `AND state IN ('open', 'merged')`)
-}
-
-// ListPRsForNativeStackMembers returns every PR for a repo regardless of state.
-// A provider-authoritative stack can keep a closed, unmerged member, and
-// dropping that row would leave the whole stack unresolvable.
-func (d *DB) ListPRsForNativeStackMembers(ctx context.Context, repoID int64) ([]MergeRequest, error) {
-	return d.listPRsForStacks(ctx, repoID, "")
-}
-
-func (d *DB) listPRsForStacks(ctx context.Context, repoID int64, stateFilter string) ([]MergeRequest, error) {
-	rows, err := d.roQueryContext(ctx, `
+const stackDetectionSQL = `
 		SELECT id, number, title, head_branch, base_branch, state, ci_status, review_decision,
 		       head_repo_clone_url
-		FROM forge_merge_requests
+		FROM forge_merge_requests %s
 		WHERE repo_id = ?
 		  AND NOT EXISTS (
 		      SELECT 1 FROM forge_archive_items ai
@@ -33,9 +20,43 @@ func (d *DB) listPRsForStacks(ctx context.Context, repoID int64, stateFilter str
 		        AND ai.item_type = 'merge_request'
 		        AND ai.item_number = forge_merge_requests.number
 		        AND ai.lifecycle_state = 'removed_upstream'
-		  ) `+stateFilter+`
-		ORDER BY number`,
-		repoID,
+		  ) `
+
+const (
+	stackOpenFilter     = `AND state = 'open'`
+	stackOpenIndexHint  = "INDEXED BY idx_mr_repo_state_created"
+	stackHeadsIndexHint = "INDEXED BY idx_mr_repo_head_repo"
+)
+
+const stackHeadsFilter = `AND state IN ('open', 'merged')
+ AND lower(head_repo_clone_url) IN (SELECT lower(value) FROM json_each(?))
+ AND head_branch IN (SELECT value FROM json_each(?))`
+
+const stackMergedBaseFilter = `AND base_branch = ? AND state = 'merged' AND number > ? AND head_repo_clone_url <> ''`
+
+// ListOpenPRsForStackDetection returns the open seeds for branch inference.
+func (d *DB) ListOpenPRsForStackDetection(ctx context.Context, repoID int64) ([]MergeRequest, error) {
+	return d.listPRsForStacks(ctx, repoID, stackOpenIndexHint, stackOpenFilter, "")
+}
+
+// ListPRsForStackDetectionByHeads returns complete open/merged head groups.
+func (d *DB) ListPRsForStackDetectionByHeads(ctx context.Context, repoID int64, cloneURLs, branches []string) ([]MergeRequest, error) {
+	if len(cloneURLs) == 0 || len(branches) == 0 {
+		return nil, nil
+	}
+	// Pin the composite index so branch-only statistics cannot pull in fork history.
+	return d.listPRsForStacks(ctx, repoID, stackHeadsIndexHint, stackHeadsFilter, "ORDER BY number", jsonStringList(cloneURLs), jsonStringList(branches))
+}
+
+// ListMergedPRsForStackDetectionByBase reads the next merged child by number.
+func (d *DB) ListMergedPRsForStackDetectionByBase(ctx context.Context, repoID int64, base string, afterNumber int) ([]MergeRequest, error) {
+	return d.listPRsForStacks(ctx, repoID, "", stackMergedBaseFilter,
+		"ORDER BY number LIMIT 1", base, afterNumber)
+}
+
+func (d *DB) listPRsForStacks(ctx context.Context, repoID int64, index, filter, order string, args ...any) ([]MergeRequest, error) {
+	rows, err := d.roQueryContext(ctx, fmt.Sprintf(stackDetectionSQL, index)+filter+" "+order,
+		append([]any{repoID}, args...)...,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("list prs for stack detection: %w", err)
@@ -59,13 +80,15 @@ func (d *DB) listPRsForStacks(ctx context.Context, repoID int64, stateFilter str
 }
 
 // UpsertStack inserts or updates a stack keyed by (repo_id, base_number).
-func (d *DB) UpsertStack(ctx context.Context, repoID int64, baseNumber int, name string) (int64, error) {
+// native marks a stack projected from the provider's native stack feature.
+func (d *DB) UpsertStack(ctx context.Context, repoID int64, baseNumber int, name string, native bool) (int64, error) {
 	_, err := d.execContext(ctx, `
-		INSERT INTO forge_stacks (repo_id, base_number, name)
-		VALUES (?, ?, ?)
+		INSERT INTO forge_stacks (repo_id, base_number, name, native)
+		VALUES (?, ?, ?, ?)
 		ON CONFLICT(repo_id, base_number) DO UPDATE SET
-			name = excluded.name, updated_at = datetime('now')`,
-		repoID, baseNumber, name,
+			name = excluded.name, native = excluded.native,
+			updated_at = datetime('now')`,
+		repoID, baseNumber, name, native,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("upsert stack: %w", err)
@@ -164,7 +187,7 @@ func (d *DB) ListStacksWithMembers(ctx context.Context, repoFilter string) ([]St
 	where := "WHERE " + strings.Join(conds, " AND ")
 
 	stackQuery := fmt.Sprintf(`
-		SELECT s.id, s.repo_id, s.base_number, s.name, s.created_at, s.updated_at,
+		SELECT s.id, s.repo_id, s.base_number, s.name, s.native, s.created_at, s.updated_at,
 		       r.owner, r.name
 		FROM forge_stacks s
 		JOIN forge_repos r ON r.id = s.repo_id
@@ -182,7 +205,7 @@ func (d *DB) ListStacksWithMembers(ctx context.Context, repoFilter string) ([]St
 	for rows.Next() {
 		var s StackWithRepo
 		if err := rows.Scan(
-			&s.ID, &s.RepoID, &s.BaseNumber, &s.Name, &s.CreatedAt, &s.UpdatedAt,
+			&s.ID, &s.RepoID, &s.BaseNumber, &s.Name, &s.Native, &s.CreatedAt, &s.UpdatedAt,
 			&s.RepoOwner, &s.RepoName,
 		); err != nil {
 			return nil, nil, fmt.Errorf("scan stack: %w", err)
@@ -204,7 +227,8 @@ func (d *DB) ListStacksWithMembers(ctx context.Context, repoFilter string) ([]St
 	memberQuery := `
 		SELECT sm.stack_id, sm.merge_request_id, sm.position,
 		       p.number, p.title, p.state, p.ci_status, p.review_decision,
-		       p.is_draft, p.base_branch, p.mergeable_state
+		       p.is_draft, p.base_branch, p.mergeable_state,
+		       p.platform_head_sha, p.platform_base_sha, p.diff_head_sha, p.diff_base_sha
 		FROM forge_stack_members sm
 		JOIN forge_merge_requests p ON p.id = sm.merge_request_id
 		WHERE sm.stack_id IN (` + sqlPlaceholders(len(stackIDs)) + `)
@@ -230,6 +254,7 @@ func (d *DB) ListStacksWithMembers(ctx context.Context, repoFilter string) ([]St
 			&m.StackID, &m.MergeRequestID, &m.Position,
 			&m.Number, &m.Title, &m.State, &m.CIStatus, &m.ReviewDecision,
 			&m.IsDraft, &m.BaseBranch, &m.MergeableState,
+			&m.PlatformHeadSHA, &m.PlatformBaseSHA, &m.DiffHeadSHA, &m.DiffBaseSHA,
 		); err != nil {
 			return nil, nil, fmt.Errorf("scan stack member: %w", err)
 		}
@@ -309,14 +334,17 @@ func (d *DB) GetStackForPRByRepoID(ctx context.Context, repoID int64, number int
 func (d *DB) getStackForPRWhere(ctx context.Context, where string, args ...any) (*Stack, []StackMemberWithPR, error) {
 	var stack Stack
 	err := d.roQueryRowContext(ctx, `
-		SELECT s.id, s.repo_id, s.base_number, s.name, s.created_at, s.updated_at
+		SELECT s.id, s.repo_id, s.base_number, s.name, s.native, s.created_at, s.updated_at
 		FROM forge_stacks s
 		JOIN forge_stack_members sm ON sm.stack_id = s.id
 		JOIN forge_merge_requests p ON p.id = sm.merge_request_id
 		JOIN forge_repos r ON r.id = p.repo_id
 		`+where,
 		args...,
-	).Scan(&stack.ID, &stack.RepoID, &stack.BaseNumber, &stack.Name, &stack.CreatedAt, &stack.UpdatedAt)
+	).Scan(
+		&stack.ID, &stack.RepoID, &stack.BaseNumber, &stack.Name, &stack.Native,
+		&stack.CreatedAt, &stack.UpdatedAt,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil, nil
 	}
@@ -327,7 +355,8 @@ func (d *DB) getStackForPRWhere(ctx context.Context, where string, args ...any) 
 	rows, err := d.roQueryContext(ctx, `
 		SELECT sm.stack_id, sm.merge_request_id, sm.position,
 		       p.number, p.title, p.state, p.ci_status, p.review_decision,
-		       p.is_draft, p.base_branch, p.mergeable_state
+		       p.is_draft, p.base_branch, p.mergeable_state,
+		       p.platform_head_sha, p.platform_base_sha, p.diff_head_sha, p.diff_base_sha
 		FROM forge_stack_members sm
 		JOIN forge_merge_requests p ON p.id = sm.merge_request_id
 		WHERE sm.stack_id = ?
@@ -352,6 +381,7 @@ func (d *DB) getStackForPRWhere(ctx context.Context, where string, args ...any) 
 			&m.StackID, &m.MergeRequestID, &m.Position,
 			&m.Number, &m.Title, &m.State, &m.CIStatus, &m.ReviewDecision,
 			&m.IsDraft, &m.BaseBranch, &m.MergeableState,
+			&m.PlatformHeadSHA, &m.PlatformBaseSHA, &m.DiffHeadSHA, &m.DiffBaseSHA,
 		); err != nil {
 			return nil, nil, fmt.Errorf("scan stack member: %w", err)
 		}
@@ -420,48 +450,52 @@ func (d *DB) ListStackPlacementsForMRs(ctx context.Context, mrIDs []int64) (map[
 	return placements, rows.Err()
 }
 
-// ListMRsBlockedByStackConflicts returns merge request IDs whose stack has an
-// earlier non-merged dirty member. It is used by API response assembly to
-// surface the stack-root conflict without mutating the provider-sourced PR row.
-func (d *DB) ListMRsBlockedByStackConflicts(ctx context.Context, mrIDs []int64) (map[int64]bool, error) {
-	blocked := make(map[int64]bool)
-	if len(mrIDs) == 0 {
-		return blocked, nil
-	}
-
-	args := make([]any, len(mrIDs))
-	for i, id := range mrIDs {
-		args[i] = id
-	}
-
-	rows, err := d.roQueryContext(ctx, `
-		SELECT DISTINCT target.merge_request_id
-		FROM forge_stack_members target
-		JOIN forge_merge_requests target_pr ON target_pr.id = target.merge_request_id
+// stackConflictBlockedCondition matches the stack conflict shown on an open PR.
+func stackConflictBlockedCondition(alias string) string {
+	return alias + `.state = 'open' AND EXISTS (
+		SELECT 1 FROM forge_stack_members target
 		JOIN forge_stack_members blocker
-		  ON blocker.stack_id = target.stack_id
-		 AND blocker.position < target.position
+		  ON blocker.stack_id = target.stack_id AND blocker.position < target.position
 		JOIN forge_merge_requests blocker_pr ON blocker_pr.id = blocker.merge_request_id
-		WHERE target.merge_request_id IN (`+sqlPlaceholders(len(mrIDs))+`)
-		  AND target_pr.state = 'open'
+		WHERE target.merge_request_id = ` + alias + `.id
 		  AND blocker_pr.state != 'merged'
 		  AND blocker_pr.mergeable_state = 'dirty'
-		  AND NOT EXISTS (
-		      SELECT 1 FROM forge_archive_items ai
-		      WHERE ai.repo_id = target_pr.repo_id
-		        AND ai.item_type = 'merge_request'
-		        AND ai.item_number = target_pr.number
-		        AND ai.lifecycle_state = 'removed_upstream'
-		  )
 		  AND NOT EXISTS (
 		      SELECT 1 FROM forge_archive_items ai
 		      WHERE ai.repo_id = blocker_pr.repo_id
 		        AND ai.item_type = 'merge_request'
 		        AND ai.item_number = blocker_pr.number
 		        AND ai.lifecycle_state = 'removed_upstream'
-		  )`,
-		args...,
-	)
+		  )
+	)`
+}
+
+// ListMRsBlockedByStackConflicts returns merge request IDs whose stack has an
+// earlier non-merged dirty member. It is used by API response assembly to
+// surface the stack-root conflict without mutating the provider-sourced PR row.
+// The IDs are bound once as a JSON array so the pull list size is not limited
+// by SQLite's bind-parameter ceiling.
+func (d *DB) ListMRsBlockedByStackConflicts(ctx context.Context, mrIDs []int64) (map[int64]bool, error) {
+	blocked := make(map[int64]bool)
+	if len(mrIDs) == 0 {
+		return blocked, nil
+	}
+
+	payload, err := json.Marshal(mrIDs)
+	if err != nil {
+		return nil, fmt.Errorf("encode stack conflict ids: %w", err)
+	}
+
+	rows, err := d.roQueryContext(ctx, `
+		SELECT p.id FROM json_each(?) ids
+		JOIN forge_merge_requests p ON p.id = CAST(ids.value AS INTEGER)
+		WHERE NOT EXISTS (
+			SELECT 1 FROM forge_archive_items ai
+			WHERE ai.repo_id = p.repo_id
+			  AND ai.item_type = 'merge_request'
+			  AND ai.item_number = p.number
+			  AND ai.lifecycle_state = 'removed_upstream'
+		) AND `+stackConflictBlockedCondition("p"), string(payload))
 	if err != nil {
 		return nil, fmt.Errorf("list mrs blocked by stack conflicts: %w", err)
 	}

@@ -1,10 +1,12 @@
 <script lang="ts">
+  import ErrorShown from "../shared/ErrorShown.svelte";
   import { Effect } from "effect";
   import { untrack } from "svelte";
   import { getStores } from "../../context.js";
   import WorkspaceCreateSplitButton from "../workspace/WorkspaceCreateSplitButton.svelte";
   import {
     Button,
+    overlayScrollbars,
     SearchInput,
     SelectDropdown,
     type SelectDropdownOption,
@@ -22,10 +24,17 @@
   } from "../../api/effect-errors.js";
   import { executeGeneratedApiRequest } from "../../api/generated-api.js";
   import { RepositoryReads } from "../../api/repository-reads.js";
+  import { isTransientPickerReadFailure, retryIdempotentRead } from "../../api/retry-policy.js";
   import { repositoryKeyFromCatalog, repositoryKeyToWire, type RepositoryKey } from "../../api/repository-key.js";
   import { executeOpaqueGeneratedApiRequest } from "../../api/generated-api.js";
   import { FleetSnapshotReads, type HostSummary } from "../../api/fleet-snapshot.js";
-  import { devboxRepositoryUnavailableReason, workspaceTargetUnavailableReason } from "../../stores/workspace-target.svelte.js";
+  import {
+    devboxRepositoryUnavailableReason,
+    findDefaultTargetHost,
+    workspaceHostKey,
+    workspaceHostLabel,
+    workspaceTargetUnavailableReason,
+  } from "../../stores/workspace-target.svelte.js";
   import type { ProblemBody } from "../../api/problems.js";
   import type { AppExecution } from "../../app/runtime.js";
   import { getAppRuntime } from "../../app/runtime-context.js";
@@ -107,6 +116,7 @@
   let workspaceHostsLoaded = $state(false);
   let workspaceHostsError = $state("");
   let selectedWorkspaceHostKey = $state("");
+  let workspaceHostChosen = $state(false);
   let source = $state<NewWorkspaceSource>("repository");
   const kataDaemons = createKataDaemonsStore();
   let selectedDaemonID = $state("");
@@ -135,8 +145,13 @@
     workspaceHostsError = "";
     function receiveHosts(hosts: HostSummary[]): void {
       if (activeSession !== session) return;
-      const self = hosts.find((host) => host.kind === "self");
-      workspaceHosts = self && self.federationRole !== "hub" ? [self] : hosts;
+      workspaceHosts = hosts;
+      // The saved default may name a member by origin or name this machine;
+      // select that host's key until the user picks another.
+      if (!workspaceHostChosen) {
+        const host = findDefaultTargetHost(selectedWorkspaceHostKey, hosts);
+        if (host) selectedWorkspaceHostKey = workspaceHostKey(host) ?? "";
+      }
     }
     fleetLoadExecution = untrack(() => runtime.runCommand(
       Effect.gen(function* () {
@@ -156,7 +171,9 @@
         safeContext: {},
         onFailure: () => {
           if (activeSession !== session) return;
-          workspaceHostsError = "Preferred devbox — status unavailable";
+          workspaceHostsError = selectedWorkspaceHostKey.startsWith("devbox:")
+            ? "Preferred devbox — status unavailable"
+            : "Default machine — status unavailable";
         },
       },
     ));
@@ -225,16 +242,17 @@
 
   function loadRepositories(session: object): void {
     reposLoading = true;
+    reposError = null;
     repoLoadExecution = untrack(() => runtime.runCommand(
       Effect.gen(function* () {
         const reads = yield* RepositoryReads;
         yield* Effect.sync(() => {
-          if (activeSession !== session || reads.snapshot === undefined) return;
+          if (activeSession !== session || reads.snapshot === undefined || repos.length > 0) return;
           repos = reads.snapshot.map(repoOption);
           selectedKey = defaultRepoSelection();
-          reposLoading = false;
+          if (repos.length > 0) reposLoading = false;
         });
-        const loaded = yield* reads.refresh;
+        const loaded = yield* retryIdempotentRead(reads.refresh, isTransientPickerReadFailure);
         yield* Effect.sync(() => {
           if (activeSession !== session) return;
           reposLoading = false;
@@ -286,6 +304,7 @@
     workspaceHostsLoaded = false;
     workspaceHostsError = "";
     selectedWorkspaceHostKey = untrack(() => settings.getWorkspaceSettings().default_execution_target ?? "");
+    workspaceHostChosen = false;
     submitting = false;
     repos = [];
     selectedKey = "";
@@ -366,14 +385,30 @@
     }
     if (selectedWorkspaceHost) return workspaceTargetUnavailableReason(selectedWorkspaceHost, selected, workspaceHostsLoaded);
     if (!selectedWorkspaceHostKey) return "";
+    // An origin is sent only after it resolves to a fleet host.
+    if (selectedWorkspaceHostKey.startsWith("https://")) {
+      return workspaceHostsLoaded
+        ? `Your default machine, ${selectedWorkspaceHostKey}, is not in this fleet. Choose another machine.`
+        : workspaceHostsError || "Checking your default machine…";
+    }
     return workspaceHostsLoaded
       ? "Your selected machine is unavailable. Choose another machine or reconnect it in Settings → Workspaces."
       : "";
   });
+  // The Run on option already says the default is loading or its status failed.
+  const workspaceTargetPending = $derived(
+    !selectedWorkspaceHost && selectedWorkspaceHostKey.startsWith("https://") && !workspaceHostsLoaded,
+  );
   const workspaceHostOptions = $derived<SelectDropdownOption[]>(
     [
     ...(selectedWorkspaceHostKey && !selectedWorkspaceHost
-      ? [{ value: selectedWorkspaceHostKey, label: workspaceHostsLoaded ? "Unavailable machine — choose another" : workspaceHostsError || "Preferred devbox — checking…", disabled: workspaceTargetReason !== "" }]
+      ? [{
+          value: selectedWorkspaceHostKey,
+          label: workspaceHostsLoaded
+            ? "Unavailable machine — choose another"
+            : workspaceHostsError || (selectedWorkspaceHostKey.startsWith("devbox:") ? "Preferred devbox — checking…" : "Default machine — checking…"),
+          disabled: workspaceTargetReason !== "",
+        }]
       : []),
     ...(!workspaceHosts.some((host) => host.kind === "self") ? [{ value: "", label: "This Forge machine" }] : []),
     ...workspaceHosts.map((host) => {
@@ -382,7 +417,7 @@
         : "Pick a repository first.";
       return {
         value: host.kind === "self" ? "" : host.configKey,
-        label: `${host.name.trim() || host.hostname?.trim() || host.configKey}${host.kind === "self" ? " (this machine)" : host.kind === "devbox" ? " (devbox)" : ""}`,
+        label: workspaceHostLabel(host),
         disabled: unavailableReason !== "",
         ...(unavailableReason === ""
           ? {}
@@ -425,7 +460,7 @@
   );
 
   const repoFallbackLabel = $derived(
-    reposLoading ? "Loading repositories…" : "No tracked repositories yet",
+    reposLoading ? "Loading repositories…" : reposError ? "Could not load repositories" : repos.length > 0 ? "Select a repository" : "No tracked repositories yet",
   );
 
   const canSubmit = $derived(
@@ -719,6 +754,15 @@
             reposError = null;
           }}
         />
+        {#if reposError}
+          <div class="field-hint">
+            <Button size="sm" onclick={() => { if (activeSession) loadRepositories(activeSession); }}>Retry</Button>
+          </div>
+        {:else if !reposLoading && repos.length === 0}
+          <div class="field-hint">
+            <Button size="sm" onclick={() => { onClose(); navigate("/settings"); }}>Open Settings</Button>
+          </div>
+        {/if}
       </div>
 
       <label class="field">
@@ -745,13 +789,14 @@
             options={workspaceHostOptions}
             onchange={(hostKey) => {
               clearPendingLaunch();
+              workspaceHostChosen = true;
               selectedWorkspaceHostKey = hostKey;
             }}
             title="Workspace machine"
             disabled={submitting}
           />
           <small class="field-hint">Files, agents and tests run on the selected machine. Change the default in Settings → Workspaces.</small>
-          {#if workspaceTargetReason}
+          {#if workspaceTargetReason && !workspaceTargetPending}
             <p class="form-error" role="alert">{workspaceTargetReason}</p>
           {/if}
         </label>
@@ -795,7 +840,7 @@
       {:else if kataQuery.trim() !== "" && kataReferences.length === 0 && !error}
         <p class="field-message">No matching Kata issues.</p>
       {:else if kataReferences.length > 0}
-        <div class="kata-results" aria-label="Kata issue results">
+        <div class="kata-results" aria-label="Kata issue results" {@attach overlayScrollbars({ axis: "y" })}>
           {#each kataReferences as reference (`${reference.project_uid}:${reference.uid}`)}
             <button
               type="button"
@@ -821,6 +866,9 @@
     {/if}
 
     {#if error}
+      {#if pendingLaunchTargetKey && !submitting}
+        <ErrorShown kind="workspace_opened" scope="new-workspace" />
+      {/if}
       <p class="form-error" role="alert">
         {error}
         {#if suggestedBranch}

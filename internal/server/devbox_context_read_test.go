@@ -27,7 +27,7 @@ import (
 	"go.kenn.io/forge/internal/testutil/gitfixture"
 	"go.kenn.io/forge/internal/testutil/reposeed"
 	serverfake "go.kenn.io/forge/internal/testutil/serverfake"
-	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/platform"
 )
 
@@ -87,13 +87,13 @@ func TestDevboxReadsRenewExpiredContextOnce(t *testing.T) {
 	})}
 	go func() { _ = broker.Serve(listener) }()
 	t.Cleanup(func() { _ = broker.Close() })
-	manager := workspace.NewManager(database, t.TempDir())
+	manager := workspacetest.NewManager(t, database, t.TempDir())
 	var elapsed atomic.Int64
 	worker := workspaceapi.New(workspaceapi.Deps{
 		DB: database, Workspaces: manager, ExecutionWorker: config.ExecutionWorker{Enabled: true, BrokerSocket: socket, GitHubUserID: 1234}, EnrichmentDisabled: true,
 		Now: func() time.Time { return issuedAt.Add(time.Duration(elapsed.Load())) },
 	})
-	t.Cleanup(func() { require.NoError(worker.Shutdown(context.Background())) })
+	t.Cleanup(func() { require.NoError(worker.Shutdown(context.WithoutCancel(t.Context()))) })
 	workerMux := http.NewServeMux()
 	workerAPI := humago.NewWithPrefix(workerMux, "/api/v1", activityapi.WithRepositoryKeyWireSchemas(huma.DefaultConfig("worker", "1")))
 	worker.RegisterExecution(workerAPI)
@@ -105,10 +105,10 @@ func TestDevboxReadsRenewExpiredContextOnce(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
-		renewal := r.Method == "PUT" && r.URL.Path == "/api/v1/worker/workspaces/work-a/context"
+		renewal := r.Method == http.MethodPut && r.URL.Path == "/api/v1/worker/workspaces/work-a/context"
 		if renewal {
 			renewals.Add(1)
-		} else if r.Method == "GET" && r.URL.Path != "/api/v1/workspaces/work-a" {
+		} else if r.Method == http.MethodGet && r.URL.Path != "/api/v1/workspaces/work-a" {
 			reads.Add(1)
 		}
 		workerMux.ServeHTTP(w, r)

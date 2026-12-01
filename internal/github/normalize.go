@@ -8,7 +8,7 @@ import (
 
 	"go.kenn.io/forge/internal/platformdb"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/platform"
 	platformgithub "go.kenn.io/forge/platform/github"
@@ -51,6 +51,7 @@ func NormalizePR(repoID int64, ghPR *gh.PullRequest) (*db.MergeRequest, error) {
 		URL:                platformMR.URL,
 		Title:              platformMR.Title,
 		Author:             platformMR.Author,
+		AuthorAccountType:  platformMR.AuthorAccountType,
 		AuthorAssociation:  platformMR.AuthorAssociation,
 		AuthorDisplayName:  platformMR.AuthorDisplayName,
 		State:              db.MergeRequestState(platformMR.State),
@@ -74,6 +75,7 @@ func NormalizePR(repoID int64, ghPR *gh.PullRequest) (*db.MergeRequest, error) {
 		LastActivityAt:     platformMR.LastActivityAt,
 		MergedAt:           platformMR.MergedAt,
 		ClosedAt:           platformMR.ClosedAt,
+		AutoMergeEnabled:   platformMR.AutoMergeEnabled,
 	}
 
 	if pullRequestWasMerged(ghPR) {
@@ -126,7 +128,7 @@ func NormalizeCommentEventWithVisibility(
 	visibility platformgithub.CommentVisibility,
 ) db.MREvent {
 	event := NormalizeCommentEvent(mrID, c)
-	event.MetadataJSON = platformgithub.NormalizeCommentVisibilityMetadata(visibility)
+	event.MetadataJSON = platformgithub.WithActorAccountType(platformgithub.NormalizeCommentVisibilityMetadata(visibility), c.GetUser().GetType())
 	return event
 }
 
@@ -138,7 +140,7 @@ func NormalizeReviewEvent(mrID int64, r *gh.PullRequestReview) db.MREvent {
 
 // NormalizeCommitEvent converts a GitHub RepositoryCommit to a db.MREvent.
 // Author is the committer login or name when available, falling back to the
-// commit author identity; a distinct original author is retained in metadata.
+// commit author identity; every known original author is retained in metadata.
 func NormalizeCommitEvent(mrID int64, c *gh.RepositoryCommit) db.MREvent {
 	event := platformgithub.NormalizeCommitEvent(platform.RepoRef{}, 0, c)
 	return dbMREvent(mrID, event)
@@ -163,6 +165,7 @@ func NormalizeTimelineEvent(mrID int64, event platformgithub.PullRequestTimeline
 			NodeID:               event.NodeID,
 			EventType:            event.EventType,
 			Actor:                event.Actor,
+			ActorAccountType:     event.ActorAccountType,
 			Assignee:             event.Assignee,
 			CreatedAt:            event.CreatedAt,
 			DeletedCommentAuthor: event.DeletedCommentAuthor,
@@ -176,6 +179,7 @@ func NormalizeTimelineEvent(mrID int64, event platformgithub.PullRequestTimeline
 			SourceType:           event.SourceType,
 			SourceOwner:          event.SourceOwner,
 			SourceRepo:           event.SourceRepo,
+			SourceRepoID:         event.SourceRepoID,
 			SourceNumber:         event.SourceNumber,
 			SourceTitle:          event.SourceTitle,
 			SourceURL:            event.SourceURL,
@@ -203,6 +207,7 @@ func NormalizeIssueTimelineEvent(issueID int64, event platformgithub.PullRequest
 			SourceType:        event.SourceType,
 			SourceOwner:       event.SourceOwner,
 			SourceRepo:        event.SourceRepo,
+			SourceRepoID:      event.SourceRepoID,
 			SourceNumber:      event.SourceNumber,
 			SourceTitle:       event.SourceTitle,
 			SourceURL:         event.SourceURL,
@@ -217,19 +222,8 @@ func NormalizeIssueTimelineEvent(issueID int64, event platformgithub.PullRequest
 	return &eventDB
 }
 
-// DeriveOverallCIStatus computes an aggregate CI status from check runs
-// and the legacy combined status API. The combined status API only reports
-// on commit statuses (the older mechanism); repos using only GitHub Actions
-// check runs will have an empty or "pending" combined state even when all
-// checks pass. This function merges both sources to produce the correct
-// overall status.
-func DeriveOverallCIStatus(
-	runs []*gh.CheckRun,
-	combined *gh.CombinedStatus,
-) string {
-	checks := platformgithub.NormalizeCIChecks(platform.RepoRef{}, runs, combined)
-	return platformgithub.DeriveOverallCIStatus(checks, combined)
-}
+// reviewDecisionRequired is the stored decision for GitHub's REVIEW_REQUIRED.
+const reviewDecisionRequired = "review_required"
 
 // DeriveReviewDecision computes the aggregate review decision from a list of
 // reviews. It keeps the latest APPROVED or CHANGES_REQUESTED review per user.
@@ -277,9 +271,7 @@ func mapGraphQLReviewDecision(raw string) (string, bool) {
 	case "CHANGES_REQUESTED":
 		return "changes_requested", true
 	case "REVIEW_REQUIRED":
-		// Reviews are required but no blocking change or sufficient approval
-		// exists yet, which kenn-forge represents as no actionable decision.
-		return "", true
+		return reviewDecisionRequired, true
 	default:
 		return "", false
 	}
@@ -298,38 +290,12 @@ func NormalizeCheckRuns(runs []*gh.CheckRun) string {
 	return string(b)
 }
 
-// NormalizeCIChecks merges check runs and commit statuses into a single
-// JSON string of CICheck objects. Commit statuses (used by GitHub Apps
-// like roborev) use the older status API and need to be mapped into the
-// same shape as check runs.
-func NormalizeCIChecks(
-	runs []*gh.CheckRun,
-	combined *gh.CombinedStatus,
-) string {
-	checks := normalizeCIChecks(runs, combinedStatuses(combined))
-	if len(checks) == 0 {
-		return ""
-	}
-	b, err := json.Marshal(checks)
-	if err != nil {
-		return ""
-	}
-	return string(b)
-}
-
 func normalizeCIChecks(runs []*gh.CheckRun, statuses []*gh.RepoStatus) []db.CICheck {
 	return dbCIChecks(platformgithub.NormalizeCIChecks(
 		platform.RepoRef{},
 		runs,
 		&gh.CombinedStatus{Statuses: statuses},
 	))
-}
-
-func combinedStatuses(combined *gh.CombinedStatus) []*gh.RepoStatus {
-	if combined == nil {
-		return nil
-	}
-	return combined.Statuses
 }
 
 // --- Issues ---

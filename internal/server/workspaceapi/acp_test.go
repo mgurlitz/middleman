@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,7 +27,7 @@ import (
 	"go.kenn.io/forge/internal/ptyowner"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/testutil/dbtest"
-	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 )
 
@@ -38,6 +40,12 @@ type acpReconnectPeer struct {
 
 func (p *acpReconnectPeer) Bind(_ localruntime.ACPMCPBinding, _ *struct{}) error {
 	p.bindings.Add(1)
+	return nil
+}
+
+func (p *acpReconnectPeer) Snapshot(_ struct{}, reply *localruntime.ACPUpdate) error {
+	reply.Protocol = localruntime.ACPOwnerProtocol
+	reply.State = []byte(`{"messages":[],"connected":true,"busy":false}`)
 	return nil
 }
 
@@ -83,7 +91,7 @@ func TestACPReattachesOnWorkspaceOpenNotStartup(t *testing.T) {
 	defer func() { _ = listener.Close(); <-accepted }()
 	runtime := localruntime.NewManager(localruntime.Options{ACPSessionsDir: root})
 	defer runtime.Shutdown()
-	workspaces := workspace.NewManager(database, t.TempDir())
+	workspaces := workspacetest.NewManager(t, database, t.TempDir())
 	handler := New(Deps{DB: database, Workspaces: workspaces, Runtime: runtime})
 	require.NoError(handler.RestoreRuntimeSessions(ctx))
 	require.NoError(handler.restoreRuntimeSessions(ctx, true))
@@ -92,22 +100,26 @@ func TestACPReattachesOnWorkspaceOpenNotStartup(t *testing.T) {
 	stored, err := database.ListWorkspaceRuntimeSessions(ctx, "workspace")
 	require.NoError(err)
 	require.Len(stored, 1)
-	result, err := handler.GetWorkspaceRuntimeService(ctx, "workspace")
+	result, err := handler.GetWorkspaceRuntimeService(ctx, "workspace", false)
 	require.NoError(err)
 	require.Len(result.Sessions, 1)
 	assert.Equal(localruntime.SessionStatusRunning, result.Sessions[0].Status)
 	assert.Equal(int32(1), peer.bindings.Load())
-	_, err = handler.GetWorkspaceRuntimeService(ctx, "workspace")
+	_, err = handler.GetWorkspaceRuntimeService(ctx, "workspace", false)
 	require.NoError(err)
 	assert.Equal(int32(1), peer.bindings.Load(), "reopening must reuse the attachment")
 }
 
-// acpPromptPeer rejects prompts the way an owner with a disconnected agent
-// does over the RPC.
+// acpPromptPeer rejects prompts the way an owner with a disconnected agent,
+// or a supervised chat refusing an agent's input, does over the RPC. It
+// records the sender of each prompt it accepts.
 type acpPromptPeer struct {
 	acpReconnectPeer
 	disconnected atomic.Bool
+	supervised   atomic.Bool
 	prompts      atomic.Int32
+	mu           sync.Mutex
+	senders      []string
 }
 
 func (p *acpPromptPeer) Command(command localruntime.ACPCommand, reply *localruntime.ACPCommandReply) error {
@@ -118,8 +130,21 @@ func (p *acpPromptPeer) Command(command localruntime.ACPCommand, reply *localrun
 		reply.Unavailable = true
 		return nil
 	}
+	if p.supervised.Load() && command.FromAgent {
+		reply.Code = "supervised"
+		return nil
+	}
 	p.prompts.Add(1)
+	p.mu.Lock()
+	p.senders = append(p.senders, command.SenderKind())
+	p.mu.Unlock()
 	return nil
+}
+
+func (p *acpPromptPeer) acceptedSenders() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.senders)
 }
 
 func TestACPRuntimeReportsSessionsAndReleasesUnwrittenPrompt(t *testing.T) {
@@ -161,8 +186,8 @@ func TestACPRuntimeReportsSessionsAndReleasesUnwrittenPrompt(t *testing.T) {
 	runtime := localruntime.NewManager(localruntime.Options{ACPSessionsDir: root})
 	defer runtime.Shutdown()
 	activity := agentactivity.NewStore(t.TempDir())
-	handler := New(Deps{DB: database, Workspaces: workspace.NewManager(database, t.TempDir()), Runtime: runtime, AgentActivity: activity})
-	_, err = handler.GetWorkspaceRuntimeService(ctx, "workspace")
+	handler := New(Deps{DB: database, Workspaces: workspacetest.NewManager(t, database, t.TempDir()), Runtime: runtime, AgentActivity: activity})
+	_, err = handler.GetWorkspaceRuntimeService(ctx, "workspace", false)
 	require.NoError(err)
 	require.NoError(activity.Record(localruntime.ACPActivityAgent, "acp-session", "chat-runtime", cwd, agentactivity.StateWorking))
 	// A hook identity is not evidence for an ACP runtime.
@@ -183,6 +208,25 @@ func TestACPRuntimeReportsSessionsAndReleasesUnwrittenPrompt(t *testing.T) {
 	assert.Equal(http.StatusConflict, problem.Status)
 	assert.Zero(peer.prompts.Load())
 	peer.disconnected.Store(false)
+
+	// A supervised chat refuses an agent's message. The caller learns why,
+	// and the initial message can be sent again later.
+	peer.supervised.Store(true)
+	fromAgent := request
+	fromAgent.FromAgent = true
+	_, err = handler.SubmitInitialMessageService(ctx, fromAgent)
+	problem, ok = errors.AsType[*httpapi.ProblemError](err)
+	require.True(ok, "a supervised chat must be a proven no-write conflict, got %v", err)
+	assert.Equal(http.StatusConflict, problem.Status)
+	assert.Contains(problem.Detail, localruntime.ErrACPSupervised.Error())
+	_, err = handler.SubmitAgentMessageService(ctx, "workspace", "chat-runtime", "follow up")
+	problem, ok = errors.AsType[*httpapi.ProblemError](err)
+	require.True(ok, "a supervised chat must be a conflict, got %v", err)
+	assert.Equal(http.StatusConflict, problem.Status)
+	assert.Contains(problem.Detail, localruntime.ErrACPSupervised.Error())
+	assert.Zero(peer.prompts.Load())
+	peer.supervised.Store(false)
+
 	status, err := handler.SubmitInitialMessageService(ctx, request)
 	require.NoError(err)
 	assert.Equal(initialMessageDelivered, status.State)
@@ -195,6 +239,8 @@ func TestACPRuntimeReportsSessionsAndReleasesUnwrittenPrompt(t *testing.T) {
 	require.NoError(err)
 	assert.Equal(len(large), result.MessageBytes)
 	assert.Equal(int32(2), peer.prompts.Load())
+	assert.Equal([]string{localruntime.ACPSenderUser, localruntime.ACPSenderCoordinator}, peer.acceptedSenders(),
+		"the owner learns which messages came from an agent")
 }
 
 // stallingChat is an ACP chat whose prompts wait on the agent until released.
@@ -208,14 +254,34 @@ type imageReferenceChat struct {
 	stallingChat
 	snapshot []byte
 	history  []byte
+	batches  map[uint64]localruntime.ACPBatch
+	mu       sync.Mutex
+	changes  chan struct{}
 }
 
-func (c *imageReferenceChat) Snapshot() ([]byte, error)        { return c.snapshot, nil }
-func (c *imageReferenceChat) History(int, int) ([]byte, error) { return c.history, nil }
+func (c *imageReferenceChat) Snapshot() ([]byte, error)           { return c.snapshot, nil }
+func (c *imageReferenceChat) History(string, int) ([]byte, error) { return c.history, nil }
+
+// Each connection gets its own channel, so a closed connection's server
+// goroutine cannot take a change meant for the reconnected one.
 func (c *imageReferenceChat) Subscribe() (<-chan struct{}, func()) {
 	changes := make(chan struct{}, 1)
 	changes <- struct{}{}
+	c.mu.Lock()
+	c.changes = changes
+	c.mu.Unlock()
 	return changes, func() {}
+}
+
+func (c *imageReferenceChat) notify() {
+	c.mu.Lock()
+	changes := c.changes
+	c.mu.Unlock()
+	changes <- struct{}{}
+}
+
+func (c *imageReferenceChat) Updates(after uint64) (localruntime.ACPBatch, error) {
+	return c.batches[after], nil
 }
 
 func TestACPChatServesReferencedImagesOnConnectAndReload(t *testing.T) {
@@ -234,11 +300,21 @@ func TestACPChatServesReferencedImagesOnConnectAndReload(t *testing.T) {
 	message.ToolContent[0].Content = &localruntime.ACPContent{Type: "resource_link", URI: (&url.URL{Scheme: "file", Path: path}).String(), Name: "screenshot.svg"}
 	history, err := json.Marshal(map[string]localruntime.ACPHistory{"history": {Offset: 3, Messages: []localruntime.ACPMessage{message}}})
 	require.NoError(err)
-	chat := &imageReferenceChat{snapshot: snapshot, history: history}
+	batches := make(map[uint64]localruntime.ACPBatch)
+	for cursor := range uint64(2) {
+		message.Version = cursor + 1
+		data, err := json.Marshal(map[string]localruntime.ACPChanges{"updates": {ACPState: localruntime.ACPState{Messages: []localruntime.ACPMessage{message}, MessageCursor: cursor + 1}, More: cursor == 0}})
+		require.NoError(err)
+		batches[cursor] = localruntime.ACPBatch{Data: data, MessageCursor: cursor + 1, More: cursor == 0}
+	}
+	chat := &imageReferenceChat{snapshot: snapshot, history: history, batches: batches}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveACP(w, r, chat) }))
 	defer server.Close()
 	for range 2 {
-		conn, _, dialErr := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		conn, resp, dialErr := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+		if dialErr != nil && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		require.NoError(dialErr)
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		_, data, readErr := conn.Read(ctx)
@@ -252,7 +328,7 @@ func TestACPChatServesReferencedImagesOnConnectAndReload(t *testing.T) {
 		assert.Equal(base64.StdEncoding.EncodeToString(image), content.Data)
 		assert.Equal(path, content.URI)
 		assert.True(state.Connected)
-		require.NoError(conn.Write(ctx, websocket.MessageText, []byte(`{"type":"history","before":4,"limit":1}`)))
+		require.NoError(conn.Write(ctx, websocket.MessageText, []byte(`{"type":"history","beforeId":"message-4","limit":1}`)))
 		_, data, readErr = conn.Read(ctx)
 		require.NoError(readErr)
 		var page map[string]localruntime.ACPHistory
@@ -260,13 +336,30 @@ func TestACPChatServesReferencedImagesOnConnectAndReload(t *testing.T) {
 		assert.Equal(3, page["history"].Offset)
 		require.Len(page["history"].Messages, 1)
 		assert.Equal(base64.StdEncoding.EncodeToString(image), page["history"].Messages[0].ToolContent[0].Content.Data)
+		chat.notify()
+		for version := uint64(1); version <= 2; version++ {
+			_, data, readErr = conn.Read(ctx)
+			require.NoError(readErr)
+			var updates map[string]localruntime.ACPChanges
+			require.NoError(json.Unmarshal(data, &updates))
+			change := updates["updates"]
+			require.Len(change.Messages, 1)
+			assert.Equal(version, change.MessageCursor)
+			assert.Equal(version, change.Messages[0].Version)
+			assert.Equal(version == 1, change.More)
+			assert.Equal(base64.StdEncoding.EncodeToString(image), change.Messages[0].ToolContent[0].Content.Data)
+		}
 		cancel()
 		require.NoError(conn.CloseNow())
 	}
 }
 
-func (c *stallingChat) Snapshot() ([]byte, error)        { return []byte(`{}`), nil }
-func (c *stallingChat) History(int, int) ([]byte, error) { return []byte(`{}`), nil }
+func (c *stallingChat) Updates(uint64) (localruntime.ACPBatch, error) {
+	return localruntime.ACPBatch{}, nil
+}
+func (c *stallingChat) Snapshot() ([]byte, error)           { return []byte(`{}`), nil }
+func (c *stallingChat) History(string, int) ([]byte, error) { return []byte(`{}`), nil }
+func (c *stallingChat) Page(int, int) ([]byte, error)       { return []byte(`{}`), nil }
 func (c *stallingChat) Subscribe() (<-chan struct{}, func()) {
 	return make(chan struct{}), func() {}
 }
@@ -280,11 +373,12 @@ func (c *stallingChat) Command(command localruntime.ACPCommand) error {
 	}
 	return nil
 }
-func (c *stallingChat) Prompt(string) error        { return nil }
-func (c *stallingChat) Stop(context.Context) error { return nil }
-func (c *stallingChat) Detach()                    {}
-func (c *stallingChat) Done() <-chan struct{}      { return c.done }
-func (c *stallingChat) ExitCode() int              { return 0 }
+func (c *stallingChat) Prompt(string, localruntime.ACPSender) error { return nil }
+func (c *stallingChat) Stop(context.Context) error                  { return nil }
+func (c *stallingChat) Detach()                                     {}
+func (c *stallingChat) Done() <-chan struct{}                       { return c.done }
+func (c *stallingChat) ExitCode() int                               { return 0 }
+func (c *stallingChat) Parked() bool                                { return false }
 
 // A prompt waiting on the agent must not keep the chat from reading a stop.
 func TestACPChatReadsStopWhileAPromptStalls(t *testing.T) {
@@ -293,7 +387,10 @@ func TestACPChatReadsStopWhileAPromptStalls(t *testing.T) {
 	defer close(chat.release)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveACP(w, r, chat) }))
 	defer server.Close()
-	conn, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(t, err)
 	defer conn.CloseNow()
 
@@ -313,31 +410,34 @@ func TestACPChatReadsStopWhileAPromptStalls(t *testing.T) {
 // historyChat records history requests and answers them with a page frame.
 type historyChat struct {
 	stallingChat
-	requests chan [2]int
+	requests chan localruntime.ACPHistoryRequest
 }
 
-func (c *historyChat) History(before, limit int) ([]byte, error) {
-	c.requests <- [2]int{before, limit}
+func (c *historyChat) History(beforeID string, limit int) ([]byte, error) {
+	c.requests <- localruntime.ACPHistoryRequest{BeforeID: beforeID, Limit: limit}
 	return []byte(`{"history":{"offset":3,"messages":[]}}`), nil
 }
 
 // Earlier transcript pages are answered on the connection that asked.
 func TestACPChatAnswersHistoryRequests(t *testing.T) {
 	t.Parallel()
-	chat := &historyChat{stallingChat{release: make(chan struct{}), cancelled: make(chan struct{}), done: make(chan struct{})}, make(chan [2]int, 1)}
+	chat := &historyChat{stallingChat{release: make(chan struct{}), cancelled: make(chan struct{}), done: make(chan struct{})}, make(chan localruntime.ACPHistoryRequest, 1)}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveACP(w, r, chat) }))
 	defer server.Close()
-	conn, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(t, err)
 	defer conn.CloseNow()
 
-	require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte(`{"type":"history","before":13,"limit":10}`)))
+	require.NoError(t, conn.Write(t.Context(), websocket.MessageText, []byte(`{"type":"history","beforeId":"message-13","limit":10}`)))
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
 	_, data, err := conn.Read(ctx)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"history":{"offset":3,"messages":[]}}`, string(data))
-	assert.Equal(t, [2]int{13, 10}, <-chat.requests)
+	assert.Equal(t, localruntime.ACPHistoryRequest{BeforeID: "message-13", Limit: 10}, <-chat.requests)
 }
 
 // failingChat refuses every command.
@@ -351,7 +451,10 @@ func TestACPChatErrorsNameTheFailedCommand(t *testing.T) {
 	chat := &failingChat{stallingChat{release: make(chan struct{}), cancelled: make(chan struct{}), done: make(chan struct{})}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveACP(w, r, chat) }))
 	defer server.Close()
-	conn, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(t, err)
 	defer conn.CloseNow()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -380,7 +483,10 @@ func TestACPChatAcknowledgesAcceptedPrompts(t *testing.T) {
 	chat := &acceptingChat{stallingChat{release: make(chan struct{}), cancelled: make(chan struct{}), done: make(chan struct{})}}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { serveACP(w, r, chat) }))
 	defer server.Close()
-	conn, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	conn, resp, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(t, err)
 	defer conn.CloseNow()
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)

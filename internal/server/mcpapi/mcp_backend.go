@@ -14,6 +14,7 @@ import (
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/server/issueapi"
 	"go.kenn.io/forge/internal/server/pullapi"
+	"go.kenn.io/forge/internal/server/worklistapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/platform"
 )
@@ -32,20 +33,48 @@ func McpRepositoryIdentityChangedError() error {
 	}
 }
 
+// McpRepositoryRouteNotFoundError reports a route that no tracked
+// repository occupies.
+func McpRepositoryRouteNotFoundError(identity mcpserver.RepositoryIdentity) error {
+	return &mcpserver.Error{
+		Kind: "not_found", Code: string(httpapi.CodeRepoNotFound),
+		Message: "No tracked " + identity.Provider + " repository " + identity.Owner + "/" + identity.Name +
+			" on " + identity.PlatformHost + ". Call kenn_forge_list_repos for tracked repositories; " +
+			"for a self-hosted instance, pass platform_host.",
+	}
+}
+
+// ValidateMCPRepositoryIdentity rejects an incomplete identity as invalid
+// input, naming the missing field, before any lookup can fail on it.
 func ValidateMCPRepositoryIdentity(identity mcpserver.RepositoryIdentity) error {
 	if strings.TrimSpace(identity.Provider) == "" {
-		return &mcpserver.Error{
-			Kind: "invalid_request", Code: string(httpapi.CodeValidationError),
-			Message: "provider is required",
-		}
+		return mcpserver.FieldError("provider", "provider is required")
+	}
+	if strings.TrimSpace(identity.PlatformHost) == "" {
+		return mcpserver.FieldError("platform_host", "platform_host is required")
 	}
 	if identity.Key.IsZero() {
-		return &mcpserver.Error{
-			Kind: "invalid_request", Code: string(httpapi.CodeValidationError),
-			Message: "platform_repo_id or bitbucket_repository_uuid is required",
-		}
+		return mcpserver.FieldError("platform_repo_id", "platform_repo_id or bitbucket_repository_uuid is required")
+	}
+	if !(platform.RepositoryIdentity{
+		Provider: identity.Provider, PlatformHost: identity.PlatformHost, Key: identity.Key,
+	}).Valid() {
+		return mcpserver.FieldError("bitbucket_repository_uuid",
+			"Bitbucket Cloud repositories take bitbucket_repository_uuid; every other repository takes platform_repo_id")
 	}
 	return nil
+}
+
+// RepositoryIdentityFromRepo encodes a stored repository as an MCP identity.
+func RepositoryIdentityFromRepo(repo db.Repo) mcpserver.RepositoryIdentity {
+	identity := mcpserver.RepositoryIdentity{
+		Provider: repo.Platform, PlatformHost: repo.PlatformHost, Key: repo.Key,
+		RepoPath: repo.RepoPath, Owner: repo.Owner, Name: repo.Name,
+	}
+	if identity.RepoPath == "" {
+		identity.RepoPath = repo.Owner + "/" + repo.Name
+	}
+	return identity
 }
 
 func McpRepositoryStableIdentityMatches(
@@ -74,14 +103,6 @@ func ItemAtResolvedRoute(item mcpserver.ItemIdentity, repo *db.Repo) mcpserver.I
 	item.Provider, item.PlatformHost = repo.Platform, repo.PlatformHost
 	item.Owner, item.Name = repo.Owner, repo.Name
 	return item
-}
-
-func ItemRepositoryIdentity(item mcpserver.ItemIdentity) mcpserver.RepositoryIdentity {
-	return mcpserver.RepositoryIdentity{
-		Provider: item.Provider, PlatformHost: item.PlatformHost,
-		Key:   item.RepoKey,
-		Owner: item.Owner, Name: item.Name,
-	}
 }
 
 func McpBackendError(err error) error {
@@ -138,16 +159,6 @@ func McpBackendMutationError(err error) error {
 	return &annotated
 }
 
-func NormalizeMCPWorkflowStatus(status string) db.KanbanStatus {
-	switch db.KanbanStatus(status) {
-	case db.KanbanStatusNew, db.KanbanStatusReviewing,
-		db.KanbanStatusWaiting, db.KanbanStatusAwaitingMerge:
-		return db.KanbanStatus(status)
-	default:
-		return db.KanbanStatusNew
-	}
-}
-
 func RepositoryIdentityFromResponse(repo httpapi.RepoRefResponse) mcpserver.RepositoryIdentity {
 	return mcpserver.RepositoryIdentity{
 		Provider: repo.Provider, PlatformHost: repo.PlatformHost,
@@ -165,17 +176,6 @@ func McpRepositoryFilter(repo mcpserver.RepositoryIdentity) string {
 		path = strings.Trim(repo.Owner, "/") + "/" + strings.Trim(repo.Name, "/")
 	}
 	return repo.Provider + "|" + repo.PlatformHost + "/" + path
-}
-
-func McpRepoFilters(repo mcpserver.RepositoryIdentity) []db.RepoFilter {
-	if repo.Provider == "" {
-		return nil
-	}
-	return []db.RepoFilter{{
-		Platform: repo.Provider, PlatformHost: repo.PlatformHost,
-		RepoKey:  repo.Key,
-		RepoPath: repo.RepoPath, RepoOwner: repo.Owner, RepoName: repo.Name,
-	}}
 }
 
 func McpWorkspaceRef(ref *workspaceapi.WorkspaceRef) *mcpserver.WorkspaceRef {
@@ -199,15 +199,38 @@ func McpPull(row pullapi.MergeRequestResponse) mcpserver.Pull {
 		CIStatus: row.CIStatus, HeadSHA: row.PlatformHeadSHA, Checks: McpChecks(checks),
 		Number: row.Number, Title: row.Title, State: string(row.State),
 		Author: row.Author, URL: row.URL, IsDraft: row.IsDraft, Body: row.Body,
-		WorkflowStatus: string(row.KanbanStatus), LastActivityAt: row.LastActivityAt,
-		Repository:   RepositoryIdentityFromResponse(row.Repo),
-		Workspace:    McpWorkspaceRef(row.Workspace),
-		DetailLoaded: row.DetailLoaded, DetailFetchedAt: row.DetailFetchedAt,
+		LastActivityAt: row.LastActivityAt,
+		Repository:     RepositoryIdentityFromResponse(row.Repo),
+		Workspace:      McpWorkspaceRef(row.Workspace),
+		DetailLoaded:   row.DetailLoaded, DetailFetchedAt: row.DetailFetchedAt,
+		SearchScore: row.SearchScore,
 	}
+	pull.MergeQueue, pull.MergeQueueRemoval = McpMergeQueue(row.MergeQueue, row.MergeQueueRemoval)
 	if row.Stack != nil {
 		pull.Stack = &mcpserver.Stack{Position: row.Stack.Position, Size: row.Stack.Size}
 	}
 	return pull
+}
+
+// McpMergeQueue converts a pull request's merge queue entry or removal.
+func McpMergeQueue(
+	entry *pullapi.MergeQueueEntryResponse, removal *pullapi.MergeQueueRemovalResponse,
+) (*mcpserver.MergeQueueEntry, *mcpserver.MergeQueueRemoval) {
+	var outEntry *mcpserver.MergeQueueEntry
+	var outRemoval *mcpserver.MergeQueueRemoval
+	if entry != nil {
+		outEntry = &mcpserver.MergeQueueEntry{
+			Branch: entry.Branch, Position: entry.Position, State: entry.State, EnqueuedAt: entry.EnqueuedAt,
+			EstimatedTimeToMergeSeconds: entry.EstimatedTimeToMergeSeconds, ObservedAt: entry.ObservedAt,
+		}
+	}
+	if removal != nil {
+		outRemoval = &mcpserver.MergeQueueRemoval{Branch: removal.Branch, RemovedAt: removal.RemovedAt, Reason: removal.Reason}
+		for _, check := range removal.FailedChecks {
+			outRemoval.FailedChecks = append(outRemoval.FailedChecks, mcpserver.MergeQueueFailedCheck(check))
+		}
+	}
+	return outEntry, outRemoval
 }
 
 func McpLabelNames(labels []db.Label) []string {
@@ -233,10 +256,11 @@ func McpIssue(row issueapi.IssueResponse) mcpserver.Issue {
 	return mcpserver.Issue{
 		Number: row.Number, Title: row.Title, State: row.State,
 		Author: row.Author, URL: row.URL, Body: row.Body,
-		WorkflowStatus: string(row.WorkflowStatus), LastActivityAt: row.LastActivityAt,
-		Repository:   RepositoryIdentityFromResponse(row.Repo),
-		Workspace:    McpWorkspaceRef(row.Workspace),
-		DetailLoaded: row.DetailLoaded, DetailFetchedAt: row.DetailFetchedAt,
+		LastActivityAt: row.LastActivityAt,
+		Repository:     RepositoryIdentityFromResponse(row.Repo),
+		Workspace:      McpWorkspaceRef(row.Workspace),
+		DetailLoaded:   row.DetailLoaded, DetailFetchedAt: row.DetailFetchedAt,
+		SearchScore: row.SearchScore,
 	}
 }
 
@@ -301,4 +325,55 @@ func McpInitialMessage(result workspaceapi.InitialMessageResult) *mcpserver.Init
 		State: result.State, MessageBytes: result.MessageBytes,
 		DeliveredAt: result.DeliveredAt,
 	}
+}
+
+func McpWorklistSummary(summary worklistapi.WorklistSummaryResponse) mcpserver.WorklistSummary {
+	return mcpserver.WorklistSummary{
+		ID: summary.ID, Title: summary.Title, Recipe: summary.Recipe, CreatedBy: summary.CreatedBy,
+		ItemCount: summary.ItemCount, ChangedCount: summary.ChangedCount, GoneCount: summary.GoneCount,
+		HandledCount: summary.HandledCount, RemainingCount: summary.RemainingCount,
+		CreatedAt: summary.CreatedAt, UpdatedAt: summary.UpdatedAt, DismissedAt: derefString(summary.DismissedAt),
+	}
+}
+
+func McpWorklist(worklist worklistapi.WorklistResponse) mcpserver.Worklist {
+	out := mcpserver.Worklist{
+		ID: worklist.ID, Title: worklist.Title, Recipe: worklist.Recipe, CreatedBy: worklist.CreatedBy,
+		WorkspaceID: worklist.WorkspaceID, CreatedAt: worklist.CreatedAt, UpdatedAt: worklist.UpdatedAt,
+		DismissedAt: derefString(worklist.DismissedAt),
+		Items:       make([]mcpserver.WorklistItem, 0, len(worklist.Items)),
+	}
+	for _, item := range worklist.Items {
+		converted := mcpserver.WorklistItem{
+			Position: item.Position,
+			Item: mcpserver.ItemIdentity{
+				Type: item.ItemType, Provider: item.Repo.Provider, PlatformHost: item.Repo.PlatformHost,
+				RepoKey: item.Repo.Key, Owner: item.Repo.Owner, Name: item.Repo.Name, Number: item.Number,
+			},
+			Title: item.Title, URL: item.URL, Score: item.Score,
+			Section: item.Section, Note: item.Note, Caveat: item.Caveat, CaveatLevel: item.CaveatLevel,
+			WrittenAt: item.WrittenAt, Snapshot: mcpWorklistItemState(item.Snapshot), Freshness: item.Freshness,
+			Changes: mcpserver.WorklistChanges(item.Changes), HandledAt: item.HandledAt,
+		}
+		if item.Live != nil {
+			converted.Live = new(mcpWorklistItemState(*item.Live))
+		}
+		out.Items = append(out.Items, converted)
+	}
+	return out
+}
+
+func mcpWorklistItemState(state worklistapi.WorklistItemStateResponse) mcpserver.WorklistItemState {
+	return mcpserver.WorklistItemState{
+		State: state.State, HeadSHA: state.HeadSHA, CommentCount: state.CommentCount,
+		CIStatus: state.CIStatus, ReviewDecision: state.ReviewDecision,
+		LastActivityAt: derefString(state.LastActivityAt), MergeQueued: state.MergeQueued,
+	}
+}
+
+func derefString(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
 }

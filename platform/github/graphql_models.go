@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/shurcooL/githubv4"
 )
 
@@ -18,7 +18,7 @@ type GraphQLPR struct {
 	Locked            bool
 	Body              string
 	URL               string
-	Author            struct{ Login string }
+	Author            GraphQLIssueAuthor
 	CreatedAt         time.Time
 	UpdatedAt         time.Time
 	MergedAt          *time.Time
@@ -27,6 +27,7 @@ type GraphQLPR struct {
 	Additions         int
 	Deletions         int
 	Mergeable         string
+	MergeStateStatus  string
 	ReviewDecision    string
 	HeadRefName       string
 	BaseRefName       string
@@ -34,6 +35,10 @@ type GraphQLPR struct {
 	BaseRefOid        string `graphql:"baseRefOid"`
 	HeadRepository    *struct {
 		URL string
+	}
+	// AutoMergeRequest is set while GitHub auto-merge is enabled.
+	AutoMergeRequest *struct {
+		EnabledAt *time.Time
 	}
 	Labels struct {
 		Nodes []GraphQLLabel
@@ -48,10 +53,15 @@ type GraphQLPR struct {
 		Nodes    []GraphQLComment
 		PageInfo GraphQLPageInfo
 	} `graphql:"comments(first: 100)"`
+	// GitHub prices each thread's nested comments as one request per thread
+	// the page could hold, so this page size sets most of a bulk read's cost:
+	// measured on github.com, a page of 10 pull requests costs 11 points at
+	// 100 threads and 4 at 25. A pull request with more threads reads as
+	// incomplete and its detail sync pages them (GraphQLReviewThreadsComplete).
 	ReviewThreads struct {
 		Nodes    []GraphQLReviewThread
 		PageInfo GraphQLPageInfo
-	} `graphql:"reviewThreads(first: 100)"`
+	} `graphql:"reviewThreads(first: 25)"`
 	Reviews struct {
 		Nodes    []GraphQLReview
 		PageInfo GraphQLPageInfo
@@ -75,7 +85,7 @@ type GraphQLPR struct {
 	TimelineItems struct {
 		Nodes    []GraphQLPullRequestTimelineItem
 		PageInfo GraphQLPageInfo
-	} `graphql:"timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, COMMENT_DELETED_EVENT, CROSS_REFERENCED_EVENT, RENAMED_TITLE_EVENT, BASE_REF_CHANGED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT], first: 100)"`
+	} `graphql:"timelineItems(itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT, COMMENT_DELETED_EVENT, CROSS_REFERENCED_EVENT, RENAMED_TITLE_EVENT, BASE_REF_CHANGED_EVENT, ASSIGNED_EVENT, UNASSIGNED_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, MERGED_EVENT, CLOSED_EVENT, REOPENED_EVENT], first: 100)"`
 }
 
 // GraphQLPRWithNativeStacks is a distinct query shape so preview-only fields are
@@ -120,7 +130,7 @@ func (r GraphQLReviewRequest) Login() string {
 type GraphQLComment struct {
 	DatabaseId        int64
 	FullDatabaseId    GraphQLInt64
-	Author            struct{ Login string }
+	Author            GraphQLActorRef
 	AuthorAssociation *string
 	Body              string
 	URL               string `graphql:"url"`
@@ -165,7 +175,7 @@ type GraphQLReviewThreadComment struct {
 	SubjectType       string
 	DiffHunk          string
 	URL               string `graphql:"url"`
-	Author            struct{ Login string }
+	Author            GraphQLActorRef
 	Commit            *struct {
 		OID string `graphql:"oid"`
 	}
@@ -184,7 +194,7 @@ type GraphQLReviewThreadComment struct {
 type GraphQLReview struct {
 	AuthorAssociation *string
 	DatabaseId        int64
-	Author            struct{ Login string }
+	Author            GraphQLActorRef
 	Body              string
 	State             string
 	SubmittedAt       time.Time
@@ -219,6 +229,7 @@ type GraphQLPullRequestTimelineItem struct {
 	BaseRefChangedEvent     GraphQLBaseRefChangedEvent     `graphql:"... on BaseRefChangedEvent"`
 	AssignedEvent           GraphQLAssignedEvent           `graphql:"... on AssignedEvent"`
 	UnassignedEvent         GraphQLAssignedEvent           `graphql:"... on UnassignedEvent"`
+	AddedToMergeQueueEvent  GraphQLLifecycleEvent          `graphql:"... on AddedToMergeQueueEvent"`
 	MergedEvent             GraphQLLifecycleEvent          `graphql:"... on MergedEvent"`
 	ClosedEvent             GraphQLLifecycleEvent          `graphql:"... on ClosedEvent"`
 	ReopenedEvent           GraphQLLifecycleEvent          `graphql:"... on ReopenedEvent"`
@@ -239,7 +250,8 @@ type GraphQLNodeFragment struct {
 }
 
 type GraphQLActorRef struct {
-	Login string
+	Typename string `graphql:"__typename"`
+	Login    string
 }
 
 type GraphQLHeadRefForcePushedEvent struct {
@@ -281,7 +293,8 @@ type GraphQLReferencedIssueOrPR struct {
 	Title      string
 	URL        string `graphql:"url"`
 	Repository struct {
-		Owner struct {
+		DatabaseId int64 `graphql:"databaseId"`
+		Owner      struct {
 			Login string
 		}
 		Name string
@@ -396,8 +409,9 @@ type GraphQLCheckRunFields struct {
 	StartedAt   *time.Time
 	CompletedAt *time.Time
 	CheckSuite  struct {
-		CreatedAt *time.Time
-		App       struct {
+		DatabaseId int64 `graphql:"databaseId"`
+		CreatedAt  *time.Time
+		App        struct {
 			Name string
 		}
 	}
@@ -407,6 +421,14 @@ type GraphQLStatusContextFields struct {
 	Context   string
 	State     string
 	TargetURL string `graphql:"targetUrl"`
+}
+
+// BotLogin marks GraphQL bot logins for display.
+func BotLogin(login, typename string) string {
+	if typename == "Bot" && !strings.HasSuffix(login, "[bot]") {
+		return login + "[bot]"
+	}
+	return login
 }
 
 func AdaptPR(gql *GraphQLPR) *gh.PullRequest {
@@ -422,7 +444,7 @@ func AdaptPR(gql *GraphQLPR) *gh.PullRequest {
 		HTMLURL:           new(gql.URL),
 		Additions:         new(gql.Additions),
 		Deletions:         new(gql.Deletions),
-		User:              &gh.User{Login: new(gql.Author.Login)},
+		User:              &gh.User{Login: new(gql.Author.Login), Type: new(gql.Author.Typename)},
 		AuthorAssociation: gql.AuthorAssociation, //nolint:staticcheck // Removed from Events payloads only; this data comes from REST detail or GraphQL.
 		Head: &gh.PullRequestBranch{
 			Ref: new(gql.HeadRefName),
@@ -432,7 +454,7 @@ func AdaptPR(gql *GraphQLPR) *gh.PullRequest {
 			Ref: new(gql.BaseRefName),
 			SHA: new(gql.BaseRefOid),
 		},
-		MergeableState: new(MergeableToREST(gql.Mergeable)),
+		MergeableState: new(MergeStateToREST(gql.MergeStateStatus, gql.Mergeable)),
 	}
 
 	created := gh.Timestamp{Time: gql.CreatedAt}
@@ -451,6 +473,9 @@ func AdaptPR(gql *GraphQLPR) *gh.PullRequest {
 	if gql.ClosedAt != nil {
 		t := gh.Timestamp{Time: *gql.ClosedAt}
 		pr.ClosedAt = &t
+	}
+	if gql.AutoMergeRequest != nil {
+		pr.AutoMerge = &gh.PullRequestAutoMerge{}
 	}
 	pr.Labels = AdaptLabels(gql.Labels.Nodes)
 	pr.Assignees = AdaptAssignees(gql.Assignees.Nodes)
@@ -512,6 +537,17 @@ func StateToREST(graphqlState string) string {
 	default:
 		return "open"
 	}
+}
+
+// MergeStateToREST converts GitHub's GraphQL merge state to the REST
+// mergeable_state value. mergeStateStatus carries branch protection and
+// repository rules ("BLOCKED"), which mergeable alone cannot express, so it
+// wins whenever GitHub reported it.
+func MergeStateToREST(mergeStateStatus, mergeable string) string {
+	if mergeStateStatus != "" {
+		return strings.ToLower(mergeStateStatus)
+	}
+	return MergeableToREST(mergeable)
 }
 
 func MergeableToREST(mergeable string) string {

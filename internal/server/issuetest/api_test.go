@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/apiclient/generated"
@@ -72,7 +72,57 @@ func TestAPIListIssuesFiltersPullRequestReferences(t *testing.T) {
 	rr = testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/issues?referenced_by_pr=true&unassigned=true", nil)
 	require.Equal(http.StatusOK, rr.Code, rr.Body.String())
 	require.NoError(json.Unmarshal(rr.Body.Bytes(), &issues))
-	require.Len(issues, 2)
+	require.Len(issues, 1)
+	require.Equal(1, issues[0].Number)
+
+	rr = testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/issues?state=all&not_referenced_by_pr=true", nil)
+	require.Equal(http.StatusOK, rr.Code, rr.Body.String())
+	require.NoError(json.Unmarshal(rr.Body.Bytes(), &issues))
+	require.NotEmpty(issues)
+	for _, issue := range issues {
+		require.NotEqual(1, issue.Number, "the referenced issue is the one the opposite filter drops")
+	}
+}
+
+// Label and Hide bots filters reach the issue query and apply before the limit.
+func TestAPIListIssuesLabelAndBotFilters(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	ctx := t.Context()
+	srv, database := servertest.SetupTestServer(t)
+	serverfake.SeedIssue(t, database, "acme", "widget", 1, "open")
+	repo, err := database.GetRepoByIdentity(ctx, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	require.NoError(err)
+	require.NotNil(repo)
+	seed := func(number int, author string, labels ...string) {
+		id := serverfake.SeedIssue(t, database, "acme", "widget", number, "open")
+		_, err := database.WriteDB().ExecContext(ctx, `UPDATE forge_issues SET author = ?, last_activity_at = ? WHERE id = ?`,
+			author, time.Now().UTC().Add(time.Duration(number)*time.Minute), id)
+		require.NoError(err)
+		set := []db.Label{}
+		for _, name := range labels {
+			set = append(set, db.Label{Name: name, Color: "ffffff"})
+		}
+		require.NoError(database.ReplaceIssueLabels(ctx, repo.ID, id, set))
+	}
+	seed(1, "testuser", "Bug")
+	seed(2, "renovate[bot]", "bug")
+	seed(3, "testuser", "BUG", "wontfix")
+	list := func(query string) []int {
+		rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/issues?"+query, nil)
+		require.Equal(http.StatusOK, rr.Code, rr.Body.String())
+		var issues []issueapi.IssueResponse
+		require.NoError(json.Unmarshal(rr.Body.Bytes(), &issues))
+		numbers := []int{}
+		for _, issue := range issues {
+			numbers = append(numbers, issue.Number)
+		}
+		return numbers
+	}
+
+	assert.Equal(t, []int{3, 2, 1}, list("labels=bUg"))
+	assert.Equal(t, []int{3, 1}, list("hide_bots=true"))
+	assert.Equal(t, []int{1}, list("labels=bug&exclude_labels=WONTFIX&hide_bots=true&limit=1"))
 }
 
 func TestAPICreateIssue(t *testing.T) {
@@ -122,10 +172,10 @@ func TestAPICreateIssue(t *testing.T) {
 	)
 	client := servertest.SetupTestClient(t, srv)
 
-	_, err := reposeed.Seed(context.Background(), database, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widgets"))
+	_, err := reposeed.Seed(t.Context(), database, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widgets"))
 	require.NoError(err)
 
-	resp, err := client.HTTP.CreateIssueWithResponse(context.Background(), &generated.CreateIssueRequestOptions{PathParams: &generated.CreateIssuePath{Provider: "gh", Owner: "acme", Name: "widgets"}, Body: &generated.CreateIssueBody{
+	resp, err := client.HTTP.CreateIssueWithResponse(t.Context(), &generated.CreateIssueRequestOptions{PathParams: &generated.CreateIssuePath{Provider: "gh", Owner: "acme", Name: "widgets"}, Body: &generated.CreateIssueBody{
 		Title: "Ship repo summaries",
 		Body:  "Add a top-level repository overview page.",
 	}})
@@ -144,7 +194,7 @@ func TestAPICreateIssue(t *testing.T) {
 		IsDefault: false,
 	}}, resp.JSON201.Labels)
 
-	issue, err := database.GetIssue(context.Background(), "github", "github.com", "acme", "widgets", 27)
+	issue, err := database.GetIssue(t.Context(), "github", "github.com", "acme", "widgets", 27)
 	require.NoError(err)
 	require.NotNil(issue)
 	assert.Equal("Ship repo summaries", issue.Title)
@@ -298,7 +348,7 @@ func TestAPIEditIssueCommentRejectsNilProviderPayload(t *testing.T) {
 	}}))
 	client := servertest.SetupTestClient(t, srv)
 
-	resp, err := client.HTTP.EditIssueCommentWithResponse(t.Context(), &generated.EditIssueCommentRequestOptions{PathParams: &generated.EditIssueCommentPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(5), CommentID: int64(commentID)}, Body: &generated.EditIssueCommentBody{Body: "edited body"}})
+	resp, err := client.HTTP.EditIssueCommentWithResponse(t.Context(), &generated.EditIssueCommentRequestOptions{PathParams: &generated.EditIssueCommentPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(5), CommentID: commentID}, Body: &generated.EditIssueCommentBody{Body: "edited body"}})
 	require.Error(err)
 	require.NotNil(resp)
 	require.Equal(http.StatusBadGateway, resp.StatusCode)
@@ -364,9 +414,9 @@ func TestAPICreateIssueUsesPlatformHost(t *testing.T) {
 	srv := server.New(database, syncer, nil, "/", nil, server.ServerOptions{})
 	t.Cleanup(func() { serverfake.GracefulShutdown(t, srv) })
 
-	_, err := reposeed.Seed(context.Background(), database, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widgets"))
+	_, err := reposeed.Seed(t.Context(), database, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widgets"))
 	require.NoError(err)
-	enterpriseRepoID, err := reposeed.Seed(context.Background(), database, serverfake.VerifiedGitHubRepoIdentity("ghe.example.com", "acme", "widgets"))
+	enterpriseRepoID, err := reposeed.Seed(t.Context(), database, serverfake.VerifiedGitHubRepoIdentity("ghe.example.com", "acme", "widgets"))
 	require.NoError(err)
 
 	client := servertest.SetupTestClient(t, srv)
@@ -379,7 +429,7 @@ func TestAPICreateIssueUsesPlatformHost(t *testing.T) {
 	assert.False(githubCalled)
 	assert.True(enterpriseCalled)
 	issue, err := database.GetIssueByRepoIDAndNumber(
-		context.Background(),
+		t.Context(),
 		enterpriseRepoID,
 		44,
 	)
@@ -787,6 +837,48 @@ func TestAPIReopenIssue(t *testing.T) {
 	require.Nil(issue.ClosedAt, "closed_at should be cleared on reopen")
 }
 
+func TestAPISyncIssueIfChanged(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	providerCalls := 0
+	provider := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { providerCalls++ }))
+	defer provider.Close()
+	gitlab, err := platformgitlab.NewClient("gitlab.test", serverfake.TestTokenSource("token"), platformgitlab.WithBaseURLForTesting(provider.URL+"/api/v4"), platformgitlab.WithoutRetriesForTesting(), platformgitlab.WithTransport(http.DefaultTransport))
+	require.NoError(t, err)
+	mock := &serverfake.MockGH{
+		GetIssueIfChangedFn: func(_ context.Context, _, _ string, _ int, etag string) (*gh.Issue, string, bool, error) {
+			providerCalls++
+			assert.Equal(t, `"page"`, etag)
+			return nil, "", true, nil
+		},
+	}
+	registry, err := ghclient.NewProviderRegistry(map[string]ghclient.Client{"github.com": mock}, gitlab)
+	require.NoError(t, err)
+	database := dbtest.Open(t)
+	serverfake.SeedIssue(t, database, "acme", "widget", 7, "open")
+	require.NoError(t, database.UpsertHTTPEtag(t.Context(), "github", "github.com", "acme", "widget", "issue-page", 7, `"page"`))
+	repoID, err := reposeed.Seed(t.Context(), database, db.RepoIdentity{Platform: "gitlab", PlatformHost: "gitlab.test", Key: platform.RepositoryIDKey(42), Owner: "acme", Name: "widget"})
+	require.NoError(t, err)
+	serverfake.SeedIssueForRepo(t, database, repoID, "gitlab.test", "acme", "widget", 7, "open", "cached issue")
+	syncer := ghclient.NewSyncerWithRegistry(registry, database, nil, []ghclient.RepoRef{{Owner: "acme", Name: "widget", PlatformHost: "github.com"}, {Platform: platform.KindGitLab, PlatformHost: "gitlab.test", Owner: "acme", Name: "widget"}}, time.Minute, nil, nil)
+	t.Cleanup(syncer.Stop)
+	srv := servertest.New(t, database, syncer, nil, "/", nil, server.ServerOptions{})
+	for _, tc := range []struct {
+		name, path string
+		calls      int
+	}{
+		{"plain", "/issues/gh/acme/widget/7/sync", 1},
+		{"host", "/host/github.com/issues/gh/acme/widget/7/sync", 1},
+		{"gitlab", "/host/gitlab.test/issues/gitlab/acme/widget/7/sync", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			providerCalls = 0
+			rr := testutil.DoJSON(t, srv, http.MethodPost, "/api/v1"+tc.path+"?if_changed=true", nil)
+			require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+			assert.Equal(t, tc.calls, providerCalls)
+		})
+	}
+}
+
 func TestAPIEnqueueIssueSyncReturnsBeforeGitHubFetchCompletes(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
@@ -1189,7 +1281,7 @@ func TestAPIGetIssueUsesPlatformHostQuery(t *testing.T) {
 	)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(
-			context.Background(), 5*time.Second,
+			context.WithoutCancel(t.Context()), 5*time.Second,
 		)
 		defer cancel()
 		_ = srv.Shutdown(ctx)
@@ -1216,7 +1308,7 @@ func TestAPISyncIssueUsesPlatformHostQuery(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	database := dbtest.Open(t)
 
@@ -1301,7 +1393,7 @@ func TestAPISyncIssueUsesPlatformHostQuery(t *testing.T) {
 	)
 	t.Cleanup(func() {
 		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(), 5*time.Second,
+			context.WithoutCancel(t.Context()), 5*time.Second,
 		)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)
@@ -1360,7 +1452,7 @@ func TestAPISetIssueStateUsesPlatformHostBody(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	database := dbtest.Open(t)
 
@@ -1432,7 +1524,7 @@ func TestAPISetIssueStateUsesPlatformHostBody(t *testing.T) {
 	)
 	t.Cleanup(func() {
 		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(), 5*time.Second,
+			context.WithoutCancel(t.Context()), 5*time.Second,
 		)
 		defer cancel()
 		_ = srv.Shutdown(shutdownCtx)

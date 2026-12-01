@@ -3,30 +3,32 @@
  */
 
 export type ListPullsParams = {
-  /**
-   * Comma-separated PR inclusion filters: approved, draft, ready, merge_conflicts, failed_ci. Matches any selected inclusion filter, including involves_me and unassigned, before pagination.
-   */
+  /** Item numbers in every repo unless repo is set; before pagination. */
+  numbers?: number[];
+  /** Comma-separated PR inclusion filters: approved, not_approved, draft, not_draft, ready, merge_conflicts, no_merge_conflicts, failed_ci, passed_ci, merge_queue (in a merge queue, or removed from one and not queued again), merge_queued and not_merge_queued (open and in a merge queue or set to merge after CI, or not), has_workspace and no_workspace (with a workspace on this server, or not), fork and not_fork (the head branch lives in a fork, or not; an unknown head repository is not a fork), roborev_findings and roborev_clean (the newest roborev comment reviewing the current head reports findings, or none; see roborev_verdict). Mutually exclusive filters match either: draft, not_draft, or ready, failed_ci or passed_ci, approved or not_approved, merge_conflicts or no_merge_conflicts, merge_queued or not_merge_queued, has_workspace or no_workspace, fork or not_fork, and roborev_findings or roborev_clean. Every other selected filter, including involves_me and unassigned, must also match before pagination. */
   attributes?: string;
-  /**
-   * Exact case-sensitive label name; applied before pagination.
-   */
+  /** Exact case-sensitive label name; applied before pagination. */
   label?: string;
-  /**
-   * Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories.
-   */
+  /** Only include pull requests carrying every named label. Names match without case across repositories; applied before pagination. */
+  labels?: string[];
+  /** Drop pull requests carrying any named label. Names match without case across repositories; applied before pagination. */
+  exclude_labels?: string[];
+  /** Repository filter. Accepts provider|platform_host/repo_path, with comma-separated values for multiple repositories. */
   repo?: string;
+  /** open (default), closed (including merged), merged, closed_unmerged, or all. */
   state?: string;
-  kanban?: string;
   starred?: boolean;
-  /**
-   * Only include pull requests involving the authenticated viewer.
-   */
+  /** Only include pull requests involving the authenticated viewer. */
   involves_me?: boolean;
-  /**
-   * Only include pull requests with no assignees.
-   */
+  /** Only include pull requests with no assignees. */
   unassigned?: boolean;
   q?: string;
+  /** Rank titles, descriptions, and comments by meaning. Requires q and semantic search on the Forge that syncs providers. */
+  semantic?: boolean;
   limit?: number;
   offset?: number;
+  /** Only include pull requests that do not involve the authenticated viewer. With involves_me, neither filter applies. */
+  not_involves_me?: boolean;
+  /** Drop pull requests with no assignees; a pull request whose assignees never synchronized stays. With unassigned, neither filter applies. */
+  assigned?: boolean;
 };

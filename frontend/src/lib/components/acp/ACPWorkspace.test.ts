@@ -4,9 +4,12 @@ import { tick } from "svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { makeAppRuntime, type OwnedAppRuntime } from "../../app/runtime.js";
 import type { TerminalSessionOptions } from "../terminal/terminal-session.js";
+import { fixtureMessages, fixtureState } from "./chat-test-fixtures.js";
 import ACPWorkspace from "./ACPWorkspace.svelte";
 import { STORES_KEY } from "../../context.js";
+import { getStackDepth, getTopFrame } from "../../stores/keyboard/modal-stack.svelte.js";
 import { createSettingsStore } from "../../stores/settings.svelte.js";
+import { localChatTimestamp } from "../../utils/time.js";
 
 let settings: ReturnType<typeof createSettingsStore>;
 
@@ -36,6 +39,7 @@ vi.mock("../terminal/terminal-session.js", async () => {
 });
 
 const baseState = {
+  messageCursor: 1,
   messages: [],
   configOptions: [],
   configuring: false,
@@ -45,7 +49,15 @@ const baseState = {
   error: "",
 };
 
-async function openChat(state: Record<string, unknown>, props: { disabled?: boolean } = {}) {
+async function openChat(
+  state: Record<string, unknown>,
+  props: {
+    status?: string;
+    disabled?: boolean;
+    onExit?: (code: number) => void;
+    onHoldingChange?: (holding: boolean) => void;
+  } = {},
+) {
   render(ACPWorkspace, {
     context: new Map([[STORES_KEY, { settings }]]),
     props: { websocketPath: "/ws/chat", ...props },
@@ -59,7 +71,7 @@ async function push(state: Record<string, unknown>) {
   // An unpaged fixture is the whole transcript.
   const messages = (state.messages ?? []) as unknown[];
   socket.options!.onMessage(
-    JSON.stringify({ ...baseState, messageOffset: 0, messageCount: messages.length, ...state }),
+    JSON.stringify(fixtureState({ ...baseState, messageOffset: 0, messageCount: messages.length, ...state })),
   );
   await tick();
 }
@@ -84,6 +96,237 @@ afterEach(async () => {
   vi.unstubAllGlobals();
   if (runtimeCapture.current) await Effect.runPromise(runtimeCapture.current.disposeEffect);
   runtimeCapture.current = undefined;
+});
+
+describe("ACPWorkspace prompts sent from outside the composer", () => {
+  async function openChatComponent(state: Record<string, unknown>, props: { disabled?: boolean } = {}) {
+    const { component } = render(ACPWorkspace, {
+      context: new Map([[STORES_KEY, { settings }]]),
+      props: { websocketPath: "/ws/chat", ...props },
+    });
+    await waitFor(() => expect(socket.options).toBeDefined());
+    socket.options!.onOpen?.();
+    await push(state);
+    return component;
+  }
+
+  it("sends the prompt as a message and leaves the draft alone", async () => {
+    const chat = await openChatComponent({});
+    const composer = screen.getByRole("textbox") as HTMLTextAreaElement;
+    await fireEvent.input(composer, { target: { value: "half typed" } });
+
+    expect(chat.sendPrompt("Review this change")).toBe(true);
+    await tick();
+
+    expect(sentCommands()).toEqual([
+      { type: "prompt", mode: "send", id: expect.any(String), text: "Review this change" },
+    ]);
+    expect(composer.value).toBe("half typed");
+    expect(document.activeElement).toBe(composer);
+  });
+
+  it("starts a parked chat's agent with the prompt", async () => {
+    const chat = await openChatComponent({ connected: false, dormant: true });
+    expect(chat.sendPrompt("Review this change")).toBe(true);
+    expect(sentCommands()).toEqual([
+      { type: "prompt", mode: "send", id: expect.any(String), text: "Review this change" },
+    ]);
+  });
+
+  it("follows Enter while a reply is running", async () => {
+    const chat = await openChatComponent({ busy: true });
+    expect(chat.sendPrompt("Review this change")).toBe(true);
+    expect(sentCommands()).toEqual([
+      { type: "prompt", mode: "queue", id: expect.any(String), text: "Review this change" },
+    ]);
+  });
+
+  it("refuses when the chat is not taking prompts", async () => {
+    const chat = await openChatComponent({}, { disabled: true });
+    expect(chat.sendPrompt("Review this change")).toBe(false);
+    expect(chat.sendPrompt("  ")).toBe(false);
+    expect(sentCommands()).toEqual([]);
+  });
+});
+
+describe("ACPWorkspace final transcript", () => {
+  it("keeps a recovery failure and the transcript visible without reporting an agent exit", async () => {
+    const onExit = vi.fn();
+    await openChat({ messages: [{ role: "assistant", text: "Saved answer" }] }, { status: "error", onExit });
+    expect(socket.options!.initialStatus).toBe("running");
+    expect(
+      socket.options!.onMessage(JSON.stringify({ commandError: "Owner needs recovery", command: "connect", id: "" })),
+    ).toBe("stop");
+    socket.options!.onDisconnected?.();
+    await tick();
+    expect(screen.getByText("Owner needs recovery")).toBeTruthy();
+    expect(screen.getByText("Saved answer")).toBeTruthy();
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
+  describe("when the host cannot reload the chat", () => {
+    const composerBox = () => screen.queryByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement | null;
+    async function failToConnect(message: string) {
+      socket.options!.onMessage(JSON.stringify({ commandError: message, command: "connect", id: "" }));
+      socket.options!.onDisconnected?.();
+      await tick();
+    }
+
+    it("reports the failure instead of offering a new chat and a dead composer", async () => {
+      render(ACPWorkspace, {
+        context: new Map([[STORES_KEY, { settings }]]),
+        props: { websocketPath: "/ws/chat", status: "error" },
+      });
+      await waitFor(() => expect(socket.options).toBeDefined());
+      socket.options!.onOpen?.();
+      await failToConnect("reload this chat after the Forge upgrade: the agent would not start");
+
+      expect(screen.getByRole("alert").textContent).toContain(
+        "reload this chat after the Forge upgrade: the agent would not start",
+      );
+      expect(screen.queryByText("Send a message to start working in this workspace.")).toBeNull();
+      expect(composerBox()).toBeNull();
+    });
+
+    it("retries the connection from the error", async () => {
+      render(ACPWorkspace, {
+        context: new Map([[STORES_KEY, { settings }]]),
+        props: { websocketPath: "/ws/chat", status: "error" },
+      });
+      await waitFor(() => expect(socket.options).toBeDefined());
+      socket.options!.onOpen?.();
+      await failToConnect("the agent would not start");
+
+      const stale = socket.options;
+      await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() => expect(socket.options).not.toBe(stale));
+      expect(screen.queryByRole("alert")).toBeNull();
+      socket.options!.onOpen?.();
+      await push({ messages: [{ role: "assistant", text: "Saved answer" }] });
+
+      expect(screen.getByText("Saved answer")).toBeTruthy();
+      expect(composerBox()!.disabled).toBe(false);
+    });
+
+    it("offers no retry while the chat it loaded stays on screen", async () => {
+      await openChat({ messages: [{ role: "assistant", text: "Saved answer" }] }, { status: "error" });
+      await failToConnect("the agent would not start");
+
+      expect(screen.getAllByText("Saved answer").length).toBeGreaterThan(0);
+      expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    });
+
+    it("still offers a new chat its empty message", async () => {
+      await openChat({});
+      expect(screen.getByText("Send a message to start working in this workspace.")).toBeTruthy();
+    });
+
+    it("keeps a typed message through the failure and sends it after the chat reloads", async () => {
+      const { rerender } = render(ACPWorkspace, {
+        context: new Map([[STORES_KEY, { settings }]]),
+        props: { websocketPath: "/ws/chat", status: "running" },
+      });
+      await waitFor(() => expect(socket.options).toBeDefined());
+      socket.options!.onOpen?.();
+      await push({});
+      await fireEvent.input(composerBox()!, { target: { value: "Do not lose this" } });
+      await failToConnect(
+        "this chat is still working under the previous Forge version; it reloads when that work finishes",
+      );
+      expect(composerBox()!.value).toBe("Do not lose this");
+
+      const stale = socket.options;
+      await rerender({ status: "error" });
+      await waitFor(() => expect(socket.options).not.toBe(stale));
+      socket.options!.onOpen?.();
+      await push({ messages: [{ role: "assistant", text: "Saved answer" }] });
+
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("Saved answer")).toBeTruthy();
+      await fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      expect(sentCommands()).toEqual([
+        { type: "prompt", mode: "send", id: expect.any(String), text: "Do not lose this" },
+      ]);
+    });
+
+    it("recovers on its own when the runtime read reports the chat running again", async () => {
+      const { rerender } = render(ACPWorkspace, {
+        context: new Map([[STORES_KEY, { settings }]]),
+        props: { websocketPath: "/ws/chat", status: "error" },
+      });
+      await waitFor(() => expect(socket.options).toBeDefined());
+      socket.options!.onOpen?.();
+      await failToConnect(
+        "this chat is still working under the previous Forge version; it reloads when that work finishes",
+      );
+      expect(composerBox()).toBeNull();
+
+      const stale = socket.options;
+      await rerender({ status: "running" });
+      await waitFor(() => expect(socket.options).not.toBe(stale));
+      socket.options!.onOpen?.();
+      await push({ messages: [{ role: "assistant", text: "Saved answer" }] });
+
+      expect(screen.queryByRole("alert")).toBeNull();
+      expect(screen.getByText("Saved answer")).toBeTruthy();
+      expect(composerBox()!.disabled).toBe(false);
+    });
+  });
+
+  it("reports exit after the final update batch while showing permission requests immediately", async () => {
+    const onExit = vi.fn();
+    await openChat(
+      {
+        messages: [
+          { role: "tool", text: "Old result", toolCallId: "tool-1" },
+          { role: "assistant", text: "Working" },
+        ],
+      },
+      { onExit },
+    );
+    const finalState = {
+      ...baseState,
+      messageCount: 2,
+      messageOffset: 0,
+      messageCursor: 2,
+      lastMessageId: "entry-1",
+      connected: false,
+    };
+    socket.options!.onMessage(
+      JSON.stringify({
+        updates: {
+          ...finalState,
+          more: true,
+          permissions: [
+            {
+              id: "approve",
+              title: "Edit file",
+              options: [{ optionId: "allow", name: "Allow once", kind: "allow_once" }],
+            },
+          ],
+          messages: fixtureMessages([{ role: "tool", text: "Final result", toolCallId: "tool-1", version: 2 }]),
+        },
+      }),
+    );
+    await tick();
+    expect(onExit).not.toHaveBeenCalled();
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeTruthy();
+    expect(sentCommands()).toEqual([]);
+    socket.options!.onMessage(
+      JSON.stringify({
+        updates: {
+          ...finalState,
+          more: false,
+          messages: fixtureMessages([{ role: "assistant", text: "Done", version: 2 }], 1),
+        },
+      }),
+    );
+    await tick();
+    expect(onExit).toHaveBeenCalledExactlyOnceWith(-1);
+    await fireEvent.click(screen.getByRole("button", { name: /1 tool/ }));
+    expect(screen.getByText("Final result")).toBeTruthy();
+    expect(within(screen.getByRole("article", { name: "Assistant" })).getByText("Done")).toBeTruthy();
+  });
 });
 
 describe("ACPWorkspace elicitations", () => {
@@ -311,19 +554,64 @@ describe("ACPWorkspace elicitations", () => {
     expect(screen.queryByLabelText("Cache preview")).toBeNull();
   });
 
-  it("lets an optional choice be cleared so only the typed answer is sent", async () => {
+  it("puts a choice's question above its options", async () => {
+    const question = "Which cache should the service use?";
+    await openChat({
+      elicitations: [
+        {
+          id: "elicit-question",
+          message: "Please answer the following questions.",
+          schema: {
+            properties: {
+              question_0: {
+                type: "string",
+                title: "Cache",
+                description: question,
+                oneOf: [
+                  { const: "Redis", title: "Redis" },
+                  { const: "In-process", title: "In-process" },
+                ],
+              },
+            },
+          },
+        },
+      ],
+    });
+
+    const cache = screen.getByRole("radiogroup", { name: /Cache/ });
+    const text = cache.textContent ?? "";
+    expect(text.indexOf(question)).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf(question)).toBeLessThan(text.indexOf("Redis"));
+    const hint = document.getElementById(cache.getAttribute("aria-describedby") ?? "");
+    expect(hint?.textContent).toBe(question);
+  });
+
+  it("clears an optional choice when its picked option is activated again", async () => {
     await openChat({ elicitations: [askForm] });
 
-    expect(screen.queryByRole("button", { name: "Clear selection" })).toBeNull();
-    await fireEvent.click(screen.getByRole("radio", { name: /Redis/ }));
-    await fireEvent.click(screen.getByRole("button", { name: "Clear selection" }));
-    expect((screen.getByRole("radio", { name: /Redis/ }) as HTMLInputElement).checked).toBe(false);
+    const redis = screen.getByRole("radio", { name: /Redis/ }) as HTMLInputElement;
+    await fireEvent.click(redis);
+    expect(redis.checked).toBe(true);
+    await fireEvent.click(redis);
+    expect(redis.checked).toBe(false);
+    await fireEvent.click(redis);
+    await fireEvent.keyDown(redis, { key: " " });
+    expect(redis.checked).toBe(false);
     await fireEvent.input(screen.getByLabelText(/Other/), { target: { value: "Memcached" } });
     await fireEvent.click(screen.getByRole("button", { name: "Submit" }));
 
     expect(sentCommands()).toEqual([
       { type: "elicitation", id: "elicit-ask", action: "accept", content: { question_0_custom: "Memcached" } },
     ]);
+  });
+
+  it("keeps a required choice picked when its option is activated again", async () => {
+    await openChat({ elicitations: [deployForm] });
+
+    const pro = screen.getByRole("radio", { name: "Pro" }) as HTMLInputElement;
+    await fireEvent.click(pro);
+    await fireEvent.click(pro);
+    expect(pro.checked).toBe(true);
   });
 
   it.each(["Decline", "Cancel"])("sends %s without content", async (name) => {
@@ -497,10 +785,12 @@ describe("ACPWorkspace busy composer", () => {
     await fireEvent.keyDown(composer(), { key: "Enter", altKey: true });
     const [first] = sentCommands() as Array<{ id: string }>;
     expect(first).toEqual({ type: "prompt", mode: "queue", id: expect.any(String), text: "First follow-up" });
-    expect(composer().value).toBe("First follow-up");
-
-    await push({ busy: true, steeringSupported: true, queue: [{ id: first!.id, text: "First follow-up" }] });
     expect(composer().value).toBe("");
+    expect(screen.getByRole("article", { name: "You" }).textContent).toContain("Sending…");
+
+    // Once queued, the prompt shows in the queue instead of the conversation.
+    await push({ busy: true, steeringSupported: true, queue: [{ id: first!.id, text: "First follow-up" }] });
+    expect(screen.queryByRole("article", { name: "You" })).toBeNull();
 
     await fireEvent.input(composer(), { target: { value: "Second follow-up" } });
     await fireEvent.click(screen.getByRole("button", { name: /^Queue/ }));
@@ -512,10 +802,39 @@ describe("ACPWorkspace busy composer", () => {
     });
   });
 
-  it("keeps the draft when the host rejects the prompt", async () => {
+  it("empties the composer on Enter and shows the prompt until the agent takes the steer", async () => {
+    await openChat({ busy: true, steeringSupported: true });
+    await fireEvent.input(composer(), { target: { value: "Focus on the tests" } });
+    await fireEvent.keyDown(composer(), { key: "Enter" });
+
+    expect(composer().value).toBe("");
+    const { id } = sentCommands()[0] as { id: string };
+    const pending = () => screen.getByRole("article", { name: "You" });
+    expect(pending().textContent).toContain("Focus on the tests");
+    expect(pending().textContent).toContain("Sending…");
+
+    // The next prompt never waits for the first.
+    await fireEvent.input(composer(), { target: { value: "And the docs" } });
+    expect((screen.getByRole("button", { name: "Steer reply" }) as HTMLButtonElement).disabled).toBe(false);
+    await fireEvent.input(composer(), { target: { value: "" } });
+
+    await push({ busy: true, steeringSupported: true, steering: true, steers: [{ id, text: "Focus on the tests" }] });
+    expect(pending().textContent).toContain("Steering the reply…");
+
+    await push({
+      busy: true,
+      steeringSupported: true,
+      messages: [{ role: "user", text: "Focus on the tests", submissionId: id }],
+    });
+    expect(pending().textContent).not.toContain("Steering");
+    expect(screen.getAllByRole("article", { name: "You" })).toHaveLength(1);
+  });
+
+  it("keeps a refused prompt in the conversation to retry or edit", async () => {
     await openChat({ busy: true });
     await fireEvent.input(composer(), { target: { value: "Keep this text" } });
     await fireEvent.keyDown(composer(), { key: "Enter" });
+    expect(composer().value).toBe("");
 
     const { id } = sentCommands()[0] as { id: string };
     socket.options!.onMessage(
@@ -523,12 +842,198 @@ describe("ACPWorkspace busy composer", () => {
     );
     await tick();
 
-    expect(screen.getByRole("alert").textContent).toContain("The agent is not accepting prompts.");
-    expect(composer().value).toBe("Keep this text");
-    expect((screen.getByRole("button", { name: "Queue message" }) as HTMLButtonElement).disabled).toBe(false);
+    const refused = screen.getByRole("article", { name: "You" });
+    expect(refused.textContent).toContain("Keep this text");
+    expect(refused.textContent).toContain("Not sent");
+    expect(screen.getByText("The agent is not accepting prompts.")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+    await waitFor(() =>
+      expect(screen.getAllByRole("status").map((status) => status.textContent)).toContain(
+        "Not sent: The agent is not accepting prompts.",
+      ),
+    );
+
+    await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(sentCommands()).toEqual([
+      { type: "prompt", mode: "queue", id, text: "Keep this text" },
+      { type: "prompt", mode: "queue", id, text: "Keep this text" },
+    ]);
+    expect(screen.getByRole("article", { name: "You" }).textContent).toContain("Sending…");
+
+    socket.options!.onMessage(
+      JSON.stringify({ commandError: "The agent is not accepting prompts.", command: "prompt", id }),
+    );
+    await tick();
+    await fireEvent.input(composer(), { target: { value: "Typed since" } });
+    await fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(composer().value).toBe("Keep this text\n\nTyped since");
+    expect(screen.queryByRole("article", { name: "You" })).toBeNull();
   });
 
-  it("keeps a prompt in flight when an unrelated command fails", async () => {
+  it("tells screen readers about each refused prompt, even for the same reason", async () => {
+    await openChat({ busy: true });
+    const refuse = async (text: string) => {
+      await fireEvent.input(composer(), { target: { value: text } });
+      await fireEvent.keyDown(composer(), { key: "Enter" });
+      const { id } = sentCommands().at(-1) as { id: string };
+      socket.options!.onMessage(
+        JSON.stringify({ commandError: "The agent is not accepting prompts.", command: "prompt", id }),
+      );
+      await tick();
+    };
+    await refuse("First");
+    const announcement = await waitFor(() => {
+      const found = screen
+        .getAllByRole("status")
+        .find((status) => status.textContent === "Not sent: The agent is not accepting prompts.");
+      expect(found).toBeTruthy();
+      return found;
+    });
+    const texts: string[] = [];
+    const observer = new MutationObserver(() => texts.push(announcement!.textContent ?? ""));
+    observer.observe(announcement!, { childList: true, characterData: true, subtree: true });
+
+    await refuse("Second");
+    await waitFor(() => expect(announcement!.textContent).toBe("Not sent: The agent is not accepting prompts."));
+    observer.disconnect();
+
+    expect(texts).toContain("");
+  });
+
+  describe("a queued prompt the host could not send", () => {
+    const state = {
+      queuePaused: true,
+      queue: [
+        { id: "q1", text: "Describe this image", refused: "this agent does not accept image prompts" },
+        { id: "q2", text: "Run the full suite" },
+      ],
+    };
+
+    it("shows in the conversation as not sent, apart from the waiting queue", async () => {
+      await openChat(state);
+
+      const refused = screen.getByRole("article", { name: "You" });
+      expect(refused.textContent).toContain("Describe this image");
+      expect(refused.textContent).toContain("Not sent");
+      expect(screen.getByText("this agent does not accept image prompts")).toBeTruthy();
+      expect(screen.queryByRole("alert")).toBeNull();
+      await waitFor(() =>
+        expect(screen.getAllByRole("status").map((status) => status.textContent)).toContain(
+          "Not sent: this agent does not accept image prompts",
+        ),
+      );
+      expect(screen.getByRole("button", { name: /1 queued/ })).toBeTruthy();
+    });
+
+    it("tells screen readers again when a retry is refused for the same reason", async () => {
+      await openChat(state);
+      const announcement = await waitFor(() => {
+        const found = screen
+          .getAllByRole("status")
+          .find((status) => status.textContent === "Not sent: this agent does not accept image prompts");
+        expect(found).toBeTruthy();
+        return found;
+      });
+      const texts: string[] = [];
+      const observer = new MutationObserver(() => texts.push(announcement!.textContent ?? ""));
+      observer.observe(announcement!, { childList: true, characterData: true, subtree: true });
+
+      await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      // The host refused it again before this chat saw the refusal cleared.
+      await push({ ...state, messages: [{ role: "assistant", text: "Ready" }] });
+      await waitFor(() => expect(texts).toContain(""));
+      await waitFor(() => expect(announcement!.textContent).toBe("Not sent: this agent does not accept image prompts"));
+      observer.disconnect();
+
+      expect(sentCommands()).toContainEqual({ type: "resume" });
+    });
+
+    it("reorders waiting prompts behind it by their place in the whole queue", async () => {
+      await openChat({ ...state, queue: [...state.queue, { id: "q3", text: "Update the changelog" }] });
+      await fireEvent.click(screen.getByRole("button", { name: /2 queued/ }));
+
+      const moveUp = screen.getAllByRole("button", { name: "Move queued message up" });
+      const moveDown = screen.getAllByRole("button", { name: "Move queued message down" });
+      await fireEvent.click(moveUp[1]!);
+      await fireEvent.click(moveDown[0]!);
+
+      expect(sentCommands()).toEqual([
+        { type: "move", id: "q3", index: 1 },
+        { type: "move", id: "q2", index: 2 },
+      ]);
+    });
+
+    it("retries by resuming the queue", async () => {
+      await openChat(state);
+      await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      expect(sentCommands()).toEqual([{ type: "resume" }]);
+    });
+
+    it("moves to the composer once, when the host takes it off the queue", async () => {
+      await openChat(state);
+      await fireEvent.input(composer(), { target: { value: "Typed since" } });
+      const edit = screen.getByRole("button", { name: "Edit" }) as HTMLButtonElement;
+      await fireEvent.click(edit);
+      await fireEvent.click(edit);
+      expect(composer().value).toBe("Typed since");
+      expect(sentCommands()).toEqual([{ type: "unqueue", id: "q1" }]);
+
+      await push({ ...state, queue: [{ id: "q2", text: "Run the full suite" }], withdrawn: ["q1"] });
+      expect(composer().value).toBe("Describe this image\n\nTyped since");
+    });
+
+    it("asks the host to remove it once when edited while the chat reconnects", async () => {
+      await openChat(state);
+      socket.options!.onOpen?.();
+      await fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      expect(sentCommands()).toEqual([]);
+
+      await push(state);
+      expect(sentCommands()).toEqual([{ type: "unqueue", id: "q1" }]);
+      await push({ ...state, queue: [{ id: "q2", text: "Run the full suite" }], withdrawn: ["q1"] });
+      expect(composer().value).toBe("Describe this image");
+    });
+
+    // Once the owner removes it, the chat holds its only copy, so a released
+    // pane must stay until the removal is confirmed.
+    it("keeps the chat held while a removal awaits confirmation across a reconnect", async () => {
+      const onHoldingChange = vi.fn();
+      await openChat(state, { onHoldingChange });
+      expect(onHoldingChange).toHaveBeenLastCalledWith(false);
+      await fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      expect(onHoldingChange).toHaveBeenLastCalledWith(true);
+
+      socket.options!.onOpen?.();
+      await push({ ...state, queue: [{ id: "q2", text: "Run the full suite" }], withdrawn: ["q1"] });
+      expect(composer().value).toBe("Describe this image");
+      expect(onHoldingChange).toHaveBeenLastCalledWith(false);
+    });
+
+    // Its message can be outside the transcript the chat loaded, so only the
+    // owner's list of removed prompts says the removal worked.
+    it("stays out of the composer when it leaves the queue without being removed", async () => {
+      await openChat(state);
+      await fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      await push({ ...state, queue: [{ id: "q2", text: "Run the full suite" }] });
+
+      expect(composer().value).toBe("");
+    });
+
+    it("stays out of the composer when the host refuses to remove it", async () => {
+      await openChat(state);
+      await fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+      socket.options!.onMessage(
+        JSON.stringify({ commandError: "message is already being sent", command: "unqueue", id: "q1" }),
+      );
+      await tick();
+      await push({ ...state, queue: [{ id: "q2", text: "Run the full suite" }] });
+
+      expect(composer().value).toBe("");
+      expect(screen.getByRole("alert").textContent).toContain("message is already being sent");
+    });
+  });
+
+  it("keeps a prompt sending when an unrelated command fails", async () => {
     await openChat({ busy: true });
     await fireEvent.input(composer(), { target: { value: "Keep this text" } });
     await fireEvent.keyDown(composer(), { key: "Enter" });
@@ -543,8 +1048,7 @@ describe("ACPWorkspace busy composer", () => {
     }
 
     expect(screen.getByRole("alert").textContent).toContain("Something else failed.");
-    // Still in flight: the prompt cannot be sent a second time.
-    expect((screen.getByRole("button", { name: "Queue message" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByRole("article", { name: "You" }).textContent).toContain("Sending…");
     expect(sentCommands().filter((command) => (command as { type: string }).type === "prompt")).toHaveLength(1);
   });
 
@@ -574,6 +1078,28 @@ describe("ACPWorkspace busy composer", () => {
 
     await fireEvent.click(within(list).getAllByRole("button", { name: "Remove queued message" })[0]!);
     expect(sentCommands()).toEqual([{ type: "unqueue", id: "q1" }]);
+  });
+
+  it("names a coordinator's queued prompts and lets a person move theirs ahead", async () => {
+    await openChat({
+      busy: true,
+      queue: [
+        { id: "c1", text: "Refactor the parser", sender: { kind: "coordinator", name: "planner" } },
+        { id: "u1", text: "Fix the typo first", sender: { kind: "user" } },
+      ],
+    });
+    await fireEvent.click(screen.getByRole("button", { name: /2 queued/ }));
+    const list = screen.getByRole("list", { name: "Queued messages" });
+    const [coordinatorRow, personRow] = within(list).getAllByRole("listitem");
+    expect(coordinatorRow!.textContent).toContain("Coordinator planner");
+    expect(personRow!.textContent).not.toContain("Coordinator");
+
+    const up = within(list).getAllByRole("button", { name: "Move queued message up" });
+    const down = within(list).getAllByRole("button", { name: "Move queued message down" });
+    expect((up[0] as HTMLButtonElement).disabled).toBe(true);
+    expect((down[1] as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(up[1]!);
+    expect(sentCommands()).toEqual([{ type: "move", id: "u1", index: 0 }]);
   });
 
   it("shows a paused queue with Resume, and hides the section when the queue is empty", async () => {
@@ -637,8 +1163,244 @@ describe("ACPWorkspace sub-agents", () => {
 
 describe("ACPWorkspace chat status and transcript", () => {
   function statusText(): string {
-    return document.querySelector(".chat-status")?.textContent?.trim() ?? "";
+    const composer = screen.getByRole("textbox", { name: "Message agent" }).closest("form")!;
+    return within(composer).getByRole("status").textContent.trim();
   }
+
+  it("reads Connecting agent until the socket opens", async () => {
+    render(ACPWorkspace, {
+      context: new Map([[STORES_KEY, { settings }]]),
+      props: { websocketPath: "/ws/chat" },
+    });
+    await tick();
+    expect(statusText()).toBe("Connecting agent…");
+  });
+
+  describe("before the chat's first state arrives", () => {
+    const conversation = () => screen.getByRole("log", { name: "Conversation" });
+
+    it("shows it loading in the conversation instead of a disconnected agent", async () => {
+      render(ACPWorkspace, {
+        context: new Map([[STORES_KEY, { settings }]]),
+        props: { websocketPath: "/ws/chat", status: "running" },
+      });
+      await waitFor(() => expect(socket.options).toBeDefined());
+      expect(conversation().textContent).toContain("Connecting agent…");
+
+      socket.options!.onOpen?.();
+      await tick();
+      expect(statusText()).toBe("Loading chat…");
+      expect(conversation().textContent).toContain("Loading chat…");
+      expect(screen.queryByText("Agent disconnected")).toBeNull();
+
+      await push({ messages: [{ role: "assistant", text: "Saved answer" }] });
+      expect(conversation().textContent).not.toContain("Loading chat…");
+      expect(screen.getByText("Saved answer")).toBeTruthy();
+    });
+
+    it("names the chat in its connection traces", async () => {
+      render(ACPWorkspace, {
+        context: new Map([[STORES_KEY, { settings }]]),
+        props: { websocketPath: "/ws/chat", sessionKey: "ws-1//ws-1%3Achat/2026" },
+      });
+      await waitFor(() => expect(socket.options).toBeDefined());
+      expect(socket.options!.ready?.attributes).toEqual({ "acp.session_key": "ws-1//ws-1%3Achat/2026" });
+    });
+
+    it("turns a socket that never sends it into an error with Retry", async () => {
+      render(ACPWorkspace, {
+        context: new Map([[STORES_KEY, { settings }]]),
+        props: { websocketPath: "/ws/chat", status: "running" },
+      });
+      await waitFor(() => expect(socket.options).toBeDefined());
+      socket.options!.onOpen?.();
+      socket.options!.ready!.onTimeout();
+      socket.options!.onDisconnected?.();
+      await tick();
+
+      expect(screen.getByRole("alert").textContent).toContain("The chat did not load.");
+      expect(conversation().textContent).not.toContain("Loading chat…");
+      const stale = socket.options;
+      await fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+      await waitFor(() => expect(socket.options).not.toBe(stale));
+      expect(screen.queryByRole("alert")).toBeNull();
+      socket.options!.onOpen?.();
+      await push({ messages: [{ role: "assistant", text: "Saved answer" }] });
+      expect(screen.getByText("Saved answer")).toBeTruthy();
+    });
+
+    it("offers Retry beside the loaded transcript when a reconnect never sends it", async () => {
+      await openChat({ messages: [{ role: "assistant", text: "Saved answer" }] });
+      socket.options!.onDisconnected?.();
+      socket.options!.onOpen?.();
+      socket.options!.ready!.onTimeout();
+      socket.options!.onDisconnected?.();
+      await tick();
+
+      expect(screen.getByRole("alert").textContent).toContain("The chat did not load.");
+      expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+
+      // Pasting clears composer errors; it must not take the way back with it.
+      const input = screen.getByRole("textbox", { name: "Message agent" });
+      const file = new File(["clipboard image"], "screenshot.png", { type: "image/png" });
+      await fireEvent.paste(input, { clipboardData: { files: [file] } });
+      await waitFor(() => expect(screen.getByRole("img", { name: "screenshot.png" })).toBeTruthy());
+      expect(screen.getByRole("alert").textContent).toContain("The chat did not load.");
+      expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    });
+
+    it("waits for a state frame, not just any reply, before it counts as loaded", async () => {
+      render(ACPWorkspace, {
+        context: new Map([[STORES_KEY, { settings }]]),
+        props: { websocketPath: "/ws/chat", status: "running" },
+      });
+      await waitFor(() => expect(socket.options).toBeDefined());
+      socket.options!.onOpen?.();
+      socket.options!.onMessage(JSON.stringify({ commandError: "nothing to stop", command: "cancel", id: "c1" }));
+      expect(socket.options!.ready!.isReady()).toBe(false);
+      await push({});
+      expect(socket.options!.ready!.isReady()).toBe(true);
+    });
+  });
+
+  it("loads a stopped chat's transcript without offering a fresh start", async () => {
+    render(ACPWorkspace, {
+      context: new Map([[STORES_KEY, { settings }]]),
+      props: { websocketPath: "/ws/chat", status: "parked" },
+    });
+    await waitFor(() => expect(socket.options).toBeDefined());
+    expect(statusText()).toBe("Loading chat…");
+    expect(screen.queryByText("Send a message to start working in this workspace.")).toBeNull();
+
+    socket.options!.onOpen?.();
+    await tick();
+    expect(statusText()).toBe("Loading chat…");
+    expect(screen.queryByText("Send a message to start working in this workspace.")).toBeNull();
+
+    await push({ connected: false, dormant: true, messages: [{ role: "assistant", text: "Saved answer" }] });
+    expect(screen.getByText("Saved answer")).toBeTruthy();
+    expect(screen.queryByText("Send a message to start working in this workspace.")).toBeNull();
+  });
+
+  it("offers a fresh start only once an empty chat has loaded", async () => {
+    render(ACPWorkspace, {
+      context: new Map([[STORES_KEY, { settings }]]),
+      props: { websocketPath: "/ws/chat", status: "running" },
+    });
+    await waitFor(() => expect(socket.options).toBeDefined());
+    socket.options!.onOpen?.();
+    await tick();
+    expect(screen.queryByText("Send a message to start working in this workspace.")).toBeNull();
+
+    await push({});
+    expect(screen.getByText("Send a message to start working in this workspace.")).toBeTruthy();
+  });
+
+  it("takes no input for an agent running in a terminal Forge cannot type into", async () => {
+    await openChat(
+      {
+        connected: false,
+        dormant: true,
+        externalReadOnly: true,
+        busy: true,
+        messages: [{ role: "assistant", text: "Working on it" }],
+      },
+      { status: "parked" },
+    );
+    expect(screen.getByText("Working on it")).toBeTruthy();
+    const composer = screen.getByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement;
+    expect(composer.disabled).toBe(true);
+    expect(composer.placeholder).toBe("Running in another terminal");
+    expect(screen.queryByRole("button", { name: "Stop reply" })).toBeNull();
+  });
+
+  it("says when an agent running outside Forge waits for an answer in its terminal", async () => {
+    await openChat(
+      {
+        connected: false,
+        dormant: true,
+        busy: true,
+        externalAwaitingInput: true,
+        messages: [{ role: "assistant", text: "May I run the tests?" }],
+      },
+      { status: "parked" },
+    );
+    expect(screen.getByText("Needs your answer in the terminal")).toBeTruthy();
+    expect(screen.queryByText("Replying…")).toBeNull();
+  });
+
+  it("offers no stop for a replying agent whose app must stop it", async () => {
+    await openChat(
+      {
+        connected: false,
+        dormant: true,
+        busy: true,
+        stopElsewhere: true,
+        messages: [{ role: "assistant", text: "Working on it" }],
+      },
+      { status: "parked" },
+    );
+    expect(screen.getByText("Working on it")).toBeTruthy();
+    const composer = screen.getByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement;
+    expect(composer.disabled).toBe(false);
+    expect(screen.queryByRole("button", { name: "Stop reply" })).toBeNull();
+  });
+
+  it("sends input and stops a replying agent mirrored from a Herdr pane", async () => {
+    await openChat(
+      { connected: false, dormant: true, busy: true, messages: [{ role: "assistant", text: "Working on it" }] },
+      { status: "parked" },
+    );
+    expect(document.querySelector(".turn-spinner svg, .turn-spinner [role=status]")).toBeTruthy();
+    const composer = screen.getByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement;
+    expect(composer.disabled).toBe(false);
+    await fireEvent.click(screen.getByRole("button", { name: "Stop reply" }));
+    await fireEvent.input(composer, { target: { value: "Also check logout" } });
+    await fireEvent.keyDown(composer, { key: "Enter" });
+    expect(sentCommands()).toEqual([
+      { type: "cancel" },
+      { type: "prompt", mode: "queue", id: expect.any(String), text: "Also check logout" },
+    ]);
+  });
+
+  it("opens a chat whose agent is not running and starts it with the next message", async () => {
+    const onExit = vi.fn();
+    await openChat(
+      { connected: false, dormant: true, messages: [{ role: "assistant", text: "Saved answer" }] },
+      { status: "parked", onExit },
+    );
+    expect(socket.options!.initialStatus).toBe("running");
+    expect(statusText()).toBe("");
+    expect(screen.getByText("Saved answer")).toBeTruthy();
+    expect(onExit).not.toHaveBeenCalled();
+
+    const composer = screen.getByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement;
+    expect(composer.disabled).toBe(false);
+    await fireEvent.input(composer, { target: { value: "Carry on" } });
+    await fireEvent.keyDown(composer, { key: "Enter" });
+    expect(sentCommands()).toEqual([{ type: "prompt", mode: "send", id: expect.any(String), text: "Carry on" }]);
+
+    await push({
+      connected: false,
+      dormant: true,
+      starting: true,
+      messages: [{ role: "assistant", text: "Saved answer" }],
+    });
+    expect(statusText()).toBe("Starting Agent…");
+    // The prompt waits in the conversation until the started agent takes it.
+    expect(screen.getByText("Carry on")).toBeTruthy();
+    expect(onExit).not.toHaveBeenCalled();
+  });
+
+  it("keeps the connection to a chat whose agent is not running", async () => {
+    await openChat({}, { status: "parked" });
+    const frame = JSON.stringify(
+      fixtureState({ ...baseState, connected: false, dormant: true, messageOffset: 0, messageCount: 0 }),
+    );
+    expect(socket.options!.onMessage(frame)).toBe("continue");
+    const exited = JSON.stringify(fixtureState({ ...baseState, connected: false, messageOffset: 0, messageCount: 0 }));
+    expect(socket.options!.onMessage(exited)).toBe("stop");
+  });
 
   it("hides Guardian assessment tool calls from the transcript", async () => {
     await openChat({
@@ -661,9 +1423,32 @@ describe("ACPWorkspace chat status and transcript", () => {
     expect(screen.getByText("Run tests").closest("li")?.textContent).toContain("pending");
   });
 
+  it("shows a shell command in code with its status on the icon", async () => {
+    await openChat({
+      messages: [
+        {
+          role: "tool",
+          text: "git status --short",
+          toolCallId: "t1",
+          status: "failed",
+          kind: "execute",
+          createdAt: "2026-09-28T21:09:00Z",
+        },
+        { role: "tool", text: "Read parser.go", toolCallId: "t2", status: "completed", kind: "read" },
+      ],
+    });
+    await fireEvent.click(screen.getByRole("button", { name: /^2 tools/ }));
+
+    const command = screen.getByRole("button", { name: /^failed git status --short$/ });
+    expect(command.querySelector("code")?.textContent).toBe("git status --short");
+    expect(command.querySelector("[title]")?.getAttribute("title")).toMatch(/2026/);
+    const read = screen.getByRole("button", { name: /^completed Read parser\.go$/ });
+    expect(read.querySelector("code")?.textContent).toBe("parser.go");
+  });
+
   it("reads Stopping and disables Stop until the turn ends", async () => {
     await openChat({ busy: true });
-    expect(statusText()).toBe("Agent is replying…");
+    expect(statusText()).toBe("Replying…");
     expect((screen.getByRole("button", { name: "Stop reply" }) as HTMLButtonElement).disabled).toBe(false);
 
     await push({ busy: true, stopping: true });
@@ -671,8 +1456,18 @@ describe("ACPWorkspace chat status and transcript", () => {
     expect((screen.getByRole("button", { name: "Stop reply" }) as HTMLButtonElement).disabled).toBe(true);
 
     await push({});
-    expect(statusText()).toBe("Agent");
+    expect(statusText()).toBe("");
     expect(screen.queryByRole("button", { name: "Stop reply" })).toBeNull();
+  });
+
+  it("announces work outside a turn without blocking the next prompt", async () => {
+    await openChat({ background: true });
+    expect(statusText()).toBe("Working in the background");
+    expect(screen.queryByRole("button", { name: "Stop reply" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Send" })).toBeTruthy();
+
+    await push({});
+    expect(statusText()).toBe("");
   });
 
   it("reads Needs your answer while a permission or elicitation is pending", async () => {
@@ -691,7 +1486,17 @@ describe("ACPWorkspace chat status and transcript", () => {
     expect(statusText()).toBe("Needs your answer");
 
     await push({ busy: true });
-    expect(statusText()).toBe("Agent is replying…");
+    expect(statusText()).toBe("Replying…");
+  });
+
+  it("asks the host to dismiss an error without sending a prompt", async () => {
+    await openChat({ error: "Tool call interrupted", errorCode: -32603, errorData: "Details" });
+    await fireEvent.click(screen.getByRole("button", { name: "Dismiss error" }));
+    expect(sentCommands()).toEqual([{ type: "dismiss_error" }]);
+    await push({});
+    expect(screen.queryByRole("alert")).toBeNull();
+    await push({ error: "Another tool call failed" });
+    expect(screen.getByRole("alert").textContent).toContain("Another tool call failed");
   });
 
   it("shows JSON-RPC error codes and data", async () => {
@@ -702,11 +1507,11 @@ describe("ACPWorkspace chat status and transcript", () => {
     expect(alert.querySelector("pre")?.textContent).toBe('{\n  "detail": "boom"\n}');
 
     await push({ error: "Agent exited" });
-    expect(screen.getByRole("alert").textContent?.trim()).toBe("Agent exited");
+    expect(screen.getByRole("alert").querySelector("p")?.textContent).toBe("Agent exited");
     expect(screen.getByRole("alert").querySelector("pre")).toBeNull();
   });
 
-  it("shows a degraded start as a header icon, not an error", async () => {
+  it("shows a degraded start as a composer icon, not an error", async () => {
     const notices = [
       "This agent does not accept HTTP MCP servers, so Forge tools are unavailable in its chats.",
       "This agent cannot reload its previous session, so it continues in a new session without that context.",
@@ -715,7 +1520,7 @@ describe("ACPWorkspace chat status and transcript", () => {
 
     expect(screen.queryByRole("alert")).toBeNull();
     expect(screen.queryByText(notices[0]!)).toBeNull();
-    expect(statusText()).toBe("Agent");
+    expect(statusText()).toBe("");
     const icon = screen.getByRole("img", { name: notices.join(" ") });
     await fireEvent.focusIn(icon);
     const lines = [...screen.getByRole("tooltip").querySelectorAll("p")].map((line) => line.textContent);
@@ -749,6 +1554,40 @@ describe("ACPWorkspace chat status and transcript", () => {
   });
 });
 
+describe("ACPWorkspace message links", () => {
+  it("points pull request links on a configured host at Forge and keeps other links external", async () => {
+    settings.setConfiguredRepos([
+      {
+        provider: "github",
+        platform_host: "git.example.com",
+        owner: "team",
+        name: "app",
+        repo_path: "team/app",
+        is_glob: false,
+        matched_repo_count: 1,
+        hidden_from_ui: false,
+      },
+    ]);
+    await openChat({
+      messages: [
+        {
+          role: "assistant",
+          text: "See [the fix](https://git.example.com/other/service/pull/5) and [the notes](https://example.com/notes).",
+        },
+      ],
+    });
+
+    const article = screen.getByRole("article", { name: "Assistant" });
+    const fix = await within(article).findByRole("link", { name: "the fix" });
+    expect(fix.getAttribute("href")).toBe("/host/git.example.com/pulls/github/other/service/5");
+    expect(fix.hasAttribute("target")).toBe(false);
+    expect(fix.getAttribute("title")).toBe("https://git.example.com/other/service/pull/5");
+    const notes = within(article).getByRole("link", { name: "the notes" });
+    expect(notes.getAttribute("href")).toBe("https://example.com/notes");
+    expect(notes.getAttribute("target")).toBe("_blank");
+  });
+});
+
 describe("ACPWorkspace message gutter", () => {
   const createdAt = "2026-09-28T21:10:00Z";
 
@@ -761,10 +1600,22 @@ describe("ACPWorkspace message gutter", () => {
     expect(within(article).queryByText("Agent")).toBeNull();
     const time = article.querySelector("time")!;
     expect(time.getAttribute("datetime")).toBe(createdAt);
-    expect(time.textContent).toBe(new Date(createdAt).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" }));
+    const { date, time: clock } = localChatTimestamp(new Date(createdAt));
+    expect(date).toBeDefined();
+    expect(time.textContent).toBe(`${date} ${clock}`);
 
     await fireEvent.click(within(article).getByRole("button", { name: "Copy message" }));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("The change is ready."));
+  });
+
+  it("shows only the time for a message sent today", async () => {
+    const today = new Date().toISOString();
+    await openChat({ messages: [{ role: "assistant", text: "Done.", createdAt: today }] });
+
+    const time = screen.getByRole("article", { name: "Assistant" }).querySelector("time")!;
+    expect(time.textContent).toBe(
+      new Date(today).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }),
+    );
   });
 });
 
@@ -926,6 +1777,72 @@ describe("ACPWorkspace rich content", () => {
 
     await fireEvent.click(audio);
     expect(document.activeElement).not.toBe(screen.getByRole("textbox", { name: "Message agent" }));
+  });
+
+  it("plays agent videos instead of showing a download card", async () => {
+    await openChat({
+      messages: [
+        assistant({
+          type: "resource",
+          uri: "/work/demo.mp4",
+          mimeType: "video/mp4",
+          data: "AAAAGGZ0eXA=",
+          title: "Demo",
+        }),
+      ],
+    });
+
+    const video = screen.getByLabelText("Demo") as HTMLVideoElement;
+    expect(video.tagName).toBe("VIDEO");
+    expect(video.getAttribute("src")).toBe("data:video/mp4;base64,AAAAGGZ0eXA=");
+    expect(screen.queryByRole("button", { name: /Download/ })).toBeNull();
+  });
+
+  it("suspends app shortcuts while an agent video is expanded", async () => {
+    await openChat({
+      messages: [assistant({ type: "resource", mimeType: "video/webm", data: "GkXfow==", title: "Demo" })],
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Open video in expanded view" }));
+    const viewer = await screen.findByRole("dialog");
+    expect(getTopFrame()?.frameId).toBe("media-viewer");
+
+    await fireEvent.keyDown(viewer, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(getStackDepth()).toBe(0);
+  });
+
+  it("shows tool videos and audio without expanding tools", async () => {
+    await openChat({
+      messages: [
+        {
+          role: "tool",
+          text: "kenn_forge_show_media",
+          toolCallId: "media",
+          status: "completed",
+          toolContent: [
+            {
+              type: "content",
+              content: {
+                type: "resource",
+                uri: "/work/demo.webm",
+                mimeType: "video/webm",
+                data: "GkXfow==",
+                title: "Recording",
+              },
+            },
+            {
+              type: "content",
+              content: { type: "audio", mimeType: "audio/wav", data: "UklGRg==", title: "Narration" },
+            },
+          ],
+        },
+      ],
+    });
+
+    expect(screen.getByRole("button", { name: "1 tool" }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.getByLabelText("Recording").tagName).toBe("VIDEO");
+    expect(screen.getByLabelText("Narration").tagName).toBe("AUDIO");
   });
 
   it("links resource cards only for web addresses", async () => {
@@ -1124,8 +2041,154 @@ describe("ACPWorkspace terminal output", () => {
   });
 });
 
+describe("ACPWorkspace tool details on request", () => {
+  const summary = { role: "tool", text: "Run tests", toolCallId: "t1", status: "completed", detailsOmitted: true };
+  const details = {
+    id: "entry-1",
+    previousId: "entry-0",
+    version: 1,
+    role: "tool",
+    text: "Run tests",
+    toolCallId: "t1",
+    status: "completed",
+    toolContent: [{ type: "terminal", terminalId: "term-1", output: "ok 12 passed", exitCode: 0 }],
+  };
+  const detailRequests = () =>
+    (sentCommands() as Array<{ type: string }>).filter((command) => command.type === "toolDetails");
+
+  it("asks for a tool call's details when it is expanded and shows them", async () => {
+    await openChat({ messages: [{ role: "user", text: "Check" }, summary, { role: "assistant", text: "Done" }] });
+    await fireEvent.click(screen.getByRole("button", { name: /^1 tool/ }));
+    expect(detailRequests()).toEqual([]);
+
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    await tick();
+    expect(detailRequests()).toEqual([{ type: "toolDetails", id: "entry-1", beforeId: "entry-2" }]);
+    expect(screen.getByText("Loading details…")).toBeDefined();
+
+    socket.options!.onMessage(JSON.stringify({ toolDetails: details }));
+    await tick();
+    expect(screen.queryByText("Loading details…")).toBeNull();
+    expect(screen.getByLabelText("Command output").textContent).toBe("ok 12 passed");
+
+    // Loaded details stay; expanding again does not ask again.
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    expect(detailRequests()).toHaveLength(1);
+  });
+
+  it("asks again after a failure only when the tool call is expanded again", async () => {
+    await openChat({ messages: [{ role: "user", text: "Check" }, summary] });
+    await fireEvent.click(screen.getByRole("button", { name: /^1 tool/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    await tick();
+    expect(detailRequests()).toEqual([{ type: "toolDetails", id: "entry-1", beforeId: "" }]);
+
+    socket.options!.onMessage(
+      JSON.stringify({ commandError: "The chat changed. Try again.", command: "toolDetails", id: "entry-1" }),
+    );
+    await tick();
+    expect(screen.getByRole("alert").textContent).toContain("The chat changed. Try again.");
+    // A failed request closes the tool call instead of loading forever.
+    expect(screen.getByRole("button", { name: /Run tests/ }).getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("Loading details…")).toBeNull();
+    expect(detailRequests()).toHaveLength(1);
+
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    await tick();
+    expect(detailRequests()).toHaveLength(2);
+  });
+
+  it("asks again when a new state on the same socket leaves the details out", async () => {
+    // A dormant chat whose agent starts sends a full state without reconnecting.
+    await openChat({ messages: [{ role: "user", text: "Check" }, summary] });
+    await fireEvent.click(screen.getByRole("button", { name: /^1 tool/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    await tick();
+    socket.options!.onMessage(JSON.stringify({ toolDetails: details }));
+    await tick();
+
+    await push({ messages: [{ role: "user", text: "Check" }, summary] });
+    await tick();
+    expect(detailRequests()).toHaveLength(2);
+  });
+
+  it("keeps a generated app running when the details arrive", async () => {
+    let widgetStarts = 0;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      if (String(input instanceof Request ? input.url : input).endsWith("/mcp-apps/resource")) widgetStarts += 1;
+      return new Promise<Response>(() => {});
+    });
+    const app = {
+      type: "content",
+      content: {
+        type: "text",
+        text: JSON.stringify({ kind: "kenn-forge://apps/generated", title: "Chart", html: "<p>chart</p>" }),
+      },
+    };
+    await openChat({
+      messages: [
+        { role: "user", text: "Check" },
+        { ...summary, toolContent: [app] },
+      ],
+    });
+    await waitFor(() => expect(widgetStarts).toBe(1));
+    await fireEvent.click(screen.getByRole("button", { name: /^1 tool/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    socket.options!.onMessage(
+      JSON.stringify({ toolDetails: { ...details, toolContent: [...details.toolContent, structuredClone(app)] } }),
+    );
+    await tick();
+    expect(screen.getByLabelText("Command output").textContent).toBe("ok 12 passed");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(widgetStarts).toBe(1);
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps inline media mounted when the details arrive", async () => {
+    const image = { type: "content", content: { type: "image", mimeType: "image/png", data: "iVBORw0KGgo=" } };
+    await openChat({
+      messages: [
+        { role: "user", text: "Check" },
+        { ...summary, toolContent: [image] },
+      ],
+    });
+    const shown = screen.getByRole("img");
+    await fireEvent.click(screen.getByRole("button", { name: /^1 tool/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    await tick();
+    socket.options!.onMessage(
+      JSON.stringify({ toolDetails: { ...details, toolContent: [...details.toolContent, image] } }),
+    );
+    await tick();
+    expect(screen.getByLabelText("Command output").textContent).toBe("ok 12 passed");
+    expect(screen.getByRole("img")).toBe(shown);
+  });
+
+  it("asks again for an expanded tool call after reconnecting", async () => {
+    await openChat({ messages: [{ role: "user", text: "Check" }, summary] });
+    await fireEvent.click(screen.getByRole("button", { name: /^1 tool/ }));
+    await fireEvent.click(screen.getByRole("button", { name: /Run tests/ }));
+    await tick();
+    socket.options!.onMessage(JSON.stringify({ toolDetails: details }));
+    await tick();
+
+    socket.options!.onOpen?.();
+    await push({ messages: [{ role: "user", text: "Check" }, summary] });
+    await tick();
+    expect(detailRequests()).toHaveLength(2);
+    expect(screen.getByText("Loading details…")).toBeDefined();
+  });
+});
+
 describe("ACPWorkspace transcript paging", () => {
-  const user = (index: number) => ({ role: "user", text: `Message ${index}` });
+  const user = (index: number) => ({
+    id: `entry-${index}`,
+    previousId: index === 0 ? "" : `entry-${index - 1}`,
+    version: 1,
+    role: "user",
+    text: `Message ${index}`,
+  });
   const range = (from: number, to: number) => Array.from({ length: to - from }, (_, offset) => user(from + offset));
   const texts = () => screen.queryAllByRole("article").map((article) => article.textContent?.trim());
   const historyRequests = () =>
@@ -1137,7 +2200,7 @@ describe("ACPWorkspace transcript paging", () => {
     expect(texts()).toEqual(["Message 200", "Message 201"]);
 
     await fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
-    expect(historyRequests()).toEqual([{ type: "history", before: 200, limit: 100 }]);
+    expect(historyRequests()).toEqual([{ type: "history", beforeId: "entry-200", limit: 100 }]);
     const loading = screen.getByRole("button", { name: "Loading earlier messages…" }) as HTMLButtonElement;
     expect(loading.disabled).toBe(true);
 
@@ -1145,25 +2208,95 @@ describe("ACPWorkspace transcript paging", () => {
     await fireEvent.scroll(conversation());
     expect(historyRequests()).toHaveLength(1);
 
-    socket.options!.onMessage(JSON.stringify({ history: { offset: 100, messages: range(100, 200) } }));
+    socket.options!.onMessage(
+      JSON.stringify({ history: { beforeId: "entry-200", offset: 100, messages: range(100, 200) } }),
+    );
     await tick();
     expect(texts()).toHaveLength(102);
     expect(texts().slice(0, 2)).toEqual(["Message 100", "Message 101"]);
     expect(texts().slice(-3)).toEqual(["Message 199", "Message 200", "Message 201"]);
 
     await fireEvent.scroll(conversation());
-    expect(historyRequests().at(-1)).toEqual({ type: "history", before: 100, limit: 100 });
+    expect(historyRequests().at(-1)).toEqual({ type: "history", beforeId: "entry-100", limit: 100 });
+  });
+
+  it("keeps paging while earlier pages add only a few rows", async () => {
+    // Ten tool calls, then a reply: one page adds two rows.
+    const turn = (from: number) => [
+      ...Array.from({ length: 10 }, (_, offset) => ({
+        ...user(from + offset),
+        role: "tool",
+        toolCallId: `call-${from + offset}`,
+        title: `Read file ${from + offset}`,
+      })),
+      user(from + 10),
+    ];
+    const page = (from: number) => ({
+      history: { beforeId: `entry-${from + 11}`, offset: from, messages: turn(from) },
+    });
+    await openChat({ messages: range(1100, 1101), messageOffset: 1100, messageCount: 1101 });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+    for (let request = 0; request < 15; request += 1) {
+      expect(historyRequests()).toHaveLength(request + 1);
+      socket.options!.onMessage(JSON.stringify(page(1100 - 11 * (request + 1))));
+    }
+    await tick();
+
+    // Thirty more rows arrived, so loading stops and the button returns.
+    expect(historyRequests()).toHaveLength(15);
+    expect(historyRequests().at(-1)).toEqual({ type: "history", beforeId: "entry-946", limit: 100 });
+    expect(screen.getByRole("button", { name: "Load earlier messages" })).toBeDefined();
+    expect(document.querySelectorAll("[data-activity-group]")).toHaveLength(15);
+    expect(texts()).toHaveLength(16);
+  });
+
+  it("does not count live replies toward the earlier rows a click loads", async () => {
+    await openChat({ messages: range(1000, 1001), messageOffset: 1000, messageCount: 1001 });
+    await fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+    // The agent appends 40 replies while the first page is in flight.
+    socket.options!.onMessage(
+      JSON.stringify({
+        updates: {
+          ...baseState,
+          messages: range(1001, 1041),
+          messageOffset: 1001,
+          messageCount: 1041,
+          lastMessageId: "entry-1040",
+          messageCursor: 2,
+          more: false,
+        },
+      }),
+    );
+    socket.options!.onMessage(
+      JSON.stringify({ history: { beforeId: "entry-1000", offset: 990, messages: range(990, 1000) } }),
+    );
+    await tick();
+    expect(historyRequests().at(-1)).toEqual({ type: "history", beforeId: "entry-990", limit: 100 });
   });
 
   it("asks for earlier history when the conversation scrolls near the top", async () => {
     await openChat({ messages: range(50, 52), messageOffset: 50, messageCount: 52 });
     await fireEvent.scroll(conversation());
-    expect(historyRequests()).toEqual([{ type: "history", before: 50, limit: 100 }]);
+    expect(historyRequests()).toEqual([{ type: "history", beforeId: "entry-50", limit: 100 }]);
   });
 
   it("keeps loaded messages when the window slides forward", async () => {
     await openChat({ messages: range(0, 3), messageOffset: 0, messageCount: 3 });
-    await push({ messages: range(2, 5), messageOffset: 2, messageCount: 5 });
+    socket.options!.onMessage(
+      JSON.stringify({
+        updates: {
+          ...baseState,
+          messages: range(2, 5),
+          messageOffset: 2,
+          messageCount: 5,
+          lastMessageId: "entry-4",
+          messageCursor: 2,
+          more: false,
+        },
+      }),
+    );
+    await tick();
 
     expect(texts()).toEqual(["Message 0", "Message 1", "Message 2", "Message 3", "Message 4"]);
     expect(screen.queryByRole("button", { name: "Load earlier messages" })).toBeNull();
@@ -1200,7 +2333,9 @@ describe("ACPWorkspace transcript paging", () => {
   it("starts over from the new window after reconnecting", async () => {
     await openChat({ messages: range(200, 202), messageOffset: 200, messageCount: 202 });
     await fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
-    socket.options!.onMessage(JSON.stringify({ history: { offset: 100, messages: range(100, 200) } }));
+    socket.options!.onMessage(
+      JSON.stringify({ history: { beforeId: "entry-200", offset: 100, messages: range(100, 200) } }),
+    );
     await tick();
     expect(texts()).toHaveLength(102);
 
@@ -1224,10 +2359,77 @@ describe("ACPWorkspace transcript paging", () => {
     expect(prompts()).toHaveLength(2);
     expect((prompts()[1] as { id: string }).id).toBe(id);
 
+    expect(screen.getByText("Sent while offline").closest("article")!.textContent).toContain("Sending…");
     socket.options!.onMessage(JSON.stringify({ accepted: { command: "prompt", id } }));
     await tick();
-    expect(composer().value).toBe("");
-    await fireEvent.input(composer(), { target: { value: "Next" } });
+    expect(screen.queryByText("Sent while offline")).toBeNull();
+  });
+
+  it("sends a prompt typed during a reconnect after the older ones", async () => {
+    const composer = () => screen.getByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement;
+    const prompts = () =>
+      sentCommands()
+        .filter((command) => (command as { type: string }).type === "prompt")
+        .map((command) => (command as { text: string }).text);
+    await openChat({});
+    await fireEvent.input(composer(), { target: { value: "Older" } });
+    await fireEvent.keyDown(composer(), { key: "Enter" });
+
+    socket.options!.onOpen?.();
+    await fireEvent.input(composer(), { target: { value: "Newer" } });
+    await fireEvent.keyDown(composer(), { key: "Enter" });
+    expect(prompts()).toEqual(["Older"]);
+
+    await push({});
+    expect(prompts()).toEqual(["Older", "Older", "Newer"]);
+  });
+
+  it("marks unsent prompts not sent once the connection stops for good", async () => {
+    const onHoldingChange = vi.fn();
+    const composer = () => screen.getByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement;
+    render(ACPWorkspace, {
+      context: new Map([[STORES_KEY, { settings }]]),
+      props: { websocketPath: "/ws/chat", onHoldingChange },
+    });
+    await waitFor(() => expect(socket.options).toBeDefined());
+    socket.options!.onOpen?.();
+    await push({});
+    await fireEvent.input(composer(), { target: { value: "Never delivered" } });
+    await fireEvent.keyDown(composer(), { key: "Enter" });
+    expect(onHoldingChange).toHaveBeenLastCalledWith(true);
+
+    socket.options!.onMessage(JSON.stringify({ commandError: "Owner needs recovery", command: "connect", id: "" }));
+    await tick();
+    const bubble = screen.getByText("Never delivered").closest(".outgoing") as HTMLElement;
+    expect(bubble.textContent).toContain("Not sent");
+    expect(bubble.textContent).toContain("The chat connection stopped before the agent got this.");
+    expect((within(bubble).getByRole("button", { name: "Retry" }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.input(composer(), { target: { value: "Another" } });
+    expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+
+    await fireEvent.click(within(bubble).getByRole("button", { name: "Edit" }));
+    expect(composer().value).toBe("Never delivered\n\nAnother");
+    expect(onHoldingChange).toHaveBeenLastCalledWith(false);
+  });
+
+  it("sends again once a replacement connection recovers the chat", async () => {
+    const composer = () => screen.getByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement;
+    const { rerender } = render(ACPWorkspace, {
+      context: new Map([[STORES_KEY, { settings }]]),
+      props: { websocketPath: "/ws/chat", status: "running" },
+    });
+    await waitFor(() => expect(socket.options).toBeDefined());
+    socket.options!.onOpen?.();
+    await push({});
+    socket.options!.onMessage(JSON.stringify({ commandError: "Owner needs recovery", command: "connect", id: "" }));
+    await tick();
+
+    const stale = socket.options;
+    await rerender({ status: "starting" });
+    await waitFor(() => expect(socket.options).not.toBe(stale));
+    socket.options!.onOpen?.();
+    await push({});
+    await fireEvent.input(composer(), { target: { value: "After recovery" } });
     expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(false);
   });
 });
@@ -1335,7 +2537,13 @@ describe("ACPWorkspace pasted images", () => {
       }),
     );
     await tick();
-    expect(screen.getByRole("img", { name: "screenshot.png" })).toBeTruthy();
+    // The image stays with the refused prompt, and Edit returns it to the composer.
+    expect(
+      within(screen.getByRole("article", { name: "You" })).getByRole("img", { name: "screenshot.png" }),
+    ).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Remove screenshot.png" })).toBeNull();
+    await fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+    expect(screen.getByRole("button", { name: "Remove screenshot.png" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Send", exact: true }).hasAttribute("disabled")).toBe(false);
   });
 
@@ -1345,5 +2553,78 @@ describe("ACPWorkspace pasted images", () => {
     Object.defineProperty(event, "clipboardData", { value: { files: [] } });
     screen.getByRole("textbox", { name: "Message agent" }).dispatchEvent(event);
     expect(event.defaultPrevented).toBe(false);
+  });
+});
+
+describe("ACPWorkspace supervision", () => {
+  const supervised = { supervision: { supervisor: "coordinator", generation: 2, takenOver: false } };
+
+  function composer(): HTMLTextAreaElement {
+    return screen.getByRole("textbox", { name: "Message agent" }) as HTMLTextAreaElement;
+  }
+
+  it("lets a person chat and answer requests while the chat is supervised", async () => {
+    await openChat({
+      ...supervised,
+      permissions: [
+        { id: "g-p1", title: "Run tests", options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] },
+      ],
+    });
+
+    expect(screen.getByText("Supervised by coordinator")).toBeTruthy();
+    expect(composer().disabled).toBe(false);
+    expect((screen.getByRole("button", { name: "Allow" }) as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it("keeps Stop available to a person while a supervised turn runs", async () => {
+    await openChat({ ...supervised, busy: true });
+
+    const stop = screen.getByRole("button", { name: "Stop reply" }) as HTMLButtonElement;
+    expect(stop.disabled).toBe(false);
+    await fireEvent.click(stop);
+    expect(sentCommands()).toContainEqual({ type: "cancel" });
+  });
+
+  it("ends supervision from the End supervision button", async () => {
+    await openChat(supervised);
+
+    await fireEvent.click(screen.getByRole("button", { name: "End supervision" }));
+
+    expect(sentCommands()).toContainEqual({ type: "takeover" });
+  });
+
+  it("says supervision ended once the snapshot shows it", async () => {
+    await openChat(supervised);
+    await push({ supervision: { supervisor: "coordinator", generation: 3, takenOver: true } });
+
+    expect(screen.getByText("Supervision by coordinator ended")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "End supervision" })).toBeNull();
+  });
+
+  it("shows a coordinator's prompt as the coordinator's, not the person's", async () => {
+    await openChat({
+      ...supervised,
+      messages: [
+        { role: "user", text: "Refactor the parser", sender: { kind: "coordinator", name: "planner" } },
+        { role: "user", text: "Fix the typo", sender: { kind: "user" } },
+        { role: "user", text: "Saved before senders" },
+      ],
+    });
+
+    const coordinatorMessage = screen.getByRole("article", { name: "Coordinator planner" });
+    expect(coordinatorMessage.textContent).toContain("Coordinator planner");
+    expect(coordinatorMessage.textContent).toContain("Refactor the parser");
+    const people = screen.getAllByRole("article", { name: "You" });
+    expect(people.map((article) => article.textContent)).toEqual([
+      expect.stringContaining("Fix the typo"),
+      expect.stringContaining("Saved before senders"),
+    ]);
+  });
+
+  it("shows nothing about supervision for an unsupervised chat", async () => {
+    await openChat({});
+
+    expect(screen.queryByText(/Supervised by/)).toBeNull();
+    expect(composer().disabled).toBe(false);
   });
 });

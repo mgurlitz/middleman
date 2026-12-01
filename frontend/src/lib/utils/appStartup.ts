@@ -60,6 +60,10 @@ export const appStartupProgram = Effect.fn("AppStartup.run")(function* (deps: Ap
       deps.stores.issues.loadIssues();
     });
   }
+  // Warm summaries for the Worklists page; the store records failed reads.
+  yield* Effect.forkChild(deps.stores.worklists.refreshSummariesEffect().pipe(Effect.ignore), {
+    startImmediately: true,
+  });
   yield* Effect.forkChild(deps.stores.sync.pollingEffect, { startImmediately: true });
   yield* Effect.forkChild(deps.stores.events.streamEffect, { startImmediately: true });
   return yield* Effect.never;

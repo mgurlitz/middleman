@@ -14,7 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/testutil/dbtest"
-	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 )
 
 func initFingerprintRepo(t *testing.T, dir string) {
@@ -58,7 +58,7 @@ func TestBackgroundEnrichmentSkipsGitWhileFingerprintUnchanged(t *testing.T) { /
 	initFingerprintRepo(t, worktree)
 
 	database := dbtest.Open(t)
-	manager := workspace.NewManager(database, t.TempDir())
+	manager := workspacetest.NewManager(t, database, t.TempDir())
 	var clockMu sync.Mutex
 	now := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time {
@@ -88,7 +88,7 @@ func TestBackgroundEnrichmentSkipsGitWhileFingerprintUnchanged(t *testing.T) { /
 		t.Helper()
 		var resp workspaceResponse
 		require.Eventually(func() bool {
-			resp = handler.toCachedWorkspaceResponse(summary)
+			resp = handler.toCachedWorkspaceResponse(t.Context(), summary)
 			if resp.EnrichmentRefreshedAt == nil {
 				return false
 			}
@@ -168,7 +168,7 @@ func TestListReadSchedulesTmuxOnlyWorkWhenDivergenceIsStillFresh(t *testing.T) {
 		tmuxAttemptAt:         now.Add(-workspaceTmuxEnrichmentTTL),
 	}
 
-	srv.toCachedWorkspaceResponse(&summary)
+	srv.toCachedWorkspaceResponse(t.Context(), &summary)
 
 	srv.workspaceEnrichmentMu.Lock()
 	job, queued := srv.workspaceEnrichmentPending[summary.ID]

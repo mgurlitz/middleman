@@ -21,7 +21,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/config"
@@ -29,6 +29,8 @@ import (
 	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/procutil"
 	"go.kenn.io/forge/internal/testutil"
+	"go.kenn.io/forge/internal/testutil/gitfixture"
+	"go.kenn.io/forge/internal/testutil/gitsafe"
 	"go.kenn.io/forge/internal/testutil/testsignal"
 	"go.kenn.io/forge/internal/web"
 	"go.kenn.io/forge/platform"
@@ -50,7 +52,7 @@ func TestMain(m *testing.M) {
 	runCleanup, stopSignalCleanup := testsignal.Install(testTmux.cleanup, func(err error) {
 		fmt.Fprintf(os.Stderr, "cleanup e2e-server test tmux: %v\n", err)
 	})
-	code := m.Run()
+	code := gitsafe.RunIsolatedMain(m)
 	if err := runCleanup(); err != nil {
 		fmt.Fprintf(os.Stderr, "cleanup e2e-server test tmux: %v\n", err)
 		if code == 0 {
@@ -355,17 +357,6 @@ func TestWriteServerInfoFile(t *testing.T) {
 	}
 }
 
-func TestCleanupServerInfoFileRemovesFile(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "server-info.json")
-	require.NoError(t, os.WriteFile(path, []byte("{}\n"), 0o644))
-
-	cleanupServerInfoFile(path)
-
-	_, err := os.Stat(path)
-	assert := assert.New(t)
-	assert.ErrorIs(err, os.ErrNotExist)
-}
-
 func TestInstanceTmuxCommandUsesPrivateSocketAndDefaultConfig(t *testing.T) {
 	t.Setenv(e2eTmuxDirEnv, "")
 	command := instanceTmuxCommand()
@@ -623,7 +614,7 @@ func TestE2EGraphQLReadsStayLocal(t *testing.T) {
 	t.Cleanup(func() { http.DefaultTransport = previousTransport })
 
 	fetcher := newE2EGraphQLFetcher(nil)
-	_, err := fetcher.FetchPullRequestCommentVisibility(t.Context(), "acme", "widgets", 1)
+	_, _, err := fetcher.FetchPullRequestCommentVisibility(t.Context(), "acme", "widgets", 1)
 	require.ErrorIs(t, err, platform.ErrMissingToken)
 	_, err = fetcher.FetchIssueCommentVisibility(t.Context(), "acme", "widgets", 10)
 	require.ErrorIs(t, err, platform.ErrMissingToken)
@@ -745,7 +736,7 @@ func TestRunDefaultRoborevFailsClosedThroughProxy(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "")
+		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "", "", false)
 	}()
 
 	baseURL := waitForServerInfoBaseURL(t, serverInfoFile, done)
@@ -842,7 +833,7 @@ func TestRunPprofListenerFromEnv(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "")
+		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "", "", false)
 	}()
 
 	info := waitForServerInfo(t, serverInfoFile, done)
@@ -866,7 +857,7 @@ func TestRunCancellationStopsPrivateTmuxBeforeShutdown(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not available")
 	}
-	//nolint:usetesting // unix socket path length requires a short OS temp root
+	// unix socket path length requires a short OS temp root
 	tmuxDir, err := os.MkdirTemp("/tmp", "kf-e2e-tmux-")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = os.RemoveAll(tmuxDir) })
@@ -877,7 +868,7 @@ func TestRunCancellationStopsPrivateTmuxBeforeShutdown(t *testing.T) {
 	serverInfoFile := filepath.Join(t.TempDir(), "server-info.json")
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "")
+		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "", "", false)
 	}()
 	info := waitForServerInfo(t, serverInfoFile, done)
 	tmuxCommand := startPrivateE2ETmuxServer(t, info.ConfigPath)
@@ -905,8 +896,11 @@ func TestE2EServerTestMainStopsPrivateTmuxOnSIGTERM(t *testing.T) {
 			if writeErr := os.WriteFile(os.Getenv("KENN_FORGE_E2E_SIGNAL_READY"), encoded, 0o600); writeErr != nil {
 				os.Exit(4)
 			}
-			//nolint:kennlint // waits for subprocess/HTTP fixture
-			time.Sleep(250 * time.Millisecond)
+			// Hold tracker.mu through the parent's SIGTERM delivery.
+			var release [1]byte
+			if _, readErr := io.ReadFull(os.Stdin, release[:]); readErr != nil {
+				os.Exit(5)
+			}
 		})
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -922,7 +916,7 @@ func TestE2EServerTestMainStopsPrivateTmuxOnSIGTERM(t *testing.T) {
 	}
 
 	require := require.New(t)
-	//nolint:usetesting // unix socket path length requires a short OS temp root
+	// unix socket path length requires a short OS temp root
 	tmuxDir, err := os.MkdirTemp("/tmp", "kf-e2e-tmux-")
 	require.NoError(err)
 	t.Cleanup(func() { _ = os.RemoveAll(tmuxDir) })
@@ -930,7 +924,12 @@ func TestE2EServerTestMainStopsPrivateTmuxOnSIGTERM(t *testing.T) {
 	// Model the interval after WriteFile creates the ready file but before it
 	// writes the JSON payload.
 	require.NoError(os.WriteFile(readyFile, nil, 0o600))
-	cmd := procutil.Command(os.Args[0], "-test.run=^TestE2EServerTestMainStopsPrivateTmuxOnSIGTERM$")
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	cmd := procutil.CommandContext(ctx, os.Args[0], "-test.run=^TestE2EServerTestMainStopsPrivateTmuxOnSIGTERM$")
+	release, err := cmd.StdinPipe()
+	require.NoError(err)
+	t.Cleanup(func() { _ = release.Close() })
 	cmd.Env = append(os.Environ(),
 		"KENN_FORGE_E2E_SIGNAL_HELPER=1",
 		"KENN_FORGE_E2E_SIGNAL_READY="+readyFile,
@@ -954,6 +953,8 @@ func TestE2EServerTestMainStopsPrivateTmuxOnSIGTERM(t *testing.T) {
 			if jsonErr := json.Unmarshal(data, &tmuxCommand); jsonErr == nil && len(tmuxCommand) > 0 {
 				t.Cleanup(func() { killTmuxServer(tmuxCommand) })
 				require.NoError(cmd.Process.Signal(syscall.SIGTERM))
+				_, err = release.Write([]byte{1})
+				require.NoError(err)
 				waitErr := cmd.Wait()
 				var exitErr *exec.ExitError
 				require.ErrorAs(waitErr, &exitErr)
@@ -985,7 +986,7 @@ func TestResetSwapsFixtureState(t *testing.T) {
 	serverInfoFile := filepath.Join(t.TempDir(), "server-info.json")
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "")
+		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "", "", false)
 	}()
 	baseURL := waitForServerInfoBaseURL(t, serverInfoFile, done)
 
@@ -1061,7 +1062,7 @@ func TestResetStopsOldPrivateTmuxServerBeforeReturning(t *testing.T) {
 		t.Skip("tmux not available")
 	}
 	require := require.New(t)
-	//nolint:usetesting // unix socket path length requires a short OS temp root
+	// unix socket path length requires a short OS temp root
 	tmuxDir, err := os.MkdirTemp("/tmp", "kf-e2e-tmux-")
 	require.NoError(err)
 	t.Cleanup(func() { _ = os.RemoveAll(tmuxDir) })
@@ -1072,7 +1073,7 @@ func TestResetStopsOldPrivateTmuxServerBeforeReturning(t *testing.T) {
 	serverInfoFile := filepath.Join(t.TempDir(), "server-info.json")
 	done := make(chan error, 1)
 	go func() {
-		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "")
+		done <- run(ctx, 0, defaultRoborevEndpoint, serverInfoFile, "github.com", false, false, "", "", false)
 	}()
 	info := waitForServerInfo(t, serverInfoFile, done)
 	oldTmuxCommand := startPrivateE2ETmuxServer(t, info.ConfigPath)
@@ -1154,4 +1155,190 @@ func doHTTP(t *testing.T, method, rawURL string, body io.Reader) *http.Response 
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	require.NoError(t, err)
 	return resp
+}
+
+func TestMarkdownVideoFixtureServesWebMClipAsWebM(t *testing.T) {
+	assets, err := web.Assets()
+	require.NoError(t, err)
+	clipPath := filepath.Join(t.TempDir(), "demo.webm")
+	require.NoError(t, os.WriteFile(clipPath, []byte("webm"), 0o600))
+	state, err := buildAppState(t.Context(), assets, appOptions{
+		roborevEndpoint: defaultRoborevEndpoint,
+		markdownVideo:   clipPath,
+	})
+	require.NoError(t, err)
+	t.Cleanup(state.close)
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"http://127.0.0.1/api/v1/repo/github/acme/widgets/markdown-media?source="+
+			url.QueryEscape("https://github.com/user-attachments/assets/e2e-demo-video"), nil)
+	recorder := httptest.NewRecorder()
+	state.handler.ServeHTTP(recorder, request)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "video/webm", recorder.Header().Get("Content-Type"))
+}
+
+func TestMarkdownVideoFixtureServesRanges(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	assets, err := web.Assets()
+	require.NoError(err)
+	clip := make([]byte, 100)
+	for i := range clip {
+		clip[i] = byte(i)
+	}
+	clipPath := filepath.Join(t.TempDir(), "demo.mp4")
+	require.NoError(os.WriteFile(clipPath, clip, 0o600))
+
+	state, err := buildAppState(t.Context(), assets, appOptions{
+		roborevEndpoint: defaultRoborevEndpoint,
+		markdownVideo:   clipPath,
+	})
+	require.NoError(err)
+	t.Cleanup(state.close)
+
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
+		"http://127.0.0.1/api/v1/repo/github/acme/widgets/markdown-media?source="+
+			url.QueryEscape("https://github.com/user-attachments/assets/e2e-demo-video"), nil)
+	request.Header.Set("Range", "bytes=10-19")
+	recorder := httptest.NewRecorder()
+	state.handler.ServeHTTP(recorder, request)
+
+	require.Equal(http.StatusPartialContent, recorder.Code, recorder.Body.String())
+	assert.Equal("video/mp4", recorder.Header().Get("Content-Type"))
+	assert.Equal("bytes 10-19/100", recorder.Header().Get("Content-Range"))
+	assert.Equal([]byte{10, 11, 12, 13, 14, 15, 16, 17, 18, 19}, recorder.Body.Bytes())
+
+	repo, err := state.database.GetRepoByIdentity(t.Context(), db.GitHubRepoIdentity("github.com", "acme", "widgets"))
+	require.NoError(err)
+	require.NotNil(repo)
+	issue, err := state.database.GetIssueByRepoIDAndNumber(t.Context(), repo.ID, e2eMarkdownVideoIssueNumber)
+	require.NoError(err)
+	require.NotNil(issue)
+	assert.Contains(issue.Body, "\n\nhttps://github.com/user-attachments/assets/e2e-demo-video\n\n")
+}
+
+func TestMarkdownVideoFixtureAbsentWithoutFlag(t *testing.T) {
+	require := require.New(t)
+	assets, err := web.Assets()
+	require.NoError(err)
+	state, err := buildAppState(t.Context(), assets, appOptions{roborevEndpoint: defaultRoborevEndpoint})
+	require.NoError(err)
+	t.Cleanup(state.close)
+
+	repo, err := state.database.GetRepoByIdentity(t.Context(), db.GitHubRepoIdentity("github.com", "acme", "widgets"))
+	require.NoError(err)
+	require.NotNil(repo)
+	issue, err := state.database.GetIssueByRepoIDAndNumber(t.Context(), repo.ID, e2eMarkdownVideoIssueNumber)
+	require.NoError(err)
+	assert.Nil(t, issue)
+}
+
+func TestRunRejectsMarkdownVideoInterruptWithoutClip(t *testing.T) {
+	err := run(t.Context(), 0, defaultRoborevEndpoint, "", "github.com", false, false, "", "", true)
+	require.ErrorContains(t, err, "-markdown-video-interrupt needs -markdown-video")
+}
+
+func TestE2EServerMainIgnoresCallerGitSettings(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and launches the e2e server")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the server's scratch directory follows TMPDIR only on POSIX")
+	}
+	require := require.New(t)
+	root := gitfixture.ScratchDir(t)
+	hooks := filepath.Join(root, "hooks")
+	require.NoError(os.Mkdir(hooks, 0o755))
+	marker := filepath.Join(root, "hook-ran")
+	hook := "#!/bin/sh\ntouch \"$TEST_GIT_HOOK_MARKER\"\n"
+	require.NoError(os.WriteFile(filepath.Join(hooks, "pre-commit"), []byte(hook), 0o755))
+	config := filepath.Join(root, "global.gitconfig")
+	runner := gitsafe.Runner()
+	_, stderr, err := runner.Run(t.Context(), root, nil, "config", "--file", config, "core.hooksPath", hooks)
+	require.NoError(err, string(stderr))
+	home := filepath.Join(root, "home")
+	xdg := filepath.Join(root, "xdg")
+	require.NoError(os.MkdirAll(filepath.Join(xdg, "git"), 0o755))
+	require.NoError(os.Mkdir(home, 0o755))
+	require.NoError(os.WriteFile(filepath.Join(xdg, "git", "ignore"), []byte("README.md\n"), 0o600))
+
+	// Prove the caller's Git settings affect a repository.
+	runner.Env = append(runner.Env, "GIT_CONFIG_GLOBAL="+config, "TEST_GIT_HOOK_MARKER="+marker, "HOME="+home, "XDG_CONFIG_HOME="+xdg)
+	_, stderr, err = runner.Run(t.Context(), root, nil, "init", "control")
+	require.NoError(err, string(stderr))
+	ignored, err := runner.Output(t.Context(), filepath.Join(root, "control"), "check-ignore", "README.md")
+	require.NoError(err)
+	require.Equal("README.md", strings.TrimSpace(string(ignored)))
+	_, stderr, err = runner.Run(t.Context(), filepath.Join(root, "control"), nil,
+		"-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "--allow-empty", "-m", "control")
+	require.NoError(err, string(stderr))
+	require.FileExists(marker)
+	require.NoError(os.Remove(marker))
+
+	binary := filepath.Join(t.TempDir(), "e2e-server")
+	build := procutil.CommandContext(t.Context(), "go", "build", "-o", binary, ".")
+	output, err := build.CombinedOutput()
+	require.NoError(err, string(output))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+	defer cancel()
+	infoFile := filepath.Join(root, "server-info.json")
+	tempRoot := filepath.Join(root, "tmp")
+	require.NoError(os.Mkdir(tempRoot, 0o700))
+	cmd := procutil.CommandContext(ctx, binary, "-server-info-file", infoFile)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+config, "TEST_GIT_HOOK_MARKER="+marker, "HOME="+home, "XDG_CONFIG_HOME="+xdg, "TMPDIR="+tempRoot)
+	cmd.Stderr = os.Stderr
+	require.NoError(cmd.Start())
+	done := make(chan error, 1)
+	go func() {
+		done <- cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		<-done
+	})
+	waitForServerInfo(t, infoFile, done)
+	_, err = os.Stat(marker)
+	require.ErrorIs(err, os.ErrNotExist)
+}
+
+func TestE2EServerBlocksRemoteGitClonesAndHydratesToolsPR2(t *testing.T) {
+	require := require.New(t)
+	assert := assert.New(t)
+	assets, err := web.Assets()
+	require.NoError(err)
+	state, err := buildAppState(t.Context(), assets, appOptions{roborevEndpoint: defaultRoborevEndpoint})
+	require.NoError(err)
+	t.Cleanup(state.close)
+
+	cloneErr := state.clones.EnsureClone(
+		t.Context(), "github", "github.com", "acme", "tools", "https://github.com/acme/tools.git",
+	)
+	require.Error(cloneErr)
+	assert.Contains(cloneErr.Error(), "remote git transport disabled")
+
+	syncReq := httptest.NewRequestWithContext(
+		t.Context(), http.MethodPost, "http://127.0.0.1/api/v1/pulls/github/acme/tools/2/sync/async", nil,
+	)
+	syncRec := httptest.NewRecorder()
+	state.handler.ServeHTTP(syncRec, syncReq)
+	require.Equal(http.StatusAccepted, syncRec.Code, syncRec.Body.String())
+
+	require.Eventually(func() bool {
+		getReq := httptest.NewRequestWithContext(
+			t.Context(), http.MethodGet, "http://127.0.0.1/api/v1/pulls/github/acme/tools/2", nil,
+		)
+		getRec := httptest.NewRecorder()
+		state.handler.ServeHTTP(getRec, getReq)
+		if getRec.Code != http.StatusOK {
+			return false
+		}
+		var detail struct {
+			DetailLoaded bool `json:"detail_loaded"`
+		}
+		return json.Unmarshal(getRec.Body.Bytes(), &detail) == nil && detail.DetailLoaded
+	}, 5*time.Second, 20*time.Millisecond, "acme/tools#2 should hydrate locally without remote git network access")
 }

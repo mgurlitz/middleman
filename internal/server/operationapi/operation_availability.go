@@ -51,6 +51,7 @@ const (
 	AvailabilityCodeMissingWriteCredential = "missing_write_credential"
 	AvailabilityCodeWriteCredentialError   = "write_credential_error"
 	AvailabilityCodeSelfApproval           = "self_approval"
+	AvailabilityCodeProviderUnavailable    = "provider_unavailable"
 )
 
 // apiBucket identifies which API quota an operation consumes. GitHub
@@ -106,6 +107,7 @@ var (
 	descMergePR            = OperationDescriptor{Name: OperationMergePR, RequiredCapabilities: []string{itemapi.CapabilityMergeMutation}, Bucket: ApiBucketREST}
 	descClosePR            = OperationDescriptor{Name: OperationClosePR, RequiredCapabilities: []string{itemapi.CapabilityStateMutation}, Bucket: ApiBucketREST}
 	descReopenPR           = OperationDescriptor{Name: operationReopenPR, RequiredCapabilities: []string{itemapi.CapabilityStateMutation}, Bucket: ApiBucketREST}
+	descUpdateBranch       = OperationDescriptor{Name: "update_branch", RequiredCapabilities: []string{"update_branch"}, Bucket: ApiBucketREST}
 	descMarkReadyForReview = OperationDescriptor{Name: operationMarkReadyForReview, RequiredCapabilities: []string{itemapi.CapabilityReadyForReview}, Bucket: ApiBucketGraphQL}
 	descMarkDraft          = OperationDescriptor{Name: operationMarkDraft, RequiredCapabilities: []string{itemapi.CapabilityDraftMutation}, Bucket: ApiBucketGraphQL}
 	descSubmitReview       = OperationDescriptor{Name: OperationSubmitReview, RequiredCapabilities: []string{itemapi.CapabilityReviewMutation}, Bucket: ApiBucketREST}
@@ -161,7 +163,11 @@ func (s *Handlers) repoOperationsWithContext(
 ) httpapi.RepoOperations {
 	caps := s.RepoResolver.CapabilitiesForRepo(repo)
 	writeCred := s.WriteCredentialGateForRepo(repo)
+	outage, unavailable := s.ProviderHostOutage(repo)
 	derive := func(op OperationDescriptor) httpapi.OperationAvailability {
+		if unavailable {
+			return ProviderUnavailable(repo, outage)
+		}
 		return DeriveOperationAvailabilityWithContext(
 			op, caps, repo, s.mutationOperationRateLimit(repo, op), writeCred, opContext,
 		)
@@ -170,6 +176,7 @@ func (s *Handlers) repoOperationsWithContext(
 		MergePR:               derive(descMergePR),
 		ClosePR:               derive(descClosePR),
 		ReopenPR:              derive(descReopenPR),
+		UpdateBranch:          derive(descUpdateBranch),
 		MarkReadyForReview:    derive(descMarkReadyForReview),
 		MarkDraft:             derive(descMarkDraft),
 		SubmitReview:          derive(descSubmitReview),
@@ -206,6 +213,9 @@ func (s *Handlers) RepoOperationsForMergeRequest(
 	mr db.MergeRequest,
 ) httpapi.RepoOperations {
 	ops := s.repoOperationsWithContext(repo, OperationAvailabilityContext{})
+	if ops.UpdateBranch.Available && !httpapi.BranchUpdateEligible(mr) {
+		ops.UpdateBranch = httpapi.OperationAvailability{Code: "conflict", UnavailableReason: "This branch cannot be updated; refresh its pull request details."}
+	}
 	if !ops.SubmitReview.Available {
 		return ops
 	}
@@ -228,7 +238,7 @@ func DeriveOperationAvailabilityWithContext(
 		if !httpapi.CapabilityEnabled(caps, capability) {
 			return httpapi.OperationAvailability{
 				Code:               AvailabilityCodeUnsupportedCapability,
-				UnavailableReason:  fmt.Sprintf("Provider does not support %s", capability),
+				UnavailableReason:  "Provider does not support " + capability,
 				RequiredCapability: capability,
 			}
 		}
@@ -256,6 +266,29 @@ func DeriveOperationAvailabilityWithContext(
 		}
 	}
 	return httpapi.OperationAvailability{Available: true}
+}
+
+// ProviderUnavailable explains an operation that cannot run because the
+// repository's provider host failed to start. Its capabilities are unknown, so
+// this replaces the capability verdict instead of following it.
+func ProviderUnavailable(repo db.Repo, outage ghclient.ProviderHostOutage) httpapi.OperationAvailability {
+	kind := httpapi.ProviderKind(repo)
+	label := string(kind)
+	if meta, ok := platform.MetadataFor(kind); ok {
+		label = meta.Label
+	}
+	reason := fmt.Sprintf("%s on %s is unavailable: %s", label, httpapi.ProviderHost(repo), outage.Reason)
+	if outage.RetryAt.IsZero() {
+		return httpapi.OperationAvailability{
+			Code:              AvailabilityCodeProviderUnavailable,
+			UnavailableReason: reason + ". Check the kenn-forge log, fix the cause, and restart kenn-forge",
+		}
+	}
+	return httpapi.OperationAvailability{
+		Code:              AvailabilityCodeProviderUnavailable,
+		UnavailableReason: reason,
+		RetryAt:           itemapi.FormatUTCRFC3339(outage.RetryAt),
+	}
 }
 
 func selfApprovalUnavailable() httpapi.OperationAvailability {
@@ -298,7 +331,7 @@ func ApiBucketsFromPlatform(buckets []platform.RateLimitBucket) ([]ApiBucket, bo
 func invalidOperationRateLimitBucketReport(op OperationDescriptor) RateLimitAvailability {
 	return RateLimitAvailability{
 		Limited: true,
-		Reason:  fmt.Sprintf("Provider reported invalid rate-limit buckets for %s", op.Name),
+		Reason:  "Provider reported invalid rate-limit buckets for " + op.Name,
 	}
 }
 
@@ -474,7 +507,7 @@ func WriteCredentialGateFromError(host string, err error) WriteCredentialGate {
 func FormatRateLimit(host string, resetAt *time.Time) RateLimitAvailability {
 	res := RateLimitAvailability{
 		Limited: true,
-		Reason:  fmt.Sprintf("%s rate-limited", host),
+		Reason:  host + " rate-limited",
 	}
 	if resetAt != nil {
 		res.RetryAt = itemapi.FormatUTCRFC3339(*resetAt)

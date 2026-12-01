@@ -7,11 +7,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +27,7 @@ import (
 	"go.kenn.io/forge/internal/server"
 	"go.kenn.io/forge/internal/testutil"
 	"go.kenn.io/forge/internal/testutil/dbtest"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestDefaultServerComesFromForgeConfig(t *testing.T) {
@@ -51,6 +56,24 @@ port = 8123
 	assert.Equal("http://127.0.0.1:8123/api/v1/repos", got.url)
 }
 
+func TestActivityForwardsLimit(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	var requestURL string
+	cmd := newCommand(commandDeps{
+		Stdout: &bytes.Buffer{},
+		Stderr: &bytes.Buffer{},
+		Request: func(_ context.Context, _ cliConfig, _ string, target string, _ []string) ([]byte, error) {
+			requestURL = target
+			return nil, nil
+		},
+	})
+	cmd.SetArgs([]string{"--server", "http://forge.test", "activity", "--limit", "50"})
+
+	require.NoError(cmd.Execute())
+	assert.Equal("http://forge.test/api/v1/activity?limit=50", requestURL)
+}
+
 func TestRootHelpPointsAgentsToQuickstartAndAPI(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -74,6 +97,115 @@ func TestRootHelpPointsAgentsToQuickstartAndAPI(t *testing.T) {
 	assert.Contains(help, "--output")
 	assert.Contains(help, "jsonl")
 	assert.Empty(stderr.String())
+}
+
+func TestRepositoryCommandsPreserveHTTPAndOutputContracts(t *testing.T) {
+	for _, status := range []int{http.StatusOK, http.StatusServiceUnavailable} {
+		for _, format := range []string{"json", "yaml", "jsonl"} {
+			t.Run(fmt.Sprintf("%d/%s", status, format), func(t *testing.T) {
+				assert := assert.New(t)
+				var requests []string
+				var requestsMu sync.Mutex
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					requestsMu.Lock()
+					requests = append(requests, r.Method+" "+r.URL.RequestURI())
+					requestsMu.Unlock()
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(status)
+					_, err := w.Write([]byte(`[{"name":"acme/widget","open_pulls":3}]`))
+					assert.NoError(err)
+				}))
+				t.Cleanup(server.Close)
+				var outputs, failures []string
+				for _, args := range [][]string{{"repos", "summaries"}, {"repo-summaries"}, {"repos"}} {
+					var stdout, stderr bytes.Buffer
+					cmd := newCommand(commandDeps{Stdout: &stdout, Stderr: &stderr})
+					cmd.SilenceErrors = true
+					cmd.SilenceUsage = true
+					cmd.SetArgs(append([]string{"--server", server.URL, "--output", format, "--timeout", "1m"}, args...))
+					err := cmd.Execute()
+					if status == http.StatusOK {
+						require.NoError(t, err)
+					} else {
+						require.Error(t, err)
+					}
+					outputs = append(outputs, stdout.String())
+					failures = append(failures, fmt.Sprint(err))
+					if args[0] == "repo-summaries" {
+						assert.Contains(stderr.String(), `deprecated, use "kenn-forge repos summaries" instead`)
+					} else {
+						assert.Empty(stderr.String())
+					}
+				}
+				requestsMu.Lock()
+				assert.Equal([]string{"GET /api/v1/repos/summary", "GET /api/v1/repos/summary", "GET /api/v1/repos"}, requests)
+				requestsMu.Unlock()
+				assert.NotEmpty(outputs[0])
+				if format == "jsonl" {
+					for _, output := range outputs[:2] {
+						assert.JSONEq(`{"name":"acme/widget","open_pulls":3}`, output)
+						assert.Len(strings.Split(strings.TrimSpace(output), "\n"), 1)
+					}
+				} else {
+					assert.Equal(outputs[0], outputs[1])
+				}
+				assert.Equal(failures[0], failures[1])
+				assert.NotContains(outputs[1], "deprecated")
+			})
+		}
+	}
+}
+
+func TestLegacyRepositorySummariesWarnsOnHelpAndInvalidInput(t *testing.T) {
+	for _, args := range [][]string{
+		{"repo-summaries", "--help"},
+		{"help", "repo-summaries"},
+		{"repo-summaries", "--unknown"},
+		{"repo-summaries", "unexpected"},
+		{"repo-summaries", "--output", "invalid"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			assert := assert.New(t)
+			var stdout, stderr bytes.Buffer
+			cmd := newCommand(commandDeps{Stdout: &stdout, Stderr: &stderr})
+			cmd.SilenceErrors = true
+			cmd.SilenceUsage = true
+			cmd.SetArgs(args)
+			err := cmd.Execute()
+			if args[0] == "help" || args[1] == "--help" {
+				require.NoError(t, err)
+				assert.Contains(stdout.String(), "Usage:")
+			} else {
+				require.Error(t, err)
+				assert.Empty(stdout.String())
+			}
+			assert.Equal(1, strings.Count(stderr.String(), "deprecated"))
+			assert.Contains(stderr.String(), "kenn-forge repos summaries")
+		})
+	}
+}
+
+func TestRepositorySummariesDiscovery(t *testing.T) {
+	for _, args := range [][]string{
+		{"--help"},
+		{"__complete", ""},
+		{"__complete", "repo-"},
+		{"repos", "--help"},
+		{"__complete", "repos", ""},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			assert := assert.New(t)
+			var stdout, stderr bytes.Buffer
+			cmd := newCommand(commandDeps{Stdout: &stdout, Stderr: &stderr})
+			cmd.SetArgs(args)
+			require.NoError(t, cmd.Execute())
+			assert.NotContains(stdout.String(), "repo-summaries")
+			assert.NotContains(stderr.String(), "deprecated")
+			if slices.Contains(args, "repos") {
+				assert.Contains(stdout.String(), "summaries")
+			}
+		})
+	}
 }
 
 func TestQuickstartFormatsStructuredOutput(t *testing.T) {
@@ -118,53 +250,6 @@ func TestQuickstartFormatsStructuredOutput(t *testing.T) {
 	require.Len(lines, 1)
 	assert.Contains(lines[0], `"api_base_url":"http://forge.test/api/v1"`)
 	assert.Contains(lines[0], `"jsonl"`)
-}
-
-func TestPullsCommandDelegatesToRequestWithAgentFriendlyDefaults(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	var got struct {
-		cfg      cliConfig
-		method   string
-		url      string
-		bodyArgs []string
-	}
-	var stdout bytes.Buffer
-	cmd := newCommand(commandDeps{
-		Stdout: &stdout,
-		Stderr: &bytes.Buffer{},
-		Request: func(_ context.Context, cfg cliConfig, method, requestURL string, bodyArgs []string) ([]byte, error) {
-			got.cfg = cfg
-			got.method = method
-			got.url = requestURL
-			got.bodyArgs = append([]string(nil), bodyArgs...)
-			return []byte(`[{"number":7,"title":"ready"}]`), nil
-		},
-	})
-	cmd.SetArgs([]string{
-		"--server", "http://forge.test",
-		"--output", "yaml",
-		"pulls",
-		"--state", "open",
-		"--limit", "5",
-		"--starred",
-	})
-
-	require.NoError(cmd.Execute())
-
-	assert.Equal("yaml", got.cfg.output)
-	assert.Equal(30*time.Second, got.cfg.timeout)
-	assert.Equal(http.MethodGet, got.method)
-	requestURL, err := url.Parse(got.url)
-	require.NoError(err)
-	assert.Equal("http://forge.test/api/v1/pulls", requestURL.Scheme+"://"+requestURL.Host+requestURL.Path)
-	values := requestURL.Query()
-	assert.Equal("open", values.Get("state"))
-	assert.Equal("5", values.Get("limit"))
-	assert.Equal("true", values.Get("starred"))
-	assert.Empty(got.bodyArgs)
-	assert.Contains(stdout.String(), "number: 7")
-	assert.NotContains(stdout.String(), "Content-Type")
 }
 
 func TestRawAPICommandBuildsForgeAPIURLAndBodyArgs(t *testing.T) {
@@ -418,6 +503,18 @@ func TestForgectlCommandsUseRealAPIAndSQLite(t *testing.T) {
 	assert.NotZero(jsonNumberField(t, issueLines[0]))
 	assert.NotZero(jsonNumberField(t, issueLines[1]))
 
+	for _, lines := range [][]string{pullLines, issueLines} {
+		for _, line := range lines {
+			var row map[string]any
+			require.NoError(json.Unmarshal([]byte(line), &row))
+			repo, ok := row["repo"].(map[string]any)
+			require.True(ok)
+			assert.Equal("github", repo["provider"])
+			assert.NotEmpty(row["title"])
+			assert.NotEmpty(row["url"])
+		}
+	}
+
 	versionOut := runForge(t, ts.URL, "api", "GET", "/version")
 	assert.Contains(versionOut, `"version"`)
 
@@ -427,7 +524,7 @@ func TestForgectlCommandsUseRealAPIAndSQLite(t *testing.T) {
 		"item_type: pr, provider: github, platform_host: github.com, owner: acme, name: widgets, number: 1",
 	)
 	assert.Empty(starOut)
-	starredOut := runForge(t, ts.URL, "--output", "jsonl", "pulls", "--starred")
+	starredOut := runForge(t, ts.URL, "--output", "jsonl", "pulls", "--starred", "--full")
 	starredLines := strings.Split(strings.TrimSpace(starredOut), "\n")
 	require.Len(starredLines, 1)
 	assert.InDelta(float64(1), jsonNumberField(t, starredLines[0]), 0)
@@ -438,7 +535,8 @@ func TestForgectlCommandsUseRealAPIAndSQLite(t *testing.T) {
 	assert.Contains(apiListOut, `"path":"/pulls"`)
 
 	syncOut := runForge(t, ts.URL, "sync")
-	assert.Empty(syncOut)
+	assert.Contains(syncOut, `"instance_id"`)
+	assert.Contains(syncOut, `"generation"`)
 }
 
 func setupForgectlE2E(t *testing.T) *httptest.Server {
@@ -515,7 +613,7 @@ func TestAPIRequesterFetchesCompleteJSON(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	body, err := makeAPIRequest(context.Background(), cliConfig{timeout: 30 * time.Second}, http.MethodGet, server.URL+"/api/v1/repos", nil)
+	body, err := makeAPIRequest(t.Context(), cliConfig{timeout: 30 * time.Second}, http.MethodGet, server.URL+"/api/v1/repos", nil)
 
 	require.NoError(err)
 	assert.JSONEq(fmt.Sprintf(`[{"name":%q}]`, longTitle), string(body))
@@ -532,7 +630,7 @@ func TestAPIRequesterSetsJSONContentTypeForMutations(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	body, err := makeAPIRequest(context.Background(), cliConfig{timeout: 30 * time.Second}, http.MethodPost, server.URL+"/api/v1/sync", nil)
+	body, err := makeAPIRequest(t.Context(), cliConfig{timeout: 30 * time.Second}, http.MethodPost, server.URL+"/api/v1/sync", nil)
 
 	require.NoError(err)
 	assert.Empty(body)
@@ -552,7 +650,7 @@ func TestAPIRequesterEncodesShorthandBodyArgs(t *testing.T) {
 	t.Cleanup(server.Close)
 
 	body, err := makeAPIRequest(
-		context.Background(),
+		t.Context(),
 		cliConfig{timeout: 30 * time.Second},
 		http.MethodPost,
 		server.URL+"/api/v1/pulls/gh/acme/widget/7/comments",
@@ -574,7 +672,7 @@ func TestAPIRequesterReturnsErrorResponseBody(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	body, err := makeAPIRequest(context.Background(), cliConfig{timeout: 30 * time.Second}, http.MethodGet, server.URL+"/api/v1/missing", nil)
+	body, err := makeAPIRequest(t.Context(), cliConfig{timeout: 30 * time.Second}, http.MethodGet, server.URL+"/api/v1/missing", nil)
 
 	require.Error(err)
 	assert.Contains(err.Error(), "404 Not Found")
@@ -609,4 +707,125 @@ func TestWriteResponseFormatsJSONLines(t *testing.T) {
 	require.NoError(writeResponse(&objectOut, "jsonl", []byte(`{"version":"dev"}`)))
 	assert.JSONEq(`{"version":"dev"}`, strings.TrimSpace(objectOut.String()))
 	assert.NotContains(objectOut.String(), "\n\n")
+}
+
+func TestPullsAndIssuesPrintSummariesWithLimitHint(t *testing.T) {
+	for _, resource := range []string{"pulls", "issues"} {
+		t.Run(resource, func(t *testing.T) {
+			noun := "issues"
+			if resource == "pulls" {
+				noun = "pull requests"
+			}
+			for _, tc := range []struct {
+				name  string
+				args  []string
+				limit string
+				count int
+				hint  string
+			}{
+				{name: "default", limit: "51", count: 50, hint: "50"},
+				{name: "offset", args: []string{"--offset", "50"}, limit: "51", count: 10},
+				{name: "negative offset", args: []string{"--limit", "1", "--offset", "-1"}, limit: "2", count: 1, hint: "1"},
+				{name: "limit", args: []string{"--limit", "5", "--offset", "10", "--output", "yaml", "--state", "open", "--starred"}, limit: "6", count: 5, hint: "15"},
+				{name: "unlimited", args: []string{"--limit", "0"}, limit: "0", count: 60},
+				{name: "full", args: []string{"--full"}, limit: "51", count: 50, hint: "50"},
+				{name: "full offset", args: []string{"--full", "--offset", "50"}, limit: "51", count: 10},
+				{name: "empty", args: []string{"--offset", "60"}, limit: "51"},
+			} {
+				if resource == "issues" && tc.name != "default" {
+					continue
+				}
+				t.Run(tc.name, func(t *testing.T) {
+					assert := assert.New(t)
+					var stdout, stderr bytes.Buffer
+					var response []byte
+					cmd := newCommand(commandDeps{
+						Stdout: &stdout, Stderr: &stderr,
+						Request: func(_ context.Context, cfg cliConfig, method, requestURL string, bodyArgs []string) ([]byte, error) {
+							u, err := url.Parse(requestURL)
+							require.NoError(t, err)
+							assert.Equal(http.MethodGet, method)
+							assert.Equal("/api/v1/"+resource, u.Path)
+							assert.Equal(tc.limit, u.Query().Get("limit"))
+							assert.Empty(bodyArgs)
+							if tc.name == "limit" {
+								assert.Equal("yaml", cfg.output)
+								assert.Equal("open", u.Query().Get("state"))
+								assert.Equal("true", u.Query().Get("starred"))
+								assert.Equal("10", u.Query().Get("offset"))
+							}
+							assert.False(u.Query().Has("full"))
+							offset, _ := strconv.Atoi(u.Query().Get("offset"))
+							offset = max(offset, 0)
+							limit, _ := strconv.Atoi(u.Query().Get("limit"))
+							end := 60
+							if limit > 0 {
+								end = min(end, offset+limit)
+							}
+							rows := make([]map[string]any, 0)
+							for i := offset; i < end; i++ {
+								row := map[string]any{
+									"Number": i + 1, "Title": "A compact fixture title", "Author": "user-a", "State": "open",
+									"LastActivityAt": "2026-11-06T12:00:00Z", "URL": "https://example.org/acme/widgets/pull/1",
+									"Body": strings.Repeat("x", 5000),
+									"repo": map[string]any{"provider": "github", "platform_host": "github.com", "owner": "acme", "name": "widgets"},
+								}
+								if resource == "pulls" {
+									row["IsDraft"] = true
+									row["CIStatus"] = "success"
+									row["ReviewDecision"] = "approved"
+									row["CIChecksJSON"] = "[{\"name\":\"build\"}]"
+								}
+								rows = append(rows, row)
+							}
+							response, err = json.Marshal(rows)
+							require.NoError(t, err)
+							return response, nil
+						},
+					})
+					cmd.SetArgs(append([]string{"--server", "http://forge.test", resource}, tc.args...))
+					require.NoError(t, cmd.Execute())
+					if tc.hint != "" {
+						assert.Equal("Hint: more "+noun+" match; use --offset "+tc.hint+" or raise --limit\n", stderr.String())
+					} else {
+						assert.Empty(stderr.String())
+					}
+
+					var rows []map[string]any
+					if tc.name == "limit" {
+						require.NoError(t, yaml.Unmarshal(stdout.Bytes(), &rows))
+					} else {
+						require.NoError(t, json.Unmarshal(stdout.Bytes(), &rows))
+					}
+					require.Len(t, rows, tc.count)
+					if strings.HasPrefix(tc.name, "full") {
+						for _, row := range rows {
+							assert.Len(row["Body"], 5000)
+							assert.Equal("[{\"name\":\"build\"}]", row["CIChecksJSON"])
+						}
+						if tc.name == "full offset" {
+							assert.Equal(string(response), stdout.String())
+						}
+						return
+					}
+					if tc.name == "default" {
+						assert.Less(stdout.Len(), 25000)
+					}
+					if tc.name == "empty" {
+						assert.Equal("[]\n", stdout.String())
+					}
+					for _, row := range rows {
+						expected := []string{"number", "repo", "title", "author", "state", "last_activity_at", "url"}
+						if resource == "pulls" {
+							expected = append(expected, "is_draft", "ci_status", "review_decision")
+						}
+						assert.ElementsMatch(expected, slices.Collect(maps.Keys(row)))
+						assert.Equal("A compact fixture title", row["title"])
+						assert.Equal("2026-11-06T12:00:00Z", row["last_activity_at"])
+						assert.Equal("github", row["repo"].(map[string]any)["provider"])
+					}
+				})
+			}
+		})
+	}
 }

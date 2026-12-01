@@ -6,6 +6,7 @@ import { makeTestAppRuntime } from "../../testing/effect-layers.js";
 import { getTopFrame, resetModalStack } from "../../stores/keyboard/modal-stack.svelte.js";
 import { isNewWorkspaceDialogOpen, resetNewWorkspaceDialogState } from "../../stores/new-workspace.svelte.js";
 import * as workspaceHost from "../../stores/workspace-host.svelte.js";
+import { getFlashes } from "../../stores/flash.svelte.js";
 import MobileWorkspaceList from "./MobileWorkspaceListTestHarness.svelte";
 
 const mockGet = vi.fn();
@@ -88,6 +89,27 @@ describe("MobileWorkspaceList", () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    ["private", true, 1],
+    ["public", false, 0],
+    ["unknown", undefined, 0],
+  ])("marks a %s repository only when the provider reported it private", async (_label, reported, locks) => {
+    mockGet.mockImplementation((path: string) => {
+      if (path === "/snapshot") {
+        const workspace = {
+          ...fixture,
+          repo: { ...fixture.repo, ...(reported === undefined ? {} : { private: reported }) },
+        };
+        return Promise.resolve({ data: { hosts: [], workspaces: [workspace] } });
+      }
+      return Promise.resolve({ data: {} });
+    });
+    render(MobileWorkspaceList, { props: { onOpen: vi.fn(), onOpenItem: vi.fn() } });
+    await screen.findByText("Build mobile workspaces");
+
+    expect(screen.queryAllByRole("img", { name: "Private repository" })).toHaveLength(locks);
+  });
+
   it("filters rows and opens the selected workspace", async () => {
     const onOpen = vi.fn();
     render(MobileWorkspaceList, { props: { onOpen, onOpenItem: vi.fn() } });
@@ -103,6 +125,37 @@ describe("MobileWorkspaceList", () => {
     });
     await fireEvent.click(screen.getByRole("button", { name: "Open workspace Build mobile workspaces" }));
     expect(onOpen).toHaveBeenCalledWith("ws-1", undefined);
+  });
+
+  it("filters workspace rows by author and clears the selection", async () => {
+    mockGet.mockResolvedValue({
+      data: {
+        hosts: [],
+        workspaces: [
+          { ...fixture, item_author: "alice" },
+          { ...fixture, id: "ws-2", item_number: 43, item_author: "bob", mr_title: "Repair widget" },
+        ],
+      },
+    });
+    render(MobileWorkspaceList, { props: { onOpen: vi.fn(), onOpenItem: vi.fn() } });
+    await screen.findByText("Repair widget");
+    await fireEvent.click(screen.getByRole("button", { name: "Workspace filters" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Filter authors: Anyone" }));
+    await fireEvent.mouseDown(screen.getByRole("option", { name: "alice" }));
+    expect(screen.queryByText("Repair widget")).toBeNull();
+    expect(screen.getByText("Build mobile workspaces")).toBeTruthy();
+    mockGet.mockResolvedValue({
+      data: {
+        hosts: [],
+        workspaces: [{ ...fixture, id: "ws-2", item_number: 43, item_author: "bob", mr_title: "Repair widget" }],
+      },
+    });
+    await waitFor(() => expect(workspaceEventListener).not.toBeNull());
+    workspaceEventListener?.(new MessageEvent("workspace_status"));
+    await screen.findByText("No matching workspaces");
+    await fireEvent.click(screen.getByRole("button", { name: "Filter authors: alice" }));
+    await fireEvent.mouseDown(screen.getByRole("option", { name: "Anyone" }));
+    expect(screen.getByText("Repair widget")).toBeTruthy();
   });
 
   it("shows a pending merge only on workspaces linked to the verified repository", async () => {
@@ -382,8 +435,8 @@ describe("MobileWorkspaceList", () => {
     render(MobileWorkspaceList, { props: { onOpen: vi.fn(), onOpenItem: vi.fn() } });
     await screen.findByText("Build mobile workspaces");
 
-    await fireEvent.click(screen.getByRole("button", { name: "View workspace options" }));
-    expect(screen.getByRole("dialog", { name: "View workspace options" })).toBeTruthy();
+    await fireEvent.click(screen.getByRole("button", { name: "Workspace filters" }));
+    expect(screen.getByRole("dialog", { name: "Workspace filters" })).toBeTruthy();
     expect(getTopFrame()?.frameId).toBe("mobile-workspace-view-options");
     expect(screen.getByRole("radio", { name: /^Terminal activity/ })).toBeTruthy();
 
@@ -524,6 +577,78 @@ describe("MobileWorkspaceList", () => {
         signal: expect.any(AbortSignal),
       });
     });
+  });
+
+  it("starts another delete while one runs and keeps the running row busy", async () => {
+    const second = {
+      ...fixture,
+      id: "ws-2",
+      mr_title: "Second workspace",
+      item_number: 43,
+      worktree_path: "/tmp/ws-2",
+    };
+    mockGet.mockResolvedValue({ data: { hosts: [], workspaces: [fixture, second] } });
+    const pending = new Map<string, (result: unknown) => void>();
+    mockDelete.mockImplementation(
+      (_path: string, options: { params: { path: { id: string } } }) =>
+        new Promise((resolve) => pending.set(options.params.path.id, resolve)),
+    );
+    render(MobileWorkspaceList, { props: { onOpen: vi.fn(), onOpenItem: vi.fn() } });
+    await screen.findByText("Second workspace");
+    const openActions = async (title: string) => {
+      await fireEvent.click(screen.getByRole("button", { name: `Workspace actions for ${title}` }));
+      return screen.findByRole("dialog", { name: "Workspace actions" });
+    };
+    const rowOf = (title: string) => screen.getByText(title).closest<HTMLElement>(".mobile-workspace-row")!;
+
+    await fireEvent.click(
+      within(await openActions("Build mobile workspaces")).getByRole("button", { name: "Delete workspace…" }),
+    );
+    await fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "Delete workspace?" })).getByRole("button", {
+        name: "Delete workspace",
+      }),
+    );
+    await waitFor(() => expect([...pending.keys()]).toEqual(["ws-1"]));
+    expect(screen.queryByRole("dialog", { name: "Delete workspace?" })).toBeNull();
+    expect(within(rowOf("Build mobile workspaces")).getByLabelText("Deleting workspace")).toBeTruthy();
+
+    // The deleting row refuses a second action on itself.
+    const busyActions = await openActions("Build mobile workspaces");
+    expect(within(busyActions).getByRole("button", { name: "Delete workspace…" }).hasAttribute("disabled")).toBe(true);
+    expect(within(busyActions).getByRole("button", { name: "Refresh workspace" }).hasAttribute("disabled")).toBe(true);
+    await fireEvent.click(within(busyActions).getByRole("button", { name: "Close workspace actions" }));
+
+    await fireEvent.click(
+      within(await openActions("Second workspace")).getByRole("button", { name: "Delete workspace…" }),
+    );
+    const secondConfirmation = await screen.findByRole("dialog", { name: "Delete workspace?" });
+    expect(secondConfirmation.textContent).toContain('Delete workspace "Second workspace"?');
+
+    // A dirty refusal for the first row must not replace the open confirmation for the second.
+    pending.get("ws-1")!({
+      error: {
+        type: "about:blank",
+        title: "Conflict",
+        status: 409,
+        detail: "worktree has uncommitted changes",
+        code: "worktreeDirty",
+      },
+      response: new Response(null, { status: 409 }),
+    });
+    await waitFor(() => {
+      expect(getFlashes().map((flash) => flash.message)).toContainEqual(
+        expect.stringContaining("Build mobile workspaces:"),
+      );
+    });
+    expect(screen.queryByRole("dialog", { name: "Force delete workspace?" })).toBeNull();
+    expect(within(rowOf("Build mobile workspaces")).queryByLabelText("Deleting workspace")).toBeNull();
+
+    await fireEvent.click(within(secondConfirmation).getByRole("button", { name: "Delete workspace" }));
+    await waitFor(() => expect([...pending.keys()]).toEqual(["ws-1", "ws-2"]));
+    pending.get("ws-2")!({ response: new Response(null, { status: 204 }) });
+    await waitFor(() => expect(screen.queryByText("Second workspace")).toBeNull());
+    expect(screen.getByText("Build mobile workspaces")).toBeTruthy();
   });
 
   it("offers explicit force-delete recovery for a failed Fleet deletion", async () => {

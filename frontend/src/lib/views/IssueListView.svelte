@@ -1,7 +1,8 @@
 <script lang="ts">
+  import { getCommentNavigation } from "../stores/router.svelte.js";
   import type { Snippet } from "svelte";
   import { getSidebar, getStores } from "../context.js";
-  import { CollapsibleSidebar } from "@kenn-io/kit-ui";
+  import SidebarLayout from "../components/shared/SidebarLayout.svelte";
   import IssueList
     from "../components/sidebar/IssueList.svelte";
   import IssueDetail
@@ -32,7 +33,7 @@
     autoSyncDetail?: IssueDetailSyncMode;
     hideStaleDetailWhileLoading?: boolean;
     onSidebarResize?: (width: number) => void;
-    onOpenWorkspace?: ((workspaceId: string) => void) | undefined;
+    onOpenWorkspace?: ((workspaceId: string, hostKey?: string) => void) | undefined;
     onViewWorkspaces?: (() => void) | undefined;
     inlineWorkspace?: InlineWorkspaceController | null;
     /**
@@ -70,6 +71,9 @@
     routeSelection ? { ...routeSelection, repositoryKey: selectedRepositoryKey } : null,
   );
 
+  const commentNavigation = $derived(
+    selectedIssue ? getCommentNavigation({ ...selectedIssue, itemType: "issue" }) : null,
+  );
   function refreshSelectedDetail(): void {
     if (selectedIssue === null) return;
     const ref = selectedIssue;
@@ -141,7 +145,7 @@
   ]);
 </script>
 
-<CollapsibleSidebar
+<SidebarLayout
   isCollapsed={isSidebarCollapsed}
   {hideSidebar}
   {sidebarWidth}
@@ -151,8 +155,8 @@
   onExpand={toggleSidebar}
   mainEmpty={selectedIssue === null}
 >
-  {#snippet sidebar()}
-    <IssueList {sidebarWidth} />
+  {#snippet sidebar(width: number)}
+    <IssueList sidebarWidth={width} />
   {/snippet}
 
   {#if selectedIssue !== null}
@@ -174,6 +178,8 @@
         />
       {:else if paneLayout !== null}
       <DetailPaneLayout
+        routeTabKey={commentNavigation ? "conversation" : undefined}
+        routeNavigation={commentNavigation}
         layout={paneLayout}
         tabs={paneTabs}
         tablistLabel="Issue detail panes"
@@ -184,6 +190,7 @@
         {#snippet renderPane(tabKey, visible, _inputActive)}
           {#if tabKey === "conversation"}
             <IssueDetail
+              {visible}
               owner={selectedIssue.owner}
               name={selectedIssue.name}
               number={selectedIssue.number}
@@ -240,7 +247,7 @@
       <p class="placeholder-hint">j/k to navigate</p>
     </div>
   {/if}
-</CollapsibleSidebar>
+</SidebarLayout>
 
 <!-- Only the leaf actually holding the workspace or one of its promoted sessions:
      the controls act on that workspace, so offering them from a leaf of unrelated

@@ -14,16 +14,28 @@ import (
 // check runs + one workflow-run read).
 const PRDetailWorstCase = 10
 
+// githubBlockingCheckReads is what GitHub's CI read adds to a PR detail fetch:
+// branch rules, branch protection, and all workflow runs at the head.
+const githubBlockingCheckReads = 3
+
 // IssueDetailWorstCase is the maximum API calls an issue
 // detail fetch can make (detail + comments).
 const IssueDetailWorstCase = 2
 
 const wireAttemptsPerRequest = 2
 
+const (
+	minOptionalPaceLead = 5 * time.Minute
+	maxOptionalPaceLead = 30 * time.Minute
+)
+
 func detailWorstCaseAttemptCost(kind platform.Kind, itemType QueueItemType) int {
 	logicalRequests := IssueDetailWorstCase
 	if itemType == QueueItemPR {
 		logicalRequests = PRDetailWorstCase
+		if kind == platform.KindGitHub {
+			logicalRequests += githubBlockingCheckReads
+		}
 	} else if kind != platform.KindGitHub {
 		logicalRequests++ // provider-native reference or timeline read
 	}
@@ -50,12 +62,13 @@ type SyncBudget struct {
 	// beyond limit-reserve so it can never starve discovery within the
 	// configured ceiling. Zero unless constructed with
 	// NewSyncBudgetWithEssentialReserve.
-	reserve      int
-	spent        int
-	archiveSpent int
-	windowStart  time.Time
-	window       BudgetWindow
-	now          func() time.Time
+	reserve     int
+	spent       int
+	spentByKind [numSyncSpendKinds]int
+	windowStart time.Time
+	paceLead    time.Duration
+	window      BudgetWindow
+	now         func() time.Time
 
 	// essentialReserve records that reserve tracks limit, so SetLimit resizes
 	// it with the ceiling.
@@ -72,6 +85,7 @@ func NewSyncBudget(limit int) *SyncBudget {
 	return &SyncBudget{
 		limit:       limit,
 		windowStart: time.Now().UTC(),
+		paceLead:    minOptionalPaceLead,
 		now:         time.Now,
 	}
 }
@@ -130,6 +144,7 @@ func (b *SyncBudget) TrySpendEssential(n int) (BudgetWindow, bool) {
 		return 0, false
 	}
 	b.spent += n
+	b.spentByKind[SyncSpendDiscovery] += n
 	return b.window, true
 }
 
@@ -147,9 +162,27 @@ func (b *SyncBudget) rollLocked() {
 		return
 	}
 	b.spent = 0
-	b.archiveSpent = 0
+	b.spentByKind = [numSyncSpendKinds]int{}
 	b.windowStart = now
 	b.window++
+}
+
+func (b *SyncBudget) setPaceLead(d time.Duration) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.paceLead = min(max(d, minOptionalPaceLead), maxOptionalPaceLead)
+}
+
+// CanSpendPaced admits watched refreshes and detail fetches ahead of an even hourly pace.
+// Only their own spend counts toward pacing; total spend still enforces the optional ceiling.
+func (b *SyncBudget) CanSpendPaced(n int) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.rollLocked()
+	elapsed := b.now().UTC().Sub(b.windowStart)
+	fraction := min(1, float64(elapsed+b.paceLead)/float64(time.Hour))
+	return b.spent+n <= b.optionalLimitLocked() &&
+		b.spentByKind[SyncSpendWatchedPRRefresh]+b.spentByKind[SyncSpendDetail]+n <= int(float64(b.optionalLimitLocked())*fraction)
 }
 
 func (b *SyncBudget) CanSpend(n int) bool {
@@ -160,8 +193,7 @@ func (b *SyncBudget) CanSpend(n int) bool {
 }
 
 // TrySpend atomically checks and increments the budget. It reports whether the
-// spend succeeded and, when it did, the window the reservation belongs to. Pass
-// that window to Refund so a late refund cannot cross a rollover.
+// spend succeeded and, when it did, the window the reservation belongs to.
 func (b *SyncBudget) TrySpend(n int) (BudgetWindow, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -170,23 +202,27 @@ func (b *SyncBudget) TrySpend(n int) (BudgetWindow, bool) {
 		return 0, false
 	}
 	b.spent += n
+	b.spentByKind[SyncSpendDetail] += n
 	return b.window, true
 }
 
 // trySpendForTransport reserves one wire attempt and returns the reset of the
 // window examined by that reservation. Keeping the reset snapshot under the
 // same lock as the refusal prevents a rollover between those two observations
-// from assigning an exhausted request to the next window.
+// from assigning an exhausted request to the next window. liveFloor is the
+// optional budget an archive attempt leaves to live work; live attempts pass
+// zero.
 func (b *SyncBudget) trySpendForTransport(
 	n int,
-	archive bool,
+	kind SyncSpendKind,
 	essential bool,
+	liveFloor int,
 ) (BudgetWindow, bool, time.Time) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.rollLocked()
 	resetAt := b.windowStart.Add(time.Hour)
-	limit := b.optionalLimitLocked()
+	limit := b.optionalLimitLocked() - max(liveFloor, 0)
 	if essential {
 		limit = b.limit
 	}
@@ -194,9 +230,7 @@ func (b *SyncBudget) trySpendForTransport(
 		return 0, false, resetAt
 	}
 	b.spent += n
-	if archive {
-		b.archiveSpent += n
-	}
+	b.spentByKind[kind] += n
 	return b.window, true, resetAt
 }
 
@@ -204,22 +238,11 @@ func (b *SyncBudget) Spend(n int) {
 	b.TrySpend(n)
 }
 
-// Refund returns n calls back to the budget. A refund for an elapsed window is
-// dropped: the roll already cleared that spend.
-func (b *SyncBudget) Refund(window BudgetWindow, n int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if window != b.window {
-		return
-	}
-	b.spent = max(b.spent-n, 0)
-}
-
 func (b *SyncBudget) Reset() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.spent = 0
-	b.archiveSpent = 0
+	b.spentByKind = [numSyncSpendKinds]int{}
 	b.windowStart = b.now().UTC()
 	b.window++
 }
@@ -304,25 +327,15 @@ func (b *SyncBudget) TrySpendArchive(n int) (BudgetWindow, bool) {
 		return 0, false
 	}
 	b.spent += n
-	b.archiveSpent += n
+	b.spentByKind[SyncSpendArchive] += n
 	return b.window, true
-}
-
-func (b *SyncBudget) RefundArchive(window BudgetWindow, n int) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if window != b.window {
-		return
-	}
-	b.spent = max(b.spent-n, 0)
-	b.archiveSpent = max(b.archiveSpent-n, 0)
 }
 
 func (b *SyncBudget) ArchiveSpent() int {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.rollLocked()
-	return b.archiveSpent
+	return b.spentByKind[SyncSpendArchive]
 }
 
 func (b *SyncBudget) archiveSpendCeiling(now time.Time, resetAt *time.Time, liveFloor int) int {
@@ -339,7 +352,7 @@ func (b *SyncBudget) archiveSpendCeiling(now time.Time, resetAt *time.Time, live
 }
 
 func (b *SyncBudget) archiveSpendAvailable(now time.Time, resetAt *time.Time, liveFloor int) int {
-	ceilingRemaining := b.archiveSpendCeiling(now, resetAt, liveFloor) - b.archiveSpent
+	ceilingRemaining := b.archiveSpendCeiling(now, resetAt, liveFloor) - b.spentByKind[SyncSpendArchive]
 	liveRemaining := b.optionalLimitLocked() - max(liveFloor, 0) - b.spent
 	return max(min(ceilingRemaining, liveRemaining), 0)
 }

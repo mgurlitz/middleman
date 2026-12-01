@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"go.kenn.io/forge/internal/cli/ctl"
 	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/forge/internal/daemonclient"
 )
@@ -74,7 +75,7 @@ func newAPIVerbCommand(
 				}
 				return controlRequest(cmd.Context(), args[0], args[1], nil, args[2:])
 			}
-			return runAPIVerb(args[0], args[1], opts, stdout, stdin)
+			return runAPIVerb(cmd.Context(), args[0], args[1], opts, stdout, stdin)
 		},
 	}
 	cmd.SetFlagErrorFunc(func(cmd *cobra.Command, err error) error {
@@ -113,14 +114,14 @@ func useControlAPIMode(cmd *cobra.Command, args []string) bool {
 	return flags.Changed("server") || flags.Changed("output") || flags.Changed("timeout")
 }
 
-func runAPIVerb(method, requestPath string, opts apiVerbOptions, stdout io.Writer, stdin io.Reader) error {
+func runAPIVerb(ctx context.Context, method, requestPath string, opts apiVerbOptions, stdout io.Writer, stdin io.Reader) error {
 	method = strings.ToUpper(method)
-	path := requestPath
-	if !strings.HasPrefix(path, "/") {
-		path = "/" + path
+	daemon, err := daemonclient.Discover(opts.configPath, opts.timeout)
+	if err != nil {
+		return &apiVerbError{apiVerbExitNoRequest, err}
 	}
 
-	daemon, err := daemonclient.Discover(opts.configPath, opts.timeout)
+	requestURL, err := ctl.APIURL(daemon.BaseURL, requestPath, nil)
 	if err != nil {
 		return &apiVerbError{apiVerbExitNoRequest, err}
 	}
@@ -133,14 +134,12 @@ func runAPIVerb(method, requestPath string, opts apiVerbOptions, stdout io.Write
 		body = strings.NewReader(opts.data)
 	}
 
-	url := daemon.BaseURL + path
-	ctx := context.Background()
 	if opts.timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, opts.timeout)
 		defer cancel()
 	}
-	req, err := http.NewRequestWithContext(ctx, method, url, body)
+	req, err := http.NewRequestWithContext(ctx, method, requestURL, body)
 	if err != nil {
 		return &apiVerbError{
 			apiVerbExitNoRequest,
@@ -179,7 +178,7 @@ func runAPIVerb(method, requestPath string, opts apiVerbOptions, stdout io.Write
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &apiVerbError{apiVerbExitHTTPError, fmt.Errorf(
-			"%s %s returned %s", method, path, resp.Status,
+			"%s %s returned %s", method, requestPath, resp.Status,
 		)}
 	}
 	return nil

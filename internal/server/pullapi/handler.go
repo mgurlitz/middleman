@@ -14,6 +14,7 @@ import (
 	"go.kenn.io/forge/internal/gitclone"
 	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/providerplane"
+	"go.kenn.io/forge/internal/semantic"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 )
@@ -42,6 +43,9 @@ type Deps struct {
 	ViewerLogins           func(context.Context, []db.RepoFilter) ([]db.RepoViewerLogin, error)
 	ProviderSource         ProviderSource
 	ProviderWriteGate      *providerplane.ProviderWriteGate
+	// Semantic is the provider owner's embedding index; nil disables
+	// semantic list ranking on this node.
+	Semantic *semantic.Indexer
 
 	FleetSelfKey                  func(string) string
 	FilterRepos                   func([]db.Repo) []db.Repo
@@ -50,9 +54,10 @@ type Deps struct {
 		context.Context, db.Repo, db.MergeRequest,
 	) httpapi.RepoOperations
 	EnqueueDetailSyncOrRerun func(
-		string, []any, func(context.Context) error,
+		string, []any, db.Repo, int, func(context.Context) error, func(context.Context),
 	) bool
 	Broadcast                         func(Event) uint64
+	BroadcastPRDetailRefreshed        func(context.Context, int64, int)
 	MarkClosedLinkedNotificationsDone func(context.Context)
 }
 
@@ -67,6 +72,7 @@ type Handler struct {
 	viewerLogins           func(context.Context, []db.RepoFilter) ([]db.RepoViewerLogin, error)
 	providerSource         ProviderSource
 	providerWriteGate      *providerplane.ProviderWriteGate
+	semantic               *semantic.Indexer
 
 	fleetSelfKey                  func(string) string
 	filterRepos                   func([]db.Repo) []db.Repo
@@ -75,9 +81,10 @@ type Handler struct {
 		context.Context, db.Repo, db.MergeRequest,
 	) httpapi.RepoOperations
 	enqueueDetailSyncRerun func(
-		string, []any, func(context.Context) error,
+		string, []any, db.Repo, int, func(context.Context) error, func(context.Context),
 	) bool
 	broadcast               func(Event) uint64
+	prDetailRefreshed       func(context.Context, int64, int)
 	markClosedNotifications func(context.Context)
 
 	configMu sync.RWMutex
@@ -92,7 +99,14 @@ type Handler struct {
 
 	deferredMergeMu       sync.Mutex
 	deferredMergeInFlight map[string]*deferredMergeHandle
+	mergeLocks            httpapi.KeyedLocks
 	deferredMergeMaxWait  time.Duration
+
+	mergeWorkspaceCleanupWake chan struct{}
+
+	hotViewMu       sync.Mutex
+	hotViewPending  map[int64]time.Time
+	hotViewFlushing bool
 }
 
 func New(deps Deps) *Handler {
@@ -116,17 +130,20 @@ func New(deps Deps) *Handler {
 		viewerLogins:                  deps.ViewerLogins,
 		providerSource:                deps.ProviderSource,
 		providerWriteGate:             deps.ProviderWriteGate,
+		semantic:                      deps.Semantic,
 		fleetSelfKey:                  deps.FleetSelfKey,
 		filterRepos:                   deps.FilterRepos,
 		repoOperations:                deps.RepoOperations,
 		repoOperationsForMergeRequest: deps.RepoOperationsForMergeRequest,
 		enqueueDetailSyncRerun:        deps.EnqueueDetailSyncOrRerun,
 		broadcast:                     deps.Broadcast,
+		prDetailRefreshed:             deps.BroadcastPRDetailRefreshed,
 		markClosedNotifications:       deps.MarkClosedLinkedNotificationsDone,
 		config:                        deps.Config,
 		bgCtx:                         bgCtx,
 		bgCancel:                      bgCancel,
 		shutdownDone:                  make(chan struct{}),
+		mergeWorkspaceCleanupWake:     make(chan struct{}, 1),
 		deferredMergeInFlight:         make(map[string]*deferredMergeHandle),
 		deferredMergeMaxWait:          maxWait,
 	}
@@ -141,12 +158,14 @@ func (s *Handler) markClosedLinkedNotificationsDone(ctx context.Context) {
 func (s *Handler) enqueueDetailSyncOrRerun(
 	key string,
 	attrs []any,
+	repo db.Repo, number int,
 	fn func(context.Context) error,
+	after func(context.Context),
 ) bool {
 	if s.enqueueDetailSyncRerun == nil {
 		return false
 	}
-	return s.enqueueDetailSyncRerun(key, attrs, fn)
+	return s.enqueueDetailSyncRerun(key, attrs, repo, number, fn, after)
 }
 
 func (s *Handler) publish(event Event) uint64 {
@@ -154,6 +173,12 @@ func (s *Handler) publish(event Event) uint64 {
 		return 0
 	}
 	return s.broadcast(event)
+}
+
+func (s *Handler) broadcastPRDetailRefreshed(ctx context.Context, repoID int64, number int) {
+	if s.prDetailRefreshed != nil {
+		s.prDetailRefreshed(ctx, repoID, number)
+	}
 }
 
 func (s *Handler) selfFleetKey(hostKey string) string {
@@ -226,6 +251,8 @@ func (s *Handler) Shutdown(ctx context.Context) error {
 }
 
 func (s *Handler) Register(api huma.API) {
+	huma.Post(api, "/federation/provider/pulls/query", s.getPulls,
+		httpapi.DocumentOperation("federation-get-pulls", "Read cached pull details for a Forge spoke", "Fleet"))
 	huma.Post(api, "/gh/query", s.ghShim, httpapi.DocumentOperation("query-gh", "Query GitHub CLI cached data", "Pull Requests"))
 	pullRepoPath := "/pulls/{provider}/{owner}/{name}"
 	hostPullRepoPath := "/host/{platform_host}/pulls/{provider}/{owner}/{name}"
@@ -270,8 +297,6 @@ func (s *Handler) Register(api huma.API) {
 }
 
 func registerPullMutationRoutes(api huma.API, pullPath, hostPullPath string, s *Handler) {
-	register(api, "set-kanban-state", http.MethodPut, pullPath+"/state", "Set pull request kanban state", s.setKanbanState)
-	register(api, "set-kanban-state-on-host", http.MethodPut, hostPullPath+"/state", "Set pull request kanban state", s.setKanbanStateOnHost)
 	register(api, "edit-pr-content", http.MethodPatch, pullPath, "Edit pull request content", s.editPRContent)
 	register(api, "edit-pr-content-on-host", http.MethodPatch, hostPullPath, "Edit pull request content", s.editPRContentOnHost)
 	register(api, "post-pr-comment", http.MethodPost, pullPath+"/comments", "Post pull request comment", s.postComment)
@@ -288,6 +313,10 @@ func registerPullMutationRoutes(api huma.API, pullPath, hostPullPath string, s *
 	register(api, "set-pr-labels-on-host", http.MethodPut, hostPullPath+"/labels", "Set pull request labels", s.setPullLabelsOnHost)
 	register(api, "set-pr-assignees", http.MethodPut, pullPath+"/assignees", "Set pull request assignees", s.setPullAssignees)
 	register(api, "set-pr-assignees-on-host", http.MethodPut, hostPullPath+"/assignees", "Set pull request assignees", s.setPullAssigneesOnHost)
+	register(api, "update-pr-labels", http.MethodPatch, pullPath+"/labels", "Add and remove pull request labels", s.updatePullLabels)
+	register(api, "update-pr-labels-on-host", http.MethodPatch, hostPullPath+"/labels", "Add and remove pull request labels", s.updatePullLabelsOnHost)
+	register(api, "update-pr-assignees", http.MethodPatch, pullPath+"/assignees", "Add and remove pull request assignees", s.updatePullAssignees)
+	register(api, "update-pr-assignees-on-host", http.MethodPatch, hostPullPath+"/assignees", "Add and remove pull request assignees", s.updatePullAssigneesOnHost)
 	register(api, "get-pr-reviewer-accounts", http.MethodGet, pullPath+"/reviewer-accounts", "List pull request reviewer accounts", s.getReviewerAccounts)
 	register(api, "get-pr-reviewer-accounts-on-host", http.MethodGet, hostPullPath+"/reviewer-accounts", "List pull request reviewer accounts", s.getReviewerAccountsOnHost)
 	register(api, "set-pr-reviewers", http.MethodPut, pullPath+"/reviewers", "Set pull request reviewers", s.setPullReviewers)
@@ -298,12 +327,18 @@ func registerPullMutationRoutes(api huma.API, pullPath, hostPullPath string, s *
 	register(api, "request-pull-changes-on-host", http.MethodPost, hostPullPath+"/request-changes", "Request pull request changes", s.requestChangesPROnHost)
 	register(api, "approve-pull-workflows", http.MethodPost, pullPath+"/approve-workflows", "Approve pull request workflows", s.approveWorkflows)
 	register(api, "approve-pull-workflows-on-host", http.MethodPost, hostPullPath+"/approve-workflows", "Approve pull request workflows", s.approveWorkflowsOnHost)
+	register(api, "update-pull-branch", http.MethodPost, pullPath+"/update-branch", "Update pull request branch", s.updateBranch)
+	register(api, "update-pull-branch-on-host", http.MethodPost, hostPullPath+"/update-branch", "Update pull request branch", s.updateBranchOnHost)
 	register(api, "mark-pull-ready-for-review", http.MethodPost, pullPath+"/ready-for-review", "Mark pull request ready for review", s.readyForReview)
 	register(api, "mark-pull-ready-for-review-on-host", http.MethodPost, hostPullPath+"/ready-for-review", "Mark pull request ready for review", s.readyForReviewOnHost)
 	register(api, "merge-pull", http.MethodPost, pullPath+"/merge", "Merge pull request", s.mergePR)
 	register(api, "merge-pull-on-host", http.MethodPost, hostPullPath+"/merge", "Merge pull request", s.mergePROnHost)
 	register(api, "defer-merge-pull", http.MethodPost, pullPath+"/merge/deferred", "Defer pull request merge until pending CI passes", s.deferMergePR)
 	register(api, "defer-merge-pull-on-host", http.MethodPost, hostPullPath+"/merge/deferred", "Defer pull request merge until pending CI passes", s.deferMergePROnHost)
+	register(api, "cancel-deferred-merge-pull", http.MethodDelete, pullPath+"/merge/deferred", "Cancel deferred pull request merge", s.cancelDeferredMergePR)
+	register(api, "cancel-deferred-merge-pull-on-host", http.MethodDelete, hostPullPath+"/merge/deferred", "Cancel deferred pull request merge", s.cancelDeferredMergePROnHost)
+	register(api, "dequeue-pull", http.MethodDelete, pullPath+"/merge/queue", "Remove pull request from the merge queue", s.dequeuePR)
+	register(api, "dequeue-pull-on-host", http.MethodDelete, hostPullPath+"/merge/queue", "Remove pull request from the merge queue", s.dequeuePROnHost)
 	register(api, "set-pr-github-state", http.MethodPost, pullPath+"/github-state", "Set pull request GitHub state", s.setPRGitHubState)
 	register(api, "set-pr-github-state-on-host", http.MethodPost, hostPullPath+"/github-state", "Set pull request GitHub state", s.setPRGitHubStateOnHost)
 	registerReviewDraftRoutes(api, pullPath, hostPullPath, s)
@@ -348,7 +383,7 @@ func register[I, O any](
 		operationID == "delete-pr-comment-on-host" {
 		status = http.StatusNoContent
 	}
-	if operationID == "defer-merge-pull" ||
+	if operationID == "update-pull-branch" || operationID == "update-pull-branch-on-host" || operationID == "defer-merge-pull" ||
 		operationID == "defer-merge-pull-on-host" {
 		status = http.StatusAccepted
 	}

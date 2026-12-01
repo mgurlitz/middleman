@@ -21,6 +21,7 @@ import (
 
 	"go.kenn.io/forge/internal/procutil"
 	"go.kenn.io/forge/internal/tokenauth"
+	"go.kenn.io/forge/internal/tracing"
 	providerplatform "go.kenn.io/forge/platform"
 	gitcmd "go.kenn.io/kit/git/cmd"
 	gitremote "go.kenn.io/kit/git/remote"
@@ -98,6 +99,7 @@ type Manager struct {
 	repoBrowserBarriers  map[string]*repoBrowserBarrier
 	transportPolicyMu    sync.RWMutex
 	allowInsecureHTTP    map[string]struct{}
+	blockRemoteNetwork   bool
 
 	// Deterministic synchronization and failure-injection hooks for
 	// repository-browser concurrency tests and clone cleanup tests. Tests set
@@ -224,6 +226,22 @@ func (m *Manager) AllowsInsecureHTTP(platform, host string) bool {
 	defer m.transportPolicyMu.RUnlock()
 	_, ok := m.allowInsecureHTTP[key]
 	return ok
+}
+
+// SetBlockRemoteNetwork rejects non-local Git clone and fetch URLs before
+// spawning git. Offline fixtures enable this so synthetic repository URLs
+// never dial external hosts while local paths, file:// remotes, loopback
+// endpoints, and explicitly permitted insecure HTTP proxies keep working.
+func (m *Manager) SetBlockRemoteNetwork(blocked bool) {
+	m.transportPolicyMu.Lock()
+	defer m.transportPolicyMu.Unlock()
+	m.blockRemoteNetwork = blocked
+}
+
+func (m *Manager) blocksRemoteNetwork() bool {
+	m.transportPolicyMu.RLock()
+	defer m.transportPolicyMu.RUnlock()
+	return m.blockRemoteNetwork
 }
 
 func insecureHTTPPolicyKey(platform, host string) string {
@@ -734,17 +752,13 @@ func (m *Manager) restoreExistingClone(
 }
 
 func (m *Manager) validateRemoteTransport(platform, host, remoteURL string) error {
-	u, err := url.Parse(strings.TrimSpace(remoteURL))
+	trimmed := strings.TrimSpace(remoteURL)
+	u, err := url.Parse(trimmed)
 	if err == nil && strings.EqualFold(u.Scheme, "http") {
 		if m.AllowsInsecureHTTP(platform, host) {
 			return nil
 		}
-		hostname := strings.Trim(strings.ToLower(u.Hostname()), "[]")
-		if !strings.EqualFold(strings.TrimSpace(platform), "gitea") && hostname == "localhost" {
-			return nil
-		}
-		if ip := net.ParseIP(hostname); !strings.EqualFold(strings.TrimSpace(platform), "gitea") &&
-			ip != nil && ip.IsLoopback() {
+		if !strings.EqualFold(strings.TrimSpace(platform), "gitea") && isLoopbackHostname(u.Hostname()) {
 			return nil
 		}
 		return fmt.Errorf(
@@ -752,7 +766,71 @@ func (m *Manager) validateRemoteTransport(platform, host, remoteURL string) erro
 			strings.ToLower(strings.TrimSpace(platform)), host,
 		)
 	}
+	if m.blocksRemoteNetwork() && isNonLocalRemoteURL(trimmed, u, err) {
+		return fmt.Errorf("remote git transport disabled for %s", trimmed)
+	}
 	return nil
+}
+
+// validateConfiguredRemoteNetwork applies the remote-network block to the
+// fetch and push URLs Git resolves for a named remote of an existing
+// repository, which validateRemoteTransport alone never sees because those
+// commands name the remote instead of passing its URL.
+func (m *Manager) validateConfiguredRemoteNetwork(
+	ctx context.Context, platform, host, dir, remote string,
+) error {
+	if !m.blocksRemoteNetwork() {
+		return nil
+	}
+	for _, args := range [][]string{
+		{"remote", "get-url", "--all", "--", remote},
+		{"remote", "get-url", "--push", "--all", "--", remote},
+	} {
+		out, err := m.git(ctx, dir, args...)
+		if err != nil {
+			return fmt.Errorf("read remote %q URL before networked git: %w", remote, err)
+		}
+		for remoteURL := range strings.FieldsSeq(string(out)) {
+			if err := m.validateRemoteTransport(platform, host, remoteURL); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func isLoopbackHostname(raw string) bool {
+	hostname := strings.Trim(strings.ToLower(raw), "[]")
+	if hostname == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(hostname)
+	return ip != nil && ip.IsLoopback()
+}
+
+func isNonLocalRemoteURL(trimmed string, u *url.URL, parseErr error) bool {
+	if parseErr == nil && u != nil && u.Scheme != "" {
+		if strings.EqualFold(u.Scheme, "file") {
+			return false
+		}
+		// Single-letter scheme with no host is a Windows drive path (e.g. C:\repo).
+		if len(u.Scheme) == 1 && u.Host == "" {
+			return false
+		}
+		if u.Host != "" && isLoopbackHostname(u.Hostname()) {
+			return false
+		}
+		return true
+	}
+	if !strings.Contains(trimmed, "://") {
+		if colon := strings.IndexByte(trimmed, ':'); colon > 1 {
+			prefix := trimmed[:colon]
+			if !strings.ContainsAny(prefix, `/\`) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func validateEnsureCloneCaller(
@@ -897,8 +975,12 @@ func (m *Manager) ensureCloneNowInNamespace(
 	}
 
 	if _, err := os.Stat(filepath.Join(clonePath, "HEAD")); os.IsNotExist(err) {
+		templateDir, err := userTemplateDir(ctx)
+		if err != nil {
+			return err
+		}
 		return m.cloneBare(
-			ctx, platform, host, owner, name, clonePath, remoteURL,
+			ctx, platform, host, owner, name, clonePath, remoteURL, templateDir,
 		)
 	}
 	if err := m.validateCloneOrigin(ctx, clonePath, platform, host, owner, name); err != nil {
@@ -906,6 +988,22 @@ func (m *Manager) ensureCloneNowInNamespace(
 	}
 	m.ensureRefspecs(ctx, clonePath)
 	return m.fetch(ctx, platform, host, owner, name, clonePath)
+}
+
+// userTemplateDir reads only the user's global template setting. Keep clone
+// execution isolated from other global settings and inherited Git variables.
+// A nil value leaves Git's default template alone; an empty value disables it.
+func userTemplateDir(ctx context.Context) (*string, error) {
+	out, stderr, err := runGitCommand(ctx, gitcmd.Runner{StripEnv: true}, "", nil,
+		"config", "--global", "--includes", "--null", "--path", "--get", "init.templateDir")
+	if gitcmd.IsExitCode(err, 1) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read user Git template directory: %w", wrapGitError(err, stderr))
+	}
+	path := strings.TrimSuffix(string(out), "\x00")
+	return &path, nil
 }
 
 func (m *Manager) validateCloneOrigin(
@@ -1000,6 +1098,7 @@ func (m *Manager) ensureRefspecs(
 
 func (m *Manager) cloneBare(
 	ctx context.Context, platform, host, owner, name, clonePath, remoteURL string,
+	templateDir *string,
 ) error {
 	if err := os.MkdirAll(filepath.Dir(clonePath), 0o755); err != nil {
 		return fmt.Errorf("mkdir for clone: %w", err)
@@ -1015,7 +1114,7 @@ func (m *Manager) cloneBare(
 			return nil, fmt.Errorf("cleanup partial clone: %w", err)
 		}
 		return m.gitCloneBare(
-			ctx, platform, host, owner, name, clonePath, remoteURL,
+			ctx, platform, host, owner, name, clonePath, remoteURL, templateDir,
 		)
 	})
 	if err != nil {
@@ -1041,13 +1140,18 @@ func (m *Manager) cloneBare(
 func (m *Manager) fetch(
 	ctx context.Context, platform, host, owner, name, clonePath string,
 ) error {
+	if err := m.validateConfiguredRemoteNetwork(ctx, platform, host, clonePath, "origin"); err != nil {
+		return fmt.Errorf("git fetch: %w", err)
+	}
 	// GitHub's smart-HTTP endpoint sporadically returns 5xx on /info/refs.
 	// Retry inline so a transient blip does not drop the entire sync cycle.
 	_, err := retryTransient(ctx, "git fetch", func() ([]byte, error) {
-		return m.gitNetworked(
-			ctx, m.readSourceForRepo(platform, host, owner, name), platform, host, clonePath, nil,
-			"fetch", "--prune", "--no-tags", "origin",
-		)
+		return withCloneWorktreeLock(ctx, clonePath, func() ([]byte, error) {
+			return m.gitNetworked(
+				ctx, m.readSourceForRepo(platform, host, owner, name), platform, host, clonePath, nil,
+				"fetch", "--prune", "--no-tags", "origin",
+			)
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("git fetch: %w", err)
@@ -1182,7 +1286,12 @@ func (m *Manager) runGitForCloneStore(
 			return nil, err
 		}
 	}
-	return m.gitNetworked(ctx, source, platform, host, dir, nil, args...)
+	if err := m.validateConfiguredRemoteNetwork(ctx, platform, host, dir, "origin"); err != nil {
+		return nil, err
+	}
+	return withCloneWorktreeLock(ctx, dir, func() ([]byte, error) {
+		return m.gitNetworked(ctx, source, platform, host, dir, nil, args...)
+	})
 }
 
 // RunGitForRepo runs a networked Git command with the repository route's
@@ -1207,6 +1316,9 @@ func (m *Manager) RunGitForRepoRemote(
 		if err := m.validateRemoteIdentity(ctx, dir, remote, platform, host, owner, name); err != nil {
 			return nil, err
 		}
+	}
+	if err := m.validateConfiguredRemoteNetwork(ctx, platform, host, dir, remote); err != nil {
+		return nil, err
 	}
 	return m.gitNetworked(ctx, source, platform, host, dir, nil, args...)
 }
@@ -1246,8 +1358,8 @@ func (m *Manager) RunGitForRemote(
 	if !ok || strings.TrimSpace(owner) == "" || strings.TrimSpace(name) == "" {
 		return nil, errors.New("remote repository owner and name are required")
 	}
-	if index := strings.LastIndex(repoPath, "/"); index >= 0 {
-		owner, name = repoPath[:index], repoPath[index+1:]
+	if before, after, found := strings.CutLast(repoPath, "/"); found {
+		owner, name = before, after
 	}
 	return m.gitNetworked(
 		ctx, m.sourceForRepo(platform, host, owner, name), platform, host, dir, nil, args...,
@@ -1362,7 +1474,13 @@ func (m *Manager) gitWithInput(
 
 func (m *Manager) gitCloneBare(
 	ctx context.Context, platform, host, owner, name, clonePath, remoteURL string,
+	templateDir *string,
 ) ([]byte, error) {
+	args := []string{"clone", "--bare", "--no-local"}
+	if templateDir != nil {
+		args = append(args, "--template="+*templateDir)
+	}
+	args = append(args, remoteURL, clonePath)
 	// Local-path clones copy the source object directory and can race source
 	// maintenance. Use transport semantics consistently for every remote.
 	return m.gitNetworked(
@@ -1373,7 +1491,7 @@ func (m *Manager) gitCloneBare(
 			}
 			return nil
 		},
-		"clone", "--bare", "--no-local", remoteURL, clonePath,
+		args...,
 	)
 }
 
@@ -1447,7 +1565,9 @@ func (m *Manager) runGitAuthed(
 // capacity as the rest of the app.
 func runGitCommand(
 	ctx context.Context, runner gitcmd.Runner, dir string, input []byte, args ...string,
-) ([]byte, []byte, error) {
+) (stdout []byte, stderr []byte, err error) {
+	ctx, span := tracing.StartSubprocess(ctx, append([]string{"git"}, args...))
+	defer func() { tracing.EndSpan(span, err) }()
 	var stdin io.Reader
 	if input != nil {
 		stdin = bytes.NewReader(input)
@@ -1457,6 +1577,7 @@ func runGitCommand(
 		return nil, nil, err
 	}
 	defer release()
+	span.AddEvent("subprocess capacity acquired")
 	return runner.Run(ctx, dir, stdin, args...)
 }
 

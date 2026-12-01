@@ -6,7 +6,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/apiclient/generated"
@@ -106,7 +106,7 @@ func TestAPIPullsHideRemovedUpstreamArchiveRows(t *testing.T) {
 	require.Error(err)
 	require.Equal(http.StatusNotFound, detail.StatusCode)
 
-	stackID, err := database.UpsertStack(ctx, repo.ID, 1, "Synthetic stack")
+	stackID, err := database.UpsertStack(ctx, repo.ID, 1, "Synthetic stack", false)
 	require.NoError(err)
 	require.NoError(database.ReplaceStackMembers(ctx, stackID, []db.StackMember{
 		{MergeRequestID: inaccessiblePRID, Position: 1},

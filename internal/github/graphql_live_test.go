@@ -68,4 +68,86 @@ func TestLiveGraphQLQueriesValidateAgainstGitHub(t *testing.T) {
 	var issueQuery gqlIssueQuery
 	err = client.Query(ctx, &issueQuery, vars)
 	require.NoError(err, "bulk issue GraphQL query should validate against GitHub")
+
+	var prNodesQuery gqlNodesQuery[gqlPRNode[platformgithub.GraphQLPR]]
+	nodeVars := map[string]any{"ids": []string{}}
+	err = client.Query(ctx, &prNodesQuery, nodeVars)
+	require.NoError(err, "selected PR GraphQL query should validate against GitHub")
+
+	var issueNodesQuery gqlNodesQuery[gqlIssueNode]
+	err = client.Query(ctx, &issueNodesQuery, map[string]any{
+		"ids": []string{"I_kwDOR00v_M78eywL"}, // middleman issue 96
+	})
+	require.NoError(err, "selected issue GraphQL query should validate against GitHub")
+	require.Len(issueNodesQuery.Nodes, 1)
+	require.NotNil(issueNodesQuery.Nodes[0])
+	require.Equal(int64(1196240892), issueNodesQuery.Nodes[0].Issue.Repository.DatabaseID)
+
+	var pullRequestQueueQuery gqlPullRequestMergeQueueQuery
+	err = client.Query(ctx, &pullRequestQueueQuery, map[string]any{
+		"owner":  githubv4.String("kenn-io"),
+		"name":   githubv4.String("forge"),
+		"number": githubv4.Int(830),
+	})
+	require.NoError(err, "pull request merge queue GraphQL query should validate against GitHub")
+	require.NotNil(pullRequestQueueQuery.Repository.PullRequest, "live PR fixture should exist")
+
+	var rulesQuery gqlPullRequestMergeRulesQuery
+	err = client.Query(ctx, &rulesQuery, map[string]any{
+		"owner":  githubv4.String("kenn-io"),
+		"name":   githubv4.String("forge"),
+		"number": githubv4.Int(830),
+	})
+	require.NoError(err, "pull request merge rules GraphQL query should validate against GitHub")
+	require.NotNil(rulesQuery.Repository.PullRequest, "live PR fixture should exist")
+
+	var configurationQuery gqlMergeQueueConfigurationQuery
+	err = client.Query(ctx, &configurationQuery, map[string]any{
+		"owner":  githubv4.String("kenn-io"),
+		"name":   githubv4.String("forge"),
+		"branch": githubv4.String("main"),
+	})
+	// GitHub refuses the queue configuration to some integration tokens,
+	// including the Actions token, as mergeQueueMergeMethod expects. The
+	// refusal is an execution error, so the query already validated.
+	if err != nil && isMergeQueueReadRefused(err) {
+		err = nil
+	}
+	require.NoError(err, "merge queue configuration GraphQL query should validate against GitHub")
+
+	// The freshness probe is a raw aliased query, so it validates through
+	// the fetcher that builds it. Any error other than NOT_FOUND fails it.
+	fetcher := &GraphQLFetcher{
+		client: client, httpClient: httpClient,
+		endpoint: graphQLEndpointForHost("github.com"), host: "github.com",
+	}
+	_, err = fetcher.FetchPullRequestFreshness(ctx, []PullRequestFreshnessRef{
+		{Owner: "kenn-io", Name: "forge", Number: 830},
+		{Owner: "kenn-io", Name: "forge", Number: 1647},
+	})
+	require.NoError(err, "aliased pull request freshness probe should validate against GitHub")
+	var numbers struct {
+		Repository struct {
+			PullRequests struct {
+				Nodes []struct{ Number int }
+			} `graphql:"pullRequests(first: 25, states: [OPEN, CLOSED, MERGED])"`
+		} `graphql:"repository(owner: $owner, name: $name)"`
+	}
+	err = client.Query(ctx, &numbers, map[string]any{
+		"owner": githubv4.String("kenn-io"), "name": githubv4.String("forge"),
+	})
+	require.NoError(err)
+	require.Len(numbers.Repository.PullRequests.Nodes, 25)
+	refs := make([]PullRequestFreshnessRef, 0, 25)
+	for _, pr := range numbers.Repository.PullRequests.Nodes {
+		refs = append(refs, PullRequestFreshnessRef{Owner: "kenn-io", Name: "forge", Number: pr.Number})
+	}
+	_, err = fetcher.fetchFreshness(ctx, refs, prCompleteFreshnessFields, true)
+	require.NoError(err, "complete PR freshness fragment should validate against GitHub")
+
+	require.NotEmpty(issueQuery.Repository.Issues.Nodes, "live issue fixture should exist")
+	_, err = fetcher.fetchFreshness(ctx, []PullRequestFreshnessRef{
+		{Owner: "kenn-io", Name: "middleman", Number: issueQuery.Repository.Issues.Nodes[0].Number, IsIssue: true},
+	}, prCompleteFreshnessFields, true)
+	require.NoError(err, "issue freshness fragment should validate against GitHub")
 }

@@ -1,8 +1,22 @@
-# kenn-forge
+<h1 align="center">kenn-forge</h1>
 
-kenn-forge is a local maintainer console for pull requests, issues, reviews,
-activity, and local workspaces. It syncs the repositories you maintain into a
-local SQLite database and serves the UI from one binary.
+<p align="center">
+  <a href="https://go.dev"><img src="https://img.shields.io/badge/Go-1.27.4+-00ADD8?logo=go" alt="Go 1.27.4+"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-yellow.svg" alt="License: MIT"></a>
+  <a href="https://forge.kenn.io"><img src="https://img.shields.io/badge/Docs-forge.kenn.io-blue" alt="Docs"></a>
+</p>
+
+<p align="center">
+  <a href="https://forge.kenn.io">Documentation</a> ·
+  <a href="docs/quickstart.md">Quick Start</a> ·
+  <a href="docs/configuration.md">Configuration</a>
+</p>
+
+**A local maintainer console for pull requests, issues, reviews, activity,
+and workspaces.**
+
+kenn-forge syncs the repositories you maintain into a local SQLite database
+and serves the UI from one binary.
 
 Start with the [user guide](docs/index.md) for setup and workflows.
 
@@ -34,12 +48,12 @@ Start with the [user guide](docs/index.md) for setup and workflows.
 - Read and respond to Roborev reviews from a running daemon.
 - Link Kata issues to provider work and local workspaces.
 - Browse and edit registered Markdown folders.
-- Expose cached maintainer workflows to local MCP clients from the daemon.
+- Connect Claude Code and Codex to the daemon with `kenn-forge agent setup` and expose cached maintainer workflows through MCP.
 - View and operate remote kenn-forge daemons through a federated fleet.
 
 Provider capabilities vary. kenn-forge shows unsupported actions as unavailable.
 
-## Install a release
+## Installation
 
 Download the archive for your system from
 [GitHub Releases](https://github.com/kenn-io/forge/releases). Releases
@@ -52,9 +66,15 @@ include a `SHA256SUMS` file.
 | macOS | Intel | `forge_<version>_darwin_amd64.tar.gz` |
 | macOS | Apple silicon | `forge_<version>_darwin_arm64.tar.gz` |
 | Windows | x86-64 | `forge_<version>_windows_amd64.zip` |
+| Windows | ARM64 | `forge_<version>_windows_arm64.zip` |
+| Android | Universal | `forge_<version>_android.apk` |
 
-Extract the archive and move `kenn-forge` or `kenn-forge.exe` to a directory on
-your `PATH`.
+On Linux, macOS, and Windows, extract the archive and move `kenn-forge` or
+`kenn-forge.exe` to a directory on your `PATH`.
+
+The Android APK installs a client app for phones and tablets that connects to a
+Forge server you already run. Install the APK, open the app, and enter the
+server's full URL and its auth token if the server requires one.
 
 Build the current source when no release is published:
 
@@ -64,7 +84,7 @@ cd kenn-forge
 make install
 ```
 
-Source builds require Go 1.27+ and [Bun](https://bun.sh/).
+Source builds require Go 1.27.4+ and [Bun](https://bun.sh/).
 
 ## Start
 
@@ -114,11 +134,6 @@ setup, supported queries, and debug logging.
 - [GitHub CLI shim](docs/gh-shim.md)
 - [Troubleshooting](docs/troubleshooting.md)
 
-kenn-forge is licensed under the [Elastic License 2.0](LICENSE). Contributions
-made before the relicense remain available under the MIT License; see
-[NOTICE](NOTICE). Contact [Kenn Software](https://kenn.io) at info@kenn.io for
-commercial licensing.
-
-The Azure DevOps changes on this `ado` branch are an ELv2 source-available
-distribution. The latest MIT-only ADO snapshot remains available at tag
-`v0.2.4-ado-mit` (`d02187d`).
+kenn-forge is licensed under the [MIT License](LICENSE). Copyright (c) 2026
+[Kenn Software, Inc.](https://kenn.io). See [NOTICE](NOTICE) for earlier
+contributor attribution.

@@ -15,8 +15,9 @@ import (
 	"sync"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"go.kenn.io/forge/githubapp"
+	"go.kenn.io/forge/internal/tracing"
 )
 
 type Account struct {
@@ -25,22 +26,27 @@ type Account struct {
 	Login        string `toml:"login" json:"login"`
 	CommitName   string `toml:"commit_name" json:"commit_name"`
 	CommitEmail  string `toml:"commit_email" json:"commit_email"`
-}
-
-type Repository struct {
-	ID   int64  `toml:"id" json:"id"`
-	Name string `toml:"name" json:"name"`
+	// Service marks a non-human account that acts as the App's bot identity.
+	// Its GitHubUserID is the bot user ID, and it skips the human membership
+	// and repository permission checks.
+	Service bool `toml:"service" json:"service"`
+	// WriteRepositoryIDs and ReadRepositoryIDs admit a service account's
+	// organization repositories by GitHub repository ID. The broker refuses
+	// service accounts every contributor fork outside the organization.
+	// Write admits every profile; read admits only fetches. Developers' GitHub
+	// permissions decide their access.
+	WriteRepositoryIDs []int64 `toml:"write_repository_ids" json:"write_repository_ids"`
+	ReadRepositoryIDs  []int64 `toml:"read_repository_ids" json:"read_repository_ids"`
 }
 
 type BrokerConfig struct {
-	Socket         string       `toml:"socket"`
-	AppID          int64        `toml:"app_id"`
-	InstallationID int64        `toml:"installation_id"`
-	Organization   string       `toml:"organization"`
-	OrganizationID int64        `toml:"organization_id"`
-	PrivateKeyFile string       `toml:"private_key_file"`
-	Accounts       []Account    `toml:"accounts"`
-	Repositories   []Repository `toml:"repositories"`
+	Socket         string    `toml:"socket"`
+	AppID          int64     `toml:"app_id"`
+	InstallationID int64     `toml:"installation_id"`
+	Organization   string    `toml:"organization"`
+	OrganizationID int64     `toml:"organization_id"`
+	PrivateKeyFile string    `toml:"private_key_file"`
+	Accounts       []Account `toml:"accounts"`
 }
 
 type CredentialRequest struct {
@@ -50,6 +56,7 @@ type CredentialRequest struct {
 
 type Credential struct {
 	Token         string    `json:"token"`
+	AppSlug       string    `json:"app_slug"`
 	ExpiresAt     time.Time `json:"expires_at"`
 	Writable      bool      `json:"writable"`
 	GitHubUserID  int64     `json:"github_user_id"`
@@ -58,7 +65,7 @@ type Credential struct {
 }
 
 type brokerCacheKey struct {
-	repository int64
+	repository string
 	profile    string
 }
 
@@ -86,15 +93,9 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 			return nil, errors.New("broker accounts require unique non-root UIDs and GitHub user IDs")
 		}
 		uids[account.UID], users[account.GitHubUserID] = true, true
-	}
-	repos := make(map[int64]bool)
-	names := make(map[string]bool)
-	for _, repo := range cfg.Repositories {
-		name := strings.ToLower(repo.Name)
-		if repo.ID <= 0 || !validRouteSegment(repo.Name) || repos[repo.ID] || names[name] {
-			return nil, errors.New("broker repositories require unique positive IDs and names")
+		if err := validateRepositoryGrants(account); err != nil {
+			return nil, err
 		}
-		repos[repo.ID], names[name] = true, true
 	}
 	pem, err := os.ReadFile(cfg.PrivateKeyFile)
 	if err != nil {
@@ -106,10 +107,32 @@ func NewBroker(cfg BrokerConfig) (*Broker, error) {
 	}
 	base, _ := url.Parse("https://api.github.com/")
 	return &Broker{
-		config: cfg, key: key, apps: githubapp.NewClient("github.com"), base: base,
-		client: &http.Client{Timeout: 30 * time.Second, CheckRedirect: refuseRedirect},
+		config: cfg, key: key, apps: githubapp.NewClient("github.com", githubapp.WithTransport(tracing.HTTPTransport(nil))), base: base,
+		client: &http.Client{Timeout: 30 * time.Second, Transport: tracing.HTTPTransport(nil), CheckRedirect: refuseRedirect},
 		cache:  make(map[brokerCacheKey]*githubapp.InstallationToken),
 	}, nil
+}
+
+// validateRepositoryGrants requires each service account to name at least one
+// repository, so missing lists cannot mean the whole installation.
+func validateRepositoryGrants(account Account) error {
+	if !account.Service {
+		if len(account.WriteRepositoryIDs) != 0 || len(account.ReadRepositoryIDs) != 0 {
+			return errors.New("broker repository lists apply only to service accounts")
+		}
+		return nil
+	}
+	if len(account.WriteRepositoryIDs) == 0 && len(account.ReadRepositoryIDs) == 0 {
+		return errors.New("broker service accounts require write_repository_ids or read_repository_ids")
+	}
+	seen := make(map[int64]bool)
+	for _, id := range slices.Concat(account.WriteRepositoryIDs, account.ReadRepositoryIDs) {
+		if id <= 0 || seen[id] {
+			return errors.New("broker service account repository IDs must be positive and listed once")
+		}
+		seen[id] = true
+	}
+	return nil
 }
 
 func refuseRedirect(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }
@@ -140,7 +163,34 @@ func (b *Broker) api(token string) (*gh.Client, error) {
 	return gh.NewClient(gh.WithHTTPClient(b.client), gh.WithAuthToken(token), gh.WithURLs(new(b.base.String()), nil))
 }
 
+func (b *Broker) forkUpstream(ctx context.Context, jwt, owner, name string) (*gh.Repository, *gh.Repository, error) {
+	token, err := b.token(ctx, jwt, "", "lookup", map[string]string{"metadata": "read"})
+	if err != nil {
+		return nil, nil, fmt.Errorf("GitHub fork unavailable: %w", err)
+	}
+	api, err := b.api(token.Token)
+	if err != nil {
+		return nil, nil, err
+	}
+	fork, response, err := api.Repositories.Get(ctx, owner, name)
+	if err != nil {
+		if response != nil && response.StatusCode == http.StatusUnauthorized {
+			b.evictRepository("")
+		}
+		if response == nil || response.StatusCode != http.StatusNotFound {
+			return nil, nil, fmt.Errorf("GitHub fork unavailable: %w", err)
+		}
+	} else if parent := fork.GetParent(); parent.GetOwner().GetID() == b.config.OrganizationID {
+		return fork, parent, nil
+	}
+	return nil, nil, errors.New("repository is not admitted for devbox GitHub access")
+}
+
 func (b *Broker) Credential(ctx context.Context, uid uint32, request CredentialRequest) (*Credential, error) {
+	return b.credential(ctx, uid, request, true)
+}
+
+func (b *Broker) credential(ctx context.Context, uid uint32, request CredentialRequest, allowRefresh bool) (*Credential, error) {
 	index := slices.IndexFunc(b.config.Accounts, func(account Account) bool { return account.UID == uid })
 	if index < 0 {
 		return nil, errors.New("account is not enrolled for devbox GitHub access")
@@ -150,16 +200,13 @@ func (b *Broker) Credential(ctx context.Context, uid uint32, request CredentialR
 	if err != nil {
 		return nil, err
 	}
-	repoIndex := slices.IndexFunc(b.config.Repositories, func(repo Repository) bool {
-		return strings.EqualFold(owner, b.config.Organization) && strings.EqualFold(name, repo.Name)
-	})
-	if repoIndex < 0 {
-		return nil, errors.New("repository is not admitted for devbox GitHub access")
-	}
 	if request.Profile != "git" && request.Profile != "push" && request.Profile != "pr" {
 		return nil, errors.New("unsupported GitHub credential profile")
 	}
-	repoID := b.config.Repositories[repoIndex].ID
+	contributorFork := !strings.EqualFold(owner, b.config.Organization)
+	if contributorFork && account.Service {
+		return nil, errors.New("repository is not admitted for this service account")
+	}
 	appJWT, err := githubapp.SignAppJWT(b.config.AppID, b.key, time.Now())
 	if err != nil {
 		return nil, err
@@ -167,6 +214,18 @@ func (b *Broker) Credential(ctx context.Context, uid uint32, request CredentialR
 	appAPI, err := b.api(appJWT)
 	if err != nil {
 		return nil, err
+	}
+	var fork *gh.Repository
+	if contributorFork {
+		if request.Profile != "git" {
+			return nil, errors.New("repository is not admitted for devbox GitHub access")
+		}
+		var upstream *gh.Repository
+		fork, upstream, err = b.forkUpstream(ctx, appJWT, owner, name)
+		if err != nil {
+			return nil, err
+		}
+		owner, name = b.config.Organization, upstream.GetName()
 	}
 	installation, _, err := appAPI.Apps.GetInstallation(ctx, b.config.InstallationID)
 	if err != nil {
@@ -177,83 +236,135 @@ func (b *Broker) Credential(ctx context.Context, uid uint32, request CredentialR
 		return nil, errors.New("GitHub installation does not match the admitted organization and App")
 	}
 	// This read-only token stays inside the broker, including Members read.
-	auth, err := b.token(ctx, appJWT, repoID, "admission", map[string]string{"metadata": "read", "members": "read"})
+	auth, err := b.token(ctx, appJWT, name, "admission", map[string]string{"metadata": "read", "members": "read"})
 	if err != nil {
 		return nil, err
 	}
+	repoID := auth.Repositories[0].ID
 	api, err := b.api(auth.Token)
 	if err != nil {
 		return nil, err
 	}
-	user, _, err := api.Users.GetByID(ctx, account.GitHubUserID)
+	// A reused name can leave every cached profile scoped to the previous repository.
+	refresh := func(failure error) (*Credential, error) {
+		b.evictRepository(name)
+		if !allowRefresh {
+			return nil, failure
+		}
+		return b.credential(ctx, uid, request, false)
+	}
+	repo, response, err := api.Repositories.Get(ctx, owner, name)
 	if err != nil {
-		return nil, fmt.Errorf("resolve enrolled GitHub identity: %w", err)
+		failure := fmt.Errorf("GitHub repository unavailable: %w", err)
+		if response != nil && response.StatusCode == http.StatusNotFound {
+			return refresh(failure)
+		}
+		return nil, failure
 	}
-	if user.GetID() != account.GitHubUserID || user.GetLogin() == "" {
-		return nil, errors.New("GitHub identity differs from the enrolled user")
+	if repo.GetOwner().GetID() != b.config.OrganizationID {
+		return nil, errors.New("GitHub repository identity differs from the installation token")
 	}
-	member, _, err := api.Organizations.IsMember(ctx, owner, user.GetLogin())
-	if err != nil {
-		return nil, fmt.Errorf("check GitHub organization membership: %w", err)
+	if repo.GetID() != repoID {
+		return refresh(errors.New("GitHub repository identity differs from the installation token"))
 	}
-	if !member {
-		return nil, errors.New("developer is not a member of the admitted GitHub organization")
-	}
-	repo, _, err := api.Repositories.Get(ctx, owner, name)
-	if err != nil {
-		return nil, fmt.Errorf("GitHub repository unavailable: %w", err)
-	}
-	if repo.GetID() != repoID || repo.GetOwner().GetID() != b.config.OrganizationID {
-		return nil, errors.New("GitHub repository identity differs from the admitted repository")
-	}
-	permission, _, err := api.Repositories.GetPermissionLevel(ctx, owner, name, user.GetLogin())
-	if err != nil {
-		return nil, fmt.Errorf("check developer GitHub repository permission: %w", err)
-	}
-	level := permission.GetPermission()
-	writable := level == "admin" || level == "maintain" || level == "write"
-	if !writable && level != "read" && level != "triage" {
-		return nil, errors.New("developer has no access to this GitHub repository")
-	}
-	if request.Profile != "git" && !writable {
-		return nil, errors.New("developer does not have write permission for this GitHub repository")
+	var writable bool
+	if account.Service {
+		writable = slices.Contains(account.WriteRepositoryIDs, repoID)
+		if !writable && !slices.Contains(account.ReadRepositoryIDs, repoID) {
+			return nil, errors.New("repository is not admitted for this service account")
+		}
+		if request.Profile != "git" && !writable {
+			return nil, errors.New("service account has read-only access to this GitHub repository")
+		}
+	} else {
+		writable, err = b.humanAccess(ctx, api, owner, name, account)
+		if err != nil {
+			return nil, err
+		}
+		if request.Profile != "git" && !writable {
+			return nil, errors.New("developer does not have write permission for this GitHub repository")
+		}
 	}
 	permissions := map[string]string{"metadata": "read", "contents": "read"}
 	profile := "read"
 	if writable {
 		permissions["contents"], profile = "write", "write"
+		if installation.GetPermissions().GetWorkflows() == "write" {
+			permissions["workflows"] = "write"
+		}
 	}
 	if request.Profile == "pr" {
 		permissions["pull_requests"] = "write"
 		permissions["checks"], permissions["statuses"] = "read", "read"
 		profile = "pr"
 	}
-	token, err := b.token(ctx, appJWT, repoID, profile, permissions)
+	token, err := b.token(ctx, appJWT, name, profile, permissions)
 	if err != nil {
 		return nil, err
 	}
+	if token.Repositories[0].ID != repoID {
+		return refresh(errors.New("GitHub credential repository differs from the authorized repository"))
+	}
+	if fork != nil {
+		repoID, repo = fork.GetID(), fork
+	}
 	return &Credential{
-		Token: token.Token, ExpiresAt: token.ExpiresAt, Writable: writable,
+		Token: token.Token, AppSlug: installation.GetAppSlug(), ExpiresAt: token.ExpiresAt, Writable: writable,
 		GitHubUserID: account.GitHubUserID, RepositoryID: repoID, DefaultBranch: repo.GetDefaultBranch(),
 	}, nil
 }
 
-func (b *Broker) token(ctx context.Context, jwt string, repoID int64, profile string, permissions map[string]string) (*githubapp.InstallationToken, error) {
-	key := brokerCacheKey{repository: repoID, profile: profile}
+// humanAccess verifies a human account's GitHub identity, organization
+// membership and repository permission, and reports whether it may write.
+func (b *Broker) humanAccess(
+	ctx context.Context, api *gh.Client, owner, name string, account Account,
+) (bool, error) {
+	user, _, err := api.Users.GetByID(ctx, account.GitHubUserID)
+	if err != nil {
+		return false, fmt.Errorf("resolve enrolled GitHub identity: %w", err)
+	}
+	if user.GetID() != account.GitHubUserID || user.GetLogin() == "" {
+		return false, errors.New("GitHub identity differs from the enrolled user")
+	}
+	member, _, err := api.Organizations.IsMember(ctx, owner, user.GetLogin())
+	if err != nil {
+		return false, fmt.Errorf("check GitHub organization membership: %w", err)
+	}
+	if !member {
+		return false, errors.New("developer is not a member of the admitted GitHub organization")
+	}
+	permission, _, err := api.Repositories.GetPermissionLevel(ctx, owner, name, user.GetLogin())
+	if err != nil {
+		return false, fmt.Errorf("check developer GitHub repository permission: %w", err)
+	}
+	level := permission.GetPermission()
+	writable := level == "admin" || level == "maintain" || level == "write"
+	if !writable && level != "read" && level != "triage" {
+		return false, errors.New("developer has no access to this GitHub repository")
+	}
+	return writable, nil
+}
+
+func (b *Broker) token(ctx context.Context, jwt string, repository string, profile string, permissions map[string]string) (*githubapp.InstallationToken, error) {
+	key := brokerCacheKey{repository: strings.ToLower(repository), profile: profile}
 	b.mu.Lock()
 	cached := b.cache[key]
 	b.mu.Unlock()
-	if cached != nil && time.Until(cached.ExpiresAt) > 2*time.Minute {
+	if cached != nil && time.Until(cached.ExpiresAt) > 2*time.Minute && maps.Equal(cached.Permissions, permissions) {
 		return cached, nil
 	}
-	token, err := b.apps.CreateInstallationToken(ctx, jwt, b.config.InstallationID, &githubapp.InstallationTokenRequest{
-		RepositoryIDs: []int64{repoID}, Permissions: permissions,
-	})
+	request := &githubapp.InstallationTokenRequest{Permissions: permissions}
+	if repository != "" {
+		request.Repositories = []string{repository}
+	}
+	token, err := b.apps.CreateInstallationToken(ctx, jwt, b.config.InstallationID, request)
 	if err != nil {
 		return nil, fmt.Errorf("mint repository GitHub credential: %w", err)
 	}
 	if token.Token == "" || time.Until(token.ExpiresAt) <= 2*time.Minute ||
-		len(token.Repositories) != 1 || token.Repositories[0].ID != repoID || !maps.Equal(token.Permissions, permissions) {
+		!maps.Equal(token.Permissions, permissions) ||
+		(repository != "" && (len(token.Repositories) != 1 || token.Repositories[0].ID <= 0 ||
+			!strings.EqualFold(token.Repositories[0].Name, repository))) {
 		return nil, errors.New("GitHub returned a token with unexpected repository scope, permissions, or expiry")
 	}
 	b.mu.Lock()
@@ -262,25 +373,39 @@ func (b *Broker) token(ctx context.Context, jwt string, repoID int64, profile st
 	return token, nil
 }
 
-func (b *Broker) Erase(uid uint32, repository string) error {
-	if !slices.ContainsFunc(b.config.Accounts, func(account Account) bool { return account.UID == uid }) {
+func (b *Broker) Erase(ctx context.Context, uid uint32, repository string) error {
+	index := slices.IndexFunc(b.config.Accounts, func(account Account) bool { return account.UID == uid })
+	if index < 0 {
 		return errors.New("account is not enrolled for devbox GitHub access")
 	}
 	owner, name, err := ParseRepository(repository)
 	if err != nil {
 		return err
 	}
+	if !strings.EqualFold(owner, b.config.Organization) {
+		if b.config.Accounts[index].Service {
+			return errors.New("repository is not admitted for this service account")
+		}
+		jwt, err := githubapp.SignAppJWT(b.config.AppID, b.key, time.Now())
+		if err != nil {
+			return err
+		}
+		_, upstream, err := b.forkUpstream(ctx, jwt, owner, name)
+		if err != nil {
+			return err
+		}
+		name = upstream.GetName()
+	}
+	b.evictRepository(name)
+	return nil
+}
+
+func (b *Broker) evictRepository(name string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	for _, repo := range b.config.Repositories {
-		if strings.EqualFold(owner, b.config.Organization) && strings.EqualFold(name, repo.Name) {
-			for key := range b.cache {
-				if key.repository == repo.ID {
-					delete(b.cache, key)
-				}
-			}
-			return nil
+	for key := range b.cache {
+		if strings.EqualFold(key.repository, name) {
+			delete(b.cache, key)
 		}
 	}
-	return errors.New("repository is not admitted for devbox GitHub access")
 }

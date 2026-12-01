@@ -2,6 +2,7 @@ package providerplane
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json/v2"
 	"errors"
@@ -14,11 +15,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	gitremote "go.kenn.io/kit/git/remote"
 
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/federation"
 	"go.kenn.io/forge/internal/federationauth"
+	"go.kenn.io/forge/internal/tracing"
 	"go.kenn.io/forge/platform"
 )
 
@@ -61,6 +64,14 @@ type CredentialSource interface {
 // Client sends one provider request to the federation hub.
 type Client interface {
 	Do(context.Context, federationauth.Scope, *http.Request) (*http.Response, error)
+}
+
+// StreamingClient sends a provider request whose response body may stream
+// for as long as the caller reads it, such as markdown video. Connect, TLS,
+// and response-header bounds still apply; only the whole-request timeout is
+// lifted.
+type StreamingClient interface {
+	DoStream(context.Context, federationauth.Scope, *http.Request) (*http.Response, error)
 }
 
 // WriteAdmitter is the narrow mutation-admission contract shared by HTTP,
@@ -265,12 +276,22 @@ func ReadJSON(
 	if client == nil {
 		return ErrHubUnavailable
 	}
+	// Prefer zstd; keep gzip for hubs that predate its support in Forge. Setting
+	// the header disables the transport's transparent gzip, so ReadJSON decodes.
+	if request != nil && request.Header != nil {
+		request.Header.Set("Accept-Encoding", "zstd, gzip")
+	}
 	response, err := client.Do(ctx, scope, request)
 	if err != nil {
 		return err
 	}
 	defer response.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(response.Body, defaultResponseBodyLimit+1))
+	reader, err := decodedResponseBody(response)
+	if err != nil {
+		return err
+	}
+	defer reader.Close()
+	body, err := io.ReadAll(io.LimitReader(reader, defaultResponseBodyLimit+1))
 	if err != nil {
 		return fmt.Errorf("read hub response: %w", err)
 	}
@@ -291,6 +312,33 @@ func ReadJSON(
 		return fmt.Errorf("decode hub response: %w", err)
 	}
 	return nil
+}
+
+// decodedResponseBody undoes the encoding ReadJSON requested. The caller's
+// body limit applies to the decoded stream.
+func decodedResponseBody(response *http.Response) (io.ReadCloser, error) {
+	switch encoding := strings.ToLower(strings.TrimSpace(response.Header.Get("Content-Encoding"))); encoding {
+	case "", "identity":
+		return io.NopCloser(response.Body), nil
+	case "zstd":
+		decoder, err := zstd.NewReader(response.Body, zstd.WithDecoderConcurrency(1))
+		if err != nil {
+			return nil, fmt.Errorf("read hub response: %w", err)
+		}
+		response.Header.Del("Content-Encoding")
+		response.Header.Del("Content-Length")
+		return decoder.IOReadCloser(), nil
+	case "gzip":
+		decoder, err := gzip.NewReader(response.Body)
+		if err != nil {
+			return nil, fmt.Errorf("read hub response: %w", err)
+		}
+		response.Header.Del("Content-Encoding")
+		response.Header.Del("Content-Length")
+		return decoder, nil
+	default:
+		return nil, fmt.Errorf("read hub response: unsupported content encoding %q", encoding)
+	}
 }
 
 // Options configures a hub client.
@@ -346,6 +394,23 @@ func (c *hubClient) Do(
 	scope federationauth.Scope,
 	request *http.Request,
 ) (*http.Response, error) {
+	return c.do(ctx, scope, request, scope == federationauth.ScopeEventsRead)
+}
+
+func (c *hubClient) DoStream(
+	ctx context.Context,
+	scope federationauth.Scope,
+	request *http.Request,
+) (*http.Response, error) {
+	return c.do(ctx, scope, request, true)
+}
+
+func (c *hubClient) do(
+	ctx context.Context,
+	scope federationauth.Scope,
+	request *http.Request,
+	stream bool,
+) (*http.Response, error) {
 	if scope != federationauth.ScopeProviderRead &&
 		scope != federationauth.ScopeProviderWrite &&
 		scope != federationauth.ScopeProviderHandoff &&
@@ -392,7 +457,7 @@ func (c *hubClient) Do(
 	}
 
 	httpClient := c.httpClient
-	if scope == federationauth.ScopeEventsRead {
+	if stream {
 		httpClient = c.streamClient
 	}
 	response, err := httpClient.Do(proxied)
@@ -422,13 +487,15 @@ func hardenedClient(base *http.Client) *http.Client {
 	if base != nil && base.Timeout > 0 && base.Timeout <= defaultClientTimeout {
 		client.Timeout = base.Timeout
 	}
+	client.Transport = tracing.PeerHTTPTransport(client.Transport)
 	return client
 }
 
 // hardenedStreamingClient retains connect, TLS, response-header, redirect,
 // and header-size bounds while leaving the response body lifetime to the
 // caller's context. A whole-request timeout would terminate a healthy SSE
-// stream after an arbitrary wall-clock interval.
+// stream after an arbitrary wall-clock interval. It stays untraced: a client
+// span would last as long as the stream.
 func hardenedStreamingClient(base *http.Client) *http.Client {
 	return hardenedClientWithTimeout(base, 0)
 }
@@ -446,7 +513,7 @@ func hardenedClientWithTimeout(base *http.Client, timeout time.Duration) *http.C
 	var transport *http.Transport
 	switch existing := client.Transport.(type) {
 	case nil:
-		transport = http.DefaultTransport.(*http.Transport).Clone()
+		transport = http.DefaultTransport.(*http.Transport).Clone() //nolint:forbidigo // a fresh base; hardenedClient wraps the result
 	case *http.Transport:
 		transport = existing.Clone()
 	}

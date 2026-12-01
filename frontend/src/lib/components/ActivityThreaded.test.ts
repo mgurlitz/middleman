@@ -34,7 +34,8 @@ function activityItem(id: string, overrides: Partial<ActivityItem> = {}): Activi
 function branchActivityItem(id: string, overrides: Partial<ActivityItem> = {}): ActivityItem {
   return activityItem(id, {
     activity_type: "default_branch_commit",
-    author: "alice",
+    author: "Alice Example",
+    commit_author: "alice",
     author_name: "Alice Example",
     body_preview: "Refresh cache warmer",
     branch_name: "main",
@@ -202,16 +203,18 @@ describe("ActivityThreaded collapse", () => {
     expect(container.querySelector(".event-row")).toBeNull();
   });
 
-  it("keeps the event actor as thread author when the parent summary has no author", () => {
+  it("leaves an unknown parent author blank while showing the event actor", () => {
+    const items = [activityItem("authorless-parent-event", { item_number: 8, item_author: "", author: "alice" })];
     const { container } = render(ActivityThreaded, {
       props: {
-        items: [activityItem("authorless-parent-event", { item_number: 8, item_author: "", author: "alice" })],
+        items,
         itemActivity: [itemSubject({ item_author: undefined })],
         onSelectItem: undefined,
       },
     });
 
-    expect(container.querySelector(".item-row .cell--author")?.textContent).toBe("alice");
+    expect(container.querySelector(".item-row .cell--author")?.textContent).toBe("");
+    expect(container.querySelector(".event-row .event-author")?.textContent).toBe("alice");
   });
 
   it("sorts existing threads by workspace activity without adding an event", () => {
@@ -296,6 +299,25 @@ describe("ActivityThreaded collapse", () => {
     });
     const label = container.querySelector(".repo-chip.repo-tag .repo-chip__label");
     expect(label?.textContent).toBe("acme/widgets");
+  });
+
+  it("uses the provider-qualified repo chip color for item and branch rows even with platform_repo_id", () => {
+    const repoWithId = {
+      ...activityItem("repo-src").repo,
+      platform_repo_id: 42,
+    };
+    const { container } = render(ActivityThreaded, {
+      props: {
+        items: [activityItem("pr-1", { repo: repoWithId }), branchActivityItem("br-1", { repo: repoWithId })],
+        onSelectItem: undefined,
+      },
+    });
+
+    const chips = Array.from(container.querySelectorAll(".repo-chip.repo-tag"));
+    expect(chips).toHaveLength(2);
+    for (const chip of chips) {
+      expect(chip.getAttribute("style")).toContain("var(--accent-coral, #f34e3f)");
+    }
   });
 
   it("renders branch activity as top-level rows interleaved with item threads", async () => {
@@ -493,7 +515,7 @@ describe("ActivityThreaded collapse", () => {
 
     const row = container.querySelector(".branch-activity-row");
     const authorCell = row?.querySelector(".cell--author");
-    expect(authorCell?.textContent?.trim()).toBe("Alice Example");
+    expect(authorCell?.textContent?.trim()).toBe("alice");
   });
 
   it("shows just the repo name when hideOrgName is on", () => {
@@ -548,6 +570,43 @@ describe("ActivityThreaded collapse", () => {
       el.textContent?.trim(),
     );
     expect(repoNames).toEqual(["acme/widgets", "platform/widgets"]);
+  });
+
+  it("marks only private repositories in grouped activity headers", () => {
+    groupByRepo.value = true;
+    const repoItem = (name: string, itemNumber: number, isPrivate: boolean | undefined) =>
+      activityItem(name, {
+        item_number: itemNumber,
+        repo_name: name,
+        repo: {
+          provider: "github",
+          platform_host: "github.com",
+          owner: "acme",
+          name,
+          repo_path: `acme/${name}`,
+          ...(isPrivate === undefined ? {} : { private: isPrivate }),
+        },
+      });
+
+    const { container } = render(ActivityThreaded, {
+      props: {
+        items: [repoItem("tools", 1, true), repoItem("widgets", 2, false), repoItem("docs", 3, undefined)],
+        onSelectItem: undefined,
+      },
+    });
+
+    const headers = Array.from(container.querySelectorAll(".repo-header .repo-name")).map((el) => ({
+      name: el.textContent?.trim(),
+      locked: el.querySelector('[aria-label="Private repository"]') !== null,
+    }));
+    expect(headers).toEqual(
+      expect.arrayContaining([
+        { name: "acme/tools", locked: true },
+        { name: "acme/widgets", locked: false },
+        { name: "acme/docs", locked: false },
+      ]),
+    );
+    expect(headers).toHaveLength(3);
   });
 
   it("keeps force-push rows as provider compare links", async () => {

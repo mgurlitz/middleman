@@ -15,6 +15,8 @@ export function makeStartupSnapshot(overrides: Partial<StartupSnapshot> = {}): S
       time_range: "7d",
       hide_closed: false,
       hide_bots: false,
+      hide_drafts: false,
+      hide_merge_queued: false,
       collapse_threads: false,
       item_types: ["pr", "issue"],
       event_types: ["comment", "review", "commit", "force_push"],
@@ -56,6 +58,7 @@ export function makeStartupSnapshot(overrides: Partial<StartupSnapshot> = {}): S
     workspaces: {
       auto_assign_on_create: false,
       default_sidebar_view: "diff",
+      detail_session_placement: "bottom",
       show_agent_status_in_lists: false,
     },
   } satisfies StartupSnapshot;

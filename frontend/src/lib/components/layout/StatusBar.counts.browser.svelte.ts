@@ -19,7 +19,9 @@ import StatusBarTestHost from "./StatusBarTestHost.svelte";
 import { Effect } from "effect";
 import { makeAppRuntime } from "../../app/runtime.js";
 import { setGlobalRepo } from "../../stores/filter.svelte.js";
+import type { ActivityStore } from "../../stores/activity.svelte.js";
 import type { PullRequest } from "../../api/types.js";
+import type { StoreInstances } from "../../types.js";
 
 const WAIT = 10_000;
 
@@ -209,7 +211,11 @@ function activityWithNotificationOnlyRows(): MockRouteOverride {
   };
 }
 
-async function mountStatusBar(path: string, overrides: MockRouteOverride[]): Promise<MountedStatusBar> {
+async function mountStatusBar(
+  path: string,
+  overrides: MockRouteOverride[],
+  configureStores?: (stores: StoreInstances) => void,
+): Promise<MountedStatusBar> {
   const api = createMockApiFetch(overrides);
   const originalFetch = globalThis.fetch;
   globalThis.fetch = api.fetch;
@@ -221,7 +227,10 @@ async function mountStatusBar(path: string, overrides: MockRouteOverride[]): Pro
   const target = document.createElement("div");
   document.body.appendChild(target);
   const runtime = makeAppRuntime();
-  const { unmount } = await render(StatusBarTestHost, { target, props: { runtime } });
+  const { unmount } = await render(StatusBarTestHost, {
+    target,
+    props: { runtime, ...(configureStores && { configureStores }) },
+  });
 
   return {
     api,
@@ -254,6 +263,80 @@ describe("status bar counts", () => {
     setGlobalRepo(undefined);
     localStorage.clear();
     await resetKeyboardModuleState();
+  });
+
+  it.each([
+    { kind: "issues", state: "open", path: "/issues", expected: ["0 PRs", "50 issues", "1 repos"] },
+    { kind: "pulls", state: "open", path: "/pulls", expected: ["50 PRs", "0 issues", "1 repos"] },
+    { kind: "issues", state: "closed", path: "/issues", expected: ["0 PRs", "0 issues", "0 repos"] },
+    { kind: "pulls", state: "closed", path: "/pulls", expected: ["0 PRs", "0 issues", "0 repos"] },
+    { kind: "issues", state: "all", path: "/issues", expected: ["0 PRs", "0+ issues", "0+ repos"] },
+    { kind: "pulls", state: "all", path: "/pulls", expected: ["0+ PRs", "0 issues", "0+ repos"] },
+    { kind: "issues", state: "all", path: "/issues", total: 150, expected: ["0 PRs", "50 issues", "1 repos"] },
+    { kind: "pulls", state: "all", path: "/pulls", total: 150, expected: ["50 PRs", "0 issues", "1 repos"] },
+    { kind: "issues", state: "all", path: "/workspaces", expected: ["0 PRs", "50 issues", "1 repos"] },
+    { kind: "pulls", state: "all", path: "/workspaces", expected: ["50 PRs", "0 issues", "1 repos"] },
+  ])("counts $state $kind on $path as $expected", async ({ kind, state, path, total = 250, expected }) => {
+    const rows = Array.from({ length: total }, (_, index) =>
+      kind === "issues"
+        ? issue(index + 1, index < total - 50 ? "closed" : "open")
+        : pr(index + 1, index < total - 50 ? "closed" : "open"),
+    );
+    mounted = await mountStatusBar(
+      path,
+      [
+        (req) => {
+          if (req.method !== "GET" || !["/api/v1/issues", "/api/v1/pulls"].includes(req.url.pathname)) return null;
+          const requestedState = req.url.searchParams.get("state");
+          const filtered =
+            req.url.pathname === `/api/v1/${kind}`
+              ? rows.filter((row) => !requestedState || requestedState === "all" || row.State === requestedState)
+              : [];
+          const limit = Number(req.url.searchParams.get("limit")) || filtered.length;
+          return jsonResponse(filtered.slice(0, limit));
+        },
+      ],
+      (stores) => {
+        if (kind === "issues") stores.issues.setIssueFilterState(state);
+        else stores.pulls.setFilterState(state);
+      },
+    );
+
+    await vi.waitFor(() => expect(statusItemTexts()).toEqual(expected), WAIT);
+  });
+
+  it("counts only the PRs and issues the list filters keep on their pages", async () => {
+    let stores: StoreInstances | undefined;
+    mounted = await mountStatusBar(
+      "/pulls",
+      [
+        (req) =>
+          req.url.pathname === "/api/v1/pulls"
+            ? jsonResponse([
+                { ...pr(1, "open"), head_repo_kind: "fork" },
+                { ...pr(2, "open", "acme", "tools"), head_repo_kind: "same_repo" },
+              ])
+            : null,
+        (req) => {
+          if (req.url.pathname !== "/api/v1/issues") return null;
+          // The server applies label filters; only issue 1 carries "bug".
+          const rows = [{ ...issue(1, "open"), labels: [{ name: "bug", color: "d73a4a" }] }, issue(2, "open")];
+          return jsonResponse(req.url.searchParams.getAll("labels").includes("bug") ? rows.slice(0, 1) : rows);
+        },
+      ],
+      (configured) => {
+        stores = configured;
+      },
+    );
+    await vi.waitFor(() => expect(statusItemTexts()).toEqual(["2 PRs", "2 issues", "2 repos"]), WAIT);
+
+    stores!.pulls.cycleAttributeFilter("fork", "not_fork");
+    await vi.waitFor(() => expect(statusItemTexts()).toEqual(["1 PRs", "2 issues", "1 repos"]), WAIT);
+    stores!.pulls.cycleAttributeFilter("fork", "not_fork");
+    await vi.waitFor(() => expect(statusItemTexts()).toEqual(["1 PRs", "2 issues", "2 repos"]), WAIT);
+
+    stores!.issues.cycleLabelFilter("bug");
+    await vi.waitFor(() => expect(statusItemTexts()).toEqual(["1 PRs", "1 issues", "2 repos"]), WAIT);
   });
 
   it("labels active sync with the shared working status", async () => {
@@ -309,6 +392,44 @@ describe("status bar counts", () => {
 
     await vi.waitFor(() => {
       expect(statusItemTexts()).toEqual(["2 PRs", "1 issues", "1 repos"]);
+    }, WAIT);
+  });
+
+  it("marks flat counts partial after a live burst exceeds the loaded page", async () => {
+    const rows = Array.from({ length: 500 }, (_, index) => ({
+      ...activityItem(`comment:${index + 1}`, index + 1, "comment", "pr", "open"),
+      created_at: new Date(Date.now() - index * 1000).toISOString(),
+    }));
+    let activity: ActivityStore | undefined;
+    let polled = false;
+    mounted = await mountStatusBar(
+      "/?view=flat",
+      [
+        (req) => {
+          if (req.url.pathname !== "/api/v1/activity") return null;
+          const delta = req.url.searchParams.get("projection") === "events";
+          if (delta) polled = true;
+          const items = delta ? rows.slice(0, 300) : rows.slice(300);
+          return jsonResponse({
+            items,
+            capped: false,
+            event_cursor: items[0]?.cursor,
+            ...(!delta && {
+              item_activity: items.map((item) => ({ ...item, activity_at: item.created_at })),
+              item_activity_capped: false,
+            }),
+          });
+        },
+      ],
+      (stores) => {
+        activity = stores.activity;
+      },
+    );
+    await vi.waitFor(() => expect(statusItemTexts()).toEqual(["200 PRs", "0 issues", "1 repos"]), WAIT);
+    activity!.startActivityPolling();
+    await vi.waitFor(() => expect(polled).toBe(true), WAIT);
+    await vi.waitFor(() => {
+      expect(statusItemTexts()).toEqual(["400+ PRs", "0+ issues", "1+ repos"]);
     }, WAIT);
   });
 
@@ -376,14 +497,21 @@ describe("status bar counts", () => {
     });
 
     await vi.waitFor(() => expect(getBrowserEventSourceCount()).toBe(1), WAIT);
+    const filteredReads = () =>
+      mounted?.api.requests.filter((req) => req.url.pathname === "/api/v1/pulls" && req.url.searchParams.has("repo"))
+        .length ?? 0;
+    const before = filteredReads();
     emitBrowserEventSource("data_changed", {});
 
     await vi.waitFor(() => {
-      expect(
-        mounted?.api.requests.some((req) => req.url.pathname === "/api/v1/pulls" && !req.url.searchParams.has("repo")),
-      ).toBe(true);
+      expect(filteredReads()).toBeGreaterThan(before);
       expect(statusItemTexts()).toEqual(["1 PRs", "0 issues", "1 repos"]);
     }, WAIT);
+    // The PR page's counts come from its filtered list; the workspace search
+    // cache is not read in the background.
+    expect(
+      mounted?.api.requests.some((req) => req.url.pathname === "/api/v1/pulls" && !req.url.searchParams.has("repo")),
+    ).toBe(false);
   });
 
   it("uses open activity threads for mobile activity counts", async () => {

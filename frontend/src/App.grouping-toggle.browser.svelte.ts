@@ -62,7 +62,6 @@ function pull(owner: string, name: string, number: number, title: string, author
     LastActivityAt: "2026-03-30T14:00:00Z",
     MergedAt: null,
     ClosedAt: null,
-    KanbanStatus: "new",
     Starred: false,
     repo_owner: owner,
     repo_name: name,
@@ -249,29 +248,29 @@ async function selectCompactFilterItem(label: string): Promise<void> {
 
 function compactPullGroupingLabel(label: string): string {
   if (label === "Repo") return "By repo";
-  if (label === "Status") return "By status";
   if (label === "All") return "Flat list";
   return label;
 }
 
 function activityFiltersBtn(): Element {
-  return document.querySelector(".activity-feed .activity-filters__trigger")!;
+  return document.querySelector(".activity-feed .kit-filter-dropdown__btn")!;
 }
 
 async function selectActivityViewItem(label: string): Promise<void> {
   // Open the activity feed's Filters popover fresh, then click the labelled item.
-  if (!document.querySelector(".activity-filters__panel")) {
+  if (!document.querySelector(".kit-filter-dropdown__panel")) {
     await page.elementLocator(activityFiltersBtn()).click();
-    await vi.waitFor(() => expect(document.querySelector(".activity-filters__panel")).not.toBeNull(), WAIT);
+    await vi.waitFor(() => expect(document.querySelector(".kit-filter-dropdown__panel")).not.toBeNull(), WAIT);
   }
-  const item = Array.from(document.querySelectorAll(".activity-filters__panel .activity-filters__item")).find((el) =>
-    (el.textContent ?? "").includes(label),
+  // Match the whole label: State's "All states" precedes Group's "All".
+  const item = Array.from(document.querySelectorAll(".kit-filter-dropdown__panel .kit-filter-dropdown__item")).find(
+    (el) => (el.textContent ?? "").trim() === label,
   )!;
   await page.elementLocator(item).click();
 }
 
 function activityDropdownHas(label: string): boolean {
-  return Array.from(document.querySelectorAll(".activity-filters__panel .activity-filters__item")).some((el) =>
+  return Array.from(document.querySelectorAll(".kit-filter-dropdown__panel .kit-filter-dropdown__item")).some((el) =>
     (el.textContent ?? "").includes(label),
   );
 }
@@ -417,7 +416,7 @@ describe("grouping toggle", () => {
     await vi.waitFor(() => expect(document.querySelector(".activity-feed")).not.toBeNull(), WAIT);
     await selectActivityViewItem("Threaded");
     await vi.waitFor(() => expect(document.querySelector(".threaded-view .item-row")).not.toBeNull(), WAIT);
-    await selectActivityViewItem("All");
+    await selectActivityViewItem("Flat list");
     await vi.waitFor(() => expect(document.querySelector(".threaded-view .repo-tag")).not.toBeNull(), WAIT);
 
     // widgets#1 and tools#1 must stay distinct threads, so an exact "#1" ref appears twice.
@@ -432,13 +431,13 @@ describe("grouping toggle", () => {
     await vi.waitFor(() => expect(document.querySelector(".activity-feed")).not.toBeNull(), WAIT);
 
     await page.elementLocator(activityFiltersBtn()).click();
-    await vi.waitFor(() => expect(document.querySelector(".activity-filters__panel")).not.toBeNull(), WAIT);
+    await vi.waitFor(() => expect(document.querySelector(".kit-filter-dropdown__panel")).not.toBeNull(), WAIT);
     expect(activityDropdownHas("By repo")).toBe(false);
 
     await selectActivityViewItem("Threaded");
     await vi.waitFor(() => expect(document.querySelector(".threaded-view")).not.toBeNull(), WAIT);
     await page.elementLocator(activityFiltersBtn()).click();
-    await vi.waitFor(() => expect(document.querySelector(".activity-filters__panel")).not.toBeNull(), WAIT);
+    await vi.waitFor(() => expect(document.querySelector(".kit-filter-dropdown__panel")).not.toBeNull(), WAIT);
     expect(activityDropdownHas("By repo")).toBe(true);
   });
 
@@ -478,7 +477,7 @@ describe("grouping toggle", () => {
     await vi.waitFor(() => expect(document.querySelector(".activity-feed")).not.toBeNull(), WAIT);
     await selectActivityViewItem("Threaded");
     await vi.waitFor(() => expect(document.querySelector(".threaded-view .item-row")).not.toBeNull(), WAIT);
-    await selectActivityViewItem("All");
+    await selectActivityViewItem("Flat list");
     await vi.waitFor(() => expect(document.querySelector(".threaded-view .repo-tag")).not.toBeNull(), WAIT);
 
     const row = (): Element =>
@@ -508,7 +507,7 @@ describe("grouping toggle", () => {
     expect(document.querySelector(".activity-feed .kit-empty-state")?.textContent ?? "").toContain("No activity found");
 
     await selectActivityViewItem("Threaded");
-    await selectActivityViewItem("All");
+    await selectActivityViewItem("Flat list");
     await vi.waitFor(() => expect(document.querySelector(".threaded-view .kit-empty-state")).not.toBeNull(), WAIT);
   });
 });

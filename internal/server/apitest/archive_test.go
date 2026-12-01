@@ -154,11 +154,16 @@ func TestAPIArchiveStartPauseStatusAndReport(t *testing.T) {
 	assert.Zero(provider.calls.Load(), "reports must read SQLite only")
 
 	filter := []string{"github|github.test/owner/repo"}
+	_, err = database.WriteDB().ExecContext(t.Context(), `
+		UPDATE forge_archive_repos SET last_progress_at = ? WHERE repo_id = ?`, now, repo.ID)
+	require.NoError(err)
 	statusResponse, err := client.HTTP.ListArchiveStatusWithResponse(t.Context(), &generated.ListArchiveStatusRequestOptions{Query: &generated.ListArchiveStatusQuery{Repo: filter}})
 	require.NoError(err)
 	require.NotNil(statusResponse.JSON200)
 	require.Len(*statusResponse.JSON200, 1)
 	assert.Equal("github", (*statusResponse.JSON200)[0].Repository.Provider)
+	require.NotNil((*statusResponse.JSON200)[0].LastProgressAt)
+	assert.Equal(now, *(*statusResponse.JSON200)[0].LastProgressAt)
 
 	resetAt := time.Now().UTC().Add(time.Hour).Truncate(time.Second)
 	_, err = database.WriteDB().ExecContext(t.Context(), `
@@ -529,8 +534,10 @@ func TestAPIArchivePacingReportsProviderHeadroom(t *testing.T) {
 	syncer := ghclient.NewSyncer(nil, database, nil, nil, time.Minute, nil, nil)
 	t.Cleanup(syncer.Stop)
 	registry := ghclient.NewQuotaRegistry()
+	now := time.Date(2026, 7, 28, 18, 30, 0, 0, time.UTC)
+	registry.SetClock(func() time.Time { return now })
 	identity := ghclient.IdentityKey{Host: "github.test", Principal: "user:7"}
-	reset := time.Now().UTC().Add(30 * time.Minute).Truncate(time.Second)
+	reset := now.Add(30 * time.Minute)
 	registry.UpdateSnapshot(identity, ghclient.QuotaResourceREST,
 		ghclient.Rate{Limit: 5000, Remaining: 4500, Reset: reset})
 	registry.UpdateSnapshot(identity, ghclient.QuotaResourceGraphQL,
@@ -569,11 +576,12 @@ func TestAPIArchivePacingReportsProviderHeadroom(t *testing.T) {
 	assert.Equal("provider", row.Source)
 	assert.True(row.Known)
 	// Limit and remaining are the min across REST and GraphQL, matching what
-	// archive admission consumes.
+	// archive admission consumes. Halfway through the window the archive must
+	// leave 3000, halfway between the limit and the limit/5 reserve.
 	assert.Equal(5000, row.Limit)
 	assert.Equal(4200, row.Remaining)
-	assert.Equal(1000, row.Reserve)
-	assert.Equal(3200, row.Available)
+	assert.Equal(3000, row.Reserve)
+	assert.Equal(1200, row.Available)
 	assert.Equal(reset.Format(time.RFC3339), row.ResetAt)
 }
 
@@ -654,10 +662,12 @@ func TestAPIArchivePacingUsesPerPoolReserves(t *testing.T) {
 	syncer := ghclient.NewSyncer(nil, database, nil, nil, time.Minute, nil, nil)
 	t.Cleanup(syncer.Stop)
 	registry := ghclient.NewQuotaRegistry()
+	now := time.Date(2026, 7, 28, 18, 30, 0, 0, time.UTC)
+	registry.SetClock(func() time.Time { return now })
 	identity := ghclient.IdentityKey{Host: "github.test", Principal: "user:7"}
-	reset := time.Now().UTC().Add(30 * time.Minute).Truncate(time.Second)
+	reset := now.Add(30 * time.Minute)
 	registry.UpdateSnapshot(identity, ghclient.QuotaResourceREST,
-		ghclient.Rate{Limit: 15000, Remaining: 3000, Reset: reset})
+		ghclient.Rate{Limit: 15000, Remaining: 9000, Reset: reset})
 	registry.UpdateSnapshot(identity, ghclient.QuotaResourceGraphQL,
 		ghclient.Rate{Limit: 5000, Remaining: 4800, Reset: reset})
 	syncer.SetQuotaRegistry(registry)
@@ -686,9 +696,10 @@ func TestAPIArchivePacingUsesPerPoolReserves(t *testing.T) {
 	assert.True(row.Known)
 	// The binding pool is REST (least headroom): every reported number comes
 	// from that one pool so limit, remaining, and reserve are consistent.
+	// Halfway through the window REST must keep 9000 of its 15000.
 	assert.Equal(15000, row.Limit)
-	assert.Equal(3000, row.Remaining)
-	assert.Equal(3000, row.Reserve)
+	assert.Equal(9000, row.Remaining)
+	assert.Equal(9000, row.Reserve)
 	assert.Zero(row.Available)
 }
 
@@ -759,7 +770,7 @@ func TestAPIArchiveSnapshotReadsCache(t *testing.T) {
 	assert.Zero(provider.calls.Load())
 }
 
-func TestAPIArchiveSnapshotOpenIssueScope(t *testing.T) {
+func TestAPIArchiveSnapshotScopeOptions(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	assert := assert.New(t)
 	require := require.New(t)
@@ -794,5 +805,25 @@ func TestAPIArchiveSnapshotOpenIssueScope(t *testing.T) {
 	require.Error(err)
 	require.NotNil(rejected.Error)
 	assert.Equal(generated.ProblemErrorCodeValidationError, rejected.Error.Code)
+	query.IssueScope = nil
+	pullScope := generated.GetArchiveSnapshotQueryPullRequestScopeRecentlyClosed
+	query.PullRequestScope = &pullScope
+	pulls, err := client.HTTP.GetArchiveSnapshotWithResponse(t.Context(), &generated.GetArchiveSnapshotRequestOptions{Query: &query})
+	require.NoError(err)
+	require.NotNil(pulls.JSON200)
+	require.NotNil(pulls.JSON200.PullRequestScope)
+	assert.Equal(generated.ArchiveSnapshotPullRequestScopeRecentlyClosed, *pulls.JSON200.PullRequestScope)
+	pullScope = "unsupported"
+	rejected, err = client.HTTP.GetArchiveSnapshotWithResponse(t.Context(), &generated.GetArchiveSnapshotRequestOptions{Query: &query})
+	require.Error(err)
+	require.NotNil(rejected.Error)
+	assert.Equal(generated.ProblemErrorCodeValidationError, rejected.Error.Code)
+	require.NotNil(rejected.Error.Status)
+	assert.EqualValues(http.StatusUnprocessableEntity, *rejected.Error.Status)
 	assert.Zero(provider.calls.Load())
 }
+
+var (
+	_ platform.IssuePageReader        = (*archiveAPITestProvider)(nil)
+	_ platform.MergeRequestPageReader = (*archiveAPITestProvider)(nil)
+)

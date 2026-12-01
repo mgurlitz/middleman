@@ -8,14 +8,22 @@ import (
 	"net/http"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
+
+	"go.kenn.io/forge/platform"
 )
 
 const (
 	githubAsyncMergeAPIVersion = "2026-03-10"
-	mergeAsyncInitialPollDelay = 100 * time.Millisecond
-	mergeAsyncMaxPollDelay     = 2 * time.Second
-	mergeAsyncMaxPolls         = 120
+	// GitHub's own guidance and client (github/gh-stack) poll this endpoint
+	// once a second. Never poll faster: secondary rate limits are undisclosed
+	// per endpoint and can ban an integration that exceeds them. Each poll
+	// also spends the primary limit, so the interval grows 10% per poll up to
+	// a cap. Typical merges finish within a few seconds, before the growth
+	// adds much delay.
+	mergeAsyncInitialPollInterval = time.Second
+	mergeAsyncMaxPollInterval     = 5 * time.Second
+	mergeAsyncPollTimeout         = 4 * time.Minute
 )
 
 type mergeAsyncRequest struct {
@@ -24,6 +32,7 @@ type mergeAsyncRequest struct {
 	SHA           string `json:"sha,omitempty"`
 	MergeMethod   string `json:"merge_method,omitempty"`
 	MergeAction   string `json:"merge_action"`
+	BypassRules   bool   `json:"bypass_rules,omitempty"`
 }
 
 type mergeAsyncResponse struct {
@@ -40,23 +49,30 @@ type mergeAsyncDetails struct {
 	ExpectedHeadSHA string `json:"expected_head_sha"`
 }
 
+// MergePullRequest merges through GitHub's asynchronous merge API, which
+// bypasses rules only when bypassRules asks it to. GitHub Enterprise Server
+// has only the synchronous endpoint, which takes no bypass choice.
 func (c *Client) MergePullRequest(
 	ctx context.Context, owner, repo string, number int,
-	commitTitle, commitMessage, method, expectedHeadSHA string,
+	commitTitle, commitMessage, method, expectedHeadSHA string, bypassRules bool,
 ) (*gh.PullRequestMergeResult, error) {
 	if c.platformHost != "github.com" {
-		return c.mergePullRequestSync(
+		return c.MergePullRequestSync(
 			ctx, owner, repo, number,
 			commitTitle, commitMessage, method, expectedHeadSHA,
 		)
 	}
 	return c.mergePullRequestAsync(
 		ctx, owner, repo, number,
-		commitTitle, commitMessage, method, expectedHeadSHA,
+		commitTitle, commitMessage, method, expectedHeadSHA, bypassRules,
 	)
 }
 
-func (c *Client) mergePullRequestSync(
+// MergePullRequestSync merges through GitHub's synchronous merge endpoint.
+// It takes no bypass
+// choice, so a credential allowed to bypass rules merges over them without
+// asking, and it does not merge stacks or use a merge queue.
+func (c *Client) MergePullRequestSync(
 	ctx context.Context, owner, repo string, number int,
 	commitTitle, commitMessage, method, expectedHeadSHA string,
 ) (*gh.PullRequestMergeResult, error) {
@@ -81,63 +97,100 @@ func (c *Client) mergePullRequestSync(
 
 func (c *Client) mergePullRequestAsync(
 	ctx context.Context, owner, repo string, number int,
-	commitTitle, commitMessage, method, expectedHeadSHA string,
+	commitTitle, commitMessage, method, expectedHeadSHA string, bypassRules bool,
 ) (*gh.PullRequestMergeResult, error) {
-	requestPath := fmt.Sprintf(
-		"repos/%s/%s/pulls/%d/merge-async", owner, repo, number,
-	)
-	body := mergeAsyncRequest{
+	result, _, err := c.runMergeAsync(ctx, owner, repo, number, mergeAsyncRequest{
 		CommitTitle:   commitTitle,
 		CommitMessage: commitMessage,
 		SHA:           expectedHeadSHA,
 		MergeMethod:   method,
 		MergeAction:   "direct_merge",
+		BypassRules:   bypassRules,
+	}, false)
+	if err != nil {
+		return nil, fmt.Errorf("merging %s/%s#%d: %w", owner, repo, number, err)
 	}
+	return result.pullRequestMergeResult(), nil
+}
+
+// EnqueuePullRequest adds a pull request to its base branch's merge queue
+// through the asynchronous merge API. The queue merges with its configured
+// method, so GitHub accepts no commit title, message, or method here. Only
+// GitHub.com offers the asynchronous API.
+func (c *Client) EnqueuePullRequest(
+	ctx context.Context, owner, repo string, number int, expectedHeadSHA string,
+) (platform.MergeResult, error) {
+	if c.platformHost != "github.com" {
+		return platform.MergeResult{}, fmt.Errorf(
+			"enqueuing %s/%s#%d: %s does not provide GitHub's asynchronous merge API",
+			owner, repo, number, c.platformHost,
+		)
+	}
+	result, immediate, err := c.runMergeAsync(ctx, owner, repo, number, mergeAsyncRequest{
+		SHA:         expectedHeadSHA,
+		MergeAction: "merge_queue",
+	}, true)
+	if err != nil {
+		return platform.MergeResult{}, fmt.Errorf("enqueuing %s/%s#%d: %w", owner, repo, number, err)
+	}
+	queued := result.Status == "enqueued"
+	return platform.MergeResult{
+		Merged:        result.Status == "merged",
+		Queued:        queued,
+		AlreadyQueued: queued && immediate,
+		SHA:           result.Details.SHA,
+		Message:       result.Details.Message,
+	}, nil
+}
+
+// runMergeAsync submits an asynchronous merge request and polls it to a
+// terminal status. "enqueued" is terminal success only when enqueueAccepted;
+// a direct merge that GitHub queued instead did not merge. immediate reports
+// that the submission itself was terminal: GitHub answers 200 instead of 202
+// when the pull request is already merged or already in the merge queue.
+func (c *Client) runMergeAsync(
+	ctx context.Context, owner, repo string, number int,
+	body mergeAsyncRequest, enqueueAccepted bool,
+) (result mergeAsyncResponse, immediate bool, err error) {
+	requestPath := fmt.Sprintf(
+		"repos/%s/%s/pulls/%d/merge-async", owner, repo, number,
+	)
 	result, resp, err := c.doMergeAsyncRequest(
 		ctx, http.MethodPut, requestPath, body,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("merging %s/%s#%d: %w", owner, repo, number, err)
+		return result, false, err
 	}
-	if terminal, err := mergeAsyncTerminalResult(resp, result); terminal {
-		if err != nil {
-			return nil, fmt.Errorf("merging %s/%s#%d: %w", owner, repo, number, err)
-		}
-		return result.pullRequestMergeResult(), nil
+	if terminal, err := mergeAsyncTerminalResult(resp, result, enqueueAccepted); terminal {
+		return result, true, err
 	}
 	if resp == nil || resp.StatusCode != http.StatusAccepted {
-		return nil, fmt.Errorf(
-			"merging %s/%s#%d: GitHub returned pending without accepting an asynchronous merge",
-			owner, repo, number,
-		)
+		return result, false, errors.New("GitHub returned pending without accepting an asynchronous merge")
 	}
 	if result.Details.UUID == "" {
-		return nil, fmt.Errorf(
-			"merging %s/%s#%d: GitHub accepted an asynchronous merge without an operation UUID",
-			owner, repo, number,
-		)
+		return result, false, errors.New("GitHub accepted an asynchronous merge without an operation UUID")
 	}
 
 	pollPath := requestPath + "/" + result.Details.UUID
-	for poll := range mergeAsyncMaxPolls {
-		if err := waitForMergeAsyncPoll(ctx, poll); err != nil {
-			return nil, fmt.Errorf("merging %s/%s#%d: %w", owner, repo, number, err)
+	deadline := time.Now().Add(mergeAsyncPollTimeout)
+	interval := mergeAsyncInitialPollInterval
+	for time.Now().Before(deadline) {
+		if err := waitForMergeAsyncPoll(ctx, interval); err != nil {
+			return result, false, err
 		}
 		result, resp, err = c.doMergeAsyncRequest(ctx, http.MethodGet, pollPath, nil)
 		if err != nil {
-			return nil, fmt.Errorf("merging %s/%s#%d: %w", owner, repo, number, err)
+			return result, false, err
 		}
-		if terminal, err := mergeAsyncTerminalResult(resp, result); terminal {
-			if err != nil {
-				return nil, fmt.Errorf("merging %s/%s#%d: %w", owner, repo, number, err)
-			}
-			return result.pullRequestMergeResult(), nil
+		if terminal, err := mergeAsyncTerminalResult(resp, result, enqueueAccepted); terminal {
+			return result, false, err
 		}
+		interval = min(interval*11/10, mergeAsyncMaxPollInterval)
 	}
 
-	return nil, fmt.Errorf(
-		"merging %s/%s#%d: GitHub asynchronous merge did not complete after %d polls",
-		owner, repo, number, mergeAsyncMaxPolls,
+	return result, false, fmt.Errorf(
+		"GitHub asynchronous merge did not complete within %s",
+		mergeAsyncPollTimeout,
 	)
 }
 
@@ -184,13 +237,19 @@ func (c *Client) doMergeAsyncRequest(
 func mergeAsyncTerminalResult(
 	resp *gh.Response,
 	result mergeAsyncResponse,
+	enqueueAccepted bool,
 ) (bool, error) {
 	switch result.Status {
 	case "pending":
 		return false, nil
 	case "merged":
 		return true, nil
-	case "failed", "enqueued":
+	case "enqueued":
+		if enqueueAccepted {
+			return true, nil
+		}
+		fallthrough
+	case "failed":
 		message := result.Details.Message
 		if message == "" {
 			message = "GitHub asynchronous merge ended in state " + result.Status
@@ -232,15 +291,8 @@ func (r mergeAsyncResponse) pullRequestMergeResult() *gh.PullRequestMergeResult 
 	}
 }
 
-func waitForMergeAsyncPoll(ctx context.Context, poll int) error {
-	delay := mergeAsyncInitialPollDelay
-	for i := 0; i < poll && delay < mergeAsyncMaxPollDelay; i++ {
-		delay *= 2
-		if delay > mergeAsyncMaxPollDelay {
-			delay = mergeAsyncMaxPollDelay
-		}
-	}
-	timer := time.NewTimer(delay)
+func waitForMergeAsyncPoll(ctx context.Context, interval time.Duration) error {
+	timer := time.NewTimer(interval)
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
@@ -249,3 +301,5 @@ func waitForMergeAsyncPoll(ctx context.Context, poll int) error {
 		return nil
 	}
 }
+
+var _ MergeQueueAPI = (*Client)(nil)

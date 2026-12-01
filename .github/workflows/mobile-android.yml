@@ -1,0 +1,153 @@
+name: Mobile Android
+
+# PR checks cover mobile sources and install inputs.
+# Build the Android bundle and APK nightly and on demand.
+on:
+  pull_request:
+    paths:
+      - "mobile/**"
+      - "package.json"
+      - "bun.lock"
+      - "bunfig.toml"
+      - "frontend/package.json"
+      - "packages/*/package.json"
+      - ".github/workflows/mobile-android.yml"
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Mobile checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Restore Bun package downloads
+        id: bun-cache
+        uses: actions/cache/restore@v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-mobile-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'package.json', 'frontend/package.json', 'packages/*/package.json', 'mobile/bun.lock', 'mobile/package.json') }}
+
+      - uses: kenn-io/kit/.github/actions/kit-retry@v0.61.0
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1.22.0
+        with:
+          version: "1.5.0"
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Install root dependencies
+        run: kit-retry 3 5 vp install
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: kit-retry 3 5 bun install --frozen-lockfile
+
+      - name: Save Bun package downloads
+        if: github.ref == 'refs/heads/main' && steps.bun-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ steps.bun-cache.outputs.cache-primary-key }}
+
+      # Validate companion packages against the locked Expo package's bundledNativeModules.json.
+      # Live lookups against api.expo.dev fail CI whenever Expo publishes a new release
+      # that is still inside the 7-day minimumReleaseAge window in mobile/bunfig.toml.
+      - name: Check Expo dependency compatibility
+        working-directory: mobile
+        env:
+          EXPO_OFFLINE: "1"
+        run: node node_modules/expo/bin/cli install --check
+
+      - name: Type check
+        working-directory: mobile
+        run: node node_modules/typescript/bin/tsc --noEmit
+
+      - name: Run node tests
+        working-directory: mobile
+        run: node --experimental-strip-types --test ./*.test.ts
+
+      - name: Run Vitest suite
+        working-directory: mobile
+        run: node ../node_modules/vite-plus/bin/vp test run --config vitest.config.mts --retry=2 --reporter=default --reporter=github-actions --reporter=json --outputFile.json=test-results/vitest/mobile.json
+
+      - name: Upload vitest results
+        if: always()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: vitest-mobile-attempt-${{ github.run_attempt }}
+          path: mobile/test-results/vitest/mobile.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  android:
+    name: Android release build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Cache Bun package downloads
+        uses: actions/cache@v6.1.0
+        with:
+          path: ~/.bun/install/cache
+          key: bun-mobile-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('bun.lock', 'package.json', 'frontend/package.json', 'packages/*/package.json', 'mobile/bun.lock', 'mobile/package.json') }}
+
+      - uses: kenn-io/kit/.github/actions/kit-retry@v0.61.0
+
+      - name: Setup Vite+
+        uses: voidzero-dev/setup-vp@v1.22.0
+        with:
+          version: "1.5.0"
+          node-version-file: package.json
+          cache: false
+          run-install: false
+
+      - name: Install root dependencies
+        run: kit-retry 3 5 vp install
+
+      - name: Install mobile dependencies
+        working-directory: mobile
+        run: kit-retry 3 5 bun install --frozen-lockfile
+
+      - uses: actions/setup-java@v6.1.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - uses: step-security/setup-android@v4.0.4
+
+      # The generated project signs release builds with its debug keystore, so
+      # this verifies the build without signing secrets; the APK is not for distribution.
+      - name: Build release APK
+        working-directory: mobile
+        run: node scripts/release-android.mjs
+
+      - name: Export Android JavaScript bundle
+        working-directory: mobile
+        run: node node_modules/expo/bin/cli export --platform android
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: kenn-forge-android-release
+          path: mobile/android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+          retention-days: 7

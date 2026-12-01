@@ -33,12 +33,15 @@ import (
 	"go.kenn.io/forge/internal/federation"
 	"go.kenn.io/forge/internal/federationauth"
 	"go.kenn.io/forge/internal/fleet"
+	"go.kenn.io/forge/internal/fleettunnel"
 	"go.kenn.io/forge/internal/gitclone"
 	ghclient "go.kenn.io/forge/internal/github"
 	katacatalog "go.kenn.io/forge/internal/kata"
+	"go.kenn.io/forge/internal/mcpserver"
 	"go.kenn.io/forge/internal/providerplane"
 	"go.kenn.io/forge/internal/ptyowner"
 	ptyownerruntime "go.kenn.io/forge/internal/ptyowner/runtime"
+	"go.kenn.io/forge/internal/semantic"
 	"go.kenn.io/forge/internal/server/activityapi"
 	"go.kenn.io/forge/internal/server/archiveapi"
 	"go.kenn.io/forge/internal/server/authapi"
@@ -69,11 +72,13 @@ import (
 	"go.kenn.io/forge/internal/server/syncevents"
 	"go.kenn.io/forge/internal/server/telemetryapi"
 	"go.kenn.io/forge/internal/server/workflowapi"
+	"go.kenn.io/forge/internal/server/worklistapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/internal/systemclipboard"
 	"go.kenn.io/forge/internal/telemetry"
 	"go.kenn.io/forge/internal/terminalpaste"
 	"go.kenn.io/forge/internal/tokenauth"
+	"go.kenn.io/forge/internal/tracing"
 	"go.kenn.io/forge/internal/workspace"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 	"go.kenn.io/forge/platform"
@@ -120,6 +125,9 @@ type ServerOptions struct {
 	TokenSources                       *tokenauth.SourceSet
 	Archive                            archive.Controller
 	DocsRegistry                       *docs.Registry
+	// SemanticSearch is the provider owner's embedding index. Nil disables
+	// semantic list ranking on this node; a spoke forwards it to its hub.
+	SemanticSearch *semantic.Indexer
 	// TerminalClipboard overrides native clipboard integration in tests.
 	TerminalClipboard systemclipboard.Writer
 	// HostCheck overrides the Host validation middleware options.
@@ -151,6 +159,7 @@ type Server struct {
 	runtime        *localruntime.Manager
 	tmuxCmd        []string
 	telemetry      telemetry.Client
+	traceRelay     *tracing.TraceRelay
 	cfg            *config.Config
 	cfgPath        string
 	tokenSources   *tokenauth.SourceSet
@@ -211,14 +220,17 @@ type Server struct {
 	externalContext        *externalcontext.Runner
 	issueAPI               *issueapi.Handler
 	workflowAPI            *workflowapi.Handler
+	worklistAPI            *worklistapi.Handler
 	pullLifecycle          streamapi.PullLifecycle
 	workspaceAPI           *workspaceapi.Handler
 	providerSource         *spokeapi.HubProviderSource
 	providerProxy          *routepolicy.ProviderProxy
 	hubEvents              *spokeapi.HubEventLifecycle
-	spokeActivationLease   *spokeapi.HubEventLifecycle
-	providerRouteSpoke     bool
-	providerWriteGate      *providerplane.ProviderWriteGate
+	// tunnels holds the hub's end of each spoke's tunnel; spokes leave it empty.
+	tunnels              *fleettunnel.Registry
+	spokeActivationLease *spokeapi.HubEventLifecycle
+	providerRouteSpoke   bool
+	providerWriteGate    *providerplane.ProviderWriteGate
 	// providerDescriptorBeforeSnapshotForTest marks descriptor admission before
 	// the reconciliation lease so tests can queue an identity writer first.
 	providerDescriptorBeforeSnapshotForTest func()
@@ -227,8 +239,9 @@ type Server struct {
 
 	// toolingStatus caches the assembled CLI tooling probe;
 	// toolingRun overrides the probe subprocess runner in tests.
-	toolingStatus repoapi.ToolingStatusCache
-	toolingRun    repoapi.ToolingRunner
+	toolingStatus   repoapi.ToolingStatusCache
+	toolingRun      repoapi.ToolingRunner
+	newGitHubClient func(tokenauth.Source, string) (ghclient.Client, error)
 
 	daemonRequests authapi.DaemonRequestPolicy
 	federationAuth *federationauth.Authenticator
@@ -264,6 +277,11 @@ type Server struct {
 	// after http.Server.Shutdown so that the deferred setState in
 	// (*conn).serve finishes before tests tear down dependencies.
 	connWG sync.WaitGroup
+
+	// streamCtx ends markdown media streams when shutdown starts; a video
+	// can play for far longer than any shutdown deadline.
+	streamCtx    context.Context
+	streamCancel context.CancelFunc
 
 	// workspaceDependents tracks Fleet and repository-browser loops started
 	// after Workspace. Root shutdown drains this group before stopping the
@@ -361,6 +379,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if first && s.hub != nil {
 		s.hub.Close()
 	}
+	if first {
+		s.streamCancel()
+	}
 	// Agent handoffs outlive their HTTP requests on purpose; cancel them
 	// here so the HTTP drain below does not wait on a handoff that only the
 	// later workspace shutdown would end.
@@ -444,6 +465,15 @@ func New(
 	)
 }
 
+// terminalAgentMCPToken returns the bearer terminal agents use to reach the
+// MCP companion this daemon started with, or "" when none runs.
+func terminalAgentMCPToken(options ServerOptions) string {
+	if options.MCPURL == "" {
+		return ""
+	}
+	return options.DaemonAccess.Token
+}
+
 // NewWithConfig creates a Server with config persistence for
 // settings/repo endpoints.
 func NewWithConfig(
@@ -474,6 +504,7 @@ func newServer(
 	mux := http.NewServeMux()
 
 	bgBaseCtx, bgCancel := context.WithCancel(context.Background())
+	streamCtx, streamCancel := context.WithCancel(context.Background())
 	bgDeadline := &streamapi.ShutdownDeadline{}
 	hostOpts := streamapi.ResolveHostCheckOptions(
 		cfg,
@@ -519,6 +550,7 @@ func newServer(
 		archive:                options.Archive,
 		clones:                 clones,
 		telemetry:              options.Telemetry,
+		traceRelay:             tracing.NewTraceRelayFromEnv(),
 		cfg:                    cfg,
 		cfgPath:                cfgPath,
 		tokenSources:           options.TokenSources,
@@ -530,6 +562,7 @@ func newServer(
 		federationAuth:         federationauth.NewAuthenticator(options.FederationCredentials),
 		now:                    time.Now,
 		hub:                    syncevents.NewEventHubWithCapacity(cfg.SSEBufferSizeOrDefault()),
+		tunnels:                fleettunnel.NewRegistry(),
 		labelCatalogRefreshIDs: make(map[int64]struct{}),
 		markdownImages:         providerapi.NewMarkdownImageCache(providerapi.MarkdownImageCacheRoot(markdownImageDataDir)),
 		bgCtx: streamapi.ShutdownAwareContext{
@@ -537,6 +570,8 @@ func newServer(
 			DeadlineValue: bgDeadline,
 		},
 		bgCancel:                bgCancel,
+		streamCtx:               streamCtx,
+		streamCancel:            streamCancel,
 		bgDeadline:              bgDeadline,
 		workspaceDependentsDone: make(chan struct{}),
 	}
@@ -581,18 +616,31 @@ func newServer(
 				slog.Error("configure hub provider client", "err", err)
 			} else {
 				s.providerSource.Client = client
-				s.providerProxy = routepolicy.NewProviderProxy(client)
+				s.providerProxy = routepolicy.NewProviderProxy(client, s.streamCtx)
 				events, eventsErr := providerplane.NewEventClient(providerplane.EventClientOptions{
 					Client:              client,
 					OnEvent:             s.syncevents.ReceiveHubEvent,
 					OnResync:            s.syncevents.ResynchronizeHubProviderState,
 					OnConnectionChanged: s.syncevents.BroadcastHubConnection,
 				})
+				tunnel, tunnelErr := s.newHubTunnelClient(*cfg.Fleet.Hub, options)
+				if tunnelErr != nil {
+					slog.Error("configure fleet tunnel", "err", tunnelErr)
+				}
 				if eventsErr != nil {
 					slog.Error("configure hub event client", "err", eventsErr)
 				} else {
+					// The tunnel shares the event stream's lifecycle: both follow
+					// fleet.enabled and stop together at shutdown.
 					s.hubEvents = syncevents.NewHubEventLifecycle(
-						cfg.Fleet.Enabled, events.Run,
+						cfg.Fleet.Enabled, func(ctx context.Context) {
+							var connections sync.WaitGroup
+							connections.Go(func() { events.Run(ctx) })
+							if tunnel != nil {
+								connections.Go(func() { tunnel.Run(ctx) })
+							}
+							connections.Wait()
+						},
 					)
 				}
 			}
@@ -601,17 +649,34 @@ func newServer(
 			s.syncevents.BroadcastHubConnection(false)
 		}
 	}
-	roborevConfig := cfg
-	if roborevConfig == nil {
-		roborevConfig = &config.Config{}
-	}
 	s.roborevRepositories = roborevapi.NewRoborevRepositoryProbe(
 		s.bgCtx,
-		roborevConfig.RoborevEndpoint(),
+		s.roborevapi.Endpoint,
+		s.roborevapi.Client,
 		streamapi.WorkspaceConfigSnapshot(cfg, nil).KnownPlatformHosts,
 	)
 	if syncer != nil {
-		syncer.SetOnMergedActorRepaired(s.syncevents.BroadcastMergedActorDetailRefresh)
+		syncer.SetOnMergedActorRepaired(s.syncevents.BroadcastPRDetailRefresh)
+		// Sync wakes the resolution of workspace deletions kept for
+		// merge-queued pull requests. pullAPI is built below, before sync
+		// starts. Queue membership also moves lists and worklists, which
+		// count a queued pull request as merged.
+		syncer.SetOnMergeQueueChanged(func(ctx context.Context, repoID int64, number int) {
+			s.syncevents.BroadcastPRDetailRefresh(ctx, repoID, number)
+			if !syncevents.TracksDetailSync(ctx, repoID, number) {
+				s.hub.Broadcast(syncevents.Event{Type: "data_changed", Data: struct{}{}})
+			}
+			if s.pullAPI != nil {
+				s.pullAPI.WakeMergeWorkspaceCleanup()
+			}
+		})
+		syncer.SetOnMergeBypassChanged(s.syncevents.BroadcastPRDetailRefresh)
+		syncer.SetOnMergeRequestTerminal(func(ctx context.Context, repoID int64, number int) {
+			if s.pullAPI != nil {
+				s.pullAPI.StopDeferredMergeForTerminalPull(ctx, repoID, number)
+				s.pullAPI.WakeMergeWorkspaceCleanup()
+			}
+		})
 		syncer.SetOnRelayRefresh(s.syncevents.BroadcastRelayRefresh)
 	}
 	s.workspaceDependentsCtx, s.workspaceDependentsCancel = context.WithCancel(s.bgCtx)
@@ -692,6 +757,7 @@ func newServer(
 	}
 	s.fleetAPI = fleetapi.New(fleetapi.Deps{
 		WorkspaceProviderState: workspaceProviderState,
+		DeferredMergeInFlight:  s.deferredMergeInFlight,
 		DB:                     database,
 		Syncer:                 syncer,
 		Config:                 streamapi.FleetConfigSnapshot(cfg, tmuxCmd),
@@ -732,6 +798,9 @@ func newServer(
 			}
 			return s.workspaceAPI.RuntimeSnapshot(scope)
 		},
+		RuntimeExited: func(sessionKey string) bool {
+			return s.workspaceAPI != nil && s.workspaceAPI.RuntimeExited(sessionKey)
+		},
 		RevalidateDiffs: func() {
 			if s.workspaceAPI != nil {
 				s.workspaceAPI.RevalidateSelectedDiffs()
@@ -748,6 +817,7 @@ func newServer(
 		PersistHubBinding:           s.settingsapi.PersistHubBinding,
 		RemoveMember:                s.settingsapi.RemoveFleetMember,
 		CancelEventStreams:          s.syncevents.CancelFederationEventStreams,
+		Tunnels:                     s.tunnels,
 	})
 	var launchSpecResolver providerplane.WorkspaceLaunchSpecResolver
 	if !options.ExecutionWorker {
@@ -758,8 +828,12 @@ func newServer(
 		launchSpecResolver = s.providerSource
 		workspacePullCandidates = s.providerSource
 	}
+	repositoryWorktrees, err := workspace.NewRepositoryCoordinator(options.WorktreeDir)
+	if err != nil {
+		panic(fmt.Errorf("configure repository worktrees: %w", err))
+	}
 	if options.WorktreeDir != "" {
-		s.workspaces = workspace.NewManager(database, options.WorktreeDir)
+		s.workspaces = workspace.NewManager(database, options.WorktreeDir, repositoryWorktrees)
 		if options.ExecutionWorker {
 			executable, err := os.Executable()
 			if err != nil {
@@ -769,6 +843,9 @@ func newServer(
 		}
 		s.workspaces.SetNow(workspaceNow)
 		s.workspaces.SetLaunchSpecResolver(launchSpecResolver)
+		if s.providerSource != nil {
+			s.workspaces.SetPullStackSource(hubWorkspacePullStack(s.providerSource))
+		}
 		s.workspaces.SetRequireProviderCredential(s.providerRouteSpoke || options.ExecutionWorker)
 		s.workspaces.SetTmuxCommand(tmuxCmd)
 		s.workspaces.UpdateTmuxStripEnvVars(s.runtimeStripEnvVars)
@@ -778,7 +855,7 @@ func newServer(
 		s.workspaces.SetIssueBranchSlugEnabled(
 			cfg.IssueWorkspaceBranchSlugEnabled(),
 		)
-		s.workspaces.SetRoborevEndpoint(roborevConfig.RoborevEndpoint())
+		s.workspaces.SetRoborevEndpoint(s.roborevapi.Endpoint, s.roborevapi.Client)
 		s.workspaces.SetRoborevRepositoryInvalidator(s.roborevRepositories.Invalidate)
 		s.workspaces.SetWorktreeBasePathResolver(s.settingsapi.WorktreeBasePathForRepo)
 		ptyOwnerDir := options.PtyOwnerDir
@@ -829,12 +906,25 @@ func newServer(
 		if cfg != nil && cfg.DataDir != "" {
 			acpPreferencesPath = filepath.Join(cfg.DataDir, "acp-preferences.json")
 		}
+		worktreeRoots := []string{options.WorktreeDir}
+		if options.ExecutionWorker && cfg != nil && cfg.ExecutionWorker.WorktreeDir != "" {
+			worktreeRoots = append(worktreeRoots, cfg.ExecutionWorker.WorktreeDir)
+		}
 		s.runtime = localruntime.NewManager(localruntime.Options{
+			TmuxEnvironmentDir: filepath.Join(filepath.Dir(options.WorktreeDir), "tmux-env"),
 			AgentActivityDir:   agentActivityDir(options.WorktreeDir),
+			AgentExitDir:       filepath.Join(filepath.Dir(options.WorktreeDir), "agent-exits"),
 			AgentMCPURL:        options.AgentMCPURL,
 			AgentMCPToken:      options.DaemonAccess.Token,
 			ACPPreferencesPath: acpPreferencesPath,
 			ACPSessionsDir:     filepath.Join(filepath.Dir(ptyOwnerDir), "acp-sessions"),
+			ParkedDir:          filepath.Join(filepath.Dir(ptyOwnerDir), "parked-runtimes"),
+			WorktreeRoots:      worktreeRoots,
+
+			TerminalAgentMCPToken: terminalAgentMCPToken(options),
+			// A host notices a replaced agent only where it can list the
+			// processes its agent runs: Linux and macOS.
+			ShareACPAgents: localruntime.ACPHostsCanShareAgents,
 			Targets: localruntime.ResolveLaunchTargets(
 				agents, tmuxCmd, nil,
 			),
@@ -867,6 +957,7 @@ func newServer(
 		}
 	}
 	s.workspaceAPI = workspaceapi.New(workspaceapi.Deps{
+		RepositoryWorktrees: repositoryWorktrees,
 		ExecutionWorker:     executionWorker,
 		DB:                  database,
 		Resolver:            repoResolver,
@@ -936,6 +1027,7 @@ func newServer(
 		}
 		s.pullAPI = pullapi.New(pullapi.Deps{
 			DB:                   database,
+			Semantic:             options.SemanticSearch,
 			Resolver:             repoResolver,
 			Syncer:               syncer,
 			Clones:               clones,
@@ -950,42 +1042,54 @@ func newServer(
 				}
 				return s.fleetAPI.RequestWorkspaceCleanup(ctx, hostKey, workspaceID)
 			},
-			WorkspaceSubjects: s.workspaceAPI.WorkspaceSubjectSnapshot,
-			ViewerLogins:      s.authapi.ResolveAuthenticatedViewerLogins,
-			ProviderSource:    pullProviderSource,
-			ProviderWriteGate: s.providerWriteGate,
-			FleetSelfKey:      s.fleetAPI.SelfKey,
-			FilterRepos: func(repos []db.Repo) []db.Repo {
-				if s.cfg == nil {
-					return repos
-				}
-				return s.repoapi.FilterConfiguredRepos(repos)
-			},
+			WorkspaceSubjects:             s.workspaceAPI.WorkspaceSubjectSnapshot,
+			ViewerLogins:                  s.authapi.ResolveAuthenticatedViewerLogins,
+			ProviderSource:                pullProviderSource,
+			ProviderWriteGate:             s.providerWriteGate,
+			FleetSelfKey:                  s.fleetAPI.SelfKey,
+			FilterRepos:                   s.filterTrackedRepos,
 			RepoOperations:                s.operationapi.RepoOperations,
 			RepoOperationsForMergeRequest: s.operationapi.RepoOperationsForMergeRequest,
-			EnqueueDetailSyncOrRerun:      s.syncevents.EnqueueDetailSyncOrRerun,
+			EnqueueDetailSyncOrRerun:      s.syncevents.EnqueueDetailSyncOrRerunWithCompletion,
 			Broadcast: func(event pullapi.Event) uint64 {
 				return s.hub.Broadcast(syncevents.Event{Type: event.Type, Data: event.Data})
 			},
+			BroadcastPRDetailRefreshed:        s.syncevents.BroadcastPRDetailRefresh,
 			MarkClosedLinkedNotificationsDone: s.notificationapi.MarkClosedLinkedNotificationsDone,
 		})
 		s.issueAPI = issueapi.New(issueapi.Deps{
-			DB:                database,
-			Resolver:          repoResolver,
-			Syncer:            syncer,
-			Now:               func() time.Time { return s.now() },
-			Config:            streamapi.IssueConfigSnapshot(cfg),
-			WorkspaceSubjects: s.workspaceAPI.WorkspaceSubjectSnapshot,
-			ViewerLogins:      s.authapi.ResolveAuthenticatedViewerLogins,
-			ProviderSource:    issueProviderSource,
-			FilterRepos: func(repos []db.Repo) []db.Repo {
-				if s.cfg == nil {
-					return repos
-				}
-				return s.repoapi.FilterConfiguredRepos(repos)
-			},
+			DB:                                database,
+			Semantic:                          options.SemanticSearch,
+			Resolver:                          repoResolver,
+			Syncer:                            syncer,
+			Now:                               func() time.Time { return s.now() },
+			Config:                            streamapi.IssueConfigSnapshot(cfg),
+			WorkspaceSubjects:                 s.workspaceAPI.WorkspaceSubjectSnapshot,
+			ViewerLogins:                      s.authapi.ResolveAuthenticatedViewerLogins,
+			ProviderSource:                    issueProviderSource,
+			FilterRepos:                       s.filterTrackedRepos,
 			RepoOperations:                    s.operationapi.RepoOperations,
 			MarkClosedLinkedNotificationsDone: s.notificationapi.MarkClosedLinkedNotificationsDone,
+		})
+		var worklistProviderSource worklistapi.ProviderSource
+		if s.providerSource != nil {
+			worklistProviderSource = s.providerSource
+		}
+		s.worklistAPI = worklistapi.New(worklistapi.Deps{
+			DB: database, Resolver: repoResolver, Pulls: s.pullAPI, Issues: s.issueAPI,
+			Now:         func() time.Time { return s.now() },
+			FilterRepos: s.filterTrackedRepos, ProviderSource: worklistProviderSource,
+			ViewerLogins: s.authapi.ResolveAuthenticatedViewerLogins,
+			Broadcast: func(eventType string, data any) {
+				s.hub.Broadcast(syncevents.Event{Type: eventType, Data: data})
+			},
+			Put: func(ctx context.Context, put mcpserver.WorklistPut) (mcpserver.WorklistPutResult, error) {
+				result, err := (mcpBackend{server: s}).PutWorklist(ctx, put)
+				if err != nil {
+					return mcpserver.WorklistPutResult{}, providerapi.FederationWorkflowProblem(err)
+				}
+				return result, nil
+			},
 		})
 		s.pullLifecycle = s.pullAPI
 	}
@@ -1043,8 +1147,8 @@ func newServer(
 		tmuxAvailable && s.workspaces != nil,
 		options.DisableWorkspaceBackgroundMonitors,
 	)
-	if s.hubEvents != nil {
-		s.streamapi.RunWorkspaceDependent(s.hubEvents.Run)
+	if syncer != nil && s.pullAPI != nil {
+		s.pullAPI.StartMergeWorkspaceCleanup()
 	}
 	if s.spokeActivationLease != nil {
 		s.streamapi.RunWorkspaceDependent(s.spokeActivationLease.Run)
@@ -1065,8 +1169,8 @@ func newServer(
 	// swaps the preference and reconciles from its own snapshot.
 	if syncer != nil && cfg != nil {
 		syncer.SetAirplaneMode(cfg.AirplaneMode)
-		syncer.SetPreferGitHubNativeStacks(cfg.PullRequests.PreferGitHubNativeStacks)
-		if !cfg.PullRequests.PreferGitHubNativeStacks {
+		syncer.SetPreferGitHubNativeStacks(cfg.PullRequests.GitHubNativeStacksEnabled())
+		if !cfg.PullRequests.GitHubNativeStacksEnabled() {
 			// Boot is a transition point too: the setting may have been edited
 			// while the daemon was stopped, or a previous run may have saved it and
 			// exited before reconciling. Stored native ordering would otherwise
@@ -1091,6 +1195,9 @@ func newServer(
 	api.UseMiddleware(compression.NewResponseCompressionMiddleware(compression.ResponseCompressionMinSize))
 	api.UseMiddleware(otelmiddleware.OtelSpanMiddleware)
 	s.registerAPI(api)
+	if !options.ExecutionWorker {
+		s.registerFederationTunnelAPI(api)
+	}
 	if s.workspaces != nil || options.Devboxes != nil {
 		s.registerTerminalAPI(api, tmuxCmd)
 		wsAPI := humago.NewWithPrefix(mux, "/ws/v1", authapi.TerminalAPIConfig())
@@ -1131,6 +1238,12 @@ func newServer(
 	s.handler = otelhttp.NewHandler(assembled, "forge.http",
 		otelhttp.WithFilter(otelTraceable(basePath)),
 		otelhttp.WithSpanNameFormatter(otelmiddleware.OtelSpanName))
+	// The hub sends requests through the spoke's tunnel as soon as it opens,
+	// so the lifecycle that owns the tunnel starts only once s.handler can
+	// serve them.
+	if s.hubEvents != nil {
+		s.streamapi.RunWorkspaceDependent(s.hubEvents.Run)
+	}
 
 	// Exact entries removed from the TOML file while the daemon was stopped
 	// must release their hidden-from-UI preferences; boot restores tracked
@@ -1144,6 +1257,15 @@ func newServer(
 	}
 
 	return s
+}
+
+// ReconcileDeclaredSpokes applies fleet.declared_spokes to the hub's
+// enrollments. Config reloads run it; the daemon also runs it at startup
+// because the list may have changed while the daemon was stopped.
+func (s *Server) ReconcileDeclaredSpokes(ctx context.Context) {
+	if err := s.fleetAPI.ReconcileDeclaredSpokes(ctx); err != nil {
+		slog.Warn("reconcile declared fleet spokes", "err", err)
+	}
 }
 
 func preferPtyOwnerForWorkspaces(
@@ -1165,6 +1287,9 @@ func (s *Server) bootstrapScript() string {
 	builder.WriteString(`window.__BASE_PATH__=`)
 	builder.WriteString(streamapi.ScriptSafe(string(safeBase)))
 	builder.WriteString(`;`)
+	if s.traceRelay != nil {
+		builder.WriteString(`window.__KENN_FORGE_TRACE_EXPORT__=true;`)
+	}
 	// Preserve daemon-side worktree focus set by thin clients through the API.
 	if awKey, set := s.ActiveWorktreeKey(); set {
 		keyJSON, _ := json.Marshal(awKey)
@@ -1173,6 +1298,18 @@ func (s *Server) bootstrapScript() string {
 		builder.WriteString(`;`)
 	}
 	return builder.String()
+}
+
+// ProviderHostRestartRequired reports whether cfg changed a setting that wires
+// the provider host at startup.
+func (s *Server) ProviderHostRestartRequired(cfg *config.Config, platformName, host string) bool {
+	return s.bootCfgSnapshot.ProviderHostRestartRequired(cfg, platformName, host)
+}
+
+// WithConfig runs fn with a copy of the current configuration while settings
+// saves and reloads wait for it.
+func (s *Server) WithConfig(ctx context.Context, fn func(*config.Config) error) error {
+	return s.configreload.WithConfig(ctx, fn)
 }
 
 // InitializeProviderRepositories discovers configured repositories after HTTP
@@ -1239,11 +1376,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if admission.Handled {
 		return
 	}
-	if !admission.BypassProxyHostCheck && !s.isDirectLocalMCPRequest(r) &&
+	// Host validation keeps browsers from reaching this listener through DNS
+	// rebinding. Only the authenticated hub can send a tunneled request.
+	hubTunnel := isHubTunnelRequest(r)
+	if !admission.BypassProxyHostCheck && !s.isDirectLocalMCPRequest(r) && !hubTunnel &&
 		!hostapi.CheckHost(w, r, hostOpts) {
 		return
 	}
-	if !s.streamapi.CheckHost(w, r) {
+	if !hubTunnel && !s.streamapi.CheckHost(w, r) {
 		return
 	}
 	if s.authapi.RequestArrivedOverHTTPS(r) {

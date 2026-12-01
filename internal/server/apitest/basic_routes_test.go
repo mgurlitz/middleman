@@ -27,14 +27,6 @@ import (
 	"go.kenn.io/forge/platform"
 )
 
-func TestAPIClientConstruction(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	srv, _ := setupTestServer(t)
-	client := setupTestClient(t, srv)
-	require.NotNil(t, client)
-	require.NotNil(t, client.HTTP)
-}
-
 func TestAPIGetPullIncludesDeletedCommentTimelineEvent(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
@@ -78,43 +70,22 @@ func TestAPIGetPullNotFound(t *testing.T) {
 	require.NotNil(t, resp.Error)
 }
 
-func TestAPISetKanbanState(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	require := require.New(t)
-	srv, database := setupTestServer(t)
-	seedPR(t, database, "acme", "widget", 1)
-	client := setupTestClient(t, srv)
-
-	resp, err := client.HTTP.SetKanbanStateWithResponse(t.Context(), &generated.SetKanbanStateRequestOptions{PathParams: &generated.SetKanbanStatePath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1)}, Body: &generated.SetKanbanStateBody{Status: "reviewing"}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, resp.StatusCode)
-
-	pr, err := database.GetMergeRequest(t.Context(), "github", "github.com", "acme", "widget", 1)
-	require.NoError(err)
-	require.NotNil(pr)
-	require.Equal(db.KanbanStatusReviewing, pr.KanbanStatus)
-}
-
-func TestAPISetKanbanStateRejectsInvalidStatus(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	srv, database := setupTestServer(t)
-	seedPR(t, database, "acme", "widget", 1)
-	client := setupTestClient(t, srv)
-
-	resp, err := client.HTTP.SetKanbanStateWithResponse(t.Context(), &generated.SetKanbanStateRequestOptions{PathParams: &generated.SetKanbanStatePath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1)}, Body: &generated.SetKanbanStateBody{Status: "nonsense"}})
-	require.Error(t, err)
-	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
-	require.NotNil(t, resp.Error)
-}
-
 func TestAPIListRepos(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
 	srv, database := setupTestServer(t)
 	client := setupTestClient(t, srv)
 
-	_, err := reposeed.Seed(t.Context(), database, verifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	repoID, err := reposeed.Seed(t.Context(), database, verifiedGitHubRepoIdentity("github.com", "acme", "widget"))
 	require.NoError(err)
+	now := time.Now().UTC()
+	for number, state := range map[int]db.MergeRequestState{1: db.MergeRequestStateOpen, 2: db.MergeRequestStateOpen, 3: db.MergeRequestStateClosed} {
+		_, err = database.UpsertMergeRequest(t.Context(), &db.MergeRequest{
+			RepoID: repoID, PlatformID: int64(number), Number: number, Title: "Synthetic", State: state,
+			CreatedAt: now, UpdatedAt: now, LastActivityAt: now,
+		})
+		require.NoError(err)
+	}
 
 	resp, err := client.HTTP.ListReposWithResponse(t.Context())
 	require.NoError(err)
@@ -123,6 +94,34 @@ func TestAPIListRepos(t *testing.T) {
 	require.Len(*resp.JSON200, 1)
 	require.Equal("acme", (*resp.JSON200)[0].Owner)
 	require.Equal("widget", (*resp.JSON200)[0].Name)
+	require.Equal(int64(2), (*resp.JSON200)[0].OpenPRCount)
+}
+
+func TestAPIListReposReportsPrivacyOnlyWhenKnown(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	assert := assert.New(t)
+	srv, database := setupTestServer(t)
+	client := setupTestClient(t, srv)
+	ctx := t.Context()
+
+	secretID, err := reposeed.Seed(ctx, database, verifiedGitHubRepoIdentity("github.com", "acme", "secret"))
+	require.NoError(err)
+	_, err = reposeed.Seed(ctx, database, verifiedGitHubRepoIdentity("github.com", "acme", "unknown"))
+	require.NoError(err)
+	require.NoError(database.UpdateRepoProviderObservation(ctx, secretID, db.RepoProviderMetadata{Private: new(true)}, nil, nil))
+
+	resp, err := client.HTTP.ListReposWithResponse(ctx)
+	require.NoError(err)
+	require.Equal(http.StatusOK, resp.StatusCode)
+	require.NotNil(resp.JSON200)
+	require.Len(*resp.JSON200, 2)
+	byName := map[string]*bool{}
+	for _, repo := range *resp.JSON200 {
+		byName[repo.Name] = repo.Private
+	}
+	assert.Equal(new(true), byName["secret"])
+	assert.Nil(byName["unknown"])
 }
 
 func TestAPIListReposDoesNotWaitForWriteCredentials(t *testing.T) {
@@ -310,7 +309,6 @@ func TestOpenAPIEndpointReflectsHumaContract(t *testing.T) {
 	require.Contains(body, `"name":"at_or_before"`)
 	require.Contains(body, `"event_cursor"`)
 	require.Contains(body, `"/activity/thread-events"`)
-	require.NotContains(body, `"has_more"`)
 }
 
 func TestAPIClosePRRejectsMerged(t *testing.T) {
@@ -343,7 +341,7 @@ func TestAPIClosePRInvalidState(t *testing.T) {
 	require.Equal(t, http.StatusBadRequest, resp.StatusCode)
 }
 
-func TestAPIListItemsHonorsLimit(t *testing.T) {
+func TestAPIListItemsHonorsLimitAndNumbers(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
 	assert := assert.New(t)
@@ -386,6 +384,21 @@ func TestAPIListItemsHonorsLimit(t *testing.T) {
 	require.NotNil(secondIssueResp.JSON200)
 	require.Len(*secondIssueResp.JSON200, 1)
 	assert.EqualValues(12, (*secondIssueResp.JSON200)[0].Number)
+
+	for _, path := range []string{"/api/v1/pulls", "/api/v1/issues"} {
+		t.Run(path, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, path+"?numbers=12,999&state=all", nil)
+			srv.ServeHTTP(rr, req)
+			require.Equal(http.StatusOK, rr.Code, rr.Body.String())
+			var rows []struct {
+				Number int `json:"number"`
+			}
+			require.NoError(json.Unmarshal(rr.Body.Bytes(), &rows))
+			require.Len(rows, 1)
+			assert.Equal(12, rows[0].Number)
+		})
+	}
 }
 
 func TestAPIListIssuesIncludesLabels(t *testing.T) {
@@ -487,9 +500,8 @@ func TestAPIGetMRImportMetadata(t *testing.T) {
 		UpdatedAt:        now,
 		LastActivityAt:   now,
 	}
-	prID, err := database.UpsertMergeRequest(ctx, pr)
+	_, err = database.UpsertMergeRequest(ctx, pr)
 	require.NoError(err)
-	require.NoError(database.EnsureKanbanState(ctx, prID))
 
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet,
 		"/api/v1/pulls/gh/acme/widget/42/import-metadata", nil)
@@ -530,6 +542,27 @@ func TestOpenAPIDocumentsCustomStatusCodes(t *testing.T) {
 
 	require.Equal(http.StatusOK, rr.Code, rr.Body.String())
 
+	var document struct {
+		Paths map[string]struct {
+			Post struct {
+				Responses map[string]struct {
+					Content map[string]struct {
+						Schema struct {
+							Ref string `json:"$ref"`
+						} `json:"schema"`
+					} `json:"content"`
+				} `json:"responses"`
+			} `json:"post"`
+		} `json:"paths"`
+		Components struct {
+			Schemas map[string]struct{} `json:"schemas"`
+		} `json:"components"`
+	}
+	require.NoError(json.Unmarshal(rr.Body.Bytes(), &document))
+	ref := document.Paths["/sync"].Post.Responses["202"].Content["application/json"].Schema.Ref
+	require.NotEmpty(ref)
+	_, ok := document.Components.Schemas[strings.TrimPrefix(ref, "#/components/schemas/")]
+	require.True(ok)
 	spec := rr.Body.String()
 	require.Contains(spec, `"/sync":{"post":{"operationId":"trigger-sync"`)
 	require.Contains(spec, `"/starred":{"delete":{"operationId":"unset-starred"`)
@@ -703,71 +736,50 @@ func TestAPIGetFiles503WhenCloneManagerNil(t *testing.T) {
 	require.Equal(http.StatusServiceUnavailable, resp.StatusCode)
 }
 
-func TestSetActiveWorktreeKey(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	assert := assert.New(t)
-	srv, _ := setupTestServer(t)
-
-	key, set := srv.ActiveWorktreeKey()
-	assert.Empty(key)
-	assert.False(set)
-
-	srv.SetActiveWorktreeKey("wt-abc")
-	key, set = srv.ActiveWorktreeKey()
-	assert.Equal("wt-abc", key)
-	assert.True(set)
-
-	srv.SetActiveWorktreeKey("")
-	key, set = srv.ActiveWorktreeKey()
-	assert.Empty(key)
-	assert.True(set, "should still be 'set' even when cleared")
-}
-
 func TestAPIGetPullDetailRecordsHotView(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
-	assert := assert.New(t)
 	ctx := t.Context()
 
 	srv, database := setupTestServer(t)
-	seedPR(t, database, "acme", "widget", 1)
+	viewedID := seedPR(t, database, "acme", "widget", 1)
+	laterID := seedPR(t, database, "acme", "widget", 2)
 	client := setupTestClient(t, srv)
+	getPull := func(number int64) {
+		t.Helper()
+		resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: number}})
+		require.NoError(err)
+		require.Equal(http.StatusOK, resp.StatusCode)
+	}
+	hotIDsEventually := func(want []int64, msg string) {
+		t.Helper()
+		require.EventuallyWithT(func(c *assert.CollectT) {
+			hotIDs, err := database.ListHotMergeRequestIDs(ctx, 10)
+			require.NoError(err)
+			assert.Equal(c, want, hotIDs)
+		}, 5*time.Second, 10*time.Millisecond, msg)
+	}
 
-	repo, err := database.GetRepoByIdentity(
-		ctx,
-		db.GitHubRepoIdentity("github.com", "acme", "widget"),
-	)
+	// A detail read must not wait for the SQLite writer, which can queue
+	// behind slow sync commits; the view is recorded once the writer frees.
+	writer, err := database.WriteDB().BeginTx(ctx, nil)
+	require.NoError(err)
+	getCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	resp, err := client.HTTP.GetPullWithResponse(getCtx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: 1}})
+	require.NoError(err, "detail read blocked on the held writer")
+	require.Equal(http.StatusOK, resp.StatusCode)
+	require.NoError(writer.Rollback())
+	hotIDsEventually([]int64{viewedID}, "the view is recorded after the writer frees")
+
+	repo, err := database.GetRepoByIdentity(ctx, db.GitHubRepoIdentity("github.com", "acme", "widget"))
 	require.NoError(err)
 	require.NotNil(repo)
-	mr, err := database.GetMergeRequestByRepoIDAndNumber(ctx, repo.ID, 1)
-	require.NoError(err)
-	require.NotNil(mr)
-
-	resp, err := client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1)}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, resp.StatusCode)
-
-	hotIDs, err := database.ListHotMergeRequestIDs(ctx, 10)
-	require.NoError(err)
-	assert.Equal([]int64{mr.ID}, hotIDs)
-
 	closedAt := time.Now().UTC()
-	require.NoError(database.UpdateMRState(
-		ctx,
-		repo.ID,
-		1,
-		string(db.MergeRequestStateClosed),
-		nil,
-		&closedAt,
-	))
-
-	resp, err = client.HTTP.GetPullWithResponse(ctx, &generated.GetPullRequestOptions{PathParams: &generated.GetPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(1)}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, resp.StatusCode)
-
-	hotIDs, err = database.ListHotMergeRequestIDs(ctx, 10)
-	require.NoError(err)
-	assert.Empty(hotIDs, "reading a terminal PR must not restore hot membership")
+	require.NoError(database.UpdateMRState(ctx, repo.ID, 1, string(db.MergeRequestStateClosed), nil, &closedAt))
+	getPull(1)
+	getPull(2)
+	hotIDsEventually([]int64{laterID}, "reading a terminal PR must not restore hot membership")
 }
 
 func TestAPIGetPullDetailIncludesDiffSummaryRevisionFields(t *testing.T) {

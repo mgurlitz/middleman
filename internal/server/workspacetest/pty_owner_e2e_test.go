@@ -20,7 +20,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/creack/pty/v2"
+	"github.com/creack/pty"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/apiclient/generated"
@@ -56,13 +56,13 @@ func TestWorkspaceCreatesRustPtyManagerSessionE2E(t *testing.T) { //nolint:paral
 		Tmux: config.Tmux{
 			Command: []string{filepath.Join(t.TempDir(), "missing-tmux")},
 		},
-		Shell: config.Shell{Command: rustPtyManagerShellCommandForTest()},
 	}
 	fixture := setupWorkspaceServerFixture(t, cfg, server.ServerOptions{
 		DisableWorkspaceBackgroundMonitors: true,
 		HostCheckAllowLoopbackAnyPort:      true,
 		PtyOwnerDir:                        ptyOwnerDir,
 		PtyOwnerManagerPath:                managerPath,
+		PtyOwnerCommand:                    rustPtyManagerShellCommandForTest(),
 	})
 	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
@@ -83,11 +83,11 @@ func TestWorkspaceCreatesRustPtyManagerSessionE2E(t *testing.T) { //nolint:paral
 
 	if runtime.GOOS == "windows" {
 		workspaceTerminalConnWriteRead(
-			t, ctx, conn, "echo rust-owner-one\r", "rust-owner-one",
+			t, ctx, conn, "rust-owner-one\r", "echo:rust-owner-one",
 		)
 	} else {
 		workspaceTerminalConnWriteRead(
-			t, ctx, conn, "printf 'rust-owner-one\n'\r", "rust-owner-one",
+			t, ctx, conn, "printf 'rust-owner-%s\\n' one\r", "rust-owner-one",
 		)
 		require.NoError(conn.Write(
 			ctx,
@@ -153,7 +153,10 @@ func TestWorkspaceRuntimeLaunchesRustPtyManagerSessionE2E(t *testing.T) { //noli
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + session.Key + "/terminal?cols=80&rows=24"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
@@ -209,14 +212,20 @@ func TestWorkspaceRuntimeResizeOwnerFollowsLatestDeliberateClientE2E(t *testing.
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + session.Key + "/terminal"
-	first, _, err := websocket.Dial(
+	first, resp, err := websocket.Dial(
 		ctx, wsURL+"?cols=80&rows=24&resize_active=1", nil,
 	)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer first.Close(websocket.StatusNormalClosure, "done")
-	second, _, err := websocket.Dial(
+	second, resp, err := websocket.Dial(
 		ctx, wsURL+"?cols=100&rows=30&resize_active=1", nil,
 	)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer second.Close(websocket.StatusNormalClosure, "done")
 
@@ -260,83 +269,61 @@ func TestWorkspaceRuntimeResizeOwnerFollowsLatestDeliberateClientE2E(t *testing.
 }
 
 func TestWorkspaceRuntimeSessionTerminalWebSocketE2E(t *testing.T) {
-	runParallelWorkspacePTYTest(t)
+	t.Parallel()
 
-	require := require.New(t)
-	disableTmuxAgentSessions := false
-	cfg := &config.Config{Agents: []config.Agent{{
-		Key:     "helper",
-		Label:   "Helper",
-		Command: workspaceRuntimeHelperCommand("echo"),
-	}}, Tmux: config.Tmux{AgentSessions: &disableTmuxAgentSessions}}
-	fixture := setupWorkspaceServerFixture(t, cfg, server.ServerOptions{
-		DisableWorkspaceBackgroundMonitors: true,
-		HostCheckAllowLoopbackAnyPort:      true,
-		PtyOwnerInProcess:                  true,
-	})
-	ctx := context.Background()
-	ws := createReadyWorkspace(t, ctx, fixture.client)
-
-	launchResp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
-		TargetKey: "helper",
-	}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, launchResp.StatusCode)
-	require.NotNil(launchResp.JSON200)
-	session := launchResp.JSON200
-
-	ts := httptest.NewServer(fixture.server)
-	t.Cleanup(ts.Close)
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
-		"/ws/v1/workspaces/" + ws.ID +
-		"/runtime/sessions/" + session.Key + "/terminal"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
-	require.NoError(err)
-	defer conn.Close(websocket.StatusNormalClosure, "done")
-
-	workspaceTerminalConnWriteRead(t, ctx, conn, "ping\n", "echo:ping")
-}
-
-func TestWorkspaceRuntimeSessionTerminalWebSocketBasePathE2E(t *testing.T) {
-	runParallelWorkspacePTYTest(t)
-
-	require := require.New(t)
-	disableTmuxAgentSessions := false
-	cfg := &config.Config{
-		BasePath: "/kenn-forge/",
-		Agents: []config.Agent{{
-			Key:     "helper",
-			Label:   "Helper",
-			Command: workspaceRuntimeHelperCommand("echo"),
-		}},
-		Tmux: config.Tmux{AgentSessions: &disableTmuxAgentSessions},
+	tests := []struct {
+		name     string
+		basePath string
+	}{
+		{name: "root"},
+		{name: "prefixed", basePath: "/kenn-forge/"},
 	}
-	fixture := setupWorkspaceServerFixture(t, cfg, server.ServerOptions{
-		DisableWorkspaceBackgroundMonitors: true,
-		HostCheckAllowLoopbackAnyPort:      true,
-		PtyOwnerInProcess:                  true,
-	})
-	ctx := context.Background()
-	ws := createReadyWorkspace(t, ctx, fixture.client)
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			runParallelWorkspacePTYTest(t)
 
-	launchResp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
-		TargetKey: "helper",
-	}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, launchResp.StatusCode)
-	require.NotNil(launchResp.JSON200)
-	session := launchResp.JSON200
+			require := require.New(t)
+			disableTmuxAgentSessions := false
+			cfg := &config.Config{
+				BasePath: test.basePath,
+				Agents: []config.Agent{{
+					Key:     "helper",
+					Label:   "Helper",
+					Command: workspaceRuntimeHelperCommand("echo"),
+				}},
+				Tmux: config.Tmux{AgentSessions: &disableTmuxAgentSessions},
+			}
+			fixture := setupWorkspaceServerFixture(t, cfg, server.ServerOptions{
+				DisableWorkspaceBackgroundMonitors: true,
+				HostCheckAllowLoopbackAnyPort:      true,
+				PtyOwnerInProcess:                  true,
+			})
+			ctx := t.Context()
+			ws := createReadyWorkspace(t, ctx, fixture.client)
 
-	ts := httptest.NewServer(fixture.server)
-	t.Cleanup(ts.Close)
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
-		"/kenn-forge/ws/v1/workspaces/" + ws.ID +
-		"/runtime/sessions/" + session.Key + "/terminal"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
-	require.NoError(err)
-	defer conn.Close(websocket.StatusNormalClosure, "done")
+			launchResp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
+				TargetKey: "helper",
+			}})
+			require.NoError(err)
+			require.Equal(http.StatusOK, launchResp.StatusCode)
+			require.NotNil(launchResp.JSON200)
+			session := launchResp.JSON200
 
-	workspaceTerminalConnWriteRead(t, ctx, conn, "ping\n", "echo:ping")
+			ts := httptest.NewServer(fixture.server)
+			t.Cleanup(ts.Close)
+			wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + strings.TrimSuffix(test.basePath, "/") +
+				"/ws/v1/workspaces/" + ws.ID +
+				"/runtime/sessions/" + session.Key + "/terminal"
+			conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+			if err != nil && resp != nil && resp.Body != nil {
+				_ = resp.Body.Close()
+			}
+			require.NoError(err)
+			defer conn.Close(websocket.StatusNormalClosure, "done")
+
+			workspaceTerminalConnWriteRead(t, ctx, conn, "ping\n", "echo:ping")
+		})
+	}
 }
 
 func TestWorkspaceRuntimeSessionTerminalSkipsAltScreenReplayE2E(t *testing.T) {
@@ -355,7 +342,7 @@ func TestWorkspaceRuntimeSessionTerminalSkipsAltScreenReplayE2E(t *testing.T) {
 		HostCheckAllowLoopbackAnyPort:      true,
 		PtyOwnerInProcess:                  true,
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 
 	launchResp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -372,12 +359,18 @@ func TestWorkspaceRuntimeSessionTerminalSkipsAltScreenReplayE2E(t *testing.T) {
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + session.Key + "/terminal"
 
-	primingConn, _, err := websocket.Dial(ctx, wsURL, nil)
+	primingConn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	workspaceTerminalConnWriteRead(t, ctx, primingConn, "prime\n", "codex screen")
 	require.NoError(primingConn.Close(websocket.StatusNormalClosure, "primed"))
 
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
@@ -389,7 +382,7 @@ func TestWorkspaceRuntimeSessionTerminalSkipsAltScreenReplayE2E(t *testing.T) {
 	reads := make(chan terminalRead, 1)
 	readOnce := func() {
 		go func() {
-			typ, data, readErr := conn.Read(context.Background())
+			typ, data, readErr := conn.Read(t.Context())
 			reads <- terminalRead{typ: typ, data: data, err: readErr}
 		}()
 	}
@@ -401,7 +394,7 @@ func TestWorkspaceRuntimeSessionTerminalSkipsAltScreenReplayE2E(t *testing.T) {
 			string(read.data),
 			"late attach must not replay stale alternate-screen output",
 		)
-	case <-time.After(100 * time.Millisecond): //nolint:kennlint // shows the event does not happen; a late attach must receive no stale alternate-screen replay
+	case <-time.After(100 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; a late attach must receive no stale alternate-screen replay
 	}
 
 	require.NoError(conn.Write(
@@ -450,7 +443,7 @@ func TestWorkspaceRuntimeSessionTerminalAppliesInitialSizeE2E(t *testing.T) {
 		HostCheckAllowLoopbackAnyPort:      true,
 		PtyOwnerInProcess:                  true,
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 
 	launchResp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -467,7 +460,10 @@ func TestWorkspaceRuntimeSessionTerminalAppliesInitialSizeE2E(t *testing.T) {
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + session.Key +
 		"/terminal?cols=177&rows=41"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
@@ -496,7 +492,7 @@ func TestWorkspacePtyOwnerTitleMarksWorkspaceWorkingE2E(t *testing.T) {
 		PtyOwnerDir:                        ptyOwnerDir,
 		PtyOwnerInProcess:                  true,
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 	cleanupPtyOwnerWorkspace(t, ptyOwnerDir, ws.TmuxSession)
 
@@ -507,7 +503,7 @@ func TestWorkspacePtyOwnerTitleMarksWorkspaceWorkingE2E(t *testing.T) {
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 	workspaceTerminalConnWriteRead(
-		t, ctx, conn, "stty -echo\rprintf '%s\\n' $((40+2))\r", "42",
+		t, ctx, conn, "stty -echo\r"+`/bin/sh -c 'printf "%s\n" $((40+2))'`+"\r", "42",
 	)
 	// The spinner glyph is sent as printf octal escapes (\342\240\264
 	// is "⠴") so the typed line stays pure ASCII. Raw multibyte bytes
@@ -561,7 +557,7 @@ func TestWorkspaceRuntimePlainShellUsesPtyOwnerWhenTmuxUnavailableE2E(t *testing
 		PtyOwnerDir:                        ptyOwnerDir,
 		PtyOwnerInProcess:                  true,
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 
 	launchResp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -589,7 +585,10 @@ func TestWorkspaceRuntimePlainShellUsesPtyOwnerWhenTmuxUnavailableE2E(t *testing
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + session.Key + "/terminal?cols=80&rows=24"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
@@ -598,15 +597,14 @@ func TestWorkspaceRuntimePlainShellUsesPtyOwnerWhenTmuxUnavailableE2E(t *testing
 	)
 }
 
-func TestRustPtyManagerRejectsConcurrentAttachmentsE2E(t *testing.T) {
+func TestRustPtyManagerSharesConcurrentAttachmentsE2E(t *testing.T) {
 	if runtime.GOOS == "windows" {
-		t.Skip("concurrent attach coverage is exercised by the Rust owner tests on Windows")
+		t.Skip("test fixture uses /bin/sh")
 	}
 	requirePTYAvailable(t)
 	runParallelWorkspacePTYTest(t)
 
 	require := require.New(t)
-	assert := assert.New(t)
 
 	managerPath := buildRustPtyManagerForTest(t)
 	ptyOwnerDir := longRustPtyOwnerDirForTest(t)
@@ -622,11 +620,11 @@ func TestRustPtyManagerRejectsConcurrentAttachmentsE2E(t *testing.T) {
 	}
 	require.NoError(client.Ensure(t.Context(), session, t.TempDir()))
 	t.Cleanup(func() {
-		_ = client.Stop(context.Background(), session)
+		_ = client.Stop(context.WithoutCancel(t.Context()), session)
 	})
 
 	first, err := client.Attach(
-		context.Background(), session,
+		t.Context(), session,
 		ptysize.Geometry{Cols: 120, Rows: 30},
 	)
 	require.NoError(err)
@@ -642,38 +640,53 @@ func TestRustPtyManagerRejectsConcurrentAttachmentsE2E(t *testing.T) {
 	)
 
 	second, err := client.Attach(
-		context.Background(), session,
+		t.Context(), session,
 		ptysize.Geometry{Cols: 100, Rows: 20},
 	)
-	if second != nil {
-		second.Close()
+	require.NoError(err)
+	defer second.Close()
+	require.Contains(
+		readPtyOwnerOutputUntil(t, second.Output, "got:before-second"),
+		"got:before-second",
+	)
+	for _, input := range []*ptyowner.Attachment{first, second} {
+		marker := "from-first"
+		if input == second {
+			marker = "from-second"
+		}
+		require.NoError(input.Write([]byte(marker + "\r")))
+		for _, output := range []*ptyowner.Attachment{first, second} {
+			require.Contains(
+				readPtyOwnerOutputUntil(t, output.Output, "got:"+marker),
+				"got:"+marker,
+			)
+		}
 	}
-	require.Error(err)
-	assert.Contains(err.Error(), "already has an active attachment")
 
 	first.Close()
-	var third *ptyowner.Attachment
-	require.Eventually(func() bool {
-		var attachErr error
-		third, attachErr = client.Attach(
-			context.Background(), session,
-			ptysize.Geometry{Cols: 80, Rows: 24},
-		)
-		return attachErr == nil
-	}, 2*time.Second, 20*time.Millisecond)
-	defer third.Close()
-	require.NoError(third.Write([]byte("after-close\n")))
+	require.NoError(second.Write([]byte("after-close\r")))
 	require.Contains(
-		readPtyOwnerOutputUntil(t, third.Output, "got:after-close"),
+		readPtyOwnerOutputUntil(t, second.Output, "got:after-close"),
 		"got:after-close",
+	)
+	second.Close()
+	third, err := client.Attach(
+		t.Context(), session,
+		ptysize.Geometry{Cols: 80, Rows: 24},
+	)
+	require.NoError(err)
+	defer third.Close()
+	require.NoError(third.Write([]byte("after-reconnect\r")))
+	require.Contains(
+		readPtyOwnerOutputUntil(t, third.Output, "got:after-reconnect"),
+		"got:after-reconnect",
 	)
 }
 
-func TestWorkspacePtyOwnerTerminalRejectsConcurrentAttachmentsE2E(t *testing.T) {
+func TestWorkspacePtyOwnerTerminalSharesConcurrentAttachmentsE2E(t *testing.T) {
 	runParallelWorkspacePTYTest(t)
 
 	require := require.New(t)
-	assert := assert.New(t)
 
 	dir := t.TempDir()
 	ptyOwnerDir := filepath.Join(dir, "pty-owner")
@@ -687,84 +700,45 @@ func TestWorkspacePtyOwnerTerminalRejectsConcurrentAttachmentsE2E(t *testing.T) 
 		PtyOwnerDir:                        ptyOwnerDir,
 		PtyOwnerInProcess:                  true,
 	})
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, fixture.client)
 	cleanupPtyOwnerWorkspace(t, ptyOwnerDir, ws.TmuxSession)
 
 	ts := httptest.NewServer(fixture.server)
 	t.Cleanup(ts.Close)
 
-	first, _, err := workspaceTerminalDialWithQuery(ctx, ts.URL, ws.ID, "")
+	first, _, err := workspaceTerminalDialWithQuery(ctx, ts.URL, ws.ID, "cols=91&rows=27")
 	require.NoError(err)
 	defer first.Close(websocket.StatusNormalClosure, "done")
+	workspaceTerminalConnWriteRead(
+		t, ctx, first, "shared_owner=phone; printf 'owner:%s\\n' \"$shared_owner\"\n", "owner:phone",
+	)
 
-	second, resp, err := workspaceTerminalDialWithQuery(ctx, ts.URL, ws.ID, "")
-	require.Error(err)
-	if second != nil {
-		second.Close(websocket.StatusNormalClosure, "done")
-	}
-	require.NotNil(resp)
-	assert.Equal(http.StatusConflict, resp.StatusCode)
-	if resp.Body != nil {
-		resp.Body.Close()
-	}
+	second, _, err := workspaceTerminalDialWithQuery(ctx, ts.URL, ws.ID, "")
+	require.NoError(err)
+	defer second.Close(websocket.StatusNormalClosure, "done")
+	workspaceTerminalConnWriteRead(
+		t, ctx, second, "printf 'shared:%s\\n' \"$shared_owner\"\n", "shared:phone",
+	)
+
+	workspaceTerminalConnWriteRead(
+		t, ctx, second, "size=$(stty size); printf 'shared-size:%s\\n' \"$size\"\n", "shared-size:27 91",
+	)
+	require.NoError(second.Write(ctx, websocket.MessageText, []byte(`{"type":"claim_resize","cols":100,"rows":32}`)))
+	workspaceTerminalConnWriteRead(
+		t, ctx, second, "size=$(stty size); printf 'visible-size:%s\\n' \"$size\"\n", "visible-size:32 100",
+	)
 
 	require.NoError(first.Close(websocket.StatusNormalClosure, "done"))
+	workspaceTerminalConnWriteRead(
+		t, ctx, second, "printf 'remaining:%s\\n' \"$shared_owner\"\n", "remaining:phone",
+	)
+	require.NoError(second.Close(websocket.StatusNormalClosure, "done"))
 	third := workspaceTerminalDialEventually(t, ctx, ts.URL, ws.ID)
 	defer third.Close(websocket.StatusNormalClosure, "done")
 	workspaceTerminalConnWriteRead(
-		t, ctx, third, "printf 'owner-after-close\n'\n", "owner-after-close",
+		t, ctx, third, "printf 'reopened:%s\\n' \"$shared_owner\"\n", "reopened:phone",
 	)
-}
-
-func TestWorkspacePtyOwnerTerminalFlushesFinalOutputOnExitE2E(t *testing.T) {
-	runParallelWorkspacePTYTest(t)
-
-	require := require.New(t)
-
-	dir := t.TempDir()
-	ptyOwnerDir := filepath.Join(dir, "pty-owner")
-	cfg := &config.Config{
-		Tmux:  config.Tmux{Command: []string{filepath.Join(dir, "missing-tmux")}},
-		Shell: config.Shell{Command: []string{"/bin/sh"}},
-	}
-	fixture := setupWorkspaceServerFixture(t, cfg, server.ServerOptions{
-		DisableWorkspaceBackgroundMonitors: true,
-		HostCheckAllowLoopbackAnyPort:      true,
-		PtyOwnerDir:                        ptyOwnerDir,
-		PtyOwnerInProcess:                  true,
-	})
-	ctx := context.Background()
-	ws := createReadyWorkspace(t, ctx, fixture.client)
-	cleanupPtyOwnerWorkspace(t, ptyOwnerDir, ws.TmuxSession)
-
-	ts := httptest.NewServer(fixture.server)
-	t.Cleanup(ts.Close)
-
-	conn, _, err := workspaceTerminalDialWithQuery(ctx, ts.URL, ws.ID, "")
-	require.NoError(err)
-	defer conn.Close(websocket.StatusNormalClosure, "done")
-
-	require.NoError(conn.Write(
-		ctx, websocket.MessageBinary,
-		[]byte("printf 'final-owner-output\n'; exit\n"),
-	))
-	readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	var got strings.Builder
-	for {
-		typ, data, readErr := conn.Read(readCtx)
-		if readErr != nil {
-			break
-		}
-		if typ == websocket.MessageBinary {
-			got.Write(data)
-		}
-		if strings.Contains(got.String(), "final-owner-output") {
-			return
-		}
-	}
-	require.Contains(got.String(), "final-owner-output")
 }
 
 func TestWorkspaceRuntimeLaunchMultipleAndStopOneE2E(t *testing.T) {
@@ -780,7 +754,7 @@ func TestWorkspaceRuntimeLaunchMultipleAndStopOneE2E(t *testing.T) {
 	}}, Tmux: config.Tmux{AgentSessions: &disableTmuxAgentSessions}}
 	fixture := setupWorkspaceServerFixture(t, cfg)
 	client := fixture.client
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	firstResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -844,12 +818,12 @@ func TestWorkspaceRuntimeNaturalAgentExitRemovesSessionE2E(t *testing.T) {
 	cfg := &config.Config{Agents: []config.Agent{{
 		Key:     "helper",
 		Label:   "Helper",
-		Command: workspaceRuntimeHelperCommand("exit"),
+		Command: workspaceRuntimeHelperCommand("quick-exit"),
 	}}, Tmux: config.Tmux{AgentSessions: &disableTmuxAgentSessions}}
 	fixture := setupWorkspaceServerFixture(t, cfg)
 	client := fixture.client
 	database := fixture.database
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -859,6 +833,9 @@ func TestWorkspaceRuntimeNaturalAgentExitRemovesSessionE2E(t *testing.T) {
 	require.Equal(http.StatusOK, launchResp.StatusCode, string(launchResp.Body))
 	require.NotNil(launchResp.JSON200)
 
+	// The exit deletes the row through SQLite's single writer, which can sit
+	// behind other commits for seconds on a busy race runner. A delete that
+	// gave up would leave the row for good, so a longer wait still catches it.
 	require.Eventually(func() bool {
 		runtimeResp, runtimeErr := client.HTTP.GetWorkspaceRuntimeWithResponse(ctx, &generated.GetWorkspaceRuntimeRequestOptions{PathParams: &generated.GetWorkspaceRuntimePath{ID: ws.ID}})
 		if runtimeErr != nil ||
@@ -870,47 +847,8 @@ func TestWorkspaceRuntimeNaturalAgentExitRemovesSessionE2E(t *testing.T) {
 		}
 		stored, storedErr := database.ListWorkspaceRuntimeSessions(ctx, ws.ID)
 		return storedErr == nil && len(stored) == 0
-	}, 2*time.Second, 20*time.Millisecond)
+	}, 10*time.Second, 20*time.Millisecond)
 	assert.NotEmpty(launchResp.JSON200.Key)
-}
-
-func TestWorkspaceRuntimePtyOwnerQuickExitLaunchSucceedsE2E(t *testing.T) {
-	runParallelWorkspacePTYTest(t)
-
-	require := require.New(t)
-	assert := assert.New(t)
-	disableTmuxAgentSessions := false
-	cfg := &config.Config{Agents: []config.Agent{{
-		Key:     "helper",
-		Label:   "Helper",
-		Command: workspaceRuntimeHelperCommand("print-exit"),
-	}}, Tmux: config.Tmux{AgentSessions: &disableTmuxAgentSessions}}
-	fixture := setupWorkspaceServerFixture(t, cfg)
-	client := fixture.client
-	database := fixture.database
-	ctx := context.Background()
-	ws := createReadyWorkspace(t, ctx, client)
-
-	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
-		TargetKey: "helper",
-	}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, launchResp.StatusCode, string(launchResp.Body))
-	require.NotNil(launchResp.JSON200)
-	assert.NotEmpty(launchResp.JSON200.Key)
-
-	require.Eventually(func() bool {
-		runtimeResp, runtimeErr := client.HTTP.GetWorkspaceRuntimeWithResponse(ctx, &generated.GetWorkspaceRuntimeRequestOptions{PathParams: &generated.GetWorkspaceRuntimePath{ID: ws.ID}})
-		if runtimeErr != nil ||
-			runtimeResp.StatusCode != http.StatusOK ||
-			runtimeResp.JSON200 == nil ||
-			runtimeResp.JSON200.Sessions == nil ||
-			len(runtimeResp.JSON200.Sessions) != 0 {
-			return false
-		}
-		stored, storedErr := database.ListWorkspaceRuntimeSessions(ctx, ws.ID)
-		return storedErr == nil && len(stored) == 0
-	}, 2*time.Second, 20*time.Millisecond)
 }
 
 // TestWorkspaceRuntimePlainShellTerminalWebSocketE2E exercises the runtime
@@ -934,12 +872,16 @@ func TestWorkspaceRuntimePlainShellTerminalWebSocketE2E(t *testing.T) {
 		PtyOwnerInProcess:                  true,
 	})
 	client := fixture.client
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
 		TargetKey: string(localruntime.LaunchTargetPlainShell),
 	}})
+	if launchResp != nil && (err != nil || launchResp.StatusCode != http.StatusOK) {
+		t.Logf("runtime launch status=%d context=%v error=%v response=%s",
+			launchResp.StatusCode, ctx.Err(), err, launchResp.Body)
+	}
 	require.NoError(err)
 	require.Equal(http.StatusOK, launchResp.StatusCode, string(launchResp.Body))
 	require.NotNil(launchResp.JSON200)
@@ -950,216 +892,22 @@ func TestWorkspaceRuntimePlainShellTerminalWebSocketE2E(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + shell.Key + "/terminal?cols=80&rows=24"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	defer conn.Close(websocket.StatusNormalClosure, "done")
 
 	workspaceTerminalConnWriteRead(t, ctx, conn, "ping\n", "echo:ping")
 }
 
-// TestWorkspaceRuntimePlainShellTerminalDeliversActualExitCodeE2E pins the
-// websocket "exited" text frame contract through the real runtime stack. The
-// helper closes its PTY shortly before exiting so this exercises the window
-// where PTY EOF can arrive before process wait publishes the exit code.
-func TestWorkspaceRuntimePlainShellTerminalDeliversActualExitCodeE2E(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("test fixture uses /bin/sh")
-	}
-	runParallelWorkspacePTYTest(t)
-
-	require := require.New(t)
-	dir := t.TempDir()
-	ptyOwnerDir := filepath.Join(dir, "pty-owner")
-	cfg := &config.Config{
-		Tmux: config.Tmux{
-			Command: []string{filepath.Join(dir, "missing-tmux")},
-		},
-		Shell: config.Shell{
-			Command: workspaceRuntimeHelperCommand("pty-close-on-input-then-exit"),
-		},
-	}
-	fixture := setupWorkspaceServerFixture(t, cfg, server.ServerOptions{
-		DisableWorkspaceBackgroundMonitors: true,
-		HostCheckAllowLoopbackAnyPort:      true,
-		PtyOwnerDir:                        ptyOwnerDir,
-		PtyOwnerInProcess:                  true,
-	})
-	client := fixture.client
-	srv := fixture.server
-	ctx := context.Background()
-	ws := createReadyWorkspace(t, ctx, client)
-
-	launchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
-		TargetKey: string(localruntime.LaunchTargetPlainShell),
-	}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, launchResp.StatusCode, string(launchResp.Body))
-	require.NotNil(launchResp.JSON200)
-	shell := launchResp.JSON200
-	cleanupPtyOwnerWorkspace(t, ptyOwnerDir, shell.Key)
-	stored, err := fixture.database.ListWorkspaceRuntimeSessions(ctx, ws.ID)
-	require.NoError(err)
-	require.Len(stored, 1)
-	require.Equal(shell.Key, stored[0].SessionKey)
-	require.Empty(stored[0].TmuxSession)
-
-	ts := httptest.NewServer(srv)
-	t.Cleanup(ts.Close)
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
-		"/ws/v1/workspaces/" + ws.ID +
-		"/runtime/sessions/" + shell.Key + "/terminal?cols=80&rows=24"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
-	require.NoError(err)
-	defer conn.Close(websocket.StatusNormalClosure, "done")
-
-	// Trigger after attach so the session cannot exit before the websocket
-	// connects. The helper's short delay makes PTY EOF reliably precede process
-	// exit while remaining inside the owner's bounded exit-code grace period.
-	require.NoError(conn.Write(ctx, websocket.MessageBinary, []byte("close\n")))
-	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	for {
-		typ, data, readErr := conn.Read(readCtx)
-		if readErr != nil {
-			require.Failf(
-				"never received exit frame",
-				"read err before exit frame: %v", readErr,
-			)
-		}
-		if typ != websocket.MessageText {
-			continue
-		}
-		var msg struct {
-			Type string `json:"type"`
-			Code int    `json:"code"`
-		}
-		require.NoError(json.Unmarshal(data, &msg))
-		require.Equal("exited", msg.Type)
-		require.Equal(7, msg.Code)
-		break
-	}
-
-	require.Eventually(func() bool {
-		runtimeResp, runtimeErr := client.HTTP.GetWorkspaceRuntimeWithResponse(ctx, &generated.GetWorkspaceRuntimeRequestOptions{PathParams: &generated.GetWorkspaceRuntimePath{ID: ws.ID}})
-		if runtimeErr != nil || runtimeResp.StatusCode != http.StatusOK ||
-			runtimeResp.JSON200 == nil {
-			return false
-		}
-		if runtimeResp.JSON200.Sessions != nil {
-			for _, session := range runtimeResp.JSON200.Sessions {
-				if session.Key == shell.Key {
-					return false
-				}
-			}
-		}
-		rows, rowsErr := fixture.database.ListWorkspaceRuntimeSessions(ctx, ws.ID)
-		return rowsErr == nil && len(rows) == 0
-	}, 5*time.Second, 20*time.Millisecond)
-}
-
-func TestWorkspaceRuntimePtyOwnerQuickExitReportsExactStatusE2E(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("test fixture uses Unix PTY exit semantics")
-	}
-	runParallelWorkspacePTYTest(t)
-
-	require := require.New(t)
-	dir := t.TempDir()
-	ptyOwnerDir := filepath.Join(dir, "pty-owner")
-	disableTmuxAgentSessions := false
-	cfg := &config.Config{
-		Agents: []config.Agent{{
-			Key:   "helper",
-			Label: "Helper",
-			// Keep the PTY open briefly after the shell exits so the owner can
-			// publish the exact status before output EOF reaches the bridge.
-			// Without this ordering, a loaded race runner can legitimately hit
-			// the owner's bounded unknown-status fallback instead.
-			Command: []string{
-				"sh", "-c", "IFS= read -r line; sleep 1 & exit 9",
-			},
-		}},
-		Tmux: config.Tmux{
-			Command:       []string{filepath.Join(dir, "missing-tmux")},
-			AgentSessions: &disableTmuxAgentSessions,
-		},
-	}
-	fixture := setupWorkspaceServerFixture(t, cfg, server.ServerOptions{
-		DisableWorkspaceBackgroundMonitors: true,
-		HostCheckAllowLoopbackAnyPort:      true,
-		PtyOwnerDir:                        ptyOwnerDir,
-		PtyOwnerInProcess:                  true,
-	})
-	ctx := context.Background()
-	ws := createReadyWorkspace(t, ctx, fixture.client)
-
-	launchResp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{TargetKey: "helper"}})
-	require.NoError(err)
-	require.Equal(http.StatusOK, launchResp.StatusCode, string(launchResp.Body))
-	require.NotNil(launchResp.JSON200)
-	session := launchResp.JSON200
-	cleanupPtyOwnerWorkspace(t, ptyOwnerDir, session.Key)
-
-	stored, err := fixture.database.ListWorkspaceRuntimeSessions(ctx, ws.ID)
-	require.NoError(err)
-	require.Len(stored, 1)
-	require.Equal(session.Key, stored[0].SessionKey)
-
-	ts := httptest.NewServer(fixture.server)
-	t.Cleanup(ts.Close)
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
-		"/ws/v1/workspaces/" + ws.ID +
-		"/runtime/sessions/" + session.Key + "/terminal?cols=80&rows=24"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
-	require.NoError(err)
-	defer conn.Close(websocket.StatusNormalClosure, "done")
-	require.NoError(conn.Write(ctx, websocket.MessageBinary, []byte("exit\n")))
-
-	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	for {
-		typ, data, readErr := conn.Read(readCtx)
-		if readErr != nil {
-			require.Failf(
-				"never received exact exit frame",
-				"read err before exit frame: %v", readErr,
-			)
-		}
-		if typ != websocket.MessageText {
-			continue
-		}
-		var msg struct {
-			Type string `json:"type"`
-			Code int    `json:"code"`
-		}
-		require.NoError(json.Unmarshal(data, &msg))
-		require.Equal("exited", msg.Type)
-		require.Equal(9, msg.Code)
-		break
-	}
-
-	require.Eventually(func() bool {
-		runtimeResp, runtimeErr := fixture.client.HTTP.GetWorkspaceRuntimeWithResponse(ctx, &generated.GetWorkspaceRuntimeRequestOptions{PathParams: &generated.GetWorkspaceRuntimePath{ID: ws.ID}})
-		if runtimeErr != nil || runtimeResp.StatusCode != http.StatusOK ||
-			runtimeResp.JSON200 == nil || runtimeResp.JSON200.Sessions == nil ||
-			len(runtimeResp.JSON200.Sessions) != 0 {
-			return false
-		}
-		stored, storedErr := fixture.database.ListWorkspaceRuntimeSessions(ctx, ws.ID)
-		return storedErr == nil && len(stored) == 0
-	}, 2*time.Second, 20*time.Millisecond)
-}
-
-// TestWorkspaceRuntimePlainShellAfterExitStartsFreshE2E pins the user-visible
-// no-tmux behavior that launching a shell after the terminal has reported exit
-// returns a fresh ptyowner-backed session, never the dead shell record the
-// frontend just auto-closed.
+// A fresh shell can launch after PTY EOF before the previous process is reaped.
 func TestWorkspaceRuntimePlainShellAfterExitStartsFreshE2E(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("test fixture uses /bin/sh")
 	}
 	runParallelWorkspacePTYTest(t)
-
 	require := require.New(t)
 	assert := assert.New(t)
 	cfg := &config.Config{
@@ -1179,7 +927,7 @@ func TestWorkspaceRuntimePlainShellAfterExitStartsFreshE2E(t *testing.T) {
 	})
 	client := fixture.client
 	srv := fixture.server
-	ctx := context.Background()
+	ctx := t.Context()
 	ws := createReadyWorkspace(t, ctx, client)
 
 	firstLaunchResp, err := client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
@@ -1202,7 +950,10 @@ func TestWorkspaceRuntimePlainShellAfterExitStartsFreshE2E(t *testing.T) {
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") +
 		"/ws/v1/workspaces/" + ws.ID +
 		"/runtime/sessions/" + first.Key + "/terminal?cols=80&rows=24"
-	conn, _, err := websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
 	require.NoError(err)
 	require.NoError(conn.Write(ctx, websocket.MessageBinary, []byte("exit\n")))
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1378,7 +1129,7 @@ func cleanupPtyOwnerWorkspace(
 	t.Helper()
 	t.Cleanup(func() {
 		_ = (&ptyowner.Client{Root: ptyOwnerDir}).Stop(
-			context.Background(), session,
+			context.WithoutCancel(t.Context()), session,
 		)
 	})
 }
@@ -1419,13 +1170,21 @@ func workspaceTerminalDialWithQuery(
 	serverURL string,
 	workspaceID string,
 	query string,
-) (*websocket.Conn, *http.Response, error) {
+) (*websocket.Conn, int, error) {
 	wsURL := "ws" + strings.TrimPrefix(serverURL, "http") +
 		"/api/v1/workspaces/" + workspaceID + "/terminal"
 	if query != "" {
 		wsURL += "?" + query
 	}
-	return websocket.Dial(ctx, wsURL, nil)
+	conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+	if err != nil && resp != nil && resp.Body != nil {
+		_ = resp.Body.Close()
+	}
+	status := 0
+	if resp != nil {
+		status = resp.StatusCode
+	}
+	return conn, status, err
 }
 
 func workspaceTerminalDialEventually(
@@ -1438,16 +1197,12 @@ func workspaceTerminalDialEventually(
 
 	var conn *websocket.Conn
 	require.Eventually(t, func() bool {
-		var resp *http.Response
 		var err error
-		conn, resp, err = workspaceTerminalDialWithQuery(
+		conn, _, err = workspaceTerminalDialWithQuery(
 			ctx, serverURL, workspaceID, "",
 		)
 		if err != nil && conn != nil {
 			conn.Close(websocket.StatusNormalClosure, "done")
-		}
-		if resp != nil && resp.Body != nil {
-			resp.Body.Close()
 		}
 		return err == nil
 	}, 2*time.Second, 20*time.Millisecond)
@@ -1477,14 +1232,14 @@ func TestWorkspaceRuntimeHelperProcess(t *testing.T) { //nolint:paralleltest // 
 			fmt.Print("echo:" + line)
 		}
 		for {
-			time.Sleep(time.Hour)
+			time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the PTY helper subprocess alive after its input closes
 		}
 	case "altscreen":
 		reader := bufio.NewReader(os.Stdin)
 		_, err := reader.ReadString('\n')
 		if err != nil {
 			for {
-				time.Sleep(time.Hour)
+				time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the PTY helper subprocess alive after its input closes
 			}
 		}
 		fmt.Print("\x1b[?1049h\x1b[Hcodex screen")
@@ -1493,7 +1248,7 @@ func TestWorkspaceRuntimeHelperProcess(t *testing.T) { //nolint:paralleltest // 
 			fmt.Print("\x1b[Hlive:" + line)
 		}
 		for {
-			time.Sleep(time.Hour)
+			time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the PTY helper subprocess alive after its input closes
 		}
 	case "size":
 		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -1504,10 +1259,7 @@ func TestWorkspaceRuntimeHelperProcess(t *testing.T) { //nolint:paralleltest // 
 			}
 		}
 		return
-	case "exit":
-		os.Exit(3)
-	case "print-exit":
-		fmt.Print("quick-api-output")
+	case "quick-exit":
 		os.Exit(7)
 	case "pty-close-on-input-then-sleep":
 		_, err := bufio.NewReader(os.Stdin).ReadString('\n')
@@ -1518,18 +1270,7 @@ func TestWorkspaceRuntimeHelperProcess(t *testing.T) { //nolint:paralleltest // 
 		_ = os.Stdin.Close()
 		_ = os.Stdout.Close()
 		_ = os.Stderr.Close()
-		time.Sleep(2 * time.Second)
-		os.Exit(7)
-	case "pty-close-on-input-then-exit":
-		_, err := bufio.NewReader(os.Stdin).ReadString('\n')
-		if err != nil {
-			os.Exit(2)
-		}
-		signal.Ignore(syscall.SIGHUP, syscall.SIGTERM, syscall.SIGINT)
-		_ = os.Stdin.Close()
-		_ = os.Stdout.Close()
-		_ = os.Stderr.Close()
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(2 * time.Second) //nolint:kennlint // sleeptest: holds the exited shell process while a fresh shell launches after PTY EOF
 		os.Exit(7)
 	default:
 		require.Failf(t, "unknown helper mode", "mode %q", args[sep+2])

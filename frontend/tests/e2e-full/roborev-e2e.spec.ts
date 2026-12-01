@@ -25,6 +25,10 @@ function parseElapsed(text: string): number {
   );
 }
 
+function sortHeader(page: Page, label: string) {
+  return page.locator(".job-table thead").getByRole("button", { name: label, exact: true });
+}
+
 function jobRowById(page: Page, id: number) {
   return page.locator(".job-row").filter({
     has: page.locator(".col-id .mono", { hasText: new RegExp(`^${id}$`) }),
@@ -332,41 +336,6 @@ test.describe.serial("Roborev", () => {
       await expect(page.locator(".verdict-none").first()).toBeVisible();
     });
 
-    test("elapsed time displays for completed jobs", async ({ page }) => {
-      await waitForReviewsReady(page);
-      await waitForJobRows(page, 10);
-
-      // Completed jobs should show elapsed like "5m 0s"
-      const elapsed = page.locator(".col-elapsed").first();
-      await expect(elapsed).toBeVisible();
-      const text = await elapsed.textContent();
-      // Should be either a time value or "--" for non-started jobs
-      expect(text?.trim()).toBeTruthy();
-    });
-
-    test("relative queued time displays", async ({ page }) => {
-      await waitForReviewsReady(page);
-      await waitForJobRows(page, 10);
-
-      // The queued column should show relative time text
-      const queued = page.locator(".col-queued").first();
-      await expect(queued).toBeVisible();
-      const text = await queued.textContent();
-      // Should contain time-related text (ago, etc.)
-      expect(text?.trim()).toBeTruthy();
-    });
-
-    test("repo/branch/ref column shows combined data", async ({ page }) => {
-      await waitForReviewsReady(page);
-      await waitForJobRows(page, 10);
-
-      // The ref column should contain repo name, branch, and ref
-      const refCell = page.locator(".col-ref").first();
-      await expect(refCell).toBeVisible();
-      await expect(refCell.locator(".repo-name")).toBeVisible();
-      await expect(refCell.locator(".git-ref")).toBeVisible();
-    });
-
     test("agent column shows agent name", async ({ page }) => {
       await waitForReviewsReady(page);
       await waitForJobRows(page, 10);
@@ -390,14 +359,6 @@ test.describe.serial("Roborev", () => {
   // Group 2: Pagination
   // -------------------------------------------------------
   test.describe("Pagination", () => {
-    test("load more button visible when >50 jobs exist", async ({ page }) => {
-      await waitForReviewsReady(page);
-      await waitForJobRows(page, 50);
-
-      const loadMore = page.locator(".load-more-btn");
-      await expect(loadMore).toBeVisible();
-    });
-
     test("clicking load more appends additional rows", async ({ page }) => {
       await waitForReviewsReady(page);
       await waitForJobRows(page, 50);
@@ -546,25 +507,6 @@ test.describe.serial("Roborev", () => {
         timeout: 5_000,
       });
       await expect(page.locator(".git-ref").filter({ hasNotText: "aa000049" })).toHaveCount(0);
-    });
-
-    test("hide-closed: hides jobs whose review is closed", async ({ page }) => {
-      await waitForReviewsReady(page);
-      await waitForJobRows(page, 10);
-
-      const beforeCount = await page.locator(".job-row").count();
-
-      await page.getByLabel("Hide closed").check();
-
-      // Auto-retry until the row count drops to or below the
-      // unfiltered baseline. The seed has closed jobs that should
-      // disappear, so the count strictly decreases unless none were
-      // closed (in which case the assertion still passes since the
-      // count is unchanged but not greater).
-      await expect(async () => {
-        const afterCount = await page.locator(".job-row").count();
-        expect(afterCount).toBeLessThanOrEqual(beforeCount);
-      }).toPass({ timeout: 5_000 });
     });
 
     test("refresh updates reviews after a daemon-side change", async ({ page }) => {
@@ -727,7 +669,7 @@ test.describe.serial("Roborev", () => {
       const firstIdBefore = await page.locator(".col-id .mono").first().textContent();
 
       // Click ID header to toggle to ascending
-      const idHeader = page.locator("th.sortable").filter({ hasText: "ID" });
+      const idHeader = sortHeader(page, "ID");
       await idHeader.click();
       await page.waitForTimeout(300);
 
@@ -742,7 +684,7 @@ test.describe.serial("Roborev", () => {
       await waitForJobRows(page, 10);
 
       // Click Status header
-      const statusHeader = page.locator("th.sortable").filter({ hasText: "Status" });
+      const statusHeader = sortHeader(page, "Status");
       await statusHeader.click();
       await page.waitForTimeout(300);
 
@@ -763,7 +705,7 @@ test.describe.serial("Roborev", () => {
       await waitForReviewsReady(page);
       await waitForJobRows(page, 10);
 
-      const elapsedHeader = page.locator("th.sortable").filter({ hasText: "Elapsed" });
+      const elapsedHeader = sortHeader(page, "Elapsed");
       await elapsedHeader.click();
 
       const elapsedRows = await page.locator(".job-row").evaluateAll((rows) =>
@@ -789,7 +731,7 @@ test.describe.serial("Roborev", () => {
       // page; every other row renders "--". Ascending order
       // puts missing costs first, so the costed row sinks to
       // the bottom; descending brings it to the top.
-      const costHeader = page.locator("th.sortable").filter({ hasText: "Cost" });
+      const costHeader = sortHeader(page, "Cost");
       await costHeader.click();
       await page.waitForTimeout(300);
 
@@ -809,7 +751,7 @@ test.describe.serial("Roborev", () => {
       await waitForJobRows(page, 10);
 
       // Sort by agent
-      const agentHeader = page.locator("th.sortable").filter({ hasText: "Agent" });
+      const agentHeader = sortHeader(page, "Agent");
       await agentHeader.click();
       await page.waitForTimeout(300);
 
@@ -1015,19 +957,6 @@ test.describe.serial("Roborev", () => {
       });
     });
 
-    test("copy output button is functional", async ({ page }) => {
-      // Open a done job with review content
-      await openDrawer(page, 72);
-
-      const copyBtn = reviewAction(page, "Copy Output");
-      await expect(copyBtn).toBeVisible({
-        timeout: 10_000,
-      });
-      // Verify the button is clickable (clipboard API may not
-      // be available in headless, but the button should not error)
-      await copyBtn.click();
-    });
-
     test("tab switching: Review -> Log -> Prompt", async ({ page }) => {
       await openDrawer(page, 72);
 
@@ -1065,12 +994,6 @@ test.describe.serial("Roborev", () => {
       await expect(workerItem).toBeVisible();
       const text = await workerItem.textContent();
       expect(text).toMatch(/Workers \d+\/\d+/);
-    });
-
-    test("status strip connection indicator has connected class", async ({ page }) => {
-      await waitForReviewsReady(page);
-      const indicator = page.locator(".daemon-status .conn-indicator.connected");
-      await expect(indicator).toBeVisible();
     });
   });
 

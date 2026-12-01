@@ -9,7 +9,7 @@
   import ListPlus from "@lucide/svelte/icons/list-plus";
   import ChatOptionMenu from "./ChatOptionMenu.svelte";
   import ChatSessionOptions from "./ChatSessionOptions.svelte";
-  import { Button, Card, Spinner, Tooltip } from "@kenn-io/kit-ui";
+  import { Button, Card, overlayScrollbars, Spinner, Tooltip } from "@kenn-io/kit-ui";
   import { AlertIcon } from "../../icons.js";
   import { kbdGlyph } from "../keyboard/useKbdLabel.js";
   import { getAppRuntime } from "../../app/runtime-context.js";
@@ -20,15 +20,24 @@
   import ChatCommandMenu from "./ChatCommandMenu.svelte";
   import ChatDockRail from "./ChatDockRail.svelte";
   import { insertCommand, matchCommands, pendingInputHint, slashToken } from "./chat-commands.js";
-  import { chatRows } from "./chat-timeline.js";
+  import { chatRows, type ChatRow } from "./chat-timeline.js";
+  import { caretOnEdgeLine, sentPrompts } from "./prompt-recall.js";
   import { runningSubagents, subagentChildCounts } from "./chat-subagents.js";
-  import { makeChatSession } from "./chat-session.js";
+  import { chatConnects, makeChatSession } from "./chat-session.js";
+  import type { ContentScrollPositions } from "./chat-content-scroll.js";
   import { mediaDataURL } from "./chat-content.js";
-  import type { AgentCommand, ChatContent, ChatState, PromptMode } from "./chat-types.js";
+  import { AGENT_PROMPT_DRAG_MIME } from "../../utils/ci-fix-prompt.js";
+  import { nextChatFocus, registerChatComposer } from "../../stores/chat-composer.svelte.js";
+  import type { AgentCommand, ChatCommand, ChatContent, ChatMessage, ChatState, PromptMode } from "./chat-types.js";
 
-  let { websocketPath, label = "Agent", status = "running", active = true, disabled = false, onConnectionChange, onExit }: {
-    websocketPath: string; label?: string; status?: string; active?: boolean; disabled?: boolean;
+  let { websocketPath, sessionKey = "", label = "Agent", status = "running", active = true, disabled = false, onConnectionChange, onHoldingChange, onExit }: {
+    websocketPath: string;
+    /** Names the chat in traces. */
+    sessionKey?: string;
+    label?: string; status?: string; active?: boolean; disabled?: boolean;
     onConnectionChange?: (connected: boolean) => void;
+    /** Whether the outbox or a pending edit holds prompts; their text exists nowhere else. */
+    onHoldingChange?: (holding: boolean) => void;
     onExit?: (code: number) => void;
   } = $props();
   const runtime = getAppRuntime();
@@ -42,8 +51,22 @@
   let images = $state.raw<{ id: number; name: string; content: ChatContent | null }[]>([]);
   let imageSequence = 0;
   const imageReads = new Map<number, () => void>();
-  let pendingImageIDs = new Set<number>();
-  let pending = $state<{id: string; text: string; mode: PromptMode; images?: readonly ChatContent[]} | null>(null);
+  // Prompts sent from this composer that the host has not accepted yet,
+  // oldest first. Enter moves the draft here at once; an entry leaves when the
+  // host accepts it, and one the host refused stays until a retry or edit.
+  type Outgoing = { id: string; text: string; mode: PromptMode; images?: readonly ChatContent[]; refused?: string | undefined };
+  let outbox = $state.raw<Outgoing[]>([]);
+  // Queued prompts Edit asked the host to remove. Each reaches the composer
+  // once, when the owner lists it as withdrawn; one that left the queue any
+  // other way was sent, and a refused removal copies nothing. Once the owner
+  // removes one, the owner keeps only its ID, so this holds its only copy.
+  type Editing = { id: string; text: string; images?: readonly ChatContent[] | undefined };
+  let editing = $state.raw<Editing[]>([]);
+  // The connection stopped for good, so nothing more can be sent.
+  let stopped = $state(false);
+  // The host opened the socket but never sent the chat's state. This is its own
+  // state, not an error, so clearing composer errors never hides its Retry.
+  let stalled = $state(false);
   class ImagePasteError extends Data.TaggedError("ImagePasteError")<{ name: string }> {}
   onDestroy(() => { for (const interrupt of imageReads.values()) interrupt(); });
   let scroll = $state<HTMLDivElement | null>(null);
@@ -51,83 +74,200 @@
   let settingsOpen = $state(false);
   let settingPending = $state(false);
   let textarea = $state<HTMLTextAreaElement | null>(null);
+  let section = $state<HTMLElement | null>(null);
   let caret = $state(0);
   let commandMenuDismissed = $state(false);
+  let promptDropActive = $state(false);
   let commandHighlight = $state(0);
   const uid = $props.id();
   const commandMenuId = `${uid}-commands`;
   const elicitations = $derived(chatState?.elicitations ?? []);
+  const supervision = $derived(chatState?.supervision ?? null);
+  // People chat in a supervised chat as in any other; their prompts queue
+  // with the coordinator's, and ending supervision only stops the coordinator.
+  const supervised = $derived(!!supervision && !supervision.takenOver);
   const notices = $derived(chatState?.notices ?? []);
   const commands = $derived(chatState?.commands ?? []);
   const slash = $derived(slashToken(draft, caret));
-  const commandMatches = $derived(slash && !commandMenuDismissed && !disabled && chatState?.connected ? matchCommands(commands, slash.query) : []);
+  // A chat whose agent is not running takes input too: the host starts the
+  // agent for the first command that needs it.
+  const accepting = $derived((!!chatState?.connected || !!chatState?.dormant) && !chatState?.externalReadOnly);
+  const commandMatches = $derived(slash && !commandMenuDismissed && !disabled && accepting ? matchCommands(commands, slash.query) : []);
   const activeCommand = $derived(Math.min(commandHighlight, commandMatches.length - 1));
   const inputHint = $derived(pendingInputHint(commands, draft));
   const primaryOptions = $derived(chatState?.configOptions.filter(option => !option.category || option.category === "model" || option.category === "thought_level") ?? []);
   const otherOptions = $derived(chatState?.configOptions.filter(option => option.category && option.category !== "model" && option.category !== "thought_level") ?? []);
-  const optionsDisabled = $derived(!connected || !chatState?.connected || chatState.configuring || settingPending || disabled);
+  const optionsDisabled = $derived(!connected || !accepting || !!chatState?.configuring || settingPending || disabled);
   let resyncPending = false;
   let historyLoading = $state(false);
   // Transcript index of the first loaded message; earlier pages load on demand.
   const firstLoaded = $derived(chatState?.messageOffset ?? 0);
   const lastIndex = $derived(firstLoaded + (chatState?.messages.length ?? 0) - 1);
-  const rows = $derived(chatRows(chatState?.messages ?? [], firstLoaded));
-  // A running turn never blocks the composer: prompts sent while busy steer
-  // the turn or queue behind it on the host.
-  const canSend = $derived(connected && chatState?.connected && !pending && !disabled && (draft.trim().length > 0 || images.length > 0) && images.every(image => image.content));
+  let rows = $state.raw<ChatRow[]>([]);
+  let activityOpen = $state<Record<string, boolean>>({});
+  let expandedTools = $state<Record<string, boolean>>({});
+  let expandedThoughts = $state<Record<string, boolean>>({});
+  const contentScroll: ContentScrollPositions = new Map();
+  let rawOpen = $state<Record<string, { input?: boolean; output?: boolean }>>({});
+  function setRawOpen(id: string, field: "input" | "output", open: boolean) {
+    rawOpen[id] = { ...rawOpen[id], [field]: open };
+  }
+  function setActivityOpen(messages: readonly ChatMessage[], open: boolean) {
+    for (const message of messages) activityOpen[message.id] = open;
+  }
+  // Nothing in flight blocks the composer: prompts sent while busy steer the
+  // turn or queue behind it on the host, and a prompt sent while the socket is
+  // away waits in the outbox until it reconnects.
+  const canSend = $derived(accepting && !stopped && !disabled && (draft.trim().length > 0 || images.length > 0) && images.every(image => image.content));
   const running = $derived(!!chatState?.busy || !!chatState?.steering);
   const stopping = $derived(!!chatState?.stopping);
   const steeringSupported = $derived(!!chatState?.steeringSupported);
   const busyMode = $derived<PromptMode>(steeringSupported ? "steer" : "queue");
   const queue = $derived(chatState?.queue ?? []);
+  // A queued prompt the host could not send reads like any refused prompt; the
+  // rest wait behind it in the queue.
+  const refusedQueue = $derived(queue.filter((queued) => queued.refused));
+  const waitingQueue = $derived(queue.filter((queued) => !queued.refused));
+  // The newest refusal, for screen readers: the note beside a refused prompt is
+  // not announced, and the person may otherwise keep waiting on it. Each
+  // refusal empties the region first, so one that repeats the last reason is
+  // read again.
+  let refusalAnnouncement = $state("");
+  async function announceRefusal(reason: string) {
+    refusalAnnouncement = "";
+    await tick();
+    refusalAnnouncement = `Not sent: ${reason}`;
+  }
+  const announcedQueueRefusals = new Set<string>();
+  // The host clears a retried prompt's refusal and may refuse it again before
+  // this chat sees it cleared, so a retry forgets what was read out at once.
+  function resumeQueue() {
+    announcedQueueRefusals.clear();
+    connection?.send({ type: "resume" });
+  }
+  $effect(() => {
+    // A prompt that leaves the refused list and is refused again is read again.
+    for (const id of announcedQueueRefusals) if (!refusedQueue.some((queued) => queued.id === id)) announcedQueueRefusals.delete(id);
+    for (const queued of refusedQueue) {
+      if (announcedQueueRefusals.has(queued.id) || !queued.refused) continue;
+      announcedQueueRefusals.add(queued.id);
+      void announceRefusal(queued.refused);
+    }
+  });
+  // A chat that failed before it ever loaded has nothing to send to.
+  const composerDead = $derived(!chatState && stopped && (!!error || stalled));
+  // Waiting for the chat's first state. The conversation shows it, since it
+  // has nothing else to show yet.
+  const loading = $derived(!chatState && !error && !stopped && chatConnects(status));
+  let connectionAttempt = $state(0);
+  const steers = $derived(chatState?.steers ?? []);
   const queuePaused = $derived(!!chatState?.queuePaused);
   const childCounts = $derived(subagentChildCounts(chatState?.messages ?? []));
   const subagents = $derived(runningSubagents(chatState?.messages ?? [], childCounts));
-  const composerPlaceholder = $derived(!running ? `Ask ${label}…` : steeringSupported ? "Steer the reply, or queue a follow-up…" : "Queue a follow-up…");
+  const composerPlaceholder = $derived(chatState?.externalReadOnly ? "Running in another terminal" : !running ? `Ask ${label}…` : steeringSupported ? "Steer the reply, or queue a follow-up…" : "Queue a follow-up…");
   const queueShortcutLabel = kbdGlyph({ key: "Enter", alt: true });
+  // An idle chat reports nothing. Replying and background work are announced
+  // but not shown: their spinner is the only thing on screen.
+  const turnStatus = $derived.by((): { text: string; spinner?: boolean; hidden?: boolean } => {
+    if (chatState?.starting) return { text: `Starting ${label}…`, spinner: true };
+    // Before the first state the conversation carries the indicator. A chat
+    // whose agent is not running opens from its saved transcript.
+    if (loading) return { text: connected || status === "parked" ? "Loading chat…" : "Connecting agent…", hidden: true };
+    if (!connected && (status === "running" || status === "parked") && !error && !chatState?.error) return { text: "Connecting agent…", spinner: true };
+    // A mirrored agent running outside Forge reads as dormant while it replies.
+    if (chatState?.dormant && chatState.externalAwaitingInput) return { text: "Needs your answer in the terminal" };
+    if (chatState?.dormant) return running ? { text: "Replying…", spinner: true, hidden: true } : { text: "", hidden: true };
+    if (!chatState?.connected) return { text: "Agent disconnected" };
+    if (stopping) return { text: "Stopping…" };
+    if (chatState.permissions.length || elicitations.length) return { text: "Needs your answer" };
+    if (running) return { text: "Replying…", spinner: true, hidden: true };
+    if (chatState.background) return { text: "Working in the background", spinner: true, hidden: true };
+    return { text: "", hidden: true };
+  });
 
-  function settlePending() {
-    if (pending && draft === pending.text) draft = "";
-    images = images.filter(image => !pendingImageIDs.has(image.id));
-    pendingImageIDs.clear();
-    pending = null;
+  function pendingMessage(prompt: { id: string; text: string; images?: readonly ChatContent[] | undefined; sender?: ChatMessage["sender"] }): ChatMessage {
+    return { id: `pending-${prompt.id}`, previousId: "", version: 0, role: "user", sender: prompt.sender ?? { kind: "user" }, text: prompt.text, ...(prompt.images ? { images: prompt.images } : {}) };
   }
   $effect(() => {
     const path = websocketPath;
     const initialStatus = status;
+    void connectionAttempt;
     return untrack(() => {
+      // A new connection replaces one that stopped, and any failure it reported.
+      stopped = false;
+      stalled = false;
+      error = "";
       const session = makeChatSession({
-        path, initialStatus,
+        path, initialStatus, sessionKey: untrack(() => sessionKey),
         onState: (next) => {
-          if (scroll && chatState && (next.messageOffset ?? 0) < firstLoaded) keepReadingPosition(scroll);
-          const exited = !next.connected && chatState?.connected !== false;
+          if (scroll && chatState && (!follow || (next.messageOffset ?? 0) < firstLoaded)) keepReadingPosition(scroll);
+          // Carry an open group's choice to newly appended entries before a
+          // later update can split them into another component.
+          for (const row of rows) {
+            if (row.kind === "tools" && row.messages.some((message) => activityOpen[message.id])) {
+              setActivityOpen(row.messages, true);
+            }
+          }
+          rows = chatRows(next.messages, next.messageOffset, rows);
+          const exited = !next.connected && !next.dormant && (!chatState || chatState.connected || !!chatState.dormant);
           chatState = next;
           settingPending = false;
           if (exited) onExit?.(-1);
           const accepted = (id: string) =>
-            next.messages.some((message) => message.submissionId === id) || !!next.queue?.some((queued) => queued.id === id);
+            next.messages.some((message) => message.submissionId === id) ||
+            !!next.queue?.some((queued) => queued.id === id) || !!next.steers?.some((steer) => steer.id === id);
+          outbox = outbox.filter((prompt) => !accepted(prompt.id));
+          const settled = editing.filter((prompt) => !next.queue?.some((queued) => queued.id === prompt.id));
+          editing = editing.filter((prompt) => !settled.includes(prompt));
+          for (const prompt of settled) if (next.withdrawn?.includes(prompt.id)) restoreToComposer(prompt);
           if (resyncPending) {
             resyncPending = false;
-            if (pending && !accepted(pending.id)) {
-              session.send({ type: "prompt", ...pending });
-            }
+            // Resending is safe: the host treats a known submission ID as the
+            // same prompt.
+            for (const prompt of outbox) if (!prompt.refused) session.send(promptCommand(prompt));
+            // A removal the old connection lost; prompts still editing are still queued.
+            for (const prompt of editing) session.send({ type: "unqueue", id: prompt.id });
           }
-          if (pending && accepted(pending.id)) settlePending();
         },
         // Covers a retried prompt the host already had, which may sit outside
         // the transcript window this chat can see.
         onAccepted: ({ command, id }) => {
-          if (command === "prompt" && pending?.id === id) settlePending();
+          if (command === "prompt") outbox = outbox.filter((prompt) => prompt.id !== id);
         },
         onError: (message, failed) => {
+          // A refused prompt keeps its text in the conversation, marked as
+          // not sent, rather than raising a chat-wide error.
+          if (failed?.command === "unqueue") editing = editing.filter((prompt) => prompt.id !== failed.id);
+          // Close the tool call so it does not show as loading; opening it again retries.
+          if (failed?.command === "toolDetails") {
+            expandedTools[failed.id] = false;
+            detailsRequested.delete(failed.id);
+          }
+          if (failed?.command === "prompt" && outbox.some((prompt) => prompt.id === failed.id)) {
+            outbox = outbox.map((prompt) => prompt.id === failed.id ? { ...prompt, refused: message } : prompt);
+            void announceRefusal(message);
+            return;
+          }
           error = message;
-          // Only the failed request settles; an unrelated error must not make
-          // an accepted prompt look unsent.
-          if (failed?.command === "prompt" && failed.id === pending?.id) pending = null;
           if (failed?.command === "config") settingPending = false;
         },
-        onConnection: (value) => { connected = value; if (value) resyncPending = true; onConnectionChange?.(value); },
+        onConnection: (value) => {
+          connected = value;
+          if (value) {
+            resyncPending = true;
+            // A new socket starts without details; open tool calls ask again.
+            detailsRequested.clear();
+          }
+          onConnectionChange?.(value);
+        },
+        onStopped: () => {
+          stopped = true;
+          const lost = "The chat connection stopped before the agent got this.";
+          if (outbox.some((prompt) => !prompt.refused)) void announceRefusal(lost);
+          outbox = outbox.map((prompt) => prompt.refused ? prompt : { ...prompt, refused: lost });
+        },
         onHistoryLoading: (value) => { historyLoading = value; },
+        onStalled: () => { stalled = true; },
       });
       connection = session;
       const execution = runtime.runCommand(Effect.scoped(session.program), {
@@ -139,8 +279,14 @@
     });
   });
   $effect(() => {
+    // Pending prompts render after the transcript, so they move it too.
+    void outbox;
     if (!chatState) return;
     if (scroll && active && follow) scroll.scrollTop = scroll.scrollHeight;
+  });
+  $effect(() => {
+    const holding = outbox.length > 0 || editing.length > 0;
+    untrack(() => onHoldingChange?.(holding));
   });
   // Older messages are inserted above what the reader is looking at. Pin the
   // first row still in view to its on-screen position once they render (and
@@ -148,13 +294,22 @@
   // Safari has no scroll anchoring.
   function keepReadingPosition(element: HTMLDivElement) {
     const top = element.getBoundingClientRect().top;
-    const anchor = [...element.querySelectorAll<HTMLElement>(".messages > :not(.earlier)")].find(
+    const row = [...element.querySelectorAll<HTMLElement>(".messages > :not(.earlier)")].find(
       (row) => row.getBoundingClientRect().bottom > top,
     );
-    if (!anchor) return;
+    if (!row) return;
+    const chip = row.querySelector<HTMLElement>(".chip");
+    const anchor = chip && chip.getBoundingClientRect().bottom <= top
+      ? [...row.querySelectorAll<HTMLElement>("li[data-message-id]")].find((entry) => entry.getBoundingClientRect().bottom > top) ?? row
+      : row;
+    const messageId = anchor.dataset.messageId;
+    const groupId = anchor.dataset.activityGroup;
     const offset = anchor.getBoundingClientRect().top;
     const restore = () => {
-      if (anchor.isConnected) element.scrollTop += anchor.getBoundingClientRect().top - offset;
+      // A steering prompt may move this entry into a new activity component.
+      const current = messageId ? element.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(messageId)}"]`)
+        : groupId ? element.querySelector<HTMLElement>(`[data-activity-group="${CSS.escape(groupId)}"]`) : anchor;
+      if (current?.isConnected) element.scrollTop += current.getBoundingClientRect().top - offset;
     };
     void tick().then(() => {
       restore();
@@ -164,22 +319,93 @@
       });
     });
   }
+  // Tool details stay on the host until a person expands the tool call. Ask
+  // once per version; a new state that leaves loaded details out asks again.
+  const detailsRequested = new Map<string, number>();
+  $effect(() => {
+    if (!connected || !chatState) return;
+    for (const message of chatState.messages) {
+      if (!message.detailsOmitted) {
+        detailsRequested.delete(message.id);
+        continue;
+      }
+      if (!expandedTools[message.id] || detailsRequested.get(message.id) === message.version) continue;
+      if (connection?.loadToolDetails(message.id)) detailsRequested.set(message.id, message.version);
+    }
+  });
+  // A page of messages can collapse into a single activity row, so keep
+  // paging until the reader gets this many more rows or the transcript start.
+  const EARLIER_ROWS = 30;
   function loadEarlier() {
-    if (firstLoaded > 0) connection?.loadEarlier(100);
+    if (firstLoaded <= 0) return;
+    // Count only rows above the loaded range; live replies arrive below it.
+    const start = firstLoaded;
+    connection?.loadEarlier(100, () => rows.filter((row) => row.id < start).length < EARLIER_ROWS);
   }
   function onConversationScroll() {
     if (!scroll) return;
     follow = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 80;
     if (scroll.scrollTop < 200) loadEarlier();
   }
+  function promptCommand({ id, text, mode, images }: Outgoing): ChatCommand {
+    return { type: "prompt", id, text, mode, ...(images ? { images } : {}) };
+  }
+  // Enter empties the composer at once. The prompt waits in the conversation
+  // until the host accepts it; a socket that is away gets it on reconnect.
   function send(mode: PromptMode) {
     if (!canSend) return;
+    const content = images.flatMap(image => image.content ? [image.content] : []);
+    enqueue({ text: draft, mode, ...(content.length ? { images: content } : {}) });
+    draft = "";
+    // Edit can bring the sent text back without typing; it is a draft then.
+    recalled = null;
+    images = [];
+  }
+  function enqueue(outgoing: Omit<Outgoing, "id">) {
     // getRandomValues is available on plain HTTP origins as well as HTTPS.
     const id = Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
-    const content = images.flatMap(image => image.content ? [image.content] : []);
-    const submission = { id, text: draft, mode, ...(content.length ? { images: content } : {}) };
+    const prompt: Outgoing = { id, ...outgoing };
+    outbox = [...outbox, prompt];
     error = "";
-    if (connection?.send({type: "prompt", ...submission})) { pending = submission; pendingImageIDs = new Set(images.map(image => image.id)); follow = true; }
+    follow = true;
+    // After a reconnect, the first snapshot resends the outbox oldest first;
+    // sending before it could overtake an older prompt.
+    if (!resyncPending) connection?.send(promptCommand(prompt));
+  }
+  /**
+   * Sends a prompt written outside the composer, the way Enter would. The
+   * draft stays, and the composer takes focus so typing continues it. False
+   * when the chat is not taking prompts.
+   */
+  export function sendPrompt(text: string): boolean {
+    if (!accepting || stopped || disabled || !text.trim()) return false;
+    enqueue({ text, mode: running ? busyMode : "send" });
+    textarea?.focus();
+    return true;
+  }
+  function retry(id: string) {
+    const prompt = outbox.find((entry) => entry.id === id);
+    if (!prompt) return;
+    outbox = outbox.map((entry) => entry.id === id ? { ...entry, refused: undefined } : entry);
+    if (!resyncPending) connection?.send(promptCommand(prompt));
+  }
+  function edit(id: string) {
+    const prompt = outbox.find((entry) => entry.id === id);
+    if (!prompt) return;
+    outbox = outbox.filter((entry) => entry.id !== id);
+    restoreToComposer(prompt);
+  }
+  function editQueued(prompt: Editing) {
+    if (editing.some((entry) => entry.id === prompt.id)) return;
+    editing = [...editing, prompt];
+    // A reconnecting chat sends it with the resync, once the host's state shows it still queued.
+    if (!resyncPending) connection?.send({ type: "unqueue", id: prompt.id });
+  }
+  // Puts a refused prompt back in the composer, ahead of anything typed since.
+  function restoreToComposer(prompt: { text: string; images?: readonly ChatContent[] | undefined }) {
+    draft = draft.trim() ? `${prompt.text}\n\n${draft}` : prompt.text;
+    images = [...(prompt.images ?? []).map((content) => ({ id: ++imageSequence, name: content.name ?? "Pasted image", content })), ...images];
+    textarea?.focus();
   }
   function removeImage(id: number) {
     imageReads.get(id)?.();
@@ -283,8 +509,82 @@
     if (touch) return;
     textarea.focus({ preventScroll: true });
   }
+  // A prompt dragged from elsewhere in Forge (such as a failed CI check) can
+  // land anywhere in the chat; it joins the draft for review, not sent.
+  function acceptsPromptDrop(event: DragEvent): boolean {
+    return !!textarea && !textarea.disabled && !!event.dataTransfer?.types.includes(AGENT_PROMPT_DRAG_MIME);
+  }
+  function promptDragOver(event: DragEvent) {
+    if (!acceptsPromptDrop(event)) return;
+    event.preventDefault();
+    promptDropActive = true;
+  }
+  function promptDragLeave(event: DragEvent & { currentTarget: HTMLElement }) {
+    if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+    promptDropActive = false;
+  }
+  async function promptDrop(event: DragEvent) {
+    promptDropActive = false;
+    if (!acceptsPromptDrop(event)) return;
+    event.preventDefault();
+    await appendToComposer(event.dataTransfer?.getData(AGENT_PROMPT_DRAG_MIME) ?? "");
+  }
+  // Text from elsewhere on the page goes after anything already typed and is
+  // left for the user to send.
+  async function appendToComposer(prompt: string) {
+    if (!prompt.trim()) return;
+    draft = draft.trim() ? `${draft.trimEnd()}\n\n${prompt}` : prompt;
+    await tick();
+    textarea?.focus();
+    textarea?.setSelectionRange(draft.length, draft.length);
+    syncCaret();
+  }
+  // Recorded even while this chat cannot take text, so Add to chat still
+  // prefers it once it is ready or shown again.
+  let lastFocused = 0;
+  const composer = { insert: (text: string) => void appendToComposer(text), lastFocused: () => lastFocused };
+  $effect(() => {
+    return active && !disabled && accepting && !stopped ? registerChatComposer(composer) : undefined;
+  });
+  // Focus Terminal focuses the pooled session wrapper around this chat, not
+  // anything inside it, so focus there counts as using this chat too.
+  function noteFocus(event: FocusEvent) {
+    const target = event.target;
+    if (!section || !(target instanceof Node)) return;
+    if (section.contains(target) || section.closest("[data-session-host]") === target) lastFocused = nextChatFocus();
+  }
+  // ArrowUp in an empty composer brings back the last prompt sent in this
+  // chat; while that text stays unedited, ArrowUp on its first visual line
+  // goes further back and ArrowDown on its last comes forward, clearing the
+  // composer past the newest. Only the text returns, not attached images.
+  let recalled: { id: string; text: string } | null = null;
+  function recallKeydown(event: KeyboardEvent): boolean {
+    const up = event.key === "ArrowUp";
+    if ((!up && event.key !== "ArrowDown") || event.isComposing || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return false;
+    if (!textarea || images.length) return false;
+    const prompts = sentPrompts(chatState?.messages ?? []);
+    const current = recalled?.text === draft ? prompts.findIndex((prompt) => prompt.id === recalled?.id) : -1;
+    let target: number;
+    if (current < 0) {
+      if (!up || draft || !prompts.length) return false;
+      target = prompts.length - 1;
+    } else {
+      if (!caretOnEdgeLine(textarea, up ? "first" : "last")) return false;
+      target = current + (up ? -1 : 1);
+      if (target < 0) return false;
+    }
+    event.preventDefault();
+    const prompt = prompts[target];
+    recalled = prompt ? { id: prompt.id, text: prompt.text } : null;
+    draft = prompt?.text ?? "";
+    // A recalled slash command would open the menu, which takes the arrows.
+    commandMenuDismissed = true;
+    caret = draft.length;
+    void tick().then(() => textarea?.setSelectionRange(draft.length, draft.length));
+    return true;
+  }
   function keydown(event: KeyboardEvent) {
-    if (commandKeydown(event)) return;
+    if (commandKeydown(event) || recallKeydown(event)) return;
     if (event.key === "Enter" && !event.shiftKey && !event.isComposing && !window.matchMedia("(pointer: coarse)").matches) {
       event.preventDefault();
       send(!running ? "send" : event.altKey ? "queue" : busyMode);
@@ -292,34 +592,16 @@
   }
 </script>
 
+<svelte:document onfocusin={noteFocus} />
+
 <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
-<section class="acp-workspace" aria-label={`${label} chat`} onclick={focusComposerFromClick}
+<section class="acp-workspace" class:prompt-drop={promptDropActive} aria-label={`${label} chat`} onclick={focusComposerFromClick}
+  bind:this={section}
+  ondragenter={promptDragOver} ondragover={promptDragOver} ondragleave={promptDragLeave} ondrop={promptDrop}
   style:--font-size-acp={`${appearance.font_size}px`}
   style:--acp-font-family={appearance.font_family || undefined}
   style:--font-mono={appearance.font_family || undefined}>
-  <div class="chat-status">
-    <div class="chat-status__inner">
-      <span class="chat-status__text" role="status">
-        {#if !connected && status === "running"}<Spinner size={14} />Connecting agent…
-        {:else if !chatState?.connected}Agent disconnected
-        {:else if stopping}Stopping…
-        {:else if chatState.permissions.length || elicitations.length}Needs your answer
-        {:else if running}<Spinner size={14} />{label} is replying…
-        {:else}{label}{/if}
-      </span>
-      <!-- A degraded start stays quiet in the header: the chat works, so it is
-           not an error and never takes space from the conversation. -->
-      {#if notices.length}
-        <span class="chat-notice">
-          <Tooltip align="end" focusable openDelayMs={0}>
-            <AlertIcon size={14} role="img" aria-label={notices.join(" ")} />
-            {#snippet content()}{#each notices as notice, index (index)}<p class="chat-notice__text">{notice}</p>{/each}{/snippet}
-          </Tooltip>
-        </span>
-      {/if}
-    </div>
-  </div>
-  <div class="conversation" bind:this={scroll} onscroll={onConversationScroll}>
+  <div class="conversation" bind:this={scroll} onscroll={onConversationScroll} {@attach overlayScrollbars({ axis: "both", host: section })}>
     <!-- The log is not live: streamed blocks would be read piecemeal. The
          region below announces the finished reply once the turn ends. -->
     <div class="messages" role="log" aria-label="Conversation" aria-live="off" aria-busy={chatState?.busy ?? false}>
@@ -330,10 +612,40 @@
           </Button>
         </div>
       {/if}
-      {#if rows.length === 0}<p class="empty">Send a message to start working in this workspace.</p>{/if}
-      {#each rows as row (row.id)}
-        {#if row.kind === "tools"}<ChatToolGroup messages={row.messages} {childCounts} streaming={!!chatState?.busy && row.messages.at(-1) === chatState.messages.at(-1)} />
-        {:else}<ChatMessageView message={row.message} streaming={!!chatState?.busy && row.id === lastIndex} />{/if}
+      {#if loading}
+        <!-- The composer's status announces it; this only shows it. -->
+        <div class="loading" aria-hidden="true"><Spinner size={18} label="" /><span>{turnStatus.text}</span></div>
+      {/if}
+      {#if chatState && rows.length === 0}<p class="empty">Send a message to start working in this workspace.</p>{/if}
+      {#each rows as row (row.key)}
+        {#if row.kind === "tools"}<ChatToolGroup messages={row.messages} anchorId={row.key} openEntries={activityOpen} expanded={expandedTools} {expandedThoughts} {rawOpen} {contentScroll} onToggleThought={(id) => { expandedThoughts[id] = !expandedThoughts[id]; }} onRawToggle={setRawOpen} onToggleGroup={setActivityOpen} onToggleTool={(id) => { expandedTools[id] = !expandedTools[id]; }} {childCounts} streaming={!!chatState?.busy && row.messages.at(-1) === chatState.messages.at(-1)} />
+        {:else}<ChatMessageView message={row.message} thoughtOpen={!!expandedThoughts[row.message.id]} onThoughtToggle={() => { expandedThoughts[row.message.id] = !expandedThoughts[row.message.id]; }} streaming={!!chatState?.busy && row.id === lastIndex} />{/if}
+      {/each}
+      <!-- Prompts the agent has not received yet follow the transcript. -->
+      {#each steers as steer (steer.id)}
+        <ChatMessageView message={pendingMessage(steer)} thoughtOpen={false} onThoughtToggle={() => {}} delivery="steering" />
+      {/each}
+      {#each refusedQueue as prompt (prompt.id)}
+        <div class="outgoing">
+          <ChatMessageView message={pendingMessage(prompt)} thoughtOpen={false} onThoughtToggle={() => {}} delivery="refused" />
+          <div class="outgoing__refused">
+            <p>{prompt.refused}</p>
+            <Button size="sm" surface="soft" disabled={!connected || stopped || disabled} onclick={resumeQueue}>Retry</Button>
+            <Button size="sm" surface="soft" disabled={!connected || stopped || disabled || editing.some((entry) => entry.id === prompt.id)} onclick={() => editQueued(prompt)}>Edit</Button>
+          </div>
+        </div>
+      {/each}
+      {#each outbox as prompt (prompt.id)}
+        <div class="outgoing">
+          <ChatMessageView message={pendingMessage(prompt)} thoughtOpen={false} onThoughtToggle={() => {}} delivery={prompt.refused ? "refused" : "sending"} />
+          {#if prompt.refused}
+            <div class="outgoing__refused">
+              <p>{prompt.refused}</p>
+              <Button size="sm" surface="soft" disabled={!connected || stopped || disabled} onclick={() => retry(prompt.id)}>Retry</Button>
+              <Button size="sm" surface="soft" onclick={() => edit(prompt.id)}>Edit</Button>
+            </div>
+          {/if}
+        </div>
       {/each}
       <!-- Questions read as part of the conversation, in the reply column,
            right after the message that asked them. -->
@@ -354,28 +666,53 @@
       {/each}
     </div>
   </div>
+  <div class="kit-sr-only" role="status" aria-atomic="true">{refusalAnnouncement}</div>
   <div class="kit-sr-only" aria-live="polite" aria-atomic="true">{#if chatState && !chatState.busy}{chatState.messages.at(-1)?.role === "assistant" ? chatState.messages.at(-1)?.text : ""}{/if}</div>
   {#if !follow}<button class="latest" type="button" onclick={() => { follow = true; }}>Latest messages</button>{/if}
   {#if chatState?.error}
     <div class="error" role="alert">
       <p>{chatState.error}{#if chatState.errorCode != null}{" "}<span class="error-code">ACP {chatState.errorCode}</span>{/if}</p>
-      {#if chatState.errorData}<pre>{chatState.errorData}</pre>{/if}
+      {#if chatState.errorData}<pre {@attach overlayScrollbars({ axis: "both" })}>{chatState.errorData}</pre>{/if}
+      <Button size="sm" surface="soft" disabled={!connected || disabled} onclick={() => connection?.send({ type: "dismiss_error" })}>Dismiss error</Button>
     </div>
   {/if}
-  {#if error}<p class="error" role="alert">{error}</p>{/if}
+  {#if stalled}
+    <div class="error" role="alert">
+      <p>The chat did not load. The host accepted the connection but sent nothing.</p>
+      <Button size="sm" surface="soft" {disabled} onclick={() => connectionAttempt += 1}>Retry</Button>
+    </div>
+  {/if}
+  {#if error}
+    <div class="error" role="alert">
+      <p>{error}</p>
+      {#if composerDead && !stalled}<Button size="sm" surface="soft" {disabled} onclick={() => connectionAttempt += 1}>Retry</Button>{/if}
+    </div>
+  {/if}
   <div class="dock">
-    {#if chatState?.plan?.length || subagents.length || queue.length}
+    {#if chatState?.plan?.length || subagents.length || waitingQueue.length}
       <ChatDockRail
         plan={chatState?.plan ?? []}
         {subagents}
-        {queue}
+        queue={waitingQueue}
         {queuePaused}
         disabled={!connected || disabled}
         suppressed={commandMatches.length > 0}
-        onresume={() => connection?.send({ type: "resume" })}
+        onresume={resumeQueue}
         onunqueue={(id) => connection?.send({ type: "unqueue", id })}
+        onmove={(id, index) => connection?.send({ type: "move", id, index: queue.findIndex((queued) => queued.id === waitingQueue[index]?.id) })}
       />
     {/if}
+    {#if supervision}
+      <div class="supervision" role="status">
+        {#if supervised}
+          <span>Supervised by {supervision.supervisor}</span>
+          <Button size="sm" surface="soft" disabled={!connected || disabled} onclick={() => connection?.send({ type: "takeover" })}>End supervision</Button>
+        {:else}
+          <span>Supervision by {supervision.supervisor} ended</span>
+        {/if}
+      </div>
+    {/if}
+    {#if !composerDead}
     <form class="composer" onsubmit={(event) => { event.preventDefault(); send(running ? busyMode : "send"); }}>
       {#if commandMatches.length}
         <ChatCommandMenu id={commandMenuId} commands={commandMatches} active={activeCommand} onpick={pickCommand} />
@@ -409,11 +746,11 @@
           bind:value={draft}
           onpaste={paste}
           onkeydown={keydown}
-          oninput={() => { commandMenuDismissed = false; commandHighlight = 0; syncCaret(); }}
+          oninput={() => { recalled = null; commandMenuDismissed = false; commandHighlight = 0; syncCaret(); }}
           onkeyup={syncCaret}
           onclick={syncCaret}
           rows="2"
-          disabled={disabled || !chatState?.connected}
+          disabled={disabled || !accepting}
         ></textarea>
         <!-- Placeholder-style hint after an inserted command, which a native
              placeholder cannot show once the field holds text. -->
@@ -428,21 +765,36 @@
             <button type="button" class="tb-chip" aria-label="Agent settings" aria-expanded={settingsOpen} title="Agent settings" onclick={() => settingsOpen = !settingsOpen}><Settings size={14} /></button>
           {/if}
         </div>
+        <span class={turnStatus.hidden ? "kit-sr-only" : "turn-status"} role="status">{turnStatus.text}</span>
+        <!-- A degraded start stays quiet here: the chat works, so it is not an
+             error and never takes space from the conversation. -->
+        {#if notices.length}
+          <span class="chat-notice">
+            <Tooltip align="end" focusable openDelayMs={0}>
+              <AlertIcon size={14} role="img" aria-label={notices.join(" ")} />
+              {#snippet content()}{#each notices as notice, index (index)}<p class="chat-notice__text">{notice}</p>{/each}{/snippet}
+            </Tooltip>
+          </span>
+        {/if}
         <div class="send-cluster">
           {#if running && steeringSupported}
-            <button type="button" class="tb-chip" aria-keyshortcuts="Alt+Enter" title={`Queue for after this reply (${queueShortcutLabel})`} disabled={!canSend} onclick={() => send("queue")}><ListPlus size={14} aria-hidden="true" /><span>Queue</span></button>
+            <button type="button" class="tb-chip tb-chip--queue" aria-label="Queue" aria-keyshortcuts="Alt+Enter" title={`Queue for after this reply (${queueShortcutLabel})`} disabled={!canSend} onclick={() => send("queue")}><ListPlus size={14} aria-hidden="true" /><span>Queue</span></button>
           {/if}
-          {#if running || stopping}<button type="button" class="round stop" aria-label="Stop reply" title={stopping ? "Stopping…" : "Stop reply"} disabled={stopping || !connected || disabled} onclick={() => connection?.send({type: "cancel"})}><Square size={13} fill="currentColor" strokeWidth={0} /></button>{/if}
+          <!-- The slot keeps its width while empty, so the spinner appearing
+               never takes room from the chips and wraps the row. -->
+          <span class="turn-spinner" aria-hidden="true">{#if turnStatus.spinner}<Spinner size={14} label="" />{/if}</span>
+          {#if (running || stopping) && !chatState?.externalReadOnly && !chatState?.stopElsewhere}<button type="button" class="round stop" aria-label="Stop reply" title={stopping ? "Stopping…" : "Stop reply"} disabled={stopping || !connected || disabled} onclick={() => connection?.send({type: "cancel"})}><Square size={13} fill="currentColor" strokeWidth={0} /></button>{/if}
           {#if !running}
-            <button type="submit" class="round send" aria-label="Send" title="Send (Enter) · new line (Shift+Enter)" disabled={!canSend}>{#if pending}<Spinner size={14} />{:else}<ArrowUp size={16} />{/if}</button>
+            <button type="submit" class="round send" aria-label="Send" title="Send (Enter) · new line (Shift+Enter)" disabled={!canSend}><ArrowUp size={16} /></button>
           {:else if steeringSupported}
-            <button type="submit" class="round send" aria-label="Steer reply" title="Steer reply (Enter) · new line (Shift+Enter)" disabled={!canSend}>{#if pending}<Spinner size={14} />{:else}<CornerDownLeft size={16} />{/if}</button>
+            <button type="submit" class="round send" aria-label="Steer reply" title="Steer reply (Enter) · new line (Shift+Enter)" disabled={!canSend}><CornerDownLeft size={16} /></button>
           {:else}
-            <button type="submit" class="round send" aria-label="Queue message" title="Queue message (Enter) · new line (Shift+Enter)" disabled={!canSend}>{#if pending}<Spinner size={14} />{:else}<ListPlus size={16} />{/if}</button>
+            <button type="submit" class="round send" aria-label="Queue message" title="Queue message (Enter) · new line (Shift+Enter)" disabled={!canSend}><ListPlus size={16} /></button>
           {/if}
         </div>
       </div>
     </form>
+    {/if}
   </div>
 </section>
 
@@ -460,17 +812,25 @@
     font-family: var(--acp-font-family, var(--font-sans));
     font-size: var(--font-size-acp);
   }
-  .chat-status { padding-block: var(--space-4); font-size: var(--font-size-sm); color: var(--text-secondary); border-bottom: 1px solid var(--border-muted); }
-  .chat-status__inner, .chat-status__text { display: flex; align-items: center; gap: var(--space-3); }
-  .chat-status__text { min-width: 0; }
-  .chat-notice { display: flex; margin-left: auto; color: var(--accent-amber); }
+  /* Wraps before the option chips give up any width, but keeps a short status
+     to two lines, which fit the control row's height on touch. At large chat
+     fonts the floor stops at a quarter of the composer and words break, so the
+     status never pushes the send controls out of the composer. */
+  .turn-status { flex: 0 1000 auto; min-width: min(10ch, 25cqi); overflow-wrap: anywhere; align-self: center; font-size: var(--font-size-sm); color: var(--text-secondary); }
+  .turn-spinner { display: inline-flex; flex: none; width: 14px; }
+  .chat-notice { display: flex; flex: none; align-self: center; color: var(--accent-amber); }
   .chat-notice :global(.kit-tooltip-trigger) { align-items: center; justify-content: center; }
   .chat-notice__text { margin: 0; }
   .chat-notice__text + .chat-notice__text { margin-top: var(--space-3); }
   .conversation { flex: 1; min-height: 0; overflow: auto; overscroll-behavior: contain; container: acp-conversation / inline-size; }
   .messages { display: flex; flex-direction: column; gap: var(--space-6); max-width: var(--acp-column); margin: 0 auto; padding: var(--space-6); overflow-wrap: anywhere; }
   .empty { color: var(--text-secondary); }
-  .dock, .error, .chat-status__inner { width: 100%; max-width: var(--acp-column); margin-inline: auto; padding-inline: var(--space-6); }
+  /* Appears only once a load takes long enough to notice, so a fast one does
+     not flash. */
+  .loading { display: flex; align-items: center; justify-content: center; gap: var(--space-3); padding-block: var(--space-8); color: var(--text-secondary); animation: chat-loading-appear 150ms ease-out 400ms both; }
+  @keyframes chat-loading-appear { from { opacity: 0; } to { opacity: 1; } }
+  @media (prefers-reduced-motion: reduce) { .loading { animation-duration: 0s; } }
+  .dock, .error { width: 100%; max-width: var(--acp-column); margin-inline: auto; padding-inline: var(--space-6); }
   .messages > :global(.request) { align-self: flex-start; width: 100%; max-width: 36rem; }
   .messages > :global(.request--question) { max-width: none; }
   .permission-title { margin: 0; color: var(--text-primary); overflow-wrap: anywhere; }
@@ -482,9 +842,12 @@
   .error-code { font-family: var(--font-mono); font-size: var(--font-size-xs); color: var(--text-secondary); }
   .error pre { max-height: 10rem; overflow: auto; margin: var(--space-3) 0 0; color: var(--text-primary); font-size: var(--font-size-xs); white-space: pre-wrap; }
   .earlier { display: flex; justify-content: center; }
+  .outgoing { display: flex; flex-direction: column; gap: var(--space-2); }
+  .outgoing__refused { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: var(--space-2); }
+  .outgoing__refused p { margin: 0; color: var(--accent-red); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
   .latest { align-self: center; padding: var(--space-3) var(--space-5); color: var(--text-primary); border: 1px solid var(--border-default); background: var(--bg-surface); border-radius: var(--radius-md); font: inherit; }
   @media (pointer: coarse) {
-    .messages, .dock, .error, .chat-status__inner { padding-inline: var(--space-4); }
+    .messages, .dock, .error { padding-inline: var(--space-4); }
     .earlier :global(button) { min-height: var(--mobile-chrome-hit-target); }
     .chat-notice :global(.kit-tooltip-trigger) { min-width: 24px; min-height: 24px; }
   }
@@ -495,7 +858,7 @@
     .messages { padding-left: calc(var(--space-4) + var(--acp-gutter)); }
   }
   @container acp-pane (min-width: 40rem) {
-    .dock, .error, .chat-status__inner { padding-left: calc(var(--space-4) + var(--acp-gutter)); }
+    .dock, .error { padding-left: calc(var(--space-4) + var(--acp-gutter)); }
   }
   .attachments { display: flex; flex-wrap: wrap; gap: var(--space-3); padding: var(--space-3); }
   .attachment { position: relative; display: flex; align-items: center; justify-content: center; width: 5rem; height: 5rem; border: 1px solid var(--border-default); border-radius: var(--radius-md); }
@@ -511,6 +874,8 @@
     gap: var(--space-4);
     padding-block: var(--space-2) var(--space-5);
   }
+  .supervision { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--space-3); padding-block: var(--space-2); font-size: var(--font-size-sm); color: var(--text-secondary); }
+  .supervision > span { min-width: 0; overflow-wrap: anywhere; }
   .composer {
     position: relative;
     container-type: inline-size;
@@ -528,8 +893,12 @@
       var(--border-default)
     );
   }
-  .composer:focus-within {
+  .composer:focus-within,
+  .prompt-drop .composer {
     border-color: var(--accent-blue);
+  }
+  .prompt-drop .composer {
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent-blue) 35%, transparent);
   }
   textarea {
     box-sizing: border-box;
@@ -585,25 +954,29 @@
     align-items: center;
     gap: var(--space-1);
   }
-  .chips > :global(.kit-menu) {
+  .chips > :global(.opt) {
     display: flex;
     flex: 1 1 0;
     min-width: 0;
     max-width: max-content;
   }
-  .chips > :global(.kit-menu.opt--fixed) {
+  .chips > :global(.opt--fixed) {
     flex: none;
   }
   /* Shrinking stops before the agent mark and its caret, or the model's
      first letters, are cut. The menu wrapper holds the floor so the chip
      inside cannot spill into its neighbour. */
-  .chips > :global(.kit-menu:first-child) {
+  .chips > :global(.opt:first-child) {
     min-width: 44px;
   }
-  .chips > :global(.kit-menu.opt--model) {
+  .chips > :global(.opt--model) {
     min-width: 40px;
   }
-  .chips > :global(.kit-menu) > :global(.tb-chip) {
+  .chips > :global(.opt--model) > :global(.kit-typeahead) {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .chips > :global(.opt) :global(.tb-chip) {
     flex: 1 1 auto;
   }
 
@@ -667,8 +1040,14 @@
     max-width: 12ch;
   }
 
-  /* In a narrow composer the effort bars and the agent mark carry their
-     meaning on their own; names stay in the tooltips and accessible labels. */
+  /* In a narrow composer the effort bars, the agent mark, and the queue icon
+     carry their meaning on their own; names stay in the tooltips and accessible
+     labels. The queue label goes first because stop and a status share its row. */
+  @container (max-width: 420px) {
+    .tb-chip--queue span {
+      display: none;
+    }
+  }
   @container (max-width: 320px) {
     .acp-workspace :global(.opt--effort .tb-chip__label) {
       display: none;
@@ -757,6 +1136,7 @@
     textarea, .input-hint { padding-block: var(--space-3); font-size: max(var(--font-size-acp), var(--font-size-touch-field)); }
     textarea { min-height: var(--mobile-chrome-hit-target); }
     .toolbar { padding-block: var(--space-2); }
-    .dock { padding: var(--space-2) var(--space-4) max(var(--space-4), env(safe-area-inset-bottom)); }
+    /* The workspace layout owns the device safe area, not each chat pane. */
+    .dock { padding: var(--space-2) var(--space-4) var(--space-4); }
   }
 </style>

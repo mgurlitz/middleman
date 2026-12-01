@@ -2,6 +2,7 @@ package compression
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -217,9 +218,15 @@ func shouldBypassCompression(ctx huma.Context, r *http.Request) bool {
 		r.Header.Get("Upgrade") != "" {
 		return true
 	}
-	if ctx.Operation() != nil && (ctx.Operation().Path == "/events" ||
-		ctx.Operation().Path == "/federation/events") {
-		return true
+	if op := ctx.Operation(); op != nil {
+		if op.Path == "/events" || op.Path == "/federation/events" {
+			return true
+		}
+		// Media streams for as long as the video plays and is already
+		// compressed; buffering it to compress would hold back the headers.
+		if op.OperationID == "get-markdown-media" || op.OperationID == "get-markdown-media-on-host" {
+			return true
+		}
 	}
 	return false
 }
@@ -250,6 +257,7 @@ func selectResponseEncoding(header string) string {
 	const (
 		zstdEncoding   = "zstd"
 		brotliEncoding = "br"
+		gzipEncoding   = "gzip"
 	)
 
 	best := ""
@@ -257,6 +265,7 @@ func selectResponseEncoding(header string) string {
 	preferred := map[string]int{
 		brotliEncoding: 0,
 		zstdEncoding:   1,
+		gzipEncoding:   2,
 	}
 
 	for part := range strings.SplitSeq(header, ",") {
@@ -352,6 +361,8 @@ func newCompressedWriter(w io.Writer, encoding string) (io.WriteCloser, error) {
 		return zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.SpeedFastest))
 	case "br":
 		return brotli.NewWriterLevel(w, brotli.BestSpeed), nil
+	case "gzip":
+		return gzip.NewWriterLevel(w, gzip.BestSpeed)
 	default:
 		return nil, fmt.Errorf("unsupported response encoding %q", encoding)
 	}

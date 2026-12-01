@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 	"go.kenn.io/forge/internal/cli/ctl"
 	"go.kenn.io/forge/internal/cli/ghcli"
+	"go.kenn.io/forge/internal/cli/githubappcli"
 	"go.kenn.io/forge/internal/cli/serve"
 	"go.kenn.io/forge/internal/config"
 )
@@ -65,10 +66,12 @@ func newRootCommand(opts cliOptions) *cobra.Command {
 
 	root.AddCommand(
 		newDevboxCommand(opts.RunServer),
+		newEmbeddingsCommand(opts.Stdin, opts.Stdout, opts.Stderr, defaultLocalEmbeddingDeps()),
 		newVersionCommand(opts.Stdout),
 		newConfigCommand(opts.Stdout),
 		newDocsCommand(opts.Stdout),
 		newArchiveCommand(opts.Stdout, time.Now),
+		newAgentCommand(loadMCPQuickstart),
 		newAgentHookCommand(opts.Stdin, opts.Stdout),
 		newDaemonCommand(opts.DaemonRunner),
 		newFleetCommand(fleetCLIOptions{
@@ -80,8 +83,10 @@ func newRootCommand(opts cliOptions) *cobra.Command {
 		}),
 		newMCPCommand(opts.Stdout, loadMCPQuickstart),
 		ghcli.NewCommand(),
+		githubappcli.NewCommand(opts.Stdout),
 		newPtyOwnerCommand(),
 		newACPOwnerCommand(),
+		newACPHostCommand(),
 		serve.NewCommand(opts.RunServer),
 	)
 	return root
@@ -176,39 +181,52 @@ func newAgentHookCommand(stdin io.Reader, stdout io.Writer) *cobra.Command {
 	run.Flags().StringVar(&agent, "agent", "", "agent hook integration")
 	run.Flags().StringVar(&configPath, "config", config.DefaultConfigPath(), "kenn-forge config path")
 	run.Flags().StringVar(&source, "source", "", "hook source marker")
+	run.Flags().Func("home", "kenn-forge home selected at install", func(home string) error {
+		return os.Setenv("KENN_FORGE_DATA_DIR", home)
+	})
 	cmd.AddCommand(run)
 
-	for _, action := range []string{"install", "uninstall"} {
+	for _, action := range []string{"install", "uninstall", "status"} {
 		var actionConfigPath, actionAgent, binary string
+		var dryRun bool
 		leaf := &cobra.Command{
 			Use:   action,
 			Short: action + " kenn-forge agent lifecycle hooks",
 			Args:  cobra.NoArgs,
 			RunE: func(cmd *cobra.Command, args []string) error {
-				return installAgentHooks(action, actionConfigPath, actionAgent, binary, stdout)
+				if action == "status" {
+					return agentHookStatus(actionConfigPath, actionAgent, binary, stdout)
+				}
+				return installAgentHooks(action, actionConfigPath, actionAgent, binary, dryRun, stdout)
 			},
 		}
 		leaf.Flags().StringVar(&actionConfigPath, "config", config.DefaultConfigPath(), "kenn-forge config path")
 		leaf.Flags().StringVar(&actionAgent, "agent", "", "agent hook integration (empty selects all)")
 		leaf.Flags().StringVar(&binary, "binary", "", "kenn-forge binary path used by installed hooks")
+		if action != "status" {
+			leaf.Flags().BoolVar(&dryRun, "dry-run", false, "preview changes without writing")
+		} else {
+			leaf.Short = "Inspect agent hook registration"
+		}
 		cmd.AddCommand(leaf)
 	}
 	return cmd
 }
 
 func newPtyOwnerCommand() *cobra.Command {
-	var root, session, cwd, commandJSON string
+	var root, session, cwd, commandJSON, keepEnv string
 	cmd := &cobra.Command{
 		Use:    "pty-owner",
 		Hidden: true,
 		Args:   cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runPtyOwner(root, session, cwd, commandJSON)
+			return runPtyOwner(root, session, cwd, commandJSON, keepEnv)
 		},
 	}
 	cmd.Flags().StringVar(&root, "root", "", "pty owner state root")
 	cmd.Flags().StringVar(&session, "session", "", "session name")
 	cmd.Flags().StringVar(&cwd, "cwd", "", "working directory")
 	cmd.Flags().StringVar(&commandJSON, "command-json", "", "JSON command argv")
+	cmd.Flags().StringVar(&keepEnv, "keep-env", "", "comma-separated variables to keep from this environment after credential stripping")
 	return cmd
 }

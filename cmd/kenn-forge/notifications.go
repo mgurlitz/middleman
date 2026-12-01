@@ -11,9 +11,77 @@ import (
 	"go.kenn.io/forge/internal/db"
 	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/telemetry"
+	"go.kenn.io/kit/telemetry/posthog"
 )
 
 const databaseOptimizeInterval = 24 * time.Hour
+
+const setupFinishedKey = "telemetry.setup_finished"
+
+type setupFinished struct {
+	gateOnce sync.Once
+	gate     chan struct{}
+	database *db.DB
+	reporter telemetry.Client
+	hasWork  func(context.Context) (bool, error)
+	accepted bool
+	done     bool
+}
+
+func (s *setupFinished) capture(ctx context.Context) error {
+	s.gateOnce.Do(func() { s.gate = make(chan struct{}, 1) })
+	select {
+	case s.gate <- struct{}{}:
+		defer func() { <-s.gate }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil || s.done {
+		return err
+	}
+	if !s.accepted {
+		_, found, err := s.database.AppMetadataValue(ctx, setupFinishedKey)
+		if err != nil || found {
+			s.done = found
+			return err
+		}
+		ready, err := s.hasWork(ctx)
+		if err != nil || !ready {
+			return err
+		}
+		reportCtx, reportCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+		status, err := s.reporter.Report(reportCtx, "setup_finished", nil)
+		reportCancel()
+		if err != nil {
+			return err
+		}
+		if status != posthog.StatusQueued {
+			s.done = true
+			return nil
+		}
+		s.accepted = true
+	}
+	markerCtx, markerCancel := context.WithTimeout(ctx, 300*time.Millisecond)
+	defer markerCancel()
+	_, err := s.database.GetOrCreateAppMetadataValue(markerCtx, setupFinishedKey, func() (string, error) { return "queued", nil })
+	s.done = err == nil
+	return err
+}
+
+func startSetupFinished(handle *backgroundLoopHandle, executionWorker bool, database *db.DB, reporter telemetry.Client, hasWork func(context.Context) (bool, error)) *setupFinished {
+	if executionWorker || !reporter.Enabled() {
+		return nil
+	}
+	setup := &setupFinished{database: database, reporter: reporter, hasWork: hasWork}
+	// Setup telemetry is best effort, and spokes retry an unreachable hub every minute.
+	handle.startTicker("capture setup finished", time.Minute, func(ctx context.Context) error {
+		if err := setup.capture(ctx); err != nil && ctx.Err() == nil {
+			slog.Debug("capture setup finished", "err", err)
+		}
+		return nil
+	})
+	return setup
+}
 
 type backgroundLoopHandle struct {
 	ctx    context.Context
@@ -60,7 +128,25 @@ func startTelemetryHeartbeat(handle *backgroundLoopHandle, reporter telemetry.Cl
 }
 
 func captureDaemonActive(reporter telemetry.Client, repoCount func() int) error {
-	return reporter.Capture("daemon_active", map[string]any{"repo_count": repoCount()})
+	return reporter.Capture("daemon_active", map[string]any{"repo_count": telemetry.RepoCountBucket(repoCount())})
+}
+
+func wireSyncFailed(syncer *ghclient.Syncer, reporter telemetry.Client) {
+	if syncer == nil {
+		return
+	}
+	syncer.SetOnSyncFailed(syncFailedCapture(reporter))
+}
+
+func syncFailedCapture(reporter telemetry.Client) func(source, reason string) {
+	if !reporter.Enabled() {
+		return nil
+	}
+	return func(source, reason string) {
+		if err := reporter.Capture("sync_failed", map[string]any{"sync_source": source, "reason": reason}); err != nil {
+			slog.Warn("capture telemetry event", "err", err)
+		}
+	}
 }
 
 func startNotificationLoops(handle *backgroundLoopHandle, syncer *ghclient.Syncer, cfg *config.Config) {
@@ -77,10 +163,13 @@ func startNotificationLoops(handle *backgroundLoopHandle, syncer *ghclient.Synce
 }
 
 // relayHTTPClient keeps a subscription open indefinitely while still bounding
-// connection setup and response headers.
+// connection setup and response headers. It stays untraced: a client span
+// would last as long as the subscription.
 func relayHTTPClient() *http.Client {
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:forbidigo // untraced stream client
 	transport.ResponseHeaderTimeout = 10 * time.Second
+	// The relay's 20s keepalive keeps healthy streams under SendPingTimeout; a silent connection gets pinged and is dropped from the pool.
+	transport.HTTP2 = &http.HTTP2Config{SendPingTimeout: 30 * time.Second, PingTimeout: 15 * time.Second}
 	return &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	}}

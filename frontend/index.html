@@ -7,15 +7,20 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content"
     />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
-    <title>kenn-forge</title>
+    <title>Forge</title>
     <style>
       /* Critical theme colors inlined to prevent flash before app.css loads */
       html {
-        background: #bfccdc;
+        background: #e5e4e0;
       }
       html.dark {
         background: #151618;
         color-scheme: dark;
+      }
+      html[data-kit-theme="e-reader"],
+      html[data-kit-theme="e-reader-color"] {
+        background: #fff;
+        color-scheme: light;
       }
     </style>
     <script>
@@ -23,11 +28,16 @@
       (function () {
         try {
           var v = localStorage.getItem("kenn-forge-theme");
+          var name = localStorage.getItem("kenn-forge-theme-name");
+          var reader = name === "e-reader" || name === "e-reader-color" ? name : null;
+          var contrast = localStorage.getItem("kenn-forge-theme-high-contrast") === "true";
         } catch (e) {
           var v = null;
         }
         var dark = v === "dark" || v === "light" ? v === "dark" : matchMedia("(prefers-color-scheme: dark)").matches;
-        if (dark) document.documentElement.classList.add("dark");
+        if (reader) document.documentElement.dataset.kitTheme = reader;
+        if (dark && !reader) document.documentElement.classList.add("dark");
+        if (contrast) document.documentElement.classList.add("high-contrast");
       })();
     </script>
   </head>

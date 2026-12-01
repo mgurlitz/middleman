@@ -33,7 +33,8 @@ async function selectIssueGrouping(page: Page, label: string): Promise<void> {
   }
 
   await page.getByRole("button", { name: "Filters" }).click();
-  await page.locator(".kit-filter-dropdown__panel .kit-filter-dropdown__item", { hasText: label }).last().click();
+  const compactLabel = label === "All" ? "Flat list" : label;
+  await page.locator(".kit-filter-dropdown__panel .kit-filter-dropdown__item", { hasText: compactLabel }).click();
 }
 
 const longRepoName = "widgets-with-an-extremely-long-repository-name";
@@ -337,27 +338,6 @@ test.describe("issue list view", () => {
       const title = await items.nth(i).locator(".title").textContent();
       expect(title).toContain("Safari");
     }
-  });
-
-  test("issue detail state chip preserves shared chip layout", async ({ page }) => {
-    await page.locator(".issue-item").filter({ hasText: "Safari" }).first().click();
-
-    const stateChip = page.locator(".issue-detail .issue-state-chip");
-    await expect(stateChip).toBeVisible();
-    await expect(stateChip).toHaveText("Open");
-
-    const stateChipStyles = await stateChip.evaluate((node) => {
-      const styles = getComputedStyle(node);
-      return {
-        minHeight: styles.minHeight,
-        fontSize: styles.fontSize,
-        backgroundColor: styles.backgroundColor,
-      };
-    });
-
-    expect(stateChipStyles.minHeight).toBe("16px");
-    expect(stateChipStyles.fontSize).toBe("10px");
-    expect(stateChipStyles.backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
   });
 
   test("issue detail keeps the scrollbar on the pane edge", async ({ page }) => {

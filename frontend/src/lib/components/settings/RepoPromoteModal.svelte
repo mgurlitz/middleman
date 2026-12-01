@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, EmptyState, SearchInput, Spinner, TextInput } from "@kenn-io/kit-ui";
+  import { Button, EmptyState, overlayScrollbars, SearchInput, Spinner, TextInput } from "@kenn-io/kit-ui";
   import { Effect } from "effect";
   import { onDestroy, tick, untrack } from "svelte";
   import type { ConfigRepo, Settings } from "../../api/types.js";
@@ -249,10 +249,11 @@
           Loading matches...
         </div>
       {:else if filteredRows.length > 0}
-        <div class="match-list" role="radiogroup" aria-label="Wildcard matches">
+        <div class="match-list" role="radiogroup" aria-label="Wildcard matches" {@attach overlayScrollbars({ axis: "both" })}>
           {#each filteredRows as row (promoteRowKey(row))}
             {@const key = promoteRowKey(row)}
             <label class={["match-row", selectedKey === key && "match-row--selected", row.already_configured && "match-row--disabled"]}>
+              <!-- kit-ui-check-ignore: a match row shows the path, description, and configured state, which RadioGroup cannot -->
               <input
                 type="radio"
                 name="promote-repo"
@@ -368,7 +369,7 @@
     border-bottom: 1px solid var(--border-muted);
     cursor: pointer;
   }
-  .match-row:last-child {
+  .match-row:last-of-type {
     border-bottom: 0;
   }
   .match-row:hover {

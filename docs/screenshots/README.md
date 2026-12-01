@@ -34,6 +34,10 @@ The generated files are:
 - `code-reviewer-agent-launch-dark.svg`
 - `repository-source-light.svg`
 - `repository-source-dark.svg`
+- `repository-security-light.svg`
+- `repository-security-dark.svg`
+- `repository-security-modal-light.svg`
+- `repository-security-modal-dark.svg`
 - `docs-workspace-light.svg`
 - `docs-workspace-dark.svg`
 - `workspace-codex-session-light.svg`
@@ -44,6 +48,12 @@ The generated files are:
 - `mobile-workspace-session-dark.svg`
 - `settings-overview-light.svg`
 - `settings-overview-dark.svg`
+- `worklist-light.svg`
+- `worklist-dark.svg`
+- `pull-list-bulk-actions-light.svg`
+- `pull-list-bulk-actions-dark.svg`
+- `activity-threaded-light.svg`
+- `activity-threaded-dark.svg`
 
 Workflow captures use a configured seeded server. First-run captures use a
 second isolated server with its repositories removed and a synthetic tooling
@@ -60,14 +70,22 @@ The pull request workspace capture keeps that Codex session selected and opens
 the linked PR in the workspace's right sidebar. The Settings capture opens the
 seeded repository controls and the complete category menu.
 
+The worklist capture imports a synthetic review queue through the same endpoint
+a shared worklist link uses, marks one item handled, and opens the seeded pull
+request beside the rail. The pull request list capture selects three seeded
+pull requests and opens the selection's action menu. The Activity capture
+switches the seeded feed to Threaded.
+
 The mobile workspace capture opens the same synthetic Codex session at a
 390-by-844 viewport and opens the terminal composer. It uses the isolated
 workspace and sanitized transcript from the desktop capture.
 
 The repository source capture reads the seeded repository clone through the
-real source-browser routes. The Docs capture registers a temporary synthetic
-Markdown folder with the isolated server. Neither capture reads a developer
-worktree or personal notes folder.
+real source-browser routes. The repository security captures sort the seeded
+Repositories overview by Security severity and open the security alerts modal
+for `acme/widgets` using seeded Dependabot alert records. The Docs capture
+registers a temporary synthetic Markdown folder with the isolated server.
+Neither capture reads a developer worktree or personal notes folder.
 
 The visible Codex pane contains a short static transcript derived from a
 one-time real Codex run in a synthetic widget-cache repository. The capture

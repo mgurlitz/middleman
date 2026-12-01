@@ -4,7 +4,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/platform"
@@ -223,4 +223,24 @@ func TestNormalizeCIChecksMatchesPersistedDBBehavior(t *testing.T) {
 		TotalCount: new(1),
 		State:      new("pending"),
 	}))
+}
+
+func TestPullRequestAuthorAccountType(t *testing.T) {
+	for _, tc := range []struct {
+		input string
+		want  *string
+	}{{"Bot", new("bot")}, {"", nil}} {
+		t.Run(tc.input, func(t *testing.T) {
+			rest, err := NormalizePullRequest(testRepoRef(), &gh.PullRequest{User: &gh.User{Type: new(tc.input)}})
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, rest.AuthorAccountType)
+			gql := &GraphQLPR{Author: GraphQLIssueAuthor{Login: "automation", Typename: tc.input}}
+			fromGraphQL, err := NormalizePullRequest(testRepoRef(), AdaptPR(gql))
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, fromGraphQL.AuthorAccountType)
+			if tc.input == "Bot" {
+				assert.Equal(t, "automation", fromGraphQL.Author)
+			}
+		})
+	}
 }

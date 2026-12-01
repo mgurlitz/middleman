@@ -149,7 +149,10 @@ exec "$@"
 		if readErr == nil {
 			continue
 		}
-		require.Equal(websocket.StatusNormalClosure, websocket.CloseStatus(readErr))
+		// Canceling the bridge's pending output can close the transport before
+		// the close frame arrives. Require a disconnect before our deadline,
+		// then verify below that the following input never reached the shell.
+		require.NoError(readCtx.Err(), "terminal did not disconnect after failed claim: %v", readErr)
 		break
 	}
 	_, err = os.Stat(inputMarker)
@@ -229,6 +232,10 @@ func TestWorkspaceRuntimeLaunchPlainShellCreatesRuntimeSessionE2E(t *testing.T) 
 	resp, err := fixture.client.HTTP.LaunchWorkspaceRuntimeSessionWithResponse(ctx, &generated.LaunchWorkspaceRuntimeSessionRequestOptions{PathParams: &generated.LaunchWorkspaceRuntimeSessionPath{ID: ws.ID}, Body: &generated.LaunchWorkspaceRuntimeSessionInputBody{
 		TargetKey: "plain_shell",
 	}})
+	if resp != nil && (err != nil || resp.StatusCode != http.StatusOK) {
+		t.Logf("runtime launch status=%d context=%v error=%v response=%s",
+			resp.StatusCode, ctx.Err(), err, resp.Body)
+	}
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode)
 	require.NotNil(resp.JSON200)

@@ -29,7 +29,7 @@ import (
 	"syscall"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/federation"
@@ -49,13 +49,13 @@ import (
 	"go.kenn.io/forge/internal/stacks"
 	"go.kenn.io/forge/internal/testutil"
 	"go.kenn.io/forge/internal/testutil/federationtest"
+	"go.kenn.io/forge/internal/testutil/gitsafe"
 	"go.kenn.io/forge/internal/web"
 	"go.kenn.io/forge/internal/workspace"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 	"go.kenn.io/forge/platform"
 	platformgithub "go.kenn.io/forge/platform/github"
 	"go.kenn.io/kit/atomicfile"
-	gitcmd "go.kenn.io/kit/git/cmd"
 	oteltelemetry "go.kenn.io/kit/telemetry"
 )
 
@@ -78,8 +78,16 @@ const (
 )
 
 func main() {
+	// Chat owners and the shared agent hosts they start run this binary.
 	if len(os.Args) == 3 && os.Args[1] == "acp-owner" {
 		if err := localruntime.RunACPOwner(context.Background(), os.Args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if len(os.Args) == 3 && os.Args[1] == "acp-host" {
+		if err := localruntime.RunACPHost(context.Background(), os.Args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -112,7 +120,21 @@ func main() {
 		"server-info-file", "",
 		"path to write discovered server port info as JSON",
 	)
+	markdownVideo := flag.String(
+		"markdown-video", "",
+		"serve this local clip as a synthetic GitHub video attachment",
+	)
+	markdownVideoInterrupt := flag.Bool(
+		"markdown-video-interrupt", false,
+		"end each -markdown-video response at the next 64 KiB boundary past its start",
+	)
 	flag.Parse()
+
+	cleanup, err := gitsafe.PrepareProcess()
+	if err != nil {
+		slog.Error("prepare fixture Git", "err", err)
+		os.Exit(1)
+	}
 
 	ctx, stop := signal.NotifyContext(
 		context.Background(),
@@ -120,7 +142,6 @@ func main() {
 		syscall.SIGTERM,
 	)
 
-	var err error
 	if *federatedForges {
 		err = runFederatedForgesE2E(ctx, *roborev, *serverInfoFile)
 	} else {
@@ -133,9 +154,12 @@ func main() {
 			*visibleImportedModes,
 			*providerCollision,
 			*scenario,
+			*markdownVideo,
+			*markdownVideoInterrupt,
 		)
 	}
 	stop()
+	err = errors.Join(err, cleanup())
 	if err != nil {
 		slog.Error("fatal", "err", err)
 		os.Exit(1)
@@ -679,7 +703,7 @@ func e2eGit(ctx context.Context, dir string, args ...string) error {
 	if len(args) == 0 {
 		return errors.New("git: no args")
 	}
-	cmd := gitcmd.New().Command(ctx, dir, args...)
+	cmd := gitsafe.Runner().Command(ctx, dir, args...)
 	cmd.Env = append(cmd.Env,
 		"GIT_AUTHOR_DATE=2026-04-28T12:00:00Z",
 		"GIT_COMMITTER_DATE=2026-04-28T12:00:00Z",
@@ -1012,6 +1036,188 @@ func seedAssigneeReviewerFixture(
 	return nil
 }
 
+func seedSecurityAlertsFixture(ctx context.Context, database *db.DB) error {
+	now := time.Date(2026, 4, 28, 12, 0, 0, 0, time.UTC)
+	createdEarly := now.Add(-72 * time.Hour)
+	createdRecent := now.Add(-12 * time.Hour)
+
+	if repo, err := database.GetRepoByIdentity(
+		ctx, db.GitHubRepoIdentity("github.com", "acme", "widgets"),
+	); err != nil {
+		return fmt.Errorf("get widgets repo: %w", err)
+	} else if repo != nil {
+		syncedAt := now
+		scan := db.RepoSecurityScan{
+			RepoID:          repo.ID,
+			ScannerID:       platformgithub.ScannerIDDependabot,
+			ScannerName:     "GitHub Dependabot",
+			ScannerKind:     string(platform.SecurityAlertKindDependency),
+			ScannerSource:   string(platform.KindGitHub),
+			Status:          "ok",
+			LastSyncedAt:    &syncedAt,
+			LastAttemptedAt: now,
+		}
+		alerts := []db.RepoSecurityAlert{
+			{
+				RepoID:                 repo.ID,
+				ScannerID:              platformgithub.ScannerIDDependabot,
+				ScannerName:            "GitHub Dependabot",
+				ExternalID:             "42",
+				Kind:                   string(platform.SecurityAlertKindDependency),
+				State:                  "open",
+				Severity:               string(platform.SecurityAlertSeverityCritical),
+				Title:                  "HTTP/2 rapid reset allows denial of service in net/http2",
+				CVEID:                  "CVE-2026-1042",
+				AdvisoryID:             "GHSA-42xx-99yy-11zz",
+				Identifiers:            []platform.SecurityAlertIdentifier{{Type: "CVE", Value: "CVE-2026-1042"}, {Type: "GHSA", Value: "GHSA-42xx-99yy-11zz"}},
+				PackageName:            "golang.org/x/net",
+				PackageEcosystem:       "go",
+				ManifestPath:           "go.mod",
+				VulnerableVersionRange: "< 0.34.0",
+				PatchedVersion:         "0.34.0",
+				FixAvailable:           true,
+				WebURL:                 "https://github.com/acme/widgets/security/dependabot/42",
+				CreatedAt:              &createdRecent,
+				UpdatedAt:              &now,
+			},
+			{
+				RepoID:                 repo.ID,
+				ScannerID:              platformgithub.ScannerIDDependabot,
+				ScannerName:            "GitHub Dependabot",
+				ExternalID:             "39",
+				Kind:                   string(platform.SecurityAlertKindDependency),
+				State:                  "open",
+				Severity:               string(platform.SecurityAlertSeverityHigh),
+				Title:                  "JWT signature verification bypass on malformed header",
+				CVEID:                  "CVE-2026-0891",
+				AdvisoryID:             "GHSA-88aa-77bb-66cc",
+				Identifiers:            []platform.SecurityAlertIdentifier{{Type: "CVE", Value: "CVE-2026-0891"}, {Type: "GHSA", Value: "GHSA-88aa-77bb-66cc"}},
+				PackageName:            "github.com/example/jwt-auth",
+				PackageEcosystem:       "go",
+				ManifestPath:           "go.mod",
+				VulnerableVersionRange: "< 5.2.1",
+				PatchedVersion:         "5.2.1",
+				FixAvailable:           true,
+				WebURL:                 "https://github.com/acme/widgets/security/dependabot/39",
+				CreatedAt:              &createdEarly,
+				UpdatedAt:              &now,
+			},
+			{
+				RepoID:                 repo.ID,
+				ScannerID:              platformgithub.ScannerIDDependabot,
+				ScannerName:            "GitHub Dependabot",
+				ExternalID:             "35",
+				Kind:                   string(platform.SecurityAlertKindDependency),
+				State:                  "open",
+				Severity:               string(platform.SecurityAlertSeverityHigh),
+				Title:                  "Improper path normalization in static file handler",
+				CVEID:                  "CVE-2026-0710",
+				AdvisoryID:             "GHSA-55cc-44dd-33ee",
+				Identifiers:            []platform.SecurityAlertIdentifier{{Type: "CVE", Value: "CVE-2026-0710"}, {Type: "GHSA", Value: "GHSA-55cc-44dd-33ee"}},
+				PackageName:            "acme-http-router",
+				PackageEcosystem:       "npm",
+				ManifestPath:           "web/package-lock.json",
+				VulnerableVersionRange: "< 2.8.4",
+				PatchedVersion:         "2.8.4",
+				FixAvailable:           true,
+				WebURL:                 "https://github.com/acme/widgets/security/dependabot/35",
+				CreatedAt:              &createdEarly,
+				UpdatedAt:              &now,
+			},
+			{
+				RepoID:                 repo.ID,
+				ScannerID:              platformgithub.ScannerIDDependabot,
+				ScannerName:            "GitHub Dependabot",
+				ExternalID:             "31",
+				Kind:                   string(platform.SecurityAlertKindDependency),
+				State:                  "open",
+				Severity:               string(platform.SecurityAlertSeverityMedium),
+				Title:                  "Regular expression backtracking in header parser",
+				AdvisoryID:             "GHSA-11aa-22bb-33cc",
+				Identifiers:            []platform.SecurityAlertIdentifier{{Type: "GHSA", Value: "GHSA-11aa-22bb-33cc"}},
+				PackageName:            "header-parse-util",
+				PackageEcosystem:       "npm",
+				ManifestPath:           "web/package-lock.json",
+				VulnerableVersionRange: "<= 1.4.2",
+				FixAvailable:           false,
+				WebURL:                 "https://github.com/acme/widgets/security/dependabot/31",
+				CreatedAt:              &createdEarly,
+				UpdatedAt:              &now,
+			},
+		}
+		if err := database.SaveRepoSecurityScan(ctx, repo.ID, scan, alerts); err != nil {
+			return fmt.Errorf("save widgets security scan: %w", err)
+		}
+	}
+
+	if repo, err := database.GetRepoByIdentity(
+		ctx, db.GitHubRepoIdentity("github.com", "acme", "tools"),
+	); err != nil {
+		return fmt.Errorf("get tools repo: %w", err)
+	} else if repo != nil {
+		syncedAt := now
+		scan := db.RepoSecurityScan{
+			RepoID:          repo.ID,
+			ScannerID:       platformgithub.ScannerIDDependabot,
+			ScannerName:     "GitHub Dependabot",
+			ScannerKind:     string(platform.SecurityAlertKindDependency),
+			ScannerSource:   string(platform.KindGitHub),
+			Status:          "ok",
+			LastSyncedAt:    &syncedAt,
+			LastAttemptedAt: now,
+		}
+		alerts := []db.RepoSecurityAlert{
+			{
+				RepoID:                 repo.ID,
+				ScannerID:              platformgithub.ScannerIDDependabot,
+				ScannerName:            "GitHub Dependabot",
+				ExternalID:             "12",
+				Kind:                   string(platform.SecurityAlertKindDependency),
+				State:                  "open",
+				Severity:               string(platform.SecurityAlertSeverityHigh),
+				Title:                  "Path traversal while extracting symlinks from tar archive",
+				CVEID:                  "CVE-2026-0512",
+				AdvisoryID:             "GHSA-99pp-88qq-77rr",
+				Identifiers:            []platform.SecurityAlertIdentifier{{Type: "CVE", Value: "CVE-2026-0512"}, {Type: "GHSA", Value: "GHSA-99pp-88qq-77rr"}},
+				PackageName:            "archive-tar",
+				PackageEcosystem:       "npm",
+				ManifestPath:           "package-lock.json",
+				VulnerableVersionRange: "< 7.5.1",
+				PatchedVersion:         "7.5.1",
+				FixAvailable:           true,
+				WebURL:                 "https://github.com/acme/tools/security/dependabot/12",
+				CreatedAt:              &createdEarly,
+				UpdatedAt:              &now,
+			},
+		}
+		if err := database.SaveRepoSecurityScan(ctx, repo.ID, scan, alerts); err != nil {
+			return fmt.Errorf("save tools security scan: %w", err)
+		}
+	}
+
+	if repo, err := database.GetRepoByIdentity(
+		ctx, db.GitHubRepoIdentity("github.com", "acme", "archived"),
+	); err != nil {
+		return fmt.Errorf("get archived repo: %w", err)
+	} else if repo != nil {
+		scan := db.RepoSecurityScan{
+			RepoID:          repo.ID,
+			ScannerID:       platformgithub.ScannerIDDependabot,
+			ScannerName:     "GitHub Dependabot",
+			ScannerKind:     string(platform.SecurityAlertKindDependency),
+			ScannerSource:   string(platform.KindGitHub),
+			Status:          "disabled",
+			StatusReason:    "Dependabot alerts are disabled for this repository",
+			LastAttemptedAt: now,
+		}
+		if err := database.SaveRepoSecurityScan(ctx, repo.ID, scan, nil); err != nil {
+			return fmt.Errorf("save archived security scan: %w", err)
+		}
+	}
+
+	return nil
+}
+
 func seedGitLabReadOnlyCapabilityFixture(
 	ctx context.Context,
 	database *db.DB,
@@ -1278,14 +1484,16 @@ func setPR1CIState(
 // state. The same options feed the initial startup and every
 // /__e2e/reset rebuild.
 type appOptions struct {
-	scenario             string
-	roborevEndpoint      string
-	defaultPlatformHost  string
-	visibleImportedModes bool
-	providerCollision    bool
-	preferPtyOwner       bool
-	nodeID               string
-	federation           *e2eFederationRuntime
+	scenario               string
+	roborevEndpoint        string
+	defaultPlatformHost    string
+	visibleImportedModes   bool
+	providerCollision      bool
+	preferPtyOwner         bool
+	nodeID                 string
+	federation             *e2eFederationRuntime
+	markdownVideo          string
+	markdownVideoInterrupt bool
 }
 
 type e2eFederationRuntime struct {
@@ -1667,6 +1875,9 @@ func buildAppState(
 	if err := seedGitLabReadOnlyCapabilityFixture(ctx, database, gitLabCloneURL); err != nil {
 		return nil, fmt.Errorf("seed gitlab capability fixture: %w", err)
 	}
+	if err := seedSecurityAlertsFixture(ctx, database); err != nil {
+		return nil, fmt.Errorf("seed security alerts fixture: %w", err)
+	}
 
 	// Run stack detection so seeded stacked chains are discoverable
 	// via /api/v1/stacks and the PR detail sidebar.
@@ -1689,6 +1900,10 @@ func buildAppState(
 	if err != nil {
 		return nil, fmt.Errorf("setup diff repo: %w", err)
 	}
+	// Block remote Git fetches so synthetic repository clone URLs (such as
+	// https://github.com/acme/tools.git) fail immediately without dialing
+	// external hosts during E2E runs.
+	diffRepo.Manager.SetBlockRemoteNetwork(true)
 	e2eWorktreeDir := filepath.Join(tmpDir, "worktrees")
 
 	repos := []config.Repo{
@@ -1741,6 +1956,7 @@ func buildAppState(
 		Host:                "127.0.0.1",
 		Port:                8091,
 		BasePath:            "/",
+		MCP:                 config.MCP{Enabled: new(false)},
 		Repos:               repos,
 		Activity: config.Activity{
 			ViewMode:  "flat",
@@ -1905,7 +2121,18 @@ func buildAppState(
 		}
 	}
 
-	workflowClient := newE2EWorkflowClient(fc)
+	baseWorkflowClient := newE2EWorkflowClient(fc)
+	var workflowClient ghclient.Client = baseWorkflowClient
+	if opts.markdownVideo != "" {
+		if err := seedMarkdownVideoFixture(ctx, database, fc, diffRepo.HeadSHA); err != nil {
+			return nil, err
+		}
+		workflowClient = &e2eMarkdownVideoClient{
+			e2eWorkflowClient: baseWorkflowClient,
+			path:              opts.markdownVideo,
+			interrupt:         opts.markdownVideoInterrupt,
+		}
+	}
 	fixtureClients := map[string]ghclient.Client{
 		"github.com":        workflowClient,
 		defaultPlatformHost: workflowClient,
@@ -2005,7 +2232,7 @@ func buildAppState(
 					Key:      platform.RepositoryIDKey(9100),
 				},
 				Description:   "Gitea provider collision repo",
-				Private:       false,
+				Private:       new(false),
 				UpdatedAt:     giteaCollisionIssue.UpdatedAt,
 				DefaultBranch: "main",
 				WebURL:        "https://github.com/acme/widgets",
@@ -2036,7 +2263,7 @@ func buildAppState(
 							Key:      platform.RepositoryIDKey(8101),
 						},
 						Description:   "Forgejo service",
-						Private:       false,
+						Private:       new(false),
 						UpdatedAt:     forgeUpdated,
 						DefaultBranch: "main",
 						WebURL:        "https://codeberg.org/forge-lab/service",
@@ -2072,7 +2299,7 @@ func buildAppState(
 							Key:      platform.RepositoryIDKey(8201),
 						},
 						Description:   "Gitea service",
-						Private:       false,
+						Private:       new(false),
 						UpdatedAt:     giteaUpdated,
 						DefaultBranch: "main",
 						WebURL:        "https://gitea.com/gitea-team/service",
@@ -2088,7 +2315,7 @@ func buildAppState(
 							Key:      platform.RepositoryIDKey(8202),
 						},
 						Description: "Private Gitea service",
-						Private:     true,
+						Private:     new(true),
 						UpdatedAt:   giteaUpdated.Add(-time.Hour),
 					},
 					{
@@ -2269,7 +2496,7 @@ func buildAppState(
 			}
 			const branch = "kenn-forge/issue-10-widget-rendering-broken-on-safari"
 			for _, clonePath := range []string{identityClonePath, workspaceClonePath} {
-				_, stderr, err := gitcmd.New().Run(
+				_, stderr, err := gitsafe.Runner().Run(
 					r.Context(), clonePath, nil,
 					"update-ref", "refs/heads/"+branch, diffRepo.BaseSHA,
 				)
@@ -2308,7 +2535,7 @@ func buildAppState(
 				http.Error(w, "resolve fixture clone", http.StatusInternalServerError)
 				return
 			}
-			originOutput, err := gitcmd.New().Output(
+			originOutput, err := gitsafe.Runner().Output(
 				r.Context(), clonePath,
 				"config", "--get", "remote.origin.url",
 			)
@@ -2541,7 +2768,10 @@ func buildAppState(
 					return
 				}
 			}
-			eventID := srv.Hub().Broadcast(syncevents.Event{Type: "data_changed", Data: struct{}{}})
+			// BroadcastBuild is never coalesced, so the event gets an ID now.
+			eventID := srv.Hub().BroadcastBuild(func(uint64) syncevents.Event {
+				return syncevents.Event{Type: "data_changed", Data: struct{}{}}
+			})
 			w.Header().Set("X-Kenn-E2E-Event-ID", strconv.FormatUint(eventID, 10))
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -2636,7 +2866,10 @@ func buildAppState(
 				http.Error(w, "reconcile fixture pull request comments", http.StatusInternalServerError)
 				return
 			}
-			eventID := srv.Hub().Broadcast(syncevents.Event{Type: "data_changed", Data: struct{}{}})
+			// BroadcastBuild is never coalesced, so the event gets an ID now.
+			eventID := srv.Hub().BroadcastBuild(func(uint64) syncevents.Event {
+				return syncevents.Event{Type: "data_changed", Data: struct{}{}}
+			})
 			w.Header().Set("X-Kenn-E2E-Event-ID", strconv.FormatUint(eventID, 10))
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -2668,72 +2901,6 @@ func buildAppState(
 				"Viewed hot fast-sync comment",
 			); err != nil {
 				http.Error(w, "create provider pull request comment", http.StatusInternalServerError)
-				return
-			}
-
-			syncer.SyncWatchedMRs(r.Context())
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method == http.MethodPost &&
-			r.URL.Path == "/__e2e/activity/notification-fast-sync" {
-			if srv.SubscriberCount() == 0 {
-				http.Error(w, "event stream not connected", http.StatusConflict)
-				return
-			}
-			mr, err := database.GetMergeRequest(
-				r.Context(), "github", "github.com", "acme", "widgets", 1,
-			)
-			if err != nil || mr == nil {
-				http.Error(w, "pull request not found", http.StatusNotFound)
-				return
-			}
-
-			now := time.Now().UTC()
-			if _, err := database.WriteDB().ExecContext(r.Context(), `
-				UPDATE forge_merge_requests
-				SET last_activity_at = ?, detail_fetched_at = ?
-				WHERE id = ?`,
-				now.Add(-5*time.Hour), now.Add(-10*time.Minute), mr.ID,
-			); err != nil {
-				http.Error(w, "make pull request detail stale", http.StatusInternalServerError)
-				return
-			}
-			if _, err := database.WriteDB().ExecContext(r.Context(), `
-				DELETE FROM forge_hot_merge_requests
-				WHERE merge_request_id = ?`, mr.ID); err != nil {
-				http.Error(w, "clear pull request hot view", http.StatusInternalServerError)
-				return
-			}
-			if _, err := fc.CreateIssueComment(
-				r.Context(), "acme", "widgets", 1,
-				"Notification-driven fast-sync comment",
-			); err != nil {
-				http.Error(w, "create provider pull request comment", http.StatusInternalServerError)
-				return
-			}
-			number := 1
-			repoID := mr.RepoID
-			if err := database.UpsertNotifications(r.Context(), []db.Notification{{
-				Platform:               "github",
-				PlatformHost:           "github.com",
-				PlatformNotificationID: "notif-activity-fast-sync-1",
-				RepoID:                 &repoID,
-				RepoOwner:              "acme",
-				RepoName:               "widgets",
-				SubjectType:            "PullRequest",
-				SubjectTitle:           "Add widget caching layer",
-				WebURL:                 "https://github.com/acme/widgets/pull/1",
-				ItemNumber:             &number,
-				ItemType:               "pr",
-				ItemAuthor:             "alice",
-				Reason:                 "comment",
-				Unread:                 true,
-				Participating:          true,
-				SourceUpdatedAt:        now,
-				SyncedAt:               now,
-			}}); err != nil {
-				http.Error(w, "persist pull request notification", http.StatusInternalServerError)
 				return
 			}
 
@@ -2910,6 +3077,22 @@ func buildAppState(
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		if r.Method == http.MethodPost && r.URL.Path == "/__e2e/review-suggestion/not-open" {
+			fc.SetReviewSuggestionError(&platform.Error{
+				Code:         platform.ErrCodeConflict,
+				Provider:     platform.KindGitHub,
+				PlatformHost: "github.com",
+				Details:      map[string]string{"reason": "not_open"},
+				Err:          errors.New("pull request is not open"),
+			})
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/__e2e/review-suggestion/clear-conflict" {
+			fc.SetReviewSuggestionError(nil)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/__e2e/merge/conflict/stale-head" {
 			patchFixturePRSHAs(
 				fc, "acme", "widgets", 1,
@@ -2935,23 +3118,6 @@ func buildAppState(
 			closedAt := time.Now().UTC()
 			if err := database.UpdateMRState(
 				r.Context(), repo.ID, 1, string(db.MergeRequestStateClosed), nil, &closedAt,
-			); err != nil {
-				http.Error(w, "update pull request state", http.StatusInternalServerError)
-				return
-			}
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		if r.Method == http.MethodPost && r.URL.Path == "/__e2e/merge/conflict/open" {
-			repo, err := database.GetRepoByIdentity(
-				r.Context(), db.GitHubRepoIdentity("github.com", "acme", "widgets"),
-			)
-			if err != nil || repo == nil {
-				http.Error(w, "repo not found", http.StatusNotFound)
-				return
-			}
-			if err := database.UpdateMRState(
-				r.Context(), repo.ID, 1, string(db.MergeRequestStateOpen), nil, nil,
 			); err != nil {
 				http.Error(w, "update pull request state", http.StatusInternalServerError)
 				return
@@ -3075,23 +3241,6 @@ func buildAppState(
 					Conclusion string
 				}{Status: "in_progress", Conclusion: ""},
 			})
-			return
-		}
-		if r.Method == http.MethodPost &&
-			r.URL.Path == "/__e2e/pr-ci-state/fail-refresh" {
-			if !fc.SetPullRequestCheckRunError(
-				"acme", "widgets", 1, errors.New("fixture CI refresh failed"),
-			) {
-				http.Error(w, "set fixture check error", http.StatusNotFound)
-				return
-			}
-
-			w.Header().Set("Content-Type", "application/json")
-			if err := json.MarshalWrite(w, map[string]string{
-				"status": "fail-refresh",
-			}); err != nil {
-				slog.Warn("write e2e response", "err", err)
-			}
 			return
 		}
 		if r.Method == http.MethodPost &&
@@ -3485,6 +3634,9 @@ type e2eFederationHandlerBox struct {
 type e2eFederationSwitch struct {
 	current atomic.Pointer[e2eFederationHandlerBox]
 	offline atomic.Bool
+	// readsTimeOut fails provider reads the way a spoke's hub client
+	// timeout does while the spoke's hub event stream and tunnel stay up.
+	readsTimeOut atomic.Bool
 }
 
 func newE2EFederationSwitch() *e2eFederationSwitch {
@@ -3507,6 +3659,17 @@ func (s *e2eFederationSwitch) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			"status": http.StatusServiceUnavailable,
 			"code":   "hubUnavailable",
 			"detail": "the federated e2e hub is offline",
+		})
+		return
+	}
+	if s.readsTimeOut.Load() &&
+		r.URL.Path != "/api/v1/federation/events" && r.URL.Path != "/api/v1/federation/tunnel" {
+		w.Header().Set("Content-Type", "application/problem+json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.MarshalWrite(w, map[string]any{
+			"status": http.StatusServiceUnavailable,
+			"code":   "hubUnavailable",
+			"detail": "the federated e2e hub read timed out",
 		})
 		return
 	}
@@ -3549,7 +3712,11 @@ func runFederatedForgesE2E(
 			writeFederatedE2EControlResponse(w, "offline")
 		case "/hub/online":
 			hubSwitch.offline.Store(false)
+			hubSwitch.readsTimeOut.Store(false)
 			writeFederatedE2EControlResponse(w, "online")
+		case "/hub/reads-time-out":
+			hubSwitch.readsTimeOut.Store(true)
+			writeFederatedE2EControlResponse(w, "reads-time-out")
 		default:
 			http.NotFound(w, r)
 		}
@@ -3798,19 +3965,26 @@ func run(
 	visibleImportedModes bool,
 	providerCollision bool,
 	scenario string,
+	markdownVideo string,
+	markdownVideoInterrupt bool,
 ) error {
+	if markdownVideoInterrupt && markdownVideo == "" {
+		return errors.New("-markdown-video-interrupt needs -markdown-video")
+	}
 	assets, err := web.Assets()
 	if err != nil {
 		return fmt.Errorf("load frontend assets: %w", err)
 	}
 
 	baseOpts := appOptions{
-		scenario:             scenario,
-		roborevEndpoint:      roborevEndpoint,
-		defaultPlatformHost:  defaultPlatformHost,
-		visibleImportedModes: visibleImportedModes,
-		providerCollision:    providerCollision,
-		nodeID:               e2eStandaloneNodeID,
+		scenario:               scenario,
+		roborevEndpoint:        roborevEndpoint,
+		defaultPlatformHost:    defaultPlatformHost,
+		visibleImportedModes:   visibleImportedModes,
+		providerCollision:      providerCollision,
+		nodeID:                 e2eStandaloneNodeID,
+		markdownVideo:          markdownVideo,
+		markdownVideoInterrupt: markdownVideoInterrupt,
 	}
 
 	state, err := buildAppState(ctx, assets, baseOpts)
@@ -4094,7 +4268,12 @@ func cleanupE2EWorkspaces(
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	manager := workspace.NewManager(database, worktreeDir)
+	coordinator, err := workspace.NewRepositoryCoordinator(worktreeDir)
+	if err != nil {
+		slog.Warn("e2e workspace cleanup coordination failed", "err", err)
+		return
+	}
+	manager := workspace.NewManager(database, worktreeDir, coordinator)
 	manager.SetTmuxCommand(tmuxCmd)
 	if preferPtyOwner {
 		manager.SetPtyOwnerClient(&ptyowner.Client{
@@ -4129,3 +4308,10 @@ func e2eObserveRepo(ctx context.Context, database *db.DB, identity db.RepoIdenti
 	}
 	return entry.Repository.ID, nil
 }
+
+var (
+	_ platform.AuthenticatedUserResolver = (*e2eStaticProvider)(nil)
+	_ platform.IssuePageReader           = (*e2eStaticProvider)(nil)
+	_ platform.IssueReader               = (*e2eStaticProvider)(nil)
+	_ platform.RepositoryReader          = (*e2eStaticProvider)(nil)
+)

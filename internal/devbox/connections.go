@@ -20,6 +20,7 @@ import (
 	"github.com/doordash-oss/oapi-codegen-dd/v3/pkg/runtime"
 	"go.kenn.io/forge/internal/apiclient"
 	controlclient "go.kenn.io/forge/internal/apiclient/devbox"
+	"go.kenn.io/forge/internal/tracing"
 	"go.kenn.io/kit/atomicfile"
 )
 
@@ -47,7 +48,7 @@ type Connections struct {
 
 func OpenConnections(dataDir string) (*Connections, error) {
 	c := &Connections{path: filepath.Join(dataDir, "devbox-connections.json"), client: &http.Client{
-		Transport: &http.Transport{Proxy: nil, ResponseHeaderTimeout: 30 * time.Second}, CheckRedirect: refuseRedirect,
+		Transport: tracing.PeerHTTPTransport(&http.Transport{Proxy: nil, ResponseHeaderTimeout: 30 * time.Second}), CheckRedirect: refuseRedirect,
 	}}
 	raw, err := os.ReadFile(c.path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -119,7 +120,7 @@ func (c *Connections) Connect(ctx context.Context, registry, hostID string) (Con
 	defer c.mu.Unlock()
 	items := slices.Clone(c.items)
 	if index := slices.IndexFunc(items, func(item savedConnection) bool { return item.ID == id }); index >= 0 {
-		if items[index].Profile.WorkerIdentity != profile.WorkerIdentity {
+		if workerIdentity(items[index].Profile.Assignment) != workerIdentity(profile.Assignment) {
 			return Connection{}, errors.New("worker identity changed; remove this connection and explicitly add it again")
 		}
 		items[index] = item
@@ -183,7 +184,7 @@ func (c *Connections) checkWorker(ctx context.Context, profile Profile) error {
 	if err := decodeResponse(response, &identity); err != nil {
 		return err
 	}
-	if identity != profile.WorkerIdentity {
+	if identity != workerIdentity(profile.Assignment) {
 		return errors.New("devbox identity mismatch; check the account assignment before reconnecting")
 	}
 	return nil

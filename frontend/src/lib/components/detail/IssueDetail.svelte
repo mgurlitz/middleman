@@ -1,4 +1,7 @@
 <script lang="ts">
+  import RepoPrivateIcon from "../shared/RepoPrivateIcon.svelte";
+  import ErrorShown from "../shared/ErrorShown.svelte";
+  import { reportWorkspaceOpenError } from "../../app/telemetry.js";
   import { Effect } from "effect";
   import { onDestroy, tick, untrack } from "svelte";
   import type { ApiProblemError, TransientTransportError } from "../../api/effect-errors.js";
@@ -16,12 +19,17 @@
   } from "../../context.js";
   import { pushModalFrame } from "../../stores/keyboard/modal-stack.svelte.js";
   import { showFlash } from "../../stores/flash.svelte.js";
-  import { runWorkspaceQuickAction } from "../../stores/workspace-quick-actions.js";
+  import {
+    runReturnedWorkspaceQuickAction,
+    runWorkspaceQuickAction,
+  } from "../../stores/workspace-quick-actions.js";
+  import { detailSessionLaunchLeaf } from "../../stores/paneLayout.svelte.js";
+  import type { WorkspaceRuntimeLaunchLeaf } from "../terminal/workspace-runtime-workflow.js";
   import type { IssueDetailSyncMode } from "../../stores/issues.svelte.js";
   import type { MutationCallbacks } from "../../stores/ordered-mutations.js";
   import MarkdownHtml from "../shared/MarkdownHtml.svelte";
   import { moveTaskListItem, toggleTaskListItem } from "../../utils/task-list.js";
-  import { firstUnavailableGate, operationGate } from "./operation-gates.js";
+  import { displayedCapabilities, firstUnavailableGate, operationGate } from "./operation-gates.js";
   import { copyToClipboard, formatRelativeTime, StatusDot } from "@kenn-io/kit-ui";
   import EventTimeline from "./EventTimeline.svelte";
   import CollapsibleDescription from "./CollapsibleDescription.svelte";
@@ -29,12 +37,19 @@
   import DetailRefreshButton from "./DetailRefreshButton.svelte";
   import IssueCommentBox from "./IssueCommentBox.svelte";
   import WorkspaceCreateSplitButton from "../workspace/WorkspaceCreateSplitButton.svelte";
-  import { createDefaultWorkspaceTarget } from "../../stores/workspace-target.svelte.js";
+  import { createDefaultWorkspaceTarget, type WorkspaceHostChoice } from "../../stores/workspace-target.svelte.js";
+  import { createItemWorkspace, type ItemWorkspaceRequest } from "../../api/item-workspace.js";
+  import { runLinkedRemoteItemQuickAction } from "../../stores/bulk-quick-action.js";
+  import { createFleetItemWorkspace, type FleetItemWorkspaceItem } from "../../stores/fleet-item-workspace.svelte.js";
+  import WorkspaceHostAlternatives from "../workspace/WorkspaceHostAlternatives.svelte";
     import { AdaptiveActionGrid, Button, Chip, Modal } from "@kenn-io/kit-ui";
   import { Spinner } from "@kenn-io/kit-ui";
   import LabelRow from "../shared/LabelRow.svelte";
   import { ScrollBox } from "@kenn-io/kit-ui";
   import LabelPicker from "./LabelPicker.svelte";
+  import PickerModal from "./PickerModal.svelte";
+  import { pressedInPhoneModal } from "../shared/PhoneModal.svelte";
+  import { inPhoneShell } from "../mobile/mobile-nav-menu.js";
   import UserListEditor from "./UserListEditor.svelte";
   import { loadLabelCatalogWithRefresh } from "./labelCatalogRefresh.js";
   import {
@@ -51,7 +66,14 @@
   import TagsIcon from "@lucide/svelte/icons/tags";
   import UsersIcon from "@lucide/svelte/icons/users";
   import XIcon from "@lucide/svelte/icons/x";
-  import { identityEquals, type InlineWorkspaceController, type WorkspaceItemIdentity } from "../../workspace-inline.js";
+  import {
+    identityEquals,
+    hostKeyLabel,
+    workspaceRoute,
+    type InlineWorkspaceController,
+    type WorkspaceItemIdentity,
+    type WorkspaceRefLite,
+  } from "../../workspace-inline.js";
   import {
     beginWorkspaceCreate,
     endWorkspaceCreate,
@@ -71,7 +93,7 @@
 
   const CLEAR_LABELS_PENDING = "__clear-label-selection__";
 
-  const { issues, activity, detailActivityView, settings } = getStores();
+  const { issues, activity, detailActivityView, settings, events } = getStores();
   const runtime = getAppRuntime();
   const navigate = getNavigate();
   let manualRefreshPending = $state(false);
@@ -129,12 +151,16 @@
     workflow_dispatch: false,
     read_labels: false,
     read_markdown_images: false,
+    read_markdown_media: false,
     read_authenticated_user: false,
     comment_mutation: true,
     state_mutation: true,
     merge_mutation: true,
+    merge_queue_mutation: false,
+    merge_credential_rules: false,
     review_mutation: true,
     workflow_approval: true,
+    update_branch: false,
     ready_for_review: true,
     draft_mutation: true,
     issue_mutation: true,
@@ -153,11 +179,11 @@
   };
 
   function currentCapabilities(): ProviderCapabilities {
-    return issues.getIssueDetail()?.repo?.capabilities
-      ?? defaultProviderCapabilities;
+    return displayedCapabilities(issues.getIssueDetail()?.repo, defaultProviderCapabilities);
   }
 
   interface Props {
+    visible?: boolean;
     owner: string;
     name: string;
     number: number;
@@ -166,13 +192,15 @@
     repositoryKey?: RepositoryKey | undefined;
     repoPath: string;
     hideStaleWhileLoading?: boolean;
+    manageVisit?: boolean;
     autoSync?: IssueDetailSyncMode;
-    onOpenWorkspace?: ((workspaceId: string) => void) | undefined;
+    onOpenWorkspace?: ((workspaceId: string, hostKey?: string) => void) | undefined;
     onViewWorkspaces?: (() => void) | undefined;
     inlineWorkspace?: InlineWorkspaceController | null;
   }
 
   const {
+    visible = true,
     owner,
     name,
     number,
@@ -181,6 +209,7 @@
     repositoryKey,
     repoPath,
     hideStaleWhileLoading = false,
+    manageVisit = true,
     autoSync = "background",
     onOpenWorkspace,
     onViewWorkspaces,
@@ -307,15 +336,30 @@
     const requestRepoPath = repoPath;
     const requestAutoSync = autoSync;
     const requestIdentity = $state.snapshot(itemIdentity);
+    const loadedRepositoryKey = untrack(() => {
+      const loaded = issues.getIssueDetail();
+      return loaded
+        && loaded.repo_owner === requestOwner
+        && loaded.repo_name === requestName
+        && (loaded.issue?.Number ?? -1) === requestNumber
+        ? repositoryKeyFromWire(loaded.repo)
+        : undefined;
+    });
+    const hydratedSameRepository =
+      lastDetailLoadRepositoryKey === undefined
+      && requestRepositoryKey !== undefined
+      && (loadedRepositoryKey === undefined || sameRepositoryKey(loadedRepositoryKey, requestRepositoryKey));
     const shouldLoad =
       lastDetailLoadIdentity === null
       || !identityEquals(lastDetailLoadIdentity, requestIdentity)
-      || !sameRepositoryKey(lastDetailLoadRepositoryKey, requestRepositoryKey)
+      || (!sameRepositoryKey(lastDetailLoadRepositoryKey, requestRepositoryKey) && !hydratedSameRepository)
       || lastDetailLoadAutoSync !== requestAutoSync;
     if (shouldLoad) {
       lastDetailLoadIdentity = requestIdentity;
       lastDetailLoadRepositoryKey = requestRepositoryKey;
       lastDetailLoadAutoSync = requestAutoSync;
+    } else if (hydratedSameRepository) {
+      lastDetailLoadRepositoryKey = requestRepositoryKey;
     }
     untrack(() => {
       if (shouldLoad) {
@@ -374,6 +418,7 @@
     branchConflict = null;
     pendingWorkspaceLaunchTarget = null;
     pendingWorkspaceQuickAction = null;
+    pendingWorkspaceHostChoice = null;
     workspaceCreating = false;
     closeLabelPicker();
   });
@@ -385,6 +430,7 @@
   let pendingLabel = $state<string | null>(null);
   let labelPickerAnchor = $state<HTMLDivElement>();
   let labelPickerPopover = $state<HTMLDivElement>();
+  const phoneShell = inPhoneShell();
   let labelPickerAutofocusFilter = $state(false);
   let labelPickerStyle = $state("");
   let labelCatalogExecution: AppExecution<void, ApiProblemError | TransientTransportError> | null = null;
@@ -579,7 +625,7 @@
   }
 
   function onDocumentMousedown(e: MouseEvent): void {
-    if (!labelPickerOpen) return;
+    if (!labelPickerOpen || pressedInPhoneModal(e.target)) return;
     const target = e.target as Node;
     if (!labelPickerPopover?.contains(target) && !labelPickerAnchor?.contains(target)) {
       closeLabelPicker();
@@ -636,12 +682,14 @@
   // Survives the branch-conflict dialog like the launch target: the retry
   // must still run the action the user picked.
   let pendingWorkspaceQuickAction = $state<QuickAction | null>(null);
+  // A machine chosen in place of an unavailable default also survives it.
+  let pendingWorkspaceHostChoice = $state.raw<WorkspaceHostChoice | null>(null);
   // The shared pending store outlives this component and its local flag:
   // route resets and remounts clear workspaceCreating while the POST is
   // still in flight, and a round-trip back to this issue must keep the
   // button disabled or a second click sends a duplicate create.
   const workspaceCreateBlocked = $derived(workspaceCreating || isWorkspaceCreatePending(itemIdentity));
-  const workspaceTarget = createDefaultWorkspaceTarget(runtime,
+  const workspaceTarget = createDefaultWorkspaceTarget(runtime, events.subscribeWorkspaceEvents,
     () => settings.getWorkspaceSettings().default_execution_target ?? "",
     () => itemIdentity,
   );
@@ -655,6 +703,7 @@
   let workspaceRequestGen = 0;
   let componentDestroyed = false;
   onDestroy(() => {
+    if (manageVisit) issues.endIssueVisit();
     labelCatalogGeneration += 1;
     labelCatalogExecution?.interrupt();
     bodyCopyExecution?.interrupt();
@@ -684,17 +733,45 @@
     if (branchConflict == null) return;
     return untrack(() => pushModalFrame("issue-detail-confirm", []));
   });
+  // The detail lists only this Forge's workspaces; a workspace for this issue
+  // on another machine comes from the fleet snapshot.
+  const fleetWorkspaceItem = $derived.by((): FleetItemWorkspaceItem | null => {
+    const detail = issues.getIssueDetail();
+    if (!detail || detail.workspace || !detailMatchesIdentity(detail, itemIdentity)) return null;
+    return {
+      kind: "issue",
+      repo: {
+        provider: itemIdentity.provider,
+        platformHost: itemIdentity.platformHost,
+        repositoryKey: repositoryKeyFromWire(detail.repo),
+        owner: itemIdentity.owner,
+        name: itemIdentity.name,
+        repoPath: itemIdentity.repoPath,
+      },
+      number: itemIdentity.number,
+    };
+  });
+  const fleetWorkspace = createFleetItemWorkspace(
+    runtime,
+    () => fleetWorkspaceItem,
+    () => itemIdentity,
+    () => issues.getIssueDetailEnvelopeTick(),
+  );
+  // A create before the lookup ends would add a second workspace beside the
+  // one it may find, on whichever machine the create targets.
+  const fleetLookupPending = $derived(fleetWorkspace.pending(fleetWorkspaceItem));
+  const envelopeWorkspace = $derived(issues.getIssueDetail()?.workspace ?? null);
   const workspace = $derived(
     staleIssue
       ? null
       : inlineWorkspace
-      ? inlineWorkspace.effectiveWorkspaceRef(itemIdentity, issues.getIssueDetail()?.workspace ?? null)
+      ? inlineWorkspace.effectiveWorkspaceRef(itemIdentity, envelopeWorkspace)
       : // Without a controller there is no override store: the shared
         // resolver stands in — the confirmed created record wins over a
         // stale cached envelope, and an envelope still carrying a
         // session-deleted workspace ID is masked instead of re-offering
         // "Open Workspace" for a workspace that no longer exists.
-        resolveControllerlessWorkspaceRef(itemIdentity, issues.getIssueDetail()?.workspace ?? null),
+        resolveControllerlessWorkspaceRef(itemIdentity, envelopeWorkspace),
   );
   const workspaceDeletionLifecycle = $derived(
     workspace?.status === "deleting" || workspace?.status === "deletion_failed",
@@ -785,6 +862,7 @@
     fromConflictDialog?: boolean;
     launchTargetKey?: string;
     quickAction?: QuickAction;
+    hostChoice?: WorkspaceHostChoice;
   };
 
   // Re-checks the identity at call time (not just at the caller's check)
@@ -800,16 +878,76 @@
     });
   }
 
+  // A quick action from this header opens where the user's placement setting
+  // says, like an agent launched from it.
+  function quickActionLeaf(): WorkspaceRuntimeLaunchLeaf | undefined {
+    if (!inlineWorkspace) return undefined;
+    return detailSessionLaunchLeaf(inlineWorkspace.surface, settings.getWorkspaceSettings().detail_session_placement);
+  }
+
+  // Runs in the workspace this issue already has, then shows it the way a
+  // create does: the inline pane, or the workspace route.
+  function workspaceRequest(identity: WorkspaceItemIdentity, detail: IssueDetail): ItemWorkspaceRequest {
+    return {
+      kind: "issue",
+      repo: {
+        provider: identity.provider,
+        platformHost: identity.platformHost,
+        repositoryKey: repositoryKeyFromWire(detail.repo),
+        owner: identity.owner,
+        name: identity.name,
+        repoPath: identity.repoPath,
+      },
+      number: identity.number,
+    };
+  }
+
+  function runQuickActionInWorkspace(ref: WorkspaceRefLite, action: QuickAction): void {
+    const { id: workspaceId, hostKey } = ref;
+    if (hostKey !== undefined) {
+      const detail = issues.getIssueDetail();
+      if (!detail) return;
+      const clickedIdentity = $state.snapshot(itemIdentity);
+      // A view with no pane beside the item opens the workspace the action
+      // ran in once it is known: its machine may replace the linked one.
+      const openWorkspace = inlineWorkspace
+        ? undefined
+        : (workspace: WorkspaceRefLite) => {
+            if (componentDestroyed || !identityEquals(clickedIdentity, $state.snapshot(itemIdentity))) return;
+            if (onOpenWorkspace) onOpenWorkspace(workspace.id, workspace.hostKey);
+            else navigate(workspaceRoute(workspace));
+          };
+      runLinkedRemoteItemQuickAction(
+        runtime,
+        clickedIdentity,
+        workspaceRequest(clickedIdentity, detail),
+        { ...ref, hostKey },
+        "issue",
+        action,
+        quickActionLeaf(),
+        openWorkspace,
+      );
+      inlineWorkspace?.revealWorkspace();
+      return;
+    }
+    runWorkspaceQuickAction(runtime, workspaceId, "issue", action, hostKey, undefined, quickActionLeaf());
+    if (inlineWorkspace) inlineWorkspace.revealWorkspace();
+    else if (onOpenWorkspace) onOpenWorkspace(workspaceId, hostKey);
+    else navigate(workspaceRoute(ref));
+  }
+
   function createWorkspace(
     options: CreateWorkspaceOptions = {},
   ): void {
-    if (staleIssue || workspaceTarget.reason) return;
+    const hostChoice = options.fromConflictDialog ? pendingWorkspaceHostChoice : options.hostChoice ?? null;
+    if (staleIssue || (!hostChoice && workspaceTarget.reason)) return;
     const detail = issues.getIssueDetail();
     if (!detail) return;
     const requestIdentity = $state.snapshot(itemIdentity);
     if (!options.fromConflictDialog) {
       pendingWorkspaceLaunchTarget = options.launchTargetKey ?? null;
       pendingWorkspaceQuickAction = options.quickAction ?? null;
+      pendingWorkspaceHostChoice = hostChoice;
     }
     const launchTargetKey =
       options.launchTargetKey ?? pendingWorkspaceLaunchTarget ?? undefined;
@@ -839,18 +977,11 @@
       requestGen !== workspaceRequestGen ||
       !identityEquals(requestIdentity, $state.snapshot(itemIdentity));
     const responseIsStale = () => componentDestroyed || identityLeft();
-    const selectedRef = {
-      provider: requestIdentity.provider,
-      platformHost: requestIdentity.platformHost,
-      owner: requestIdentity.owner,
-      name: requestIdentity.name,
-      repoPath: requestIdentity.repoPath,
-    };
-    const requestBody = {
-      ...repositoryKeyToWire(repositoryKeyFromWire(detail.repo)),
-      ...(options.gitHeadRef ? { git_head_ref: options.gitHeadRef.trim() } : {}),
-      ...(options.reuseExistingBranch ? { reuse_existing_branch: true } : {}),
-      ...(options.reuseExistingDirectory ? { reuse_existing_directory: true } : {}),
+    const request: ItemWorkspaceRequest = {
+      ...workspaceRequest(requestIdentity, detail),
+      gitHeadRef: options.gitHeadRef,
+      reuseExistingBranch: options.reuseExistingBranch,
+      reuseExistingDirectory: options.reuseExistingDirectory,
     };
 
     workspaceCreating = true;
@@ -858,43 +989,61 @@
     if (branchConflict) {
       branchConflict.error = null;
     }
-    const devboxTarget = workspaceTarget.hostKey;
-    const program = executeGeneratedApiRequest("POST issue workspace", (client, signal) =>
-      devboxTarget
-        ? client.DevboxesService.createDevboxWorkspace(
-            { connectionId: devboxTarget.slice(7) },
-            {
-              provider: requestIdentity.provider,
-              platform_host: requestIdentity.platformHost ?? "github.com",
-              ...repositoryKeyToWire(repositoryKeyFromWire(detail.repo)),
-              owner: requestIdentity.owner,
-              name: requestIdentity.name,
-              issue_number: requestIdentity.number,
-              branch: options.gitHeadRef ?? "",
-              reuse_existing_branch: options.reuseExistingBranch ?? false,
-            },
-            { signal },
-          )
-        : providerUsesHostRoute(selectedRef)
-          ? client.IssuesService.createIssueWorkspaceOnHost(
-              { ...providerHostRouteParams(selectedRef), number: requestIdentity.number },
-              requestBody,
-              { signal },
-            )
-          : client.IssuesService.createIssueWorkspace(
-              { ...providerRouteParams(selectedRef), number: requestIdentity.number },
-              requestBody,
-              { signal },
-            ),
-    ).pipe(
+    const hostKey = hostChoice ? hostChoice.hostKey : workspaceTarget.hostKey;
+    const program = createItemWorkspace(hostKey, request).pipe(
       Effect.flatMap((data) =>
         Effect.sync(() => {
-          if (data?.id && devboxTarget) {
-            promoteWorkspaceCreateLaunch(requestIdentity, data.id, devboxTarget);
-            if (quickAction) runWorkspaceQuickAction(runtime, data.id, quickAction, devboxTarget);
-            if (!responseIsStale()) {
-              navigate(`/terminal/fleet/${encodeURIComponent(devboxTarget)}/${encodeURIComponent(data.id)}`);
+          if (data?.id && hostKey) {
+            // Another machine can return the item's workspace while it is being
+            // deleted. It never becomes ready and no deletion event for it
+            // reaches this Forge, so it is not linked.
+            if (data.status === "deleting" || data.status === "deletion_failed") {
+              if (quickAction) {
+                runReturnedWorkspaceQuickAction(runtime, { id: data.id, status: data.status }, "issue", quickAction, hostKey);
+              }
+              if (responseIsStale()) return;
+              pendingWorkspaceLaunchTarget = null;
+              pendingWorkspaceQuickAction = null;
+              pendingWorkspaceHostChoice = null;
+              branchConflict = null;
+              if (!quickAction) {
+                const label = (hostChoice ? hostChoice.label : workspaceTarget.hostLabel) ?? hostKeyLabel(hostKey);
+                const message = data.status === "deletion_failed"
+                  ? `Workspace deletion on ${label} failed. Open Workspaces to retry.`
+                  : `This issue's workspace on ${label} is being deleted. Try again once it is gone.`;
+                showFlash(message, { tone: "warning" });
+              }
+              return;
             }
+            promoteWorkspaceCreateLaunch(requestIdentity, data.id, hostKey, data.reused ? "existing" : "create");
+            // The pane beside the item hosts a workspace on any machine, so a
+            // remote one opens there like a local one.
+            const createdRef = {
+              id: data.id,
+              status: data.status ?? "provisioning",
+              hostKey,
+              hostLabel: hostChoice ? hostChoice.label : workspaceTarget.hostLabel,
+            };
+            recordWorkspaceCreated(requestIdentity, createdRef);
+            inlineWorkspace?.recordCreated(requestIdentity, createdRef);
+            if (quickAction) {
+              runReturnedWorkspaceQuickAction(
+                runtime,
+                { id: data.id, status: data.status },
+                "issue",
+                quickAction,
+                hostKey,
+                quickActionLeaf(),
+              );
+            }
+            if (responseIsStale()) return;
+            pendingWorkspaceLaunchTarget = null;
+            pendingWorkspaceQuickAction = null;
+            pendingWorkspaceHostChoice = null;
+            branchConflict = null;
+            if (inlineWorkspace) return;
+            if (onOpenWorkspace) onOpenWorkspace(data.id, hostKey);
+            else navigate(workspaceRoute({ id: data.id, hostKey }));
             return;
           }
           if (data?.id) {
@@ -907,11 +1056,15 @@
             promoteWorkspaceCreateLaunch(requestIdentity, createdRef.id, undefined);
             recordWorkspaceCreated(requestIdentity, createdRef);
             inlineWorkspace?.recordCreated(requestIdentity, createdRef);
-            if (quickAction) runWorkspaceQuickAction(runtime, createdRef.id, quickAction);
+            if (quickAction) {
+              runWorkspaceQuickAction(runtime, createdRef.id, "issue", quickAction, undefined, undefined, quickActionLeaf());
+            }
           }
           if (responseIsStale()) return;
           pendingWorkspaceLaunchTarget = null;
           pendingWorkspaceQuickAction = null;
+          pendingWorkspaceHostChoice = null;
+          branchConflict = null;
           if (!data?.id) return;
           if (inlineWorkspace) {
             refetchDetailForIdentity(requestIdentity);
@@ -941,6 +1094,8 @@
         number: requestIdentity.number,
       },
       onFailure: (failure) => {
+        // The default may have gone offline since this page checked it.
+        if (!hostChoice && hostKey) workspaceTarget.recheck();
         if (responseIsStale()) return;
         const problem = failure._tag === "ApiProblemError" ? failure.problem : undefined;
         const conflict = parseBranchConflict(problem);
@@ -955,11 +1110,11 @@
         }
         const message = problem?.detail ?? problem?.title ??
           (failure._tag === "ApiProblemError" ? "failed to create workspace" : "Could not reach Kenn Forge");
-        if (options.fromConflictDialog && branchConflict) {
-          branchConflict.error = message;
-          return;
+        if (options.fromConflictDialog && branchConflict) branchConflict.error = message;
+        else {
+          showFlash(message, { tone: "danger" });
+          if (launchTargetKey || quickAction) reportWorkspaceOpenError(runtime);
         }
-        showFlash(message, { tone: "danger" });
       },
     });
   }
@@ -969,6 +1124,7 @@
     branchConflict = null;
     pendingWorkspaceLaunchTarget = null;
     pendingWorkspaceQuickAction = null;
+    pendingWorkspaceHostChoice = null;
   }
 
   // Task-list checkbox clicks update the body locally for instant
@@ -1254,7 +1410,7 @@
   {#if detail !== null}
     {@const issue = detail.issue}
     {@const labels = issue.labels ?? []}
-    {@const capabilities = detail.repo?.capabilities ?? defaultProviderCapabilities}
+    {@const capabilities = displayedCapabilities(detail.repo, defaultProviderCapabilities)}
     <ScrollBox label="Issue conversation">
     <div class="issue-detail">
       <div class="issue-detail-content">
@@ -1301,7 +1457,7 @@
 
       <!-- Meta row -->
       <div class="meta-row">
-        <span class="meta-item">{detail.repo_owner}/{detail.repo_name}</span>
+        <span class="meta-item">{detail.repo_owner}/{detail.repo_name}<RepoPrivateIcon isPrivate={detail.repo.private} /></span>
         <span class="meta-sep">·</span>
         <CopyItemNumber kind="issue" number={issue.Number} url={issue.URL} />
         <span class="meta-sep">·</span>
@@ -1348,21 +1504,7 @@
                 <TagsIcon size="16" aria-hidden="true" />
               </Button>
               {#if labelPickerOpen}
-                <!-- Escape precedence: a non-empty filter claims Escape to clear itself
-                     (kit SearchInput stops propagation); only an empty-field Escape
-                     bubbles here and dismisses the picker. -->
-                <div
-                  class="label-editor-popover"
-                  style={labelPickerStyle}
-                  bind:this={labelPickerPopover}
-                  role="presentation"
-                  onkeydown={(event) => {
-                    if (event.key === "Escape") {
-                      event.stopPropagation();
-                      closeLabelPicker();
-                    }
-                  }}
-                >
+                {#snippet labelPicker()}
                   <LabelPicker
                     catalogLabels={labelCatalog}
                     selectedLabels={labels}
@@ -1376,7 +1518,30 @@
                     onclear={clearLabels}
                     onclose={closeLabelPicker}
                   />
-                </div>
+                {/snippet}
+                {#if phoneShell}
+                  <PickerModal ariaLabel="Edit labels" onclose={closeLabelPicker}>
+                    {@render labelPicker()}
+                  </PickerModal>
+                {:else}
+                  <!-- Escape precedence: a non-empty filter claims Escape to clear itself
+                       (kit SearchInput stops propagation); only an empty-field Escape
+                       bubbles here and dismisses the picker. -->
+                  <div
+                    class="label-editor-popover"
+                    style={labelPickerStyle}
+                    bind:this={labelPickerPopover}
+                    role="presentation"
+                    onkeydown={(event) => {
+                      if (event.key === "Escape") {
+                        event.stopPropagation();
+                        closeLabelPicker();
+                      }
+                    }}
+                  >
+                    {@render labelPicker()}
+                  </div>
+                {/if}
               {/if}
             </div>
           {/if}
@@ -1396,42 +1561,72 @@
       {#snippet workspaceAction()}
         {#if workspace}
           {#if inlineWorkspace}
-            <Button
-              class="btn--workspace"
-              disabled={staleIssue || workspaceDeletionLifecycle}
-              onclick={() => {
-                if (staleIssue || workspaceDeletionLifecycle) return;
-                inlineWorkspace.focusTerminal();
-              }}
-              tone="info"
-              surface="soft"
+            <WorkspaceCreateSplitButton
               label="Focus Terminal"
-              shortLabel="Terminal"
-            >
-              <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
-            </Button>
-          {:else}
-            <Button
-              class="btn--workspace"
-              disabled={staleIssue}
-              onclick={() => {
-                if (staleIssue) return;
-                if (workspaceDeletionLifecycle) {
-                  if (onViewWorkspaces) onViewWorkspaces();
-                  else navigate("/workspaces");
-                } else if (onOpenWorkspace) {
-                  onOpenWorkspace(workspace.id);
-                } else {
-                  navigate(`/terminal/${workspace.id}`);
-                }
+              launchTargets={workspace.hostKey === undefined
+                ? settings.getLaunchTargets()
+                : (inlineWorkspace.launchTargets() ?? [])}
+              disabled={staleIssue || workspaceDeletionLifecycle}
+              launchBusy={inlineWorkspace.sessionLaunching()}
+              onCreate={(targetKey) => {
+                if (targetKey !== undefined) inlineWorkspace.launchSession(targetKey);
               }}
-              tone="info"
-              surface="soft"
-              label={workspaceDeletionLifecycle ? "View in Workspaces" : "Open Workspace"}
-              shortLabel={workspaceDeletionLifecycle ? "Workspaces" : "Workspace"}
+              quickActions={settings.getQuickActions()}
+              remoteHost={workspace.hostKey !== undefined}
+              onQuickAction={(action) => runQuickActionInWorkspace(workspace, action)}
             >
-              <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
-            </Button>
+              {#snippet primary()}
+                <Button
+                  class="btn--workspace create-primary"
+                  disabled={staleIssue || workspaceDeletionLifecycle}
+                  onclick={() => {
+                    if (staleIssue || workspaceDeletionLifecycle) return;
+                    inlineWorkspace.focusTerminal();
+                  }}
+                  tone="info"
+                  surface="soft"
+                  label="Focus Terminal"
+                  shortLabel="Terminal"
+                >
+                  <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+                </Button>
+              {/snippet}
+            </WorkspaceCreateSplitButton>
+          {:else}
+            <!-- No hosted view here to launch a session in, so only quick
+                 actions, which the server runs. -->
+            <WorkspaceCreateSplitButton
+              label="Open Workspace"
+              launchTargets={settings.getLaunchTargets()}
+              disabled={staleIssue || workspaceDeletionLifecycle}
+              quickActions={settings.getQuickActions()}
+              remoteHost={workspace.hostKey !== undefined}
+              onQuickAction={(action) => runQuickActionInWorkspace(workspace, action)}
+            >
+              {#snippet primary()}
+                <Button
+                  class="btn--workspace create-primary"
+                  disabled={staleIssue}
+                  onclick={() => {
+                    if (staleIssue) return;
+                    if (workspaceDeletionLifecycle) {
+                      if (onViewWorkspaces) onViewWorkspaces();
+                      else navigate("/workspaces");
+                    } else if (onOpenWorkspace) {
+                      onOpenWorkspace(workspace.id, workspace.hostKey);
+                    } else {
+                      navigate(workspaceRoute(workspace));
+                    }
+                  }}
+                  tone="info"
+                  surface="soft"
+                  label={workspaceDeletionLifecycle ? "View in Workspaces" : "Open Workspace"}
+                  shortLabel={workspaceDeletionLifecycle ? "Workspaces" : "Workspace"}
+                >
+                  <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+                </Button>
+              {/snippet}
+            </WorkspaceCreateSplitButton>
           {/if}
         {:else}
           <WorkspaceCreateSplitButton
@@ -1439,17 +1634,28 @@
             busyLabel="Creating..."
             launchTargets={settings.getLaunchTargets()}
             busy={workspaceCreateBlocked}
-            disabled={staleIssue || workspaceTarget.reason !== ""}
+            disabled={staleIssue || fleetLookupPending || workspaceTarget.reason !== ""}
             disabledReason={staleIssue
               ? "Refresh details before creating a workspace."
-              : workspaceTarget.reason || workspaceTarget.hint || createWorkspaceTitle}
+              : fleetLookupPending
+                ? "Checking other machines for a workspace."
+                : workspaceTarget.reason || workspaceTarget.hint || createWorkspaceTitle}
             descriptionId={createWorkspaceDescriptionId}
             onCreate={(targetKey) => void createWorkspace(
               targetKey === undefined ? {} : { launchTargetKey: targetKey },
             )}
             quickActions={settings.getQuickActions()}
             onQuickAction={(action) => void createWorkspace({ quickAction: action })}
+            remoteHost={workspaceTarget.hostKey !== undefined}
           />
+          {#if !staleIssue && workspaceTarget.alternatives.length > 0}
+            <WorkspaceHostAlternatives
+              reason={workspaceTarget.reason}
+              choices={workspaceTarget.alternatives}
+              disabled={workspaceCreateBlocked || fleetLookupPending}
+              onChoose={(choice) => void createWorkspace({ hostChoice: choice })}
+            />
+          {/if}
         {/if}
       {/snippet}
       {#snippet workspaceSecondaryAction()}
@@ -1601,6 +1807,7 @@
         </div>
         {#if issues.getIssueDetailLoaded()}
           <EventTimeline
+            {visible}
             events={detail.events ?? []}
             {provider}
             {platformHost}
@@ -1635,6 +1842,9 @@
 
     {#if branchConflict}
       {@const conflict = branchConflict}
+      {#if conflict.error && !workspaceCreating && (pendingWorkspaceLaunchTarget || pendingWorkspaceQuickAction)}
+        <ErrorShown kind="workspace_opened" scope={`issue-create:${owner}/${name}#${number}`} />
+      {/if}
       <Modal
         title={conflict.existingDirectory
           ? "Existing Workspace Directory"

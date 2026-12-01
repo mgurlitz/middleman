@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -78,7 +79,7 @@ func TestProviderWriteTransportFailureReportsUnknownMutationOutcome(t *testing.T
 		assert.Equal(federationauth.ScopeProviderWrite, scope)
 		assert.Equal(http.MethodPut, request.Method)
 		return nil, providerplane.ErrHubUnavailable
-	}))
+	}), t.Context())
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/v1/settings", nil)
 	proxy.ServeHTTP(recorder, request, routepolicy.ProviderRouteRule{
@@ -156,7 +157,7 @@ func TestHubPullCandidatesUseProviderQualifiedRepositoryFilter(t *testing.T) {
 	assert.Equal(7, candidates[0].Number)
 }
 
-func TestHubListFiltersForwardUnassignedAndPullAttributesAndLabel(t *testing.T) {
+func TestHubListFiltersForwardUnassignedAndPullAttributesAndLabelAndNumbers(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	assert := assert.New(t)
 	require := require.New(t)
@@ -166,6 +167,15 @@ func TestHubListFiltersForwardUnassignedAndPullAttributesAndLabel(t *testing.T) 
 	) (*http.Response, error) {
 		assert.Equal(federationauth.ScopeProviderRead, scope)
 		seen[request.URL.Path] = request.URL.Query().Get("unassigned") == "true"
+		assert.Equal("true", request.URL.Query().Get("not_involves_me"), request.URL.Path)
+		assert.Equal("true", request.URL.Query().Get("assigned"), request.URL.Path)
+		if request.URL.Path == "/api/v1/issues" {
+			assert.Equal("true", request.URL.Query().Get("not_referenced_by_pr"))
+		}
+		if request.URL.Path == "/api/v1/pulls" || request.URL.Path == "/api/v1/issues" {
+			assert.Equal("7,42", request.URL.Query().Get("numbers"))
+			assert.Equal("true", request.URL.Query().Get("semantic"), "semantic ranking runs on the hub")
+		}
 		if request.URL.Path == "/api/v1/pulls" {
 			assert.Equal("priority: high", request.URL.Query().Get("label"))
 			assert.Equal("failed_ci,draft", request.URL.Query().Get("attributes"))
@@ -182,16 +192,36 @@ func TestHubListFiltersForwardUnassignedAndPullAttributesAndLabel(t *testing.T) 
 		}, nil
 	})}
 
-	_, err := source.ListPulls(t.Context(), pullapi.ListQuery{Unassigned: true, Label: "priority: high", Attributes: "failed_ci,draft"})
+	_, err := source.ListPulls(t.Context(), pullapi.ListQuery{Numbers: []int64{7, 42}, Unassigned: true, NotInvolvesMe: true, Assigned: true, Text: "flaky", Semantic: true, Label: "priority: high", Attributes: "failed_ci,draft"})
 	require.NoError(err)
-	_, err = source.ListIssues(t.Context(), issueapi.ListQuery{Unassigned: true})
+	_, err = source.ListIssues(t.Context(), issueapi.ListQuery{Numbers: []int64{7, 42}, Unassigned: true, NotInvolvesMe: true, Assigned: true, NotReferencedByPR: true, Text: "flaky", Semantic: true})
 	require.NoError(err)
-	_, err = source.ListActivity(t.Context(), &itemapi.ListActivityInput{Unassigned: true})
+	_, err = source.ListActivity(t.Context(), &itemapi.ListActivityInput{Unassigned: true, NotInvolvesMe: true, Assigned: true})
 	require.NoError(err)
 
 	assert.Equal(map[string]bool{
 		"/api/v1/pulls": true, "/api/v1/issues": true, "/api/v1/activity": true,
 	}, seen)
+}
+
+func TestHubActivityForwardsSubjectCursor(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	source := &spokeapi.HubProviderSource{Client: providerPlaneClientFunc(func(
+		_ context.Context, scope federationauth.Scope, request *http.Request,
+	) (*http.Response, error) {
+		assert.Equal(t, federationauth.ScopeProviderRead, scope)
+		assert.Equal(t, "/api/v1/activity", request.URL.Path)
+		assert.Equal(t, "subject-page-2", request.URL.Query().Get("subject_before"))
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"application/json"}},
+			Body:       io.NopCloser(bytes.NewBufferString(`{"next_subject_cursor":"subject-page-3"}`)),
+			Request:    request,
+		}, nil
+	})}
+	response, err := source.ListActivity(t.Context(), &itemapi.ListActivityInput{SubjectBefore: "subject-page-2"})
+	require.NoError(t, err)
+	assert.Equal(t, "subject-page-3", response.NextSubjectCursor)
 }
 
 func TestHubUnassignedActivitySubjectFilterBatchesLargeSnapshots(t *testing.T) {
@@ -391,7 +421,7 @@ func TestProviderProxyReportsUnknownWriteOutcomeWhenResponseBufferingFails(t *te
 					StatusCode: http.StatusOK, Body: test.body,
 				}, nil
 			})
-			proxy := routepolicy.NewProviderProxy(client)
+			proxy := routepolicy.NewProviderProxy(client, t.Context())
 			proxy.ResponseBodyLimit = test.limit
 			recorder := httptest.NewRecorder()
 			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/v1/provider-write", nil)
@@ -404,6 +434,66 @@ func TestProviderProxyReportsUnknownWriteOutcomeWhenResponseBufferingFails(t *te
 			require.NoError(t, json.Unmarshal(recorder.Body.Bytes(), &problem))
 			assert.Equal(t, http.StatusBadGateway, recorder.Code)
 			assert.Equal(t, httpapi.CodeMutationOutcomeUnknown, problem.Code)
+		})
+	}
+}
+
+func TestHubOpenPullCandidateReadsOneNumberedPull(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	for _, empty := range []bool{false, true} {
+		t.Run(fmt.Sprintf("empty=%t", empty), func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			rows := []pullapi.MergeRequestResponse{}
+			if !empty {
+				rows = append(rows, pullapi.MergeRequestResponse{
+					Number: 42, State: db.MergeRequestStateOpen,
+					Title: "Known pull",
+					Repo: httpapi.RepoRefResponse{
+						Provider: "gitlab", PlatformHost: "gitlab.example.com",
+						RepoPath: "group/project", Owner: "group", Name: "project",
+					},
+					RepoOwner: "group", RepoName: "project", PlatformHost: "gitlab.example.com",
+				})
+				wrongNumber := rows[0]
+				wrongNumber.Number = 142
+				wrongRepo := rows[0]
+				wrongRepo.Title = "Other repository's pull"
+				wrongRepo.Repo.Name = "other-project"
+				wrongRepo.Repo.RepoPath = "group/other-project"
+				wrongRepo.RepoName = "other-project"
+				rows = append([]pullapi.MergeRequestResponse{wrongNumber, wrongRepo}, rows...)
+			}
+			encoded, err := json.Marshal(rows)
+			require.NoError(err)
+			source := &spokeapi.HubProviderSource{Client: providerPlaneClientFunc(func(
+				_ context.Context, scope federationauth.Scope, request *http.Request,
+			) (*http.Response, error) {
+				if !empty {
+					assert.Equal(federationauth.ScopeProviderRead, scope)
+					assert.Equal("/api/v1/pulls", request.URL.Path)
+					assert.Equal("gitlab|gitlab.example.com/group/project", request.URL.Query().Get("repo"))
+					assert.Equal("open", request.URL.Query().Get("state"))
+					assert.Equal("042", request.URL.Query().Get("q"))
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(bytes.NewReader(encoded)),
+					Request:    request,
+				}, nil
+			})}
+			candidate, err := source.GetOpenPullCandidate(t.Context(), workspace.Workspace{
+				Platform: "gitlab", PlatformHost: "gitlab.example.com", RepoOwner: "group", RepoName: "project",
+			}, 42)
+			require.NoError(err)
+			if empty {
+				assert.Nil(candidate)
+			} else {
+				require.NotNil(candidate)
+				assert.Equal(42, candidate.Number)
+				assert.Equal("Known pull", candidate.Title)
+			}
 		})
 	}
 }

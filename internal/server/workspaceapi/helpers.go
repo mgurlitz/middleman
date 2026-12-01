@@ -78,7 +78,7 @@ func repoProviderHost(repo db.Repo) string {
 }
 
 func (s *Handler) repoRefFromParts(
-	provider, host, owner, name string, repoKey platform.RepositoryKey,
+	provider, host, owner, name string, repoKey platform.RepositoryKey, private *bool,
 ) httpapi.RepoRefResponse {
 	provider = strings.TrimSpace(provider)
 	if provider == "" {
@@ -88,6 +88,7 @@ func (s *Handler) repoRefFromParts(
 		Provider: provider, PlatformHost: host,
 		Key:      repoKey,
 		RepoPath: owner + "/" + name, Owner: owner, Name: name,
+		Private: private,
 	}
 	if s.resolver != nil {
 		resp.Capabilities = s.resolver.Capabilities(platform.Kind(provider), host)
@@ -189,6 +190,7 @@ func toWorkspaceResponse(summary *db.WorkspaceSummary) workspaceResponse {
 		ErrorMessage:       summary.ErrorMessage,
 		CreatedAt:          summary.CreatedAt.UTC().Format(time.RFC3339),
 		ItemLastActivityAt: itemLastActivityAt,
+		ItemAuthor:         summary.ItemAuthor,
 		MRTitle:            summary.MRTitle,
 		MRState:            summary.MRState,
 		MRIsDraft:          summary.MRIsDraft,
@@ -244,5 +246,3 @@ func websocketDebugEnabled() bool {
 		return false
 	}
 }
-
-const runtimeSessionCleanupTimeout = 2 * time.Second

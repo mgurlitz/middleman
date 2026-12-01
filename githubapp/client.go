@@ -41,20 +41,33 @@ type Client struct {
 	httpClient *http.Client
 }
 
-func NewClient(host string) *Client {
-	return NewClientWithBase(APIBaseForHost(host))
+// Option configures a Client.
+type Option func(*Client)
+
+// WithTransport sends the client's requests through transport instead of
+// http.DefaultTransport.
+func WithTransport(transport http.RoundTripper) Option {
+	return func(c *Client) { c.httpClient.Transport = transport }
+}
+
+func NewClient(host string, options ...Option) *Client {
+	return NewClientWithBase(APIBaseForHost(host), options...)
 }
 
 // NewClientWithBase constructs a client against an explicit API base
 // URL. Tests point this at a local fake server.
-func NewClientWithBase(apiBase string) *Client {
-	return &Client{
+func NewClientWithBase(apiBase string, options ...Option) *Client {
+	client := &Client{
 		apiBase: strings.TrimRight(apiBase, "/"),
 		httpClient: &http.Client{
 			Timeout:       30 * time.Second,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
 	}
+	for _, option := range options {
+		option(client)
+	}
+	return client
 }
 
 // AppCredentials is the manifest conversion response: everything the
@@ -98,6 +111,7 @@ type Installation struct {
 // InstallationTokenRequest optionally narrows an installation token's access.
 // Nil fields retain the installation's repository or permission grants.
 type InstallationTokenRequest struct {
+	Repositories  []string          `json:"repositories,omitzero"`
 	RepositoryIDs []int64           `json:"repository_ids,omitzero"`
 	Permissions   map[string]string `json:"permissions,omitzero"`
 }
@@ -315,11 +329,11 @@ func (c *Client) do(
 		return err
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return fmt.Errorf("reading response body: %w", err)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		if err != nil {
+			return fmt.Errorf("reading response body: %w", err)
+		}
 		return &StatusError{
 			StatusCode: resp.StatusCode,
 			Header:     resp.Header.Clone(),
@@ -329,7 +343,7 @@ func (c *Client) do(
 	if out == nil {
 		return nil
 	}
-	if err := json.Unmarshal(data, out); err != nil {
+	if err := json.UnmarshalRead(resp.Body, out); err != nil {
 		return fmt.Errorf("decoding response: %w", err)
 	}
 	return nil

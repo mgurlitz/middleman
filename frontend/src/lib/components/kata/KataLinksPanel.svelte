@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, Chip, EmptyState, Spinner } from "@kenn-io/kit-ui";
+  import { Button, Chip, EmptyState, overlayScrollbars, Spinner } from "@kenn-io/kit-ui";
   import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
   import UnlinkIcon from "@lucide/svelte/icons/unlink";
   import { onDestroy, untrack } from "svelte";
@@ -31,9 +31,10 @@
     disabled?: boolean;
     apiClient?: GeneratedClient;
     selection?: { daemonID: string; issueUID: string } | undefined;
+    onselectionchange?: (selection: KataWorkspaceIdentity | null) => void;
   }
 
-  let { subject, active, disabled = false, apiClient = runtimeClient, selection }: Props = $props();
+  let { subject, active, disabled = false, apiClient = runtimeClient, selection, onselectionchange }: Props = $props();
 
   const navigate = getNavigate();
   const store = createKataLinksStore({
@@ -68,6 +69,10 @@
   const selectedWorkspaceIdentity = $derived<KataWorkspaceIdentity | null>(
     selected ? { daemonID: selected.daemon_id, issueUID: selected.issue_uid } : null,
   );
+  $effect(() => {
+    const identity = selectedWorkspaceIdentity;
+    untrack(() => onselectionchange?.(identity));
+  });
   const effectiveWorkspace = $derived(
     selectedWorkspaceIdentity
       ? resolveKataWorkspaceRef(selectedWorkspaceIdentity, selected?.workspace?.existing_workspace)
@@ -348,7 +353,7 @@
     />
   {:else}
     <div class="panel-grid">
-      <div class="link-list" aria-label="Linked Kata issue list">
+      <div class="link-list" aria-label="Linked Kata issue list" {@attach overlayScrollbars({ axis: "y" })}>
         {#each store.links() as link (`${link.daemon_id}:${link.issue_uid}`)}
           <div class={["link-row", { "link-row--selected": selected?.daemon_id === link.daemon_id && selected?.issue_uid === link.issue_uid }]}>
             <button
@@ -385,7 +390,7 @@
         {/each}
       </div>
 
-      <div class="detail-shell">
+      <div class="detail-shell" {@attach overlayScrollbars({ axis: "y" })}>
         {#if selected}
           <div class="detail-actions">
             <Button

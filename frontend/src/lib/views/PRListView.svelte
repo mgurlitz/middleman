@@ -3,11 +3,13 @@
 </script>
 
 <script lang="ts">
+  import { providerItemKey } from "../stores/provider-key.js";
+  import { getCommentNavigation } from "../stores/router.svelte.js";
   import type { Snippet } from "svelte";
   import { untrack } from "svelte";
   import { getNavigate, getSidebar, getStores } from "../context.js";
-  import { CollapsibleSidebar } from "@kenn-io/kit-ui";
   import PullList from "../components/sidebar/PullList.svelte";
+  import SidebarLayout from "../components/shared/SidebarLayout.svelte";
   import PullDetailPane from "../components/detail/PullDetailPane.svelte";
   import KataLinksPanel from "../components/kata/KataLinksPanel.svelte";
   import { repoIdentityMatches, pullDetailMatchesRef } from "../components/detail/detail-match.js";
@@ -48,7 +50,7 @@
     onSidebarResize?: (width: number) => void;
     onDetailTabChange?: (tab: DetailTab, options?: { replace?: boolean }) => void;
     onStackMemberNavigate?: StackMemberNavigate;
-    onOpenWorkspace?: ((workspaceId: string) => void) | undefined;
+    onOpenWorkspace?: ((workspaceId: string, hostKey?: string) => void) | undefined;
     onViewWorkspaces?: (() => void) | undefined;
     /** Phone-like routes render PR actions as one kit action grid. */
     phonePresentation?: boolean;
@@ -61,6 +63,10 @@
      * shell: the controls live in `frontend/`, next to the state they act on.
      */
     workspacePaneControls?: Snippet<[TabbedPanelLeaf]> | undefined;
+    /** Replaces the pull request list in the sidebar, for pages that list pull requests their own way. */
+    sidebarList?: Snippet | undefined;
+    /** Hint under "Select a PR" while nothing is selected. */
+    placeholderHint?: string;
   }
 
   let {
@@ -84,6 +90,8 @@
     phoneFilesLayout = false,
     inlineWorkspace = null,
     workspacePaneControls = undefined,
+    sidebarList = undefined,
+    placeholderHint = "j/k to navigate · 1/2 to switch views",
   }: Props = $props();
 
   const selectedRepositoryKey = $derived.by(() => {
@@ -95,6 +103,18 @@
   });
   const selectedPR = $derived(
     routeSelection ? { ...routeSelection, repositoryKey: selectedRepositoryKey } : null,
+  );
+  const visitKey = $derived(selectedPR ? providerItemKey({ ...selectedPR, platformHost: selectedPR.platformHost ?? "" }) : null);
+  $effect(() => {
+    if (visitKey === null) return;
+    untrack(() => {
+      const ref = selectedPR!;
+      detailStore.beginDetailVisit(ref.owner, ref.name, ref.number, ref);
+    });
+    return () => detailStore.endDetailVisit();
+  });
+  const commentNavigation = $derived(
+    selectedPR ? getCommentNavigation({ ...selectedPR, itemType: "pull" }) : null,
   );
   const paneLayoutStore = getPaneLayoutStore("prs");
   const paneLayout = $derived<PaneLayoutStore | null>(detailPresentation === "panes" ? paneLayoutStore : null);
@@ -258,7 +278,7 @@
 
 </script>
 
-<CollapsibleSidebar
+<SidebarLayout
   isCollapsed={isSidebarCollapsed}
   {hideSidebar}
   {sidebarWidth}
@@ -268,8 +288,12 @@
   onExpand={toggleSidebar}
   mainEmpty={selectedPR === null}
 >
-  {#snippet sidebar()}
-    <PullList getDetailTab={() => detailTab} showSelectedDiffSidebar={false} {sidebarWidth} />
+  {#snippet sidebar(width: number)}
+    {#if sidebarList}
+      {@render sidebarList()}
+    {:else}
+      <PullList getDetailTab={() => detailTab} showSelectedDiffSidebar={false} sidebarWidth={width} />
+    {/if}
   {/snippet}
 
   {#if selectedPR !== null}
@@ -300,6 +324,7 @@
         tablistLabel="Pull request detail panes"
         leafLabel="Pull request detail pane group"
         routeTabKey={detailTab}
+        routeNavigation={commentNavigation}
         onSelectTab={handlePaneSelect}
         onFocusPane={handlePaneFocus}
         paneLeafExtras={workspacePaneControls ? workspaceLeafExtras : undefined}
@@ -344,6 +369,7 @@
               hideStaleWhileLoading={hideStaleDetailWhileLoading}
               {workflowApprovalSync}
               onStackMemberNavigate={handleStackMemberNavigate}
+              onDetailTabChange={selectDetailTab}
               {onOpenWorkspace}
               {onViewWorkspaces}
               {inlineWorkspace}
@@ -362,10 +388,10 @@
   {:else}
     <div class="placeholder-content">
       <p class="placeholder-text">Select a PR</p>
-      <p class="placeholder-hint">j/k to navigate &middot; 1/2 to switch views</p>
+      <p class="placeholder-hint">{placeholderHint}</p>
     </div>
   {/if}
-</CollapsibleSidebar>
+</SidebarLayout>
 
 <!-- Only the leaf actually holding the workspace or one of its promoted sessions:
      the controls act on that workspace, so offering them from a leaf of unrelated

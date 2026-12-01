@@ -64,6 +64,38 @@ function mountSession(hostKey: string): void {
   noteSessionMounted({ hostKey, websocketPath: `/ws/${hostKey}`, status: "exited" });
 }
 
+// Records the URL of every socket a pane opens; none ever connects.
+const opened: string[] = [];
+class RecordingWebSocket extends EventTarget {
+  static readonly CONNECTING = 0;
+  static readonly OPEN = 1;
+  static readonly CLOSING = 2;
+  static readonly CLOSED = 3;
+  binaryType: BinaryType = "arraybuffer";
+  readyState = RecordingWebSocket.CONNECTING;
+  constructor(url: string) {
+    super();
+    opened.push(url);
+  }
+  close(): void {
+    this.readyState = RecordingWebSocket.CLOSED;
+  }
+  send(): void {}
+}
+
+// Shadows the prototype getter; deleting the own property restores it.
+function setDocumentHidden(hidden: boolean): void {
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => (hidden ? "hidden" : "visible"),
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
+function openedFor(path: string): string[] {
+  return opened.filter((url) => url.includes(path));
+}
+
 describe("SessionTerminalPool", () => {
   let container: HTMLElement;
   let slotA: HTMLElement;
@@ -99,6 +131,93 @@ describe("SessionTerminalPool", () => {
     if (slot !== null) setSessionSlotVisible(hostKey, slot, true);
     flushSync();
   }
+
+  it("opens a stopped shell's socket only once its pane shows", async () => {
+    opened.length = 0;
+    vi.stubGlobal("WebSocket", RecordingWebSocket);
+    try {
+      const running = sessionHostKey("ws-1", undefined, "running-shell", "2026-04-29T00:00:00Z");
+      noteSessionMounted({
+        hostKey: running,
+        websocketPath: "/ws/running-shell",
+        status: "running",
+        kind: "plain_shell",
+      });
+      noteSessionMounted({ hostKey: shell, websocketPath: "/ws/stopped-shell", status: "parked", kind: "plain_shell" });
+      noteSessionMounted({ hostKey: agent, websocketPath: "/ws/stopped-agent", status: "parked", kind: "agent" });
+      mountPool();
+
+      // A hidden running pane stays connected; a hidden stopped shell opens nothing.
+      await vi.waitFor(() => expect(opened.some((url) => url.includes("/ws/running-shell"))).toBe(true), WAIT);
+      expect(opened.some((url) => url.includes("/ws/stopped-shell"))).toBe(false);
+
+      showIn(shell, slotA);
+      showIn(agent, slotB);
+      await vi.waitFor(() => expect(opened.some((url) => url.includes("/ws/stopped-shell"))).toBe(true), WAIT);
+      expect(
+        opened.some((url) => url.includes("/ws/stopped-agent")),
+        "a stopped agent waits for the page view",
+      ).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("never claims a stopped shell from a background browser tab", async () => {
+    opened.length = 0;
+    vi.stubGlobal("WebSocket", RecordingWebSocket);
+    setDocumentHidden(true);
+    try {
+      const running = sessionHostKey("ws-1", undefined, "running-shell", "2026-04-29T00:00:00Z");
+      noteSessionMounted({
+        hostKey: running,
+        websocketPath: "/ws/running-shell",
+        status: "running",
+        kind: "plain_shell",
+      });
+      noteSessionMounted({ hostKey: shell, websocketPath: "/ws/stopped-shell", status: "parked", kind: "plain_shell" });
+      mountPool();
+      showIn(running, slotA);
+      showIn(shell, slotB);
+
+      // A shown pane in a hidden tab reconnects without the claim that starts a stopped shell.
+      await vi.waitFor(() => expect(openedFor("/ws/running-shell")).not.toEqual([]), WAIT);
+      expect(openedFor("/ws/running-shell").every((url) => url.includes("resize_active=0"))).toBe(true);
+      expect(openedFor("/ws/stopped-shell")).toEqual([]);
+
+      setDocumentHidden(false);
+      await vi.waitFor(() => expect(openedFor("/ws/stopped-shell")).not.toEqual([]), WAIT);
+      expect(openedFor("/ws/stopped-shell")[0]).toContain("resize_active=1");
+    } finally {
+      Reflect.deleteProperty(document, "visibilityState");
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("reconnects a shell stopped while hidden as soon as it shows again", async () => {
+    opened.length = 0;
+    vi.stubGlobal("WebSocket", RecordingWebSocket);
+    try {
+      noteSessionMounted({ hostKey: shell, websocketPath: "/ws/shell", status: "running", kind: "plain_shell" });
+      mountPool();
+      showIn(shell, slotA);
+      await vi.waitFor(() => expect(openedFor("/ws/shell")).toHaveLength(1), WAIT);
+
+      setSessionSlotVisible(shell, slotA, false);
+      noteSessionMounted({ hostKey: shell, websocketPath: "/ws/shell", status: "parked", kind: "plain_shell" });
+      flushSync();
+      await waitForReparent();
+      expect(openedFor("/ws/shell"), "a hidden stopped shell opens nothing").toHaveLength(1);
+
+      // Well inside the old pane's open timeout and backoff: only a fresh terminal connects this fast.
+      setSessionSlotVisible(shell, slotA, true);
+      flushSync();
+      await vi.waitFor(() => expect(openedFor("/ws/shell")).toHaveLength(2), 5_000);
+      expect(openedFor("/ws/shell")[1]).toContain("resize_active=1");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("moves one live terminal subtree between slots without recreating it", async () => {
     mountSession(agent);
@@ -246,7 +365,7 @@ describe("SessionTerminalPool", () => {
       await waitForReparent();
 
       const wrapper = wrapperFor(agent) as HTMLElement;
-      expect(wrapper.parentElement?.parentElement?.dataset.slot).toBe("destination");
+      expect(wrapper.closest<HTMLElement>("[data-slot]")?.dataset.slot).toBe("destination");
       await vi.waitFor(() => {
         expect(document.activeElement?.closest(".terminal-container")).not.toBeNull();
       }, WAIT);
@@ -398,6 +517,55 @@ describe("SessionTerminalPool", () => {
     input.remove();
   });
 
+  it("declines a soft focus request while an open combobox trigger holds focus during attachment", async () => {
+    mountSession(agent);
+    mountPool();
+    const combobox = document.createElement("button");
+    combobox.setAttribute("role", "combobox");
+    combobox.setAttribute("aria-haspopup", "listbox");
+    combobox.setAttribute("aria-expanded", "true");
+    document.body.append(combobox);
+    combobox.focus();
+
+    showIn(agent, slotA);
+    requestSessionFocus(agent, { soft: true });
+    await waitForReparent();
+    const wrapper = wrapperFor(agent) as HTMLElement;
+    await vi.waitFor(() => expect(wrapper.inert).toBe(false), WAIT);
+    await waitForReparent();
+
+    expect(document.activeElement).toBe(combobox);
+    expect(consumeSessionFocus(agent)).toBe(false);
+    combobox.remove();
+  });
+
+  it("declines a soft focus request when the same trigger expands before focus lands", async () => {
+    mountSession(agent);
+    mountPool();
+    showIn(agent, slotA);
+    await waitForReparent();
+    const wrapper = wrapperFor(agent) as HTMLElement;
+    await vi.waitFor(() => expect(wrapper.inert).toBe(false), WAIT);
+
+    const combobox = document.createElement("button");
+    combobox.setAttribute("role", "combobox");
+    combobox.setAttribute("aria-haspopup", "listbox");
+    combobox.setAttribute("aria-expanded", "false");
+    document.body.append(combobox);
+    combobox.focus();
+
+    // The effect decides while the combobox is collapsed, then schedules focus
+    // after tick(). Opening the popup on the same focused element before tick()
+    // resolves must still prevent focus theft.
+    requestSessionFocus(agent, { soft: true });
+    flushSync();
+    combobox.setAttribute("aria-expanded", "true");
+    await waitForReparent();
+
+    expect(document.activeElement).toBe(combobox);
+    combobox.remove();
+  });
+
   it("keeps two sessions live at once", async () => {
     mountSession(agent);
     mountSession(shell);
@@ -473,7 +641,7 @@ describe("SessionTerminalPool", () => {
       await waitForReparent();
 
       const wrapper = wrapperFor(agent) as HTMLElement;
-      expect(wrapper.parentElement?.parentElement?.dataset.slot).toBe("source");
+      expect(wrapper.closest<HTMLElement>("[data-slot]")?.dataset.slot).toBe("source");
 
       // Both in one update, exactly as a promotion does it: the source's cleanup
       // and the destination's registration land in the same flush.
@@ -484,7 +652,7 @@ describe("SessionTerminalPool", () => {
       await waitForReparent();
 
       expect(wrapperFor(agent)).toBe(wrapper);
-      expect(wrapper.parentElement?.parentElement?.dataset.slot).toBe("destination");
+      expect(wrapper.closest<HTMLElement>("[data-slot]")?.dataset.slot).toBe("destination");
       // A superseded slot clearing the key would leave the terminal parked and
       // inert with no way back.
       await vi.waitFor(() => expect(wrapper.inert).toBe(false), WAIT);

@@ -214,7 +214,8 @@ func TestNormalizeRepositoryMapsAzureProjectIdentity(t *testing.T) {
 	assert.Equal(t, "AcmeOrg/Payments/Service", repo.Ref.RepoPath)
 	assert.Equal(t, "{11111111-2222-4333-8444-555555555555}", repo.Ref.Key.String())
 	assert.Equal(t, "main", repo.DefaultBranch)
-	assert.True(t, repo.Private)
+	require.NotNil(t, repo.Private)
+	assert.True(t, *repo.Private)
 	assert.Equal(t, time.Date(2026, 5, 21, 10, 15, 0, 0, time.UTC), repo.UpdatedAt)
 }
 

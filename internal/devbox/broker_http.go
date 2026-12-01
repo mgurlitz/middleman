@@ -15,6 +15,7 @@ import (
 	controlclient "go.kenn.io/forge/internal/apiclient/devbox"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/tokenauth"
+	"go.kenn.io/forge/internal/tracing"
 )
 
 type peerUIDKey struct{}
@@ -60,7 +61,7 @@ func registerBrokerRoutes(api huma.API, broker *Broker) {
 		if !ok {
 			return nil, httpapi.NewProblem(http.StatusUnauthorized, httpapi.CodeUnauthorized, "Unix peer identity is unavailable", nil)
 		}
-		if err := broker.Erase(uid, input.Repository); err != nil {
+		if err := broker.Erase(ctx, uid, input.Repository); err != nil {
 			return nil, httpapi.Forbidden(err.Error(), nil)
 		}
 		return &struct{}{}, nil
@@ -114,7 +115,7 @@ func NewBrokerClient(socket string) *BrokerClient {
 			return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, "unix", socket)
 		},
 	}
-	return &BrokerClient{http: &http.Client{Transport: transport, Timeout: 45 * time.Second, CheckRedirect: refuseRedirect}}
+	return &BrokerClient{http: &http.Client{Transport: tracing.HTTPTransport(transport), Timeout: 45 * time.Second, CheckRedirect: refuseRedirect}}
 }
 
 func (client *BrokerClient) Close() { client.http.CloseIdleConnections() }

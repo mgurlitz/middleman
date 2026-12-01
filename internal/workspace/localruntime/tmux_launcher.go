@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -65,26 +67,7 @@ func (p tmuxEnvPolicy) paneEnvironmentWithExtra(
 ) tmuxPaneEnvironment {
 	env := p.environment(baseEnv, extraStripVars)
 	clientEnv := append(slices.Clone(env), "TERM=xterm-256color")
-	filtered := env[:0]
-	for _, value := range env {
-		key, _, found := strings.Cut(value, "=")
-		if found {
-			if _, replaced := extraEnv[key]; replaced {
-				continue
-			}
-		}
-		filtered = append(filtered, value)
-	}
-	env = filtered
-	keys := make([]string, 0, len(extraEnv))
-	for key := range extraEnv {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
-		env = append(env, key+"="+extraEnv[key])
-	}
-	pane := paneEnvironmentFromEnv(env, command)
+	pane := paneEnvironmentFromEnvWithPaneLocals(env, extraEnv, command, nil)
 	pane.clientEnv = clientEnv
 	return pane
 }
@@ -93,15 +76,20 @@ func paneEnvironmentFromEnv(
 	env []string,
 	command []string,
 ) tmuxPaneEnvironment {
-	return paneEnvironmentFromEnvWithPaneLocals(env, command, nil)
+	return paneEnvironmentFromEnvWithPaneLocals(env, nil, command, nil)
 }
 
 func paneEnvironmentFromEnvWithPaneLocals(
 	env []string,
+	extraEnv map[string]string,
 	command []string,
 	paneLocals []string,
 ) tmuxPaneEnvironment {
-	envWithTerm := append(slices.Clone(env), "TERM=xterm-256color")
+	// The xterm.js default replaces the daemon's TERM, and an agent's
+	// configured variables, TERM included, apply over it.
+	envWithTerm := procutil.MergeEnvironment(procutil.MergeEnvironment(
+		slices.Clone(env), map[string]string{"TERM": "xterm-256color"},
+	), extraEnv)
 	keys := tmuxEnvironmentKeys(envWithTerm)
 	parts := make([]string, 0, len(keys)+len(paneLocals)+4)
 	parts = append(parts, "exec", "env", "-i")
@@ -145,7 +133,7 @@ func tmuxEnvironmentKeys(env []string) []string {
 			continue
 		}
 		key := kv[:eq]
-		if !isShellIdentifier(key) {
+		if !procutil.IsShellIdentifier(key) {
 			continue
 		}
 		// Reserved handoff-internal names must never be sourced from
@@ -189,6 +177,7 @@ func (p tmuxEnvPolicy) environmentForOS(
 }
 
 type tmuxLauncher struct {
+	EnvironmentDir  string
 	TmuxCommand     []string
 	Session         string
 	CWD             string
@@ -245,16 +234,14 @@ func (l tmuxLauncher) prepare(ctx context.Context) (tmuxLaunchResult, error) {
 				ctx, "configure tmux SIXEL", err,
 			)
 		}
-		if err := l.run(ctx, l.clipboardCommand()); err != nil {
-			return tmuxLaunchResult{}, l.cleanupNewSessionAfterError(
-				ctx, "configure tmux clipboard", err,
-			)
-		}
 		if err := l.run(ctx, l.tmuxMouseCommand()); err != nil {
 			return tmuxLaunchResult{}, l.cleanupNewSessionAfterError(
 				ctx, "configure tmux mouse", err,
 			)
 		}
+	}
+	if err := l.run(ctx, l.clipboardCommand()); err != nil {
+		return tmuxLaunchResult{}, l.cleanupNewSessionAfterError(ctx, "configure tmux clipboard", err)
 	}
 	if l.Graphics && !l.ConfigureServer {
 		if err := l.run(ctx, l.passthroughCommand()); err != nil {
@@ -291,12 +278,12 @@ func (l tmuxLauncher) prepareExisting(ctx context.Context) (tmuxLaunchResult, er
 		if err := l.run(ctx, l.sixelCommand()); err != nil {
 			return tmuxLaunchResult{}, fmt.Errorf("configure tmux SIXEL: %w", err)
 		}
-		if err := l.run(ctx, l.clipboardCommand()); err != nil {
-			return tmuxLaunchResult{}, fmt.Errorf("configure tmux clipboard: %w", err)
-		}
 		if err := l.run(ctx, l.tmuxMouseCommand()); err != nil {
 			return tmuxLaunchResult{}, fmt.Errorf("configure tmux mouse: %w", err)
 		}
+	}
+	if err := l.run(ctx, l.clipboardCommand()); err != nil {
+		return tmuxLaunchResult{}, fmt.Errorf("configure tmux clipboard: %w", err)
 	}
 	if l.Graphics && !l.ConfigureServer {
 		if err := l.run(ctx, l.passthroughCommand()); err != nil {
@@ -433,7 +420,7 @@ func (e tmuxCommandError) Unwrap() error {
 }
 
 func (l tmuxLauncher) newSessionPaneCommand() (string, func(), error) {
-	return paneHandoffCommand(l.Pane)
+	return paneHandoffCommand(l.EnvironmentDir, l.Pane)
 }
 
 // NewTmuxPaneHandoff builds the pane shell-command that delivers env to
@@ -444,22 +431,31 @@ func (l tmuxLauncher) newSessionPaneCommand() (string, func(), error) {
 // detection and tmux's terminal capabilities. The returned cleanup
 // removes the handoff files; call it when the pane was never started.
 func NewTmuxPaneHandoff(
-	env []string, command []string,
+	dir string, env []string, command []string,
 ) (string, func(), error) {
-	return paneHandoffCommand(paneEnvironmentFromEnvWithPaneLocals(
-		env, command, []string{"TERM", "TMUX", "TMUX_PANE"},
+	return paneHandoffCommand(dir, paneEnvironmentFromEnvWithPaneLocals(
+		env, nil, command, []string{"TERM", "TMUX", "TMUX_PANE"},
 	))
 }
 
-func paneHandoffCommand(pane tmuxPaneEnvironment) (string, func(), error) {
-	path, err := writeTmuxPaneEnvironment(pane.commandEnv, pane.keys)
+func paneHandoffCommand(dir string, pane tmuxPaneEnvironment) (string, func(), error) {
+	if dir == "" {
+		dir = os.Getenv("KENN_FORGE_TMUX_ENV_DIR")
+	}
+	if dir == "" {
+		dir = filepath.Join(config.DefaultDataDir(), "tmux-env")
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", nil, fmt.Errorf("create tmux handoff directory: %w", err)
+	}
+	path, err := writeTmuxPaneEnvironment(dir, pane.commandEnv, pane.keys)
 	if err != nil {
 		return "", nil, fmt.Errorf("write tmux pane environment: %w", err)
 	}
 	// tmux parses shell-command with its default shell, which may not be
 	// POSIX-compatible. Keep the POSIX handoff in a script run by /bin/sh.
 	scriptPath, err := writeTmuxPaneScript(
-		path, pane.paneCommand, pane.paneLocalKeys,
+		dir, path, pane.paneCommand, pane.paneLocalKeys,
 	)
 	if err != nil {
 		_ = os.Remove(path)
@@ -473,9 +469,9 @@ func paneHandoffCommand(pane tmuxPaneEnvironment) (string, func(), error) {
 }
 
 func writeTmuxPaneScript(
-	envPath string, paneCommand string, paneLocals []string,
+	dir string, envPath string, paneCommand string, paneLocals []string,
 ) (string, error) {
-	file, err := safefileio.CreatePrivateTemp(tmuxPaneEnvironmentTempDir(), "kenn-forge-tmux-pane-*")
+	file, err := safefileio.CreatePrivateTemp(dir, "kenn-forge-tmux-pane-*")
 	if err != nil {
 		return "", err
 	}
@@ -519,7 +515,7 @@ func writeTmuxPaneScript(
 	return path, nil
 }
 
-func writeTmuxPaneEnvironment(env []string, keys []string) (string, error) {
+func writeTmuxPaneEnvironment(dir string, env []string, keys []string) (string, error) {
 	values := make(map[string]string, len(env))
 	for _, kv := range env {
 		eq := strings.IndexByte(kv, '=')
@@ -531,7 +527,7 @@ func writeTmuxPaneEnvironment(env []string, keys []string) (string, error) {
 
 	var content strings.Builder
 	for _, key := range keys {
-		if !isShellIdentifier(key) {
+		if !procutil.IsShellIdentifier(key) {
 			continue
 		}
 		content.WriteString("export ")
@@ -544,7 +540,7 @@ func writeTmuxPaneEnvironment(env []string, keys []string) (string, error) {
 	// This short-lived handoff keeps preserved values out of tmux argv. The
 	// file is 0600 and cleaned on tmux launch failure and pane shell exit, but
 	// it is not intended to be a same-user sandbox boundary.
-	file, err := safefileio.CreatePrivateTemp(tmuxPaneEnvironmentTempDir(), "kenn-forge-tmux-env-*")
+	file, err := safefileio.CreatePrivateTemp(dir, "kenn-forge-tmux-env-*")
 	if err != nil {
 		return "", err
 	}
@@ -559,10 +555,6 @@ func writeTmuxPaneEnvironment(env []string, keys []string) (string, error) {
 		return "", err
 	}
 	return path, nil
-}
-
-func tmuxPaneEnvironmentTempDir() string {
-	return os.Getenv("KENN_FORGE_TMUX_ENV_DIR")
 }
 
 func (l tmuxLauncher) hasSessionCommand() []string {
@@ -642,7 +634,36 @@ func (l tmuxLauncher) sixelCommand() []string {
 
 // Applications need "on": tmux's default "external" drops their OSC 52 writes.
 func (l tmuxLauncher) clipboardCommand() []string {
-	return append(slices.Clone(l.TmuxCommand), "set-option", "-s", "set-clipboard", "on")
+	return append(slices.Clone(l.TmuxCommand), TmuxClipboardArgs(l.TmuxCommand, l.ConfigureServer)...)
+}
+
+// TmuxClipboardArgs repairs stock drag bindings for Forge-owned sessions.
+// Shared servers keep their clipboard setting and customized bindings.
+func TmuxClipboardArgs(command []string, configureServer bool) []string {
+	if len(command) == 0 {
+		command = config.DefaultTmuxCommand()
+	}
+	client := shellquote.Join(command...) + " -S #{q:socket_path}"
+	args := []string{}
+	if configureServer {
+		args = append(args, "set-option", "-s", "set-clipboard", "on", ";")
+	}
+	for _, table := range []string{"copy-mode", "copy-mode-vi"} {
+		// Native copy output can be discarded while tmux redraws the pane.
+		// load-buffer -w writes directly to the client that made the selection.
+		// copy-pipe owns the selection buffer on older tmux versions; pipe leaks it.
+		// Remove the temporary delivery buffer to preserve normal paste history.
+		pipe := client + ` load-buffer -w -t #{q:client_name} -b "forge-clipboard-$$" -; ` +
+			`if [ -n #{q:copy-command} ]; then ` + client + ` save-buffer -b "forge-clipboard-$$" - | /bin/sh -c #{q:copy-command}; fi; ` +
+			client + ` delete-buffer -b "forge-clipboard-$$"`
+		native := "send-keys -X copy-pipe-and-cancel"
+		binding := "bind-key -T " + table + " MouseDragEnd1Pane "
+		stock := `[ "$(` + client + ` list-keys -T ` + table + ` MouseDragEnd1Pane)" = ` + shellquote.Join(binding+native) + ` ]`
+		reliable := "send-keys -X copy-pipe-and-cancel " + strconv.Quote(pipe)
+		guarded := binding + "if-shell -F " + strconv.Quote("#{&&:#{@forge_owner},#{!=:#{set-clipboard},off}}") + " " + strconv.Quote(reliable) + " " + strconv.Quote(native)
+		args = append(args, "if-shell", stock, guarded, ";")
+	}
+	return args[:len(args)-1]
 }
 
 func (l tmuxLauncher) tmuxMouseCommand() []string {
@@ -696,31 +717,6 @@ func tmuxSessionEnvironment(env []string, extraStrip []string) []string {
 		}
 	}
 	return out
-}
-
-// IsShellIdentifier reports whether value is a valid POSIX shell variable
-// name, the requirement for env keys passed to command sessions.
-func IsShellIdentifier(value string) bool {
-	return isShellIdentifier(value)
-}
-
-func isShellIdentifier(value string) bool {
-	if value == "" {
-		return false
-	}
-	for i, r := range value {
-		switch {
-		case r >= 'a' && r <= 'z',
-			r >= 'A' && r <= 'Z',
-			r == '_':
-			continue
-		case i > 0 && r >= '0' && r <= '9':
-			continue
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 func shouldAllowTmuxSessionVar(key string) bool {

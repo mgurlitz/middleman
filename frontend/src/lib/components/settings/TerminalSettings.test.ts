@@ -130,8 +130,6 @@ describe("TerminalSettings", () => {
     });
 
     const retentionInput = screen.getByLabelText(/^Retained terminal sessions/) as HTMLInputElement;
-    expect(retentionInput.min).toBe("0");
-    expect(retentionInput.max).toBe("100");
     await fireEvent.input(retentionInput, {
       target: { value: String(retainedSessions) },
     });
@@ -777,6 +775,31 @@ describe("TerminalSettings", () => {
 
     expect((filter as HTMLInputElement).value).toBe("");
     expect(screen.getByRole("dialog", { name: "Choose monospace font" })).toBeTruthy();
+  });
+
+  it("explains when the browser shares no installed fonts", async () => {
+    const queryLocalFonts = vi.fn().mockResolvedValue([]);
+    vi.stubGlobal("queryLocalFonts", queryLocalFonts);
+
+    render(TerminalSettings, {
+      props: {
+        terminal: { ...mockTerminalStore.defaultTerminal },
+        onUpdate: vi.fn(),
+      },
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Choose" }));
+
+    expect(await screen.findByText(/did not share any installed fonts/)).toBeTruthy();
+    expect(screen.queryByText(/No local monospace fonts were found/)).toBeNull();
+
+    queryLocalFonts.mockResolvedValue([
+      { family: "Example Mono", fullName: "Example Mono", postscriptName: "ExampleMono", style: "Regular" },
+    ]);
+    await fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+
+    expect(await screen.findByRole("button", { name: /Example Mono/ })).toBeTruthy();
+    expect(queryLocalFonts).toHaveBeenCalledTimes(2);
   });
 
   it("persists a font selected from the chooser", async () => {

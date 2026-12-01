@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { startIsolatedE2EServer, startIsolatedE2EServerWithOptions } from "./support/e2eServer";
+import { startIsolatedE2EServer } from "./support/e2eServer";
 
 // Notifications no longer have a dedicated inbox; they are merged into
 // the Activity feed as rows labelled by their reason, with a
@@ -24,9 +24,9 @@ test.describe("notifications in the activity feed", () => {
 
       // The Notifications filter removes them while the underlying
       // PR/issue activity rows remain.
-      await page.locator(".activity-filters__trigger").click();
-      await page.locator(".activity-filters__panel").waitFor({ state: "visible" });
-      await page.locator(".activity-filters__item", { hasText: "Notifications" }).click();
+      await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
+      await page.locator(".kit-filter-dropdown__panel").waitFor({ state: "visible" });
+      await page.locator(".kit-filter-dropdown__item", { hasText: "Notifications" }).click();
 
       await expect(reviewRow).toHaveCount(0);
       await expect(mentionRow).toHaveCount(0);

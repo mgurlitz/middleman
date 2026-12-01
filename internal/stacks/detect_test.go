@@ -1,6 +1,9 @@
 package stacks
 
 import (
+	"context"
+	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -364,13 +367,70 @@ func TestRunDetectionWithNativeStacksClaimsMembersBeforeInference(t *testing.T) 
 	require.NoError(err)
 	require.NotNil(nativeStack)
 	assert.Equal(102, nativeStack.BaseNumber)
+	assert.True(nativeStack.Native)
 	assert.Equal([]int{102, 101}, stackNumbersFromMembers(nativeMembers))
-	_, inferredMembers, err := database.GetStackForPRByRepoID(ctx, repoID, 200)
+	inferredStack, inferredMembers, err := database.GetStackForPRByRepoID(ctx, repoID, 200)
 	require.NoError(err)
+	require.NotNil(inferredStack)
+	assert.False(inferredStack.Native)
 	assert.Equal([]int{200, 201}, stackNumbersFromMembers(inferredMembers))
 	stack, _, err := database.GetStackForPRByRepoID(ctx, repoID, 100)
 	require.NoError(err)
 	assert.Nil(stack)
+}
+
+func TestRunDetectionClearsNativeWhenBranchInferenceReclaimsStack(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	database := openTestDB(t)
+	ctx := t.Context()
+	repoID, err := reposeed.Seed(ctx, database, realdb.GitHubRepoIdentity("", "org", "repo"))
+	require.NoError(err)
+	require.NoError(database.UpdateRepoProviderObservation(ctx, repoID, realdb.RepoProviderMetadata{
+		CloneURL: testRepoCloneURL, DefaultBranch: "main",
+	}, nil, nil))
+	now := time.Now().UTC()
+	for i, pr := range []struct {
+		number     int
+		head, base string
+	}{
+		{100, "feature/a", "main"},
+		{101, "feature/b", "feature/a"},
+	} {
+		_, err := database.UpsertMergeRequest(ctx, &realdb.MergeRequest{
+			RepoID: repoID, PlatformID: int64(i + 1), Number: pr.number,
+			Title: "PR " + pr.head, Author: "a", State: prOpen,
+			HeadBranch: pr.head, BaseBranch: pr.base,
+			HeadRepoCloneURL: testRepoCloneURL,
+			CreatedAt:        now, UpdatedAt: now, LastActivityAt: now,
+		})
+		require.NoError(err)
+	}
+	require.NoError(database.ReplaceGitHubNativeStack(ctx, realdb.GitHubNativeStack{
+		RepoID: repoID, GitHubID: 9001, Number: 42, Size: 2,
+		BaseRef: "main", IsOpen: true, GitHubCreatedAt: now,
+		ContentFingerprint: "native", LastObservedAt: now,
+		Members: []realdb.GitHubNativeStackMember{
+			{Position: 1, PullRequestNumber: 100, State: "open", HeadRef: "feature/a", HeadSHA: "aaa"},
+			{Position: 2, PullRequestNumber: 101, State: "open", HeadRef: "feature/b", HeadSHA: "bbb"},
+		},
+	}))
+	require.NoError(RunDetectionWithNativeStacks(ctx, database, repoID, []int{42}))
+	nativeStack, _, err := database.GetStackForPRByRepoID(ctx, repoID, 101)
+	require.NoError(err)
+	require.NotNil(nativeStack)
+	require.True(nativeStack.Native)
+
+	// Without confirmation, branch inference projects the same chain onto
+	// the same stack row, which must no longer claim native merge semantics.
+	require.NoError(RunDetection(ctx, database, repoID))
+
+	inferredStack, members, err := database.GetStackForPRByRepoID(ctx, repoID, 101)
+	require.NoError(err)
+	require.NotNil(inferredStack)
+	assert.Equal(nativeStack.ID, inferredStack.ID)
+	assert.False(inferredStack.Native)
+	assert.Equal([]int{100, 101}, stackNumbersFromMembers(members))
 }
 
 func TestRunDetectionWithNativeStacksKeepsStackWithClosedMember(t *testing.T) {
@@ -659,4 +719,220 @@ func TestRunDetection_FullyMergedStackDeleted(t *testing.T) {
 	stack2, _, err := d.GetStackForPR(ctx, "github", "github.com", "org", "repo", 100)
 	require.NoError(err)
 	assert.Nil(stack2, "fully merged stack should be deleted")
+}
+
+func TestLoadDetectionPRsMatchesFullHistory(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name string
+		prs  []realdb.MergeRequest
+		want [][]int
+	}{
+		{name: "merged parent", prs: []realdb.MergeRequest{
+			makePR(1, 1, "a", "main", prMerged), makePR(2, 2, "b", "a", prOpen),
+		}, want: [][]int{{1, 2}}},
+		{name: "reused head with another base", prs: []realdb.MergeRequest{
+			makePR(1, 1, "a", "older", prMerged), makePR(2, 2, "a", "main", prMerged), makePR(3, 3, "b", "a", prOpen),
+		}, want: [][]int{{1, 3}}},
+		{name: "fork child", prs: []realdb.MergeRequest{
+			makePR(1, 1, "a", "main", prMerged), makePRWithHeadRepo(2, 2, "b", "a", "https://github.com/fork/widget.git", prOpen),
+		}, want: [][]int{{1, 2}}},
+		{name: "develop to main", prs: []realdb.MergeRequest{
+			makePR(1, 1, "develop", "main", prOpen), makePR(2, 2, "a", "develop", prMerged), makePR(3, 3, "b", "a", prOpen),
+		}, want: [][]int{{1, 2, 3}}},
+		{name: "merged tail", prs: []realdb.MergeRequest{
+			makePR(1, 1, "a", "main", prOpen), makePR(2, 2, "b", "a", prMerged), makePR(3, 3, "c", "b", prMerged),
+		}, want: [][]int{{1, 2, 3}}},
+		{name: "merged tail with mixed-case scheme and host", prs: []realdb.MergeRequest{
+			makePR(1, 1, "a", "main", prOpen),
+			makePRWithHeadRepo(2, 2, "b", "a", "HTTPS://GitHub.com/acme/widget.git", prMerged),
+		}, want: [][]int{{1, 2}}},
+		{name: "lower merged sibling hides open descendant", prs: []realdb.MergeRequest{
+			makePR(1, 1, "a", "main", prMerged), makePR(2, 2, "b", "a", prMerged),
+			makePR(3, 3, "c", "a", prMerged), makePR(4, 4, "d", "c", prOpen),
+		}},
+		{name: "child loses reused head group", prs: []realdb.MergeRequest{
+			makePR(1, 1, "b", "other", prMerged), makePR(2, 2, "a", "main", prOpen),
+			makePR(3, 3, "b", "a", prMerged), makePR(4, 4, "c", "a", prMerged),
+		}, want: [][]int{{2, 4}}},
+		{name: "rejected head group reached later as a parent", prs: []realdb.MergeRequest{
+			makePR(1, 1, "staging", "main", prOpen), makePR(2, 2, "dev", "archive", prMerged),
+			makePR(3, 3, "dev", "staging", prMerged), makePR(4, 4, "y", "dev", prMerged),
+			makePR(6, 6, "z", "y", prOpen), makePR(7, 7, "archive", "main", prMerged),
+		}, want: [][]int{{7, 2, 4, 6}}},
+		{name: "clone spellings", prs: []realdb.MergeRequest{
+			makePRWithHeadRepo(1, 1, "a", "main", "https://github.com/acme/widget/", prMerged),
+			makePRWithHeadRepo(2, 2, "b", "a", "https://github.com/acme/widget.git/", prOpen),
+			makePR(3, 3, "c", "b", prMerged),
+		}, want: [][]int{{1, 2, 3}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := openTestDB(t)
+			ctx := t.Context()
+			repoID, err := reposeed.Seed(ctx, d, realdb.GitHubRepoIdentity("", "org", "repo"))
+			require.NoError(t, err)
+			for _, pr := range tc.prs {
+				pr.RepoID, pr.PlatformID = repoID, pr.ID
+				_, err := d.UpsertMergeRequest(ctx, &pr)
+				require.NoError(t, err)
+			}
+			full, err := d.ListMergeRequests(ctx, realdb.ListMergeRequestsOpts{RepoID: repoID, State: "all"})
+			require.NoError(t, err)
+			full = slices.DeleteFunc(full, func(pr realdb.MergeRequest) bool { return pr.State != prOpen && pr.State != prMerged })
+			loaded, err := loadDetectionPRs(ctx, d, repoID, testRepoCloneURL, nil)
+			require.NoError(t, err)
+			var chains [2][][]int
+			for i, rows := range [][]realdb.MergeRequest{full, loaded} {
+				for _, chain := range DetectChains(rows, testRepoCloneURL) {
+					if hasOpenMember(chain) {
+						chains[i] = append(chains[i], stackNumbers(chain))
+					}
+				}
+			}
+			assert.Equal(t, tc.want, chains[0])
+			assert.ElementsMatch(t, chains[0], chains[1])
+		})
+	}
+}
+
+func TestLoadDetectionPRsIgnoresUnlinkedHistory(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name       string
+		seeds      []realdb.MergeRequest
+		history    []realdb.MergeRequest
+		want       []int
+		checkAfter []int
+	}{
+		{name: "unlinked branches", seeds: []realdb.MergeRequest{
+			makePR(1, 1, "feature/a", "main", prOpen),
+			makePR(2, 2, "feature/b", "feature/a", prOpen),
+			makePR(3, 3, "develop", "main", prOpen),
+		}, history: func() []realdb.MergeRequest {
+			var prs []realdb.MergeRequest
+			for number := 10; number < 310; number++ {
+				prs = append(prs,
+					makePRWithHeadRepo(int64(number*3), number*3, "main", "main", fmt.Sprintf("https://github.com/fork-%d/widget.git", number), prMerged),
+					makePR(int64(number*3+1), number*3+1, fmt.Sprintf("old/%d", number), "main", prMerged),
+					makePR(int64(number*3+2), number*3+2, fmt.Sprintf("release/%d", number), "develop", prMerged))
+			}
+			return prs
+		}(), want: []int{1, 2, 3, 32}, checkAfter: []int{9, 900}},
+		{name: "losing head ancestry", seeds: []realdb.MergeRequest{
+			makePR(1, 1, "a", "main", prMerged),
+			makePR(2, 2, "a", "archive/0", prMerged),
+			makePR(3, 3, "b", "a", prOpen),
+		}, history: func() []realdb.MergeRequest {
+			var prs []realdb.MergeRequest
+			for i := range 100 {
+				prs = append(prs, makePR(int64(i+10), i+10, fmt.Sprintf("archive/%d", i), fmt.Sprintf("archive/%d", i+1), prMerged))
+			}
+			return prs
+		}(), want: []int{1, 2, 3}, checkAfter: []int{100}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := openTestDB(t)
+			ctx := t.Context()
+			repoID, err := reposeed.Seed(ctx, d, realdb.GitHubRepoIdentity("", "org", "repo"))
+			require.NoError(t, err)
+			for i, pr := range append(tc.seeds, tc.history...) {
+				pr.RepoID, pr.PlatformID = repoID, pr.ID
+				_, err := d.UpsertMergeRequest(ctx, &pr)
+				require.NoError(t, err)
+				if slices.Contains(tc.checkAfter, i-len(tc.seeds)+1) {
+					loaded, err := loadDetectionPRs(ctx, d, repoID, testRepoCloneURL, nil)
+					require.NoError(t, err)
+					assert.ElementsMatch(t, tc.want, stackNumbers(loaded))
+				}
+			}
+		})
+	}
+}
+
+type countingDetectionPRReader struct {
+	*realdb.DB
+	headQueries map[string]int
+	queries     int
+}
+
+func (d *countingDetectionPRReader) ListOpenPRsForStackDetection(ctx context.Context, repoID int64) ([]realdb.MergeRequest, error) {
+	d.queries++
+	return d.DB.ListOpenPRsForStackDetection(ctx, repoID)
+}
+
+func (d *countingDetectionPRReader) ListPRsForStackDetectionByHeads(ctx context.Context, repoID int64, cloneURLs, branches []string) ([]realdb.MergeRequest, error) {
+	d.queries++
+	for _, branch := range branches {
+		d.headQueries[branch]++
+	}
+	return d.DB.ListPRsForStackDetectionByHeads(ctx, repoID, cloneURLs, branches)
+}
+
+func (d *countingDetectionPRReader) ListMergedPRsForStackDetectionByBase(ctx context.Context, repoID int64, base string, afterNumber int) ([]realdb.MergeRequest, error) {
+	d.queries++
+	return d.DB.ListMergedPRsForStackDetectionByBase(ctx, repoID, base, afterNumber)
+}
+
+func TestLoadDetectionPRsFetchesHeadGroupsOnce(t *testing.T) {
+	t.Parallel()
+	const children = 700
+	reused := []realdb.MergeRequest{
+		makePR(1, 1, "staging", "main", prOpen),
+		makePR(2, 2, "dev", "other", prMerged),
+	}
+	for number := 3; number < children+3; number++ {
+		reused = append(reused, makePR(int64(number), number, "dev", "staging", prMerged))
+	}
+	rejectedAncestry := []realdb.MergeRequest{
+		makePR(1, 1, "staging", "main", prOpen),
+		makePR(2, 2, "dev", "archive/0", prMerged),
+		makePR(3, 3, "dev", "staging", prMerged),
+	}
+	for i := range 100 {
+		rejectedAncestry = append(rejectedAncestry, makePR(int64(i+10), i+10, fmt.Sprintf("archive/%d", i), fmt.Sprintf("archive/%d", i+1), prMerged))
+	}
+	parentLoaded := []realdb.MergeRequest{
+		makePR(1, 1, "a", "main", prOpen),
+		makePR(children+2, children+2, "c", "b", prOpen),
+	}
+	for number := 2; number < children+2; number++ {
+		parentLoaded = append(parentLoaded, makePR(int64(number), number, "b", "a", prMerged))
+	}
+	for _, tc := range []struct {
+		name       string
+		prs        []realdb.MergeRequest
+		head       string
+		maxQueries int
+	}{
+		{"reused head", reused, "dev", children + 6},
+		{"winner loaded as a parent", parentLoaded, "b", 10},
+		{"rejected group ancestry", rejectedAncestry, "dev", 10},
+		{"child chain", []realdb.MergeRequest{
+			makePR(1, 1, "a", "main", prOpen),
+			makePR(2, 2, "b", "a", prMerged),
+			makePR(3, 3, "c", "b", prMerged),
+		}, "b", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := openTestDB(t)
+			ctx := t.Context()
+			repoID, err := reposeed.Seed(ctx, d, realdb.GitHubRepoIdentity("", "org", "repo"))
+			require.NoError(t, err)
+			for _, pr := range tc.prs {
+				pr.RepoID, pr.PlatformID = repoID, pr.ID
+				_, err := d.UpsertMergeRequest(ctx, &pr)
+				require.NoError(t, err)
+			}
+			reader := &countingDetectionPRReader{DB: d, headQueries: make(map[string]int)}
+			_, err = loadDetectionPRs(ctx, reader, repoID, testRepoCloneURL, nil)
+			require.NoError(t, err)
+			assert.Equal(t, 1, reader.headQueries[tc.head])
+			if tc.maxQueries > 0 {
+				assert.LessOrEqual(t, reader.queries, tc.maxQueries, "only losing children may cost one probe each")
+			}
+		})
+	}
 }

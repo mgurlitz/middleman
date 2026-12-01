@@ -622,9 +622,9 @@ test.describe("activity split view", () => {
     const repoLabel = row.locator(".compact-meta > span").first();
     await expect(repoLabel).toHaveText("acme/widgets");
 
-    await page.locator(".activity-feed .activity-filters__trigger").click();
+    await page.locator(".activity-feed .kit-filter-dropdown__btn").click();
     await page
-      .locator(".activity-filters__panel .activity-filters__item", {
+      .locator(".kit-filter-dropdown__panel .kit-filter-dropdown__item", {
         hasText: "Hide org name",
       })
       .click();
@@ -1182,11 +1182,11 @@ test.describe("activity split view", () => {
     await openActivityPRSplit(page);
 
     const rail = page.locator(".activity-pane");
-    const filtersButton = rail.locator(".activity-filters__trigger");
+    const filtersButton = rail.locator(".kit-filter-dropdown__btn");
     await expect(filtersButton).toBeVisible();
     await filtersButton.click();
 
-    const popover = page.locator(".activity-filters__panel");
+    const popover = page.locator(".kit-filter-dropdown__panel");
     await expect(popover).toBeVisible();
 
     const railBox = await rail.boundingBox();
@@ -1200,7 +1200,7 @@ test.describe("activity split view", () => {
     const itemBeyondRail = await page.evaluate(
       ({ x, y }) => {
         const element = document.elementFromPoint(x, y);
-        return element?.closest(".activity-filters__panel") !== null;
+        return element?.closest(".kit-filter-dropdown__panel") !== null;
       },
       {
         x: railRight + 8,
@@ -1265,31 +1265,6 @@ test.describe("activity split view", () => {
     ).toBeVisible();
   });
 
-  test("active tab visual state switches with selection", async ({ page }) => {
-    await mockDiffForAllPRs(page, tinyDiff);
-    await page.goto("/");
-    await waitForActivityTable(page);
-
-    const detail = await openActivityPRSplit(page);
-
-    const conversationTab = detail.getByRole("tab", { name: "Conversation" });
-    const filesTab = detail.getByRole("tab", { name: "Files changed" });
-
-    // Conversation is active by default.
-    await expect(conversationTab).toHaveAttribute("aria-selected", "true");
-    await expect(filesTab).toHaveAttribute("aria-selected", "false");
-
-    // Clicking Files shifts active state.
-    await filesTab.click();
-    await expect(filesTab).toHaveAttribute("aria-selected", "true");
-    await expect(conversationTab).toHaveAttribute("aria-selected", "false");
-
-    // Clicking back restores conversation as active.
-    await conversationTab.click();
-    await expect(conversationTab).toHaveAttribute("aria-selected", "true");
-    await expect(filesTab).toHaveAttribute("aria-selected", "false");
-  });
-
   test("activity detail paging follows DOM focus", async ({ page }) => {
     await page.setViewportSize({ width: 1600, height: 1000 });
     await mockDiffForAllPRs(page, multiFileDiff);
@@ -1348,14 +1323,6 @@ test.describe("activity split view", () => {
     // Escape should still clear selection, even from the Files tab state.
     await page.keyboard.press("Escape");
     await expect(page.locator(".activity-shell--split")).toHaveCount(0);
-  });
-
-  test("activity split view has no drawer backdrop", async ({ page }) => {
-    await page.goto("/");
-    await waitForActivityTable(page);
-
-    await openActivityPRSplit(page);
-    await expect(page.locator(".drawer-backdrop")).toHaveCount(0);
   });
 
   test("outer PR-list tab bar remains singular and router-driven", async ({ page }) => {

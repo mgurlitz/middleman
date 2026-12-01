@@ -1,0 +1,409 @@
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import { GeneratedProblemResponse } from "../../api/runtime.js";
+import type { Issue, PullRequest } from "../../api/types.js";
+import { createMockApiFetch, mockIssueFixture, mockPullFixture } from "../../../test/mockApiFetch.js";
+import { makeGeneratedClient } from "../../testing/generated-client.js";
+import type { ListItemTarget } from "../../stores/item-actions.js";
+import ItemActionsMenu from "./ItemActionsMenuTestHarness.svelte";
+import { createSettingsStore } from "../../stores/settings.svelte.js";
+import {
+  recordWorkspaceCreated,
+  resetWorkspaceCreatePendingForTest,
+} from "../../stores/workspace-create-pending.svelte.js";
+
+const pullOnGitHub = mockPullFixture(42) as unknown as PullRequest;
+pullOnGitHub.repo.capabilities = { ...pullOnGitHub.repo.capabilities, merge_credential_rules: true };
+const pullOnMirror = mockPullFixture(84) as unknown as PullRequest;
+const issue = mockIssueFixture(7) as unknown as Issue;
+
+const mixed: ListItemTarget[] = [
+  { kind: "pull", item: pullOnGitHub },
+  { kind: "issue", item: issue },
+  { kind: "pull", item: pullOnMirror },
+];
+
+describe("ItemActionsMenu with a mixed selection", () => {
+  const originalFetch = globalThis.fetch;
+  const mergePull = vi.fn();
+  const mergePullOnHost = vi.fn();
+  const approvePullWorkflows = vi.fn();
+  const approvePullWorkflowsOnHost = vi.fn();
+  const getRepo = vi.fn();
+  const getRepoOnHost = vi.fn();
+
+  beforeEach(() => {
+    globalThis.fetch = createMockApiFetch().fetch;
+    mergePull.mockReset().mockResolvedValue({ merged: true, sha: "", message: "" });
+    mergePullOnHost.mockReset().mockResolvedValue({ merged: true, sha: "", message: "" });
+    approvePullWorkflows.mockReset().mockResolvedValue({ status: "approved_workflows", approved_count: 1 });
+    approvePullWorkflowsOnHost.mockReset().mockResolvedValue({ status: "approved_workflows", approved_count: 1 });
+    // The two repositories share only rebase merges.
+    getRepo
+      .mockReset()
+      .mockResolvedValue({ AllowSquashMerge: true, AllowMergeCommit: false, AllowRebaseMerge: true, operations: {} });
+    getRepoOnHost
+      .mockReset()
+      .mockResolvedValue({ AllowSquashMerge: false, AllowMergeCommit: true, AllowRebaseMerge: true, operations: {} });
+  });
+
+  afterEach(() => {
+    cleanup();
+    globalThis.fetch = originalFetch;
+  });
+
+  function renderMenu(targets: readonly ListItemTarget[]) {
+    return render(ItemActionsMenu, {
+      props: {
+        client: makeGeneratedClient({
+          PullRequestsService: { mergePull, mergePullOnHost, approvePullWorkflows, approvePullWorkflowsOnHost },
+          RepositoriesService: { getRepo, getRepoOnHost },
+        }),
+        anchor: { x: 10, y: 10 },
+        returnFocus: undefined,
+        targets,
+        selectionActive: true,
+        onClearSelection: () => {},
+        onChanged: () => {},
+      },
+    });
+  }
+
+  it("counts items rather than calling them all pull requests", () => {
+    renderMenu(mixed);
+
+    expect(screen.getByRole("menu", { name: "Actions for 3 items" })).toBeTruthy();
+    expect(screen.getByRole("menuitem", { name: "Star 3 items" })).toBeTruthy();
+  });
+
+  it("merges only the pull requests in the selection, with a method both repositories allow", async () => {
+    renderMenu(mixed);
+
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Merge 2 of 3 items..." }));
+    const dialog = await screen.findByRole("dialog", { name: "Merge 2 PRs?" });
+    const confirm = await waitFor(() => {
+      const button = within(dialog).getByRole("button", { name: "Merge 2 PRs" });
+      expect(button.hasAttribute("disabled")).toBe(false);
+      return button;
+    });
+    // With one shared method there is nothing to choose.
+    expect(within(dialog).queryByRole("radiogroup", { name: "Merge method" })).toBeNull();
+    await fireEvent.click(confirm);
+
+    await waitFor(() => expect(mergePull.mock.calls.length + mergePullOnHost.mock.calls.length).toBe(2));
+    const calls = [...mergePull.mock.calls, ...mergePullOnHost.mock.calls];
+    expect(calls.map((call) => call[0].number).sort()).toEqual([42, 84]);
+    expect(calls.map((call) => call[1].method)).toEqual(["rebase", "rebase"]);
+    expect(mergePull.mock.calls[0]?.[1]).toMatchObject({
+      commit_title: "Add browser regression coverage (#42)",
+      expected_head_sha: pullOnGitHub.platform_head_sha,
+    });
+  });
+
+  it("closes the merge dialog at once and merges in the background", async () => {
+    const response = Promise.withResolvers<{ merged: boolean; sha: string; message: string }>();
+    mergePull.mockReturnValue(response.promise);
+    const onChanged = vi.fn();
+    render(ItemActionsMenu, {
+      props: {
+        client: makeGeneratedClient({
+          PullRequestsService: { mergePull, mergePullOnHost },
+          RepositoriesService: { getRepo, getRepoOnHost },
+        }),
+        anchor: { x: 10, y: 10 },
+        returnFocus: undefined,
+        targets: [{ kind: "pull", item: pullOnGitHub }],
+        selectionActive: false,
+        onClearSelection: () => {},
+        onChanged,
+      },
+    });
+
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Merge PR..." }));
+    const dialog = await screen.findByRole("dialog", { name: "Merge 1 PR?" });
+    const confirm = await waitFor(() => {
+      const button = within(dialog).getByRole("button", { name: "Merge 1 PR" });
+      expect(button.hasAttribute("disabled")).toBe(false);
+      return button;
+    });
+    await fireEvent.click(confirm);
+
+    await waitFor(() => expect(mergePull).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole("dialog", { name: "Merge 1 PR?" })).toBeNull();
+    expect(onChanged).not.toHaveBeenCalled();
+
+    response.resolve({ merged: true, sha: "abc", message: "" });
+    await waitFor(() => expect(onChanged).toHaveBeenCalledTimes(1));
+  });
+
+  it("says when a repository's merge settings could not load instead of loading forever", async () => {
+    const failure = { type: "about:blank", title: "Internal error", status: 500, code: "internal", detail: "boom" };
+    getRepo.mockRejectedValue(new GeneratedProblemResponse(failure, Response.json(failure, { status: 500 })));
+    // A repository no earlier test loaded, so no cached methods hide the failure.
+    const gadgets = { ...pullOnGitHub, repo: { ...pullOnGitHub.repo, name: "gadgets", repo_path: "acme/gadgets" } };
+    renderMenu([{ kind: "pull", item: gadgets }]);
+
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Merge PR..." }));
+    const dialog = await screen.findByRole("dialog", { name: "Merge 1 PR?" });
+
+    await waitFor(() =>
+      expect(dialog.textContent).toContain(
+        "Could not load merge settings for acme/gadgets. Close and reopen this dialog to try again.",
+      ),
+    );
+    expect(dialog.textContent).not.toContain("Loading merge methods...");
+    expect(within(dialog).getByRole("button", { name: "Merge 1 PR" }).hasAttribute("disabled")).toBe(true);
+  });
+
+  it("explains why a pull request with failed CI cannot be merged from the list", () => {
+    renderMenu([{ kind: "pull", item: { ...pullOnGitHub, CIStatus: "failure" } }]);
+
+    const merge = screen.getByRole("menuitem", { name: /^Merge PR/ });
+    expect(merge.getAttribute("aria-disabled") === "true" || merge.hasAttribute("disabled")).toBe(true);
+    expect(merge.textContent).toContain("CI failed");
+  });
+
+  it("explains why a pull request blocked by branch protection cannot be merged from the list", () => {
+    renderMenu([
+      {
+        kind: "pull",
+        item: {
+          ...pullOnGitHub,
+          MergeableState: "blocked",
+          merge_rules: "blocked",
+          CIStatus: "success",
+          CIChecksJSON: "",
+        },
+      },
+    ]);
+
+    const merge = screen.getByRole("menuitem", { name: /^Merge PR/ });
+    expect(merge.getAttribute("aria-disabled") === "true" || merge.hasAttribute("disabled")).toBe(true);
+    expect(merge.textContent).toContain("Blocked by branch protection or repository rules");
+  });
+
+  it("keeps a blocked pull request blocked on a provider without merge credential rules", () => {
+    // GitLab reports the same blocked state to every caller and has no bypass.
+    const repo = {
+      ...pullOnGitHub.repo,
+      capabilities: { ...pullOnGitHub.repo.capabilities, merge_credential_rules: false },
+    };
+    renderMenu([
+      {
+        kind: "pull",
+        item: {
+          ...pullOnGitHub,
+          repo,
+          MergeableState: "blocked",
+          merge_rules: "",
+          CIStatus: "success",
+          CIChecksJSON: "",
+        },
+      },
+    ]);
+
+    const merge = screen.getByRole("menuitem", { name: /^Merge PR/ });
+    expect(merge.getAttribute("aria-disabled") === "true" || merge.hasAttribute("disabled")).toBe(true);
+    expect(merge.textContent).toContain("Blocked by branch protection or repository rules");
+  });
+
+  it("follows the merge credential's view of the rules over the synced state", () => {
+    const blocked = { ...pullOnGitHub, MergeableState: "blocked", CIStatus: "success", CIChecksJSON: "" };
+    renderMenu([{ kind: "pull", item: { ...blocked, merge_rules: "clear" } }]);
+
+    const merge = screen.getByRole("menuitem", { name: /^Merge PR/ });
+    expect(merge.getAttribute("aria-disabled") === "true" || merge.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("sends a pull request that needs a bypass to its page, which has the checkbox", () => {
+    renderMenu([
+      {
+        kind: "pull",
+        item: {
+          ...pullOnGitHub,
+          MergeableState: "blocked",
+          merge_rules: "blocked_bypassable",
+          CIStatus: "success",
+          CIChecksJSON: "",
+        },
+      },
+    ]);
+
+    const merge = screen.getByRole("menuitem", { name: /^Merge PR/ });
+    expect(merge.getAttribute("aria-disabled") === "true" || merge.hasAttribute("disabled")).toBe(true);
+    expect(merge.textContent).toContain("merge it from the pull request page");
+  });
+
+  it("still offers a merge after CI for a blocked pull request with pending checks", () => {
+    renderMenu([{ kind: "pull", item: { ...pullOnGitHub, MergeableState: "blocked", CIStatus: "pending" } }]);
+
+    const merge = screen.getByRole("menuitem", { name: /^Merge PR/ });
+    expect(merge.getAttribute("aria-disabled") === "true" || merge.hasAttribute("disabled")).toBe(false);
+  });
+
+  it("offers no merge for issues alone", () => {
+    renderMenu([mixed[1]!]);
+
+    expect(screen.queryByRole("menuitem", { name: /^Merge/ })).toBeNull();
+  });
+
+  it("approves pending workflow runs on a pull request from the list", async () => {
+    const waiting = { ...pullOnGitHub, workflow_approval: { checked: true, required: true, count: 3 } };
+    renderMenu([{ kind: "pull", item: waiting }]);
+
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Approve workflows (3)" }));
+
+    await waitFor(() => expect(approvePullWorkflows).toHaveBeenCalledTimes(1));
+    expect(approvePullWorkflows.mock.calls[0]?.[0]).toMatchObject({ owner: "acme", name: "widgets", number: 42 });
+  });
+
+  it("confirms before approving workflows on several pull requests, skipping ones with nothing waiting", async () => {
+    const approval = { checked: true, required: true, count: 1 };
+    renderMenu([
+      { kind: "pull", item: { ...pullOnGitHub, workflow_approval: approval } },
+      { kind: "pull", item: { ...pullOnMirror, workflow_approval: approval } },
+      {
+        kind: "pull",
+        item: { ...pullOnGitHub, Number: 43, workflow_approval: { checked: true, required: false, count: 0 } },
+      },
+    ]);
+
+    await fireEvent.click(screen.getByRole("menuitem", { name: "Approve workflows on 2 of 3 PRs" }));
+    const dialog = await screen.findByRole("dialog", { name: "Approve workflows on 2 PRs?" });
+    expect(approvePullWorkflows.mock.calls.length + approvePullWorkflowsOnHost.mock.calls.length).toBe(0);
+    await fireEvent.click(within(dialog).getByRole("button", { name: "Approve workflows on 2 PRs" }));
+
+    await waitFor(() =>
+      expect(approvePullWorkflows.mock.calls.length + approvePullWorkflowsOnHost.mock.calls.length).toBe(2),
+    );
+    const calls = [...approvePullWorkflows.mock.calls, ...approvePullWorkflowsOnHost.mock.calls];
+    expect(calls.map((call) => call[0].number).sort()).toEqual([42, 84]);
+  });
+
+  it("offers no workflow approval when nothing is waiting or the state is unchecked", () => {
+    renderMenu([
+      { kind: "pull", item: { ...pullOnGitHub, workflow_approval: { checked: true, required: false, count: 0 } } },
+      { kind: "pull", item: pullOnMirror },
+    ]);
+
+    expect(screen.queryByRole("menuitem", { name: /^Approve workflows/ })).toBeNull();
+  });
+});
+
+describe("ItemActionsMenu quick actions with a default machine", () => {
+  const node = "b".repeat(32);
+  const getSnapshot = vi.fn();
+  const createFleetWorkspace = vi.fn();
+  const launchFleetWorkspaceAgentHandoff = vi.fn();
+  const launchWorkspaceAgentHandoff = vi.fn();
+
+  afterEach(() => {
+    cleanup();
+    // Quick actions record the workspaces they create for the rest of the session.
+    resetWorkspaceCreatePendingForTest();
+  });
+
+  function renderWithDefault(items: PullRequest | PullRequest[], hostKind: "self" | "remote") {
+    getSnapshot.mockReset().mockResolvedValue({
+      hosts: [
+        {
+          configKey: node,
+          kind: hostKind,
+          name: "build-b",
+          operationAvailability: { workspaceWrite: { available: true } },
+        },
+      ],
+    });
+    const settings = createSettingsStore();
+    // This machine has no "helper" agent.
+    settings.setLaunchTargets([]);
+    settings.setQuickActions([{ label: "Review", agent: "helper", prompt: "Review this change" }]);
+    settings.setWorkspaceSettings({ ...settings.getWorkspaceSettings(), default_execution_target: node });
+    return render(ItemActionsMenu, {
+      props: {
+        client: makeGeneratedClient({
+          FleetService: { getSnapshot, createFleetWorkspace, launchFleetWorkspaceAgentHandoff },
+          WorkspacesService: { launchWorkspaceAgentHandoff },
+        }),
+        settings,
+        anchor: { x: 10, y: 10 },
+        returnFocus: undefined,
+        targets: [items].flat().map((item) => ({ kind: "pull" as const, item })),
+        selectionActive: false,
+        onClearSelection: () => {},
+        onChanged: () => {},
+      },
+    });
+  }
+
+  const reviewDisabled = () =>
+    screen.getByRole("menuitem", { name: /^Review/ }).getAttribute("aria-disabled") === "true";
+
+  it("leaves the agent check to another default machine", async () => {
+    renderWithDefault({ ...pullOnGitHub, workspace: undefined } as PullRequest, "remote");
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalled());
+    await waitFor(() => expect(reviewDisabled()).toBe(false));
+  });
+
+  it("checks this machine's agents when the item already has a local workspace", async () => {
+    renderWithDefault({ ...pullOnGitHub, workspace: { id: "ws-local", status: "ready" } } as PullRequest, "remote");
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalled());
+    expect(reviewDisabled()).toBe(true);
+  });
+
+  it("runs an agent this machine lacks on the selected items that go to the default machine", async () => {
+    createFleetWorkspace.mockReset().mockResolvedValue({ id: "ws-remote", status: "ready" });
+    launchFleetWorkspaceAgentHandoff.mockReset().mockResolvedValue({ initial_message: { state: "delivered" } });
+    launchWorkspaceAgentHandoff.mockReset();
+    const remote = { ...pullOnMirror, workspace: undefined } as PullRequest;
+    renderWithDefault(
+      [{ ...pullOnGitHub, workspace: { id: "ws-local", status: "ready" } } as PullRequest, remote],
+      "remote",
+    );
+    await waitFor(() => expect(reviewDisabled()).toBe(false));
+    const review = screen.getByRole("menuitem", { name: /^Review/ });
+    expect(review.textContent).toContain("Review on 1 of 2");
+    await fireEvent.click(review);
+    await waitFor(() => expect(launchFleetWorkspaceAgentHandoff).toHaveBeenCalledOnce());
+    expect(createFleetWorkspace).toHaveBeenCalledExactlyOnceWith(
+      { hostKey: node },
+      expect.objectContaining({ mr_number: remote.Number }),
+      expect.anything(),
+    );
+    expect(launchWorkspaceAgentHandoff).not.toHaveBeenCalled();
+  });
+
+  it("runs an agent this machine lacks in an item's workspace on another machine when the default is this one", async () => {
+    createFleetWorkspace.mockReset();
+    launchFleetWorkspaceAgentHandoff.mockReset().mockResolvedValue({ initial_message: { state: "delivered" } });
+    launchWorkspaceAgentHandoff.mockReset();
+    const linked = { ...pullOnGitHub, workspace: undefined } as PullRequest;
+    recordWorkspaceCreated(
+      {
+        provider: linked.repo.provider,
+        platformHost: linked.repo.platform_host,
+        owner: linked.repo.owner,
+        name: linked.repo.name,
+        repoPath: linked.repo.repo_path,
+        number: linked.Number,
+        itemType: "pull",
+      },
+      { id: "ws-remote", status: "ready", hostKey: node, hostLabel: "build-b" },
+    );
+    renderWithDefault([linked, { ...pullOnMirror, workspace: undefined } as PullRequest], "self");
+    await waitFor(() => expect(getSnapshot).toHaveBeenCalled());
+    await waitFor(() => expect(reviewDisabled()).toBe(false));
+    const review = screen.getByRole("menuitem", { name: /^Review/ });
+    expect(review.textContent).toContain("Review on 1 of 2");
+    await fireEvent.click(review);
+    await waitFor(() => expect(launchFleetWorkspaceAgentHandoff).toHaveBeenCalledOnce());
+    expect(launchFleetWorkspaceAgentHandoff.mock.calls[0]?.[0]).toEqual({ hostKey: node, id: "ws-remote" });
+    expect(createFleetWorkspace).not.toHaveBeenCalled();
+    expect(launchWorkspaceAgentHandoff).not.toHaveBeenCalled();
+  });
+
+  it("checks this machine's agents when the default names this machine", async () => {
+    renderWithDefault({ ...pullOnGitHub, workspace: undefined } as PullRequest, "self");
+    await waitFor(() => expect(reviewDisabled()).toBe(true));
+  });
+});

@@ -76,27 +76,79 @@ registry_url = "https://boxes.example.org"
 	assert.Equal(t, before.Devboxes, after.Devboxes)
 }
 
+func TestExecutionWorkerCommitEmail(t *testing.T) {
+	for _, tc := range []struct {
+		name, email string
+		valid       bool
+	}{
+		{"developer", "42+developer-a@users.noreply.github.com", true},
+		{"app bot", "42+example-app[bot]@users.noreply.github.com", true},
+		{"empty", "", false},
+		{"missing domain", "example-app[bot]", false},
+		{"missing local part", "@example.org", false},
+		{"extra at sign", "bot@extra@example.org", false},
+		{"display name", "Example <bot@example.org>", false},
+		{"multiple addresses", "a@example.org,b@example.org", false},
+		{"space", "example bot@example.org", false},
+		{"newline", "bot@example.org\n", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfig(t, fmt.Sprintf(`
+host = "127.0.0.1"
+data_dir = %q
+[api]
+require_auth = true
+[execution_worker]
+enabled = true
+broker_socket = "/run/example/broker.sock"
+uid = 1001
+github_user_id = 42
+commit_name = "Example"
+commit_email = %q
+`, filepath.Join(t.TempDir(), "worker"), tc.email))
+			cfg, err := Load(path)
+			if !tc.valid {
+				require.ErrorContains(t, err, "commit email address")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.email, cfg.ExecutionWorker.CommitEmail)
+		})
+	}
+}
+
 func TestDefaultExecutionTargetConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name, target string
 		valid        bool
+		saved        string
 	}{
-		{"local", "", true},
-		{"unavailable devbox", "devbox:connection-a", true},
-		{"route-safe identifier", "devbox:Compute_1-A", true},
-		{"unknown kind", "fleet:connection-a", false},
-		{"unprefixed host", "connection-a", false},
-		{"empty identifier", "devbox:", false},
-		{"whitespace", "devbox:connection a", false},
-		{"path", "devbox:connection/a", false},
-		{"query", "devbox:connection?a", false},
-		{"fragment", "devbox:connection#a", false},
+		{"local", "", true, ""},
+		{"unavailable devbox", "devbox:connection-a", true, ""},
+		{"route-safe identifier", "devbox:Compute_1-A", true, ""},
+		{"fleet member origin", "https://build-a.example.test", true, ""},
+		{"canonical fleet origin", "https://Build-A.example.test:443/", true, "https://build-a.example.test"},
+		{"fleet member node ID", "0123456789abcdef0123456789abcdef", true, ""},
+		{"cleartext origin", "http://build-a.example.test", false, ""},
+		{"origin with path", "https://build-a.example.test/forge", false, ""},
+		{"uppercase node ID", "0123456789ABCDEF0123456789ABCDEF", false, ""},
+		{"unknown kind", "fleet:connection-a", false, ""},
+		{"unprefixed host", "connection-a", false, ""},
+		{"empty identifier", "devbox:", false, ""},
+		{"whitespace", "devbox:connection a", false, ""},
+		{"path", "devbox:connection/a", false, ""},
+		{"query", "devbox:connection?a", false, ""},
+		{"fragment", "devbox:connection#a", false, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			content := fmt.Sprintf("[workspaces]\ndefault_execution_target = %q\n", tc.target)
 			if tc.valid {
 				_, saved := roundTripConfigString(t, content)
-				assert.Equal(t, tc.target, saved.Workspaces.DefaultExecutionTarget)
+				want := tc.saved
+				if want == "" {
+					want = tc.target
+				}
+				assert.Equal(t, want, saved.Workspaces.DefaultExecutionTarget)
 				return
 			}
 			_, err := Load(writeConfig(t, content))

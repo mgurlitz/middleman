@@ -32,6 +32,7 @@ import {
 import { startIsolatedWorkspaceE2EServer, type IsolatedE2EServer } from "./support/e2eServer";
 import { runPaletteCommand } from "./support/paletteCommands";
 import { openSettingsPanel } from "./support/settingsPanel";
+import { trackTerminalReadiness, waitForTerminalInputReady } from "./support/terminalReadiness";
 
 type WorkspaceStatusResponse = {
   id: string;
@@ -92,6 +93,8 @@ function hasCommand(command: string, args: string[] = ["--version"]): boolean {
 function observeTerminalControlFrames(page: Page): TerminalControlFrame[] {
   const frames: TerminalControlFrame[] = [];
   page.on("websocket", (socket) => {
+    const pathname = new URL(socket.url()).pathname;
+    if (!pathname.includes("/runtime/sessions/") || !pathname.endsWith("/terminal")) return;
     socket.on("framesent", ({ payload }) => {
       if (typeof payload !== "string") return;
       try {
@@ -168,7 +171,7 @@ function observeTerminalOutput(page: Page): TerminalOutputObserver {
   };
 }
 
-async function readWebSocketUntil(url: string, expectedText: string): Promise<string> {
+async function readWebSocketUntil(url: string, expectedText: string, onOpen?: () => void): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = new WebSocket(url);
     socket.binaryType = "arraybuffer";
@@ -177,6 +180,7 @@ async function readWebSocketUntil(url: string, expectedText: string): Promise<st
       socket.close();
       reject(new Error(`timed out waiting for replay from ${new URL(url).pathname}`));
     }, 15_000);
+    if (onOpen) socket.addEventListener("open", onOpen, { once: true });
     socket.addEventListener("message", async (event) => {
       let chunk: string;
       if (typeof event.data === "string") {
@@ -312,6 +316,7 @@ async function collapseTerminal(page: Page): Promise<void> {
 }
 
 async function typeIntoTerminal(page: Page, container: Locator, command: string): Promise<void> {
+  await waitForTerminalInputReady(container);
   await container.click({ position: { x: 10, y: 10 } });
   await page.keyboard.type(command);
   await page.keyboard.press("Enter");
@@ -367,6 +372,7 @@ function processState(pid: number): string {
 }
 
 function tmuxPassthroughFormat(payloadFormat: string): string {
+  // These fixtures use allow-passthrough=all so tmux forwards their bytes during redraws.
   return `\\033Ptmux;${payloadFormat}\\033\\\\`;
 }
 
@@ -416,6 +422,7 @@ function exitTmuxCopyMode(server: IsolatedE2EServer, tmuxSession: string): void 
 }
 
 async function dispatchTerminalPaste(container: Locator, text: string): Promise<void> {
+  await waitForTerminalInputReady(container);
   await container.locator(".xterm-helper-textarea").evaluate((textarea, pastedText) => {
     const paste = new Event("paste", { bubbles: true, cancelable: true });
     Object.defineProperty(paste, "clipboardData", {
@@ -581,17 +588,10 @@ function sessionWebSockets(page: Page, workspaceId: string) {
 }
 
 test.describe("inline workspace pane continuity", () => {
-  test.describe.configure({ mode: "serial", timeout: lockedWorkspaceTestTimeoutMs });
+  test.describe.configure({ timeout: lockedWorkspaceTestTimeoutMs });
 
-  // These tests share one page (serial mode) and the pane layout persists, so a
-  // test that closes or maximizes the workspace pane would hand that arrangement
-  // to the next one. Reset it on every document load.
   test.beforeEach(async ({ page }) => {
-    await page.addInitScript(() => {
-      for (const surface of ["prs", "issues", "activity"]) {
-        localStorage.removeItem(`kenn-forge-pane-layout-v1:${surface}`);
-      }
-    });
+    trackTerminalReadiness(page);
   });
 
   test("a dock resize grows both split terminals and their PTY rows", async ({ page }) => {
@@ -736,6 +736,7 @@ test.describe("inline workspace pane continuity", () => {
     );
     await page.setViewportSize({ width: 1280, height: 800 });
     const phonePage = await page.context().newPage();
+    trackTerminalReadiness(phonePage);
     await phonePage.setViewportSize({ width: 390, height: 844 });
 
     let isolatedServer: IsolatedE2EServer | null = null;
@@ -753,6 +754,10 @@ test.describe("inline workspace pane continuity", () => {
       const desktopTerminal = await openTerminalPanel(page);
       await phonePage.goto(`${isolatedServer.info.base_url}/terminal/${workspace.id}`);
       const phoneTerminal = await ensureTerminalPanelOpen(phonePage);
+      // Attaching claims resize once the replay ends. Count from after that
+      // claim, or the click wait below can pass on it before the click's own
+      // claim arrives and leave that claim to land during the cursor query.
+      await waitForTerminalInputReady(phoneTerminal);
 
       const phoneClaimsBefore = phoneFrames.filter((frame) => frame.type === "claim_resize").length;
       await phoneTerminal.click({ position: { x: 12, y: 12 } });
@@ -771,7 +776,7 @@ test.describe("inline workspace pane continuity", () => {
       const phoneRepliesBefore = phoneOutput.cursorReports().length;
       const desktopClaimsBeforeQuery = desktopFrames.filter((frame) => frame.type === "claim_resize").length;
       const phoneClaimsBeforeQuery = phoneFrames.filter((frame) => frame.type === "claim_resize").length;
-      runE2ETmuxCommand(isolatedServer, ["set-option", "-p", "-t", tmuxSession, "allow-passthrough", "on"]);
+      runE2ETmuxCommand(isolatedServer, ["set-option", "-p", "-t", tmuxSession, "allow-passthrough", "all"]);
       runE2ETmuxCommand(isolatedServer, [
         "send-keys",
         "-t",
@@ -974,7 +979,11 @@ test.describe("inline workspace pane continuity", () => {
       ).length;
 
       await workflow.getByRole("button", { name: "Close Terminal", exact: true }).click();
-      await expect(workflow.getByRole("button", { name: "Open terminal panel", exact: true })).toBeVisible();
+      await expect(terminalTab).toHaveAttribute("aria-selected", "false");
+      await expect(workflow.getByRole("tab", { name: "Workspace", exact: true })).toHaveAttribute(
+        "aria-selected",
+        "true",
+      );
       await expect
         .poll(() => controlFrames.filter((frame) => frame.type === "resize_active" && frame.active === false).length, {
           timeout: 15_000,
@@ -1137,6 +1146,46 @@ test.describe("inline workspace pane continuity", () => {
 
       await expect(page.locator(".detail-pane-workspace-slot")).toHaveCount(0);
       await expect.poll(async () => (await api!.get(`/api/v1/workspaces/${created.id}`)).status()).toBe(404);
+    } finally {
+      await api?.dispose();
+      await isolatedServer?.stop();
+    }
+  });
+
+  test("a promoted session pane's Delete confirms and deletes after the container pane retires", async ({ page }) => {
+    // Promoting the only session retires the container pane and parks the
+    // workspace view in a display:none node. The promoted pane's strip still
+    // carries the workspace's trash button, so its confirmation has to render
+    // somewhere the user can see and click it.
+    test.skip(
+      !hasCommand("git") || !hasCommand("tmux", ["-V"]),
+      "git and tmux are required for the real workspace flow",
+    );
+
+    let isolatedServer: IsolatedE2EServer | null = null;
+    let api: APIRequestContext | null = null;
+    try {
+      isolatedServer = await startIsolatedWorkspaceE2EServer();
+      api = await playwrightRequest.newContext({ baseURL: isolatedServer.info.base_url });
+      const workspace = await createIssueWorkspace(api, 10);
+      const launch = await api.post(`/api/v1/workspaces/${workspace.id}/runtime/sessions`, {
+        data: { target_key: "plain_shell", display_region: "workflow" },
+      });
+      expect(launch.status(), await launch.text()).toBe(200);
+
+      await page.goto(`${isolatedServer.info.base_url}/issues/github/acme/widgets/10`);
+      await expect(page.locator(".detail-pane-workspace-slot .terminal-container")).toBeVisible();
+      await runPaletteCommand(page, "Move terminal session to a pane");
+      const promotedLeaf = page.locator(".tabbed-panel-leaf").filter({ has: page.locator(".session-terminal-slot") });
+      await expect(promotedLeaf.locator(".terminal-container")).toBeVisible();
+      await expect(page.locator(".detail-pane-workspace-slot")).toHaveCount(0);
+
+      await promotedLeaf.getByRole("button", { name: /^Delete workspace / }).click();
+      const dialog = page.getByRole("dialog", { name: "Delete workspace?" });
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole("button", { name: "Delete workspace" }).click();
+
+      await expect.poll(async () => (await api!.get(`/api/v1/workspaces/${workspace.id}`)).status()).toBe(404);
     } finally {
       await api?.dispose();
       await isolatedServer?.stop();
@@ -1894,7 +1943,7 @@ test.describe("inline workspace pane continuity", () => {
       await selectTopBarTab(page, "Workspaces");
       await expect(page).toHaveURL(new RegExp(`/terminal/${workspace.id}$`));
 
-      const backInTab = page.locator(".workspace-tab-slot .terminal-container");
+      const backInTab = page.locator(".workspace-tab-slot .terminal-panel.open .terminal-container");
       await expect(witness).toBeVisible();
       await expect(backInTab).toHaveAttribute("data-continuity", "witness");
       // The same session must still accept input after the second
@@ -2202,7 +2251,7 @@ test.describe("inline workspace pane continuity", () => {
         await page.goto(`${isolatedServer.info.base_url}/terminal/${workspaceA.id}`);
         let containerA = await openTerminalPanel(page);
         const tmuxSessionA = await runningRuntimeTmuxSession(api, workspaceA.id);
-        runE2ETmuxCommand(isolatedServer, ["set-option", "-p", "-t", tmuxSessionA, "allow-passthrough", "on"]);
+        runE2ETmuxCommand(isolatedServer, ["set-option", "-p", "-t", tmuxSessionA, "allow-passthrough", "all"]);
         runE2ETmuxCommand(isolatedServer, ["set-option", "-t", tmuxSessionA, "status", "off"]);
         await page.evaluate((workspaceId) => {
           (
@@ -2222,17 +2271,14 @@ test.describe("inline workspace pane continuity", () => {
         helperFinishPath = path.join(workspaceA.worktree_path, `${boundary.name}-finish`);
         const helperPath = path.join(workspaceA.worktree_path, `${boundary.name}-helper.sh`);
         const completionMarker = `${boundary.name}-complete`;
+        // One passthrough keeps the replay-sized filler from flooding the live subscriber with tiny chunks.
         const command = [
-          "i=0",
-          `while [ "$i" -lt 2500 ]; do printf '${tmuxPassthroughFormat("0123456789abcdef0123456789abcdef\\r\\n")}'; i=$((i+1)); done`,
+          `printf '${tmuxPassthroughFormat("0123456789abcdef0123456789abcdef\\r\\n".repeat(2500))}'`,
           ...(boundary.entersAlternateScreen ? [`printf '${tmuxPassthroughFormat("\\033\\033[?1049h")}'`] : []),
           ...(boundary.evictsCandidateFromReplay ? [`printf '${tmuxPassthroughFormat("\\033\\033[?2004l")}'`] : []),
           ...("directCandidate" in boundary ? [] : [`printf '${tmuxPassthroughFormat(boundary.candidateFormat)}'`]),
           ...(boundary.evictsCandidateFromReplay
-            ? [
-                "i=0",
-                `while [ "$i" -lt 2500 ]; do printf '${tmuxPassthroughFormat("fedcba9876543210fedcba9876543210\\r\\n")}'; i=$((i+1)); done`,
-              ]
+            ? [`printf '${tmuxPassthroughFormat("fedcba9876543210fedcba9876543210\\r\\n".repeat(2500))}'`]
             : []),
           `touch '${readyPath}'`,
           `while [ ! -f '${continuePath}' ]; do sleep 0.05; done`,
@@ -2378,7 +2424,6 @@ test.describe("inline workspace pane continuity", () => {
         const log: Array<{
           url: string;
           closed: boolean;
-          replayReady: boolean;
           socket: WebSocket;
           sent: string[];
         }> = [];
@@ -2387,20 +2432,10 @@ test.describe("inline workspace pane continuity", () => {
         class TrackedWebSocket extends Native {
           constructor(url: string | URL, protocols?: string | string[]) {
             super(url, protocols);
-            const entry = { url: String(url), closed: false, replayReady: false, socket: this, sent: [] };
+            const entry = { url: String(url), closed: false, socket: this, sent: [] };
             log.push(entry);
             this.addEventListener("close", () => {
               entry.closed = true;
-            });
-            this.addEventListener("message", (event) => {
-              if (typeof event.data !== "string") return;
-              try {
-                if ((JSON.parse(event.data) as { type?: string }).type === "replay_ready") {
-                  entry.replayReady = true;
-                }
-              } catch {
-                // Non-JSON text frame; the renderer ignores it too.
-              }
             });
           }
 
@@ -2437,20 +2472,18 @@ test.describe("inline workspace pane continuity", () => {
                 __reconnectWsLog?: Array<{
                   url: string;
                   closed: boolean;
-                  replayReady: boolean;
                   sent: string[];
                 }>;
               }
             ).__reconnectWsLog ?? [];
           return log
             .filter((entry) => entry.url.includes(`/workspaces/${workspaceId}/runtime/sessions/`))
-            .map(({ url, closed, replayReady, sent }) => ({ url, closed, replayReady, sent }));
+            .map(({ url, closed, sent }) => ({ url, closed, sent }));
         }, workspace.id);
 
       await page.goto(`${isolatedServer.info.base_url}/terminal/${workspace.id}`);
       const container = await openTerminalPanel(page);
       const disableSignal = path.join(workspace.worktree_path, "same-renderer-disable-signal");
-      const replayReady = path.join(workspace.worktree_path, "same-renderer-replay-ready");
       const helperDone = path.join(workspace.worktree_path, "same-renderer-helper-done");
       helperFinishPath = path.join(workspace.worktree_path, "same-renderer-helper-finish");
       const helperPath = path.join(workspace.worktree_path, "same-renderer-helper.sh");
@@ -2459,26 +2492,26 @@ test.describe("inline workspace pane continuity", () => {
       writeFileSync(
         helperPath,
         `${[
-          `printf '${tmuxPassthroughFormat("\\033\\033[?1h")}'`,
+          `printf '${tmuxPassthroughFormat("\\033\\033[?1h\\033\\033[?1$p")}'`,
           `while [ ! -f '${disableSignal}' ]; do sleep 0.05; done`,
           `printf '${tmuxPassthroughFormat("\\033\\033[?1l")}'`,
           "yes '0123456789abcdef0123456789abcdef' | head -n 2500",
-          `printf '\\r\\n${offlineOutputMarker}\\r\\n'`,
-          `touch '${replayReady}'`,
+          `printf '${tmuxPassthroughFormat(`\\r\\n${offlineOutputMarker}\\r\\n`)}'`,
           `while [ ! -f '${helperFinishPath}' ]; do sleep 0.05; done`,
           `touch '${helperDone}'`,
         ].join("\n")}\n`,
         "utf8",
       );
       const tmuxSession = await runningRuntimeTmuxSession(api, workspace.id);
-      runE2ETmuxCommand(isolatedServer, ["set-option", "-p", "-t", tmuxSession, "allow-passthrough", "on"]);
-      await typeIntoTerminal(page, container, `sh '${helperPath}'`);
+      runE2ETmuxCommand(isolatedServer, ["set-option", "-p", "-t", tmuxSession, "allow-passthrough", "all"]);
       runE2ETmuxCommand(isolatedServer, ["set-option", "-g", "-t", tmuxSession, "mouse", "on"]);
       await expect(container.locator(".xterm.enable-mouse-events")).toBeVisible();
+      await typeIntoTerminal(page, container, `sh '${helperPath}'`);
       const applicationCursorUp = "\x1bOA";
       const normalCursorUp = "\x1b[A";
       const applicationCursorUpBefore = output.inputOccurrences(applicationCursorUp);
       await container.locator(".xterm-helper-textarea").focus();
+      await expect.poll(() => output.inputIncludes("\x1b[?1;1$y")).toBe(true);
       await page.keyboard.press("ArrowUp");
       await expect.poll(() => output.inputOccurrences(applicationCursorUp)).toBeGreaterThan(applicationCursorUpBefore);
       await container.evaluate((element) => {
@@ -2497,11 +2530,14 @@ test.describe("inline workspace pane continuity", () => {
       await expect.poll(async () => (await runtimeSockets())[0]?.closed).toBe(true);
       await page.context().setOffline(true);
 
-      runE2ETmuxCommand(isolatedServer, ["set-option", "-g", "-t", tmuxSession, "mouse", "off"]);
-      writeFileSync(disableSignal, "disable\n", "utf8");
-      await expect.poll(() => existsSync(replayReady), { timeout: 15_000 }).toBe(true);
-      const replay = await readWebSocketUntil(runtimeSocketURL, offlineOutputMarker);
-      expect(replay).toContain(offlineOutputMarker);
+      const tmuxServer = isolatedServer;
+      // Observe the offline output live. Tmux's alternate screen intentionally
+      // has no screen-history replay, so a later attach cannot wait for its text.
+      await readWebSocketUntil(runtimeSocketURL, offlineOutputMarker, () => {
+        runE2ETmuxCommand(tmuxServer, ["set-option", "-g", "-t", tmuxSession, "mouse", "off"]);
+        writeFileSync(disableSignal, "disable\n", "utf8");
+      });
+      const replay = await readWebSocketUntil(runtimeSocketURL, '{"type":"replay_ready"}');
       expect(replay).toMatch(canonicalReconnectReset);
 
       await page.context().setOffline(false);
@@ -2516,7 +2552,6 @@ test.describe("inline workspace pane continuity", () => {
       expect(new URL(reconnectSocket!.url).searchParams.get("replay_boundary")).toBe("1");
       expect(new URL(reconnectSocket!.url).searchParams.has("cols")).toBe(false);
       expect(new URL(reconnectSocket!.url).searchParams.has("rows")).toBe(false);
-      await expect.poll(async () => (await runtimeSockets()).at(-1)?.replayReady).toBe(true);
       await expect
         .poll(
           async () =>

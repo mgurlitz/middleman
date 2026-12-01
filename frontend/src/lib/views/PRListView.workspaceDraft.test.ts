@@ -124,7 +124,6 @@ function pullDetail(): PullDetail {
       ClosedAt: null,
       MergeableState: "clean",
       DetailFetchedAt: "2026-05-01T12:05:00Z",
-      KanbanStatus: "new",
       Starred: false,
       labels: [],
     },
@@ -138,8 +137,10 @@ function renderWithRealPullDetail(
 ) {
   const detailStore = {
     loadDetail: vi.fn(async () => undefined),
+    beginDetailVisit: vi.fn(),
     startDetailPolling: vi.fn(),
     stopDetailPolling: vi.fn(),
+    endDetailVisit: vi.fn(),
     getDetail: () => detail,
     getDetailEnvelopeTick: () => 0,
     isDetailFromCache: () => false,
@@ -148,7 +149,6 @@ function renderWithRealPullDetail(
     isDetailSyncing: () => false,
     getDetailLoaded: () => true,
     getDiscussionLoaded: () => true,
-    updateKanbanState: vi.fn(),
     toggleDetailPRStar: vi.fn(),
     updatePRContent: vi.fn(),
     refreshPendingCI: vi.fn(async () => undefined),
@@ -174,8 +174,10 @@ function renderWithRealPullDetail(
             pulls: { loadPulls: vi.fn(), getPulls: () => [] },
             activity: { loadActivity: vi.fn() },
             detailActivityView: createDetailActivityViewStore(),
+            events: { subscribeWorkspaceEvents: () => () => undefined },
             settings: {
               getLaunchTargets: () => [],
+              getQuickActions: () => [],
               getWorkspaceSettings: () => ({ default_execution_target: "" }),
               getDetailSettings: () => ({ initial_timeline_entry_limit: 250 }),
               isModeVisible: () => false,

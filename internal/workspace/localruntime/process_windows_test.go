@@ -28,7 +28,7 @@ func TestWindowsACPProcessTreeHelper(t *testing.T) {
 	}
 	if mode == "child" {
 		for {
-			time.Sleep(time.Second)
+			time.Sleep(time.Second) //nolint:kennlint // sleeptest: keeps the child subprocess alive until process-tree termination
 		}
 	}
 	executable, err := os.Executable()
@@ -114,6 +114,7 @@ func TestWindowsConsoleHelper(t *testing.T) {
 
 // windowsConsoleHelper starts this test binary the way procutil starts agents.
 func windowsConsoleHelper(t *testing.T, mode string) *exec.Cmd {
+	t.Helper()
 	executable, err := os.Executable()
 	require.NoError(t, err)
 	cmd := procutil.CommandContext(t.Context(), executable, "-test.run=^TestWindowsConsoleHelper$")

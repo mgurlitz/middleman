@@ -3,6 +3,7 @@ package workspaceapi
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"os"
@@ -19,7 +20,7 @@ import (
 	"go.kenn.io/forge/internal/testutil/gitfixture"
 	"go.kenn.io/forge/internal/testutil/gitsafe"
 	"go.kenn.io/forge/internal/testutil/reposeed"
-	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 )
 
@@ -51,11 +52,11 @@ func TestApplyWorktreeDivergenceReportsMissingConfiguredUpstream(t *testing.T) {
 func newEnrichmentTestHandler(t *testing.T, tmuxScript string) *Handler {
 	t.Helper()
 	database := dbtest.Open(t)
-	manager := workspace.NewManager(database, t.TempDir())
+	manager := workspacetest.NewManager(t, database, t.TempDir())
 	if tmuxScript != "" {
 		manager.SetTmuxCommand([]string{tmuxScript})
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	handler := New(Deps{
 		DB:         database,
 		Workspaces: manager,
@@ -205,13 +206,13 @@ func TestWorkspaceEnrichmentRestoresDivergenceAfterObserverHealsUpstream(t *test
 	require.NotNil(summary)
 
 	clockNow := now
-	manager := workspace.NewManager(database, filepath.Join(dir, "managed-worktrees"))
+	manager := workspacetest.NewManager(t, database, filepath.Join(dir, "managed-worktrees"))
 	handler := New(Deps{
 		DB:         database,
 		Workspaces: manager,
 		Now:        func() time.Time { return clockNow },
 	})
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	handler.Start(ctx, true)
 	t.Cleanup(func() {
 		cancel()
@@ -236,7 +237,7 @@ func TestWorkspaceEnrichmentRestoresDivergenceAfterObserverHealsUpstream(t *test
 
 	var healed workspaceResponse
 	require.Eventually(func() bool {
-		healed = handler.toCachedWorkspaceResponse(summary)
+		healed = handler.toCachedWorkspaceResponse(t.Context(), summary)
 		return healed.CommitsAhead != nil && healed.CommitsBehind != nil &&
 			*healed.CommitsAhead == 1 && *healed.CommitsBehind == 0 &&
 			healed.EnrichmentStatus == workspaceEnrichmentFresh
@@ -422,7 +423,7 @@ func TestCachedWorkspaceEnrichmentReportsStaleAndFailedState(t *testing.T) {
 		divergenceRefreshedAt: now.Add(-workspaceEnrichmentTTL - time.Second),
 	}
 
-	stale := srv.toCachedWorkspaceResponse(&summary)
+	stale := srv.toCachedWorkspaceResponse(t.Context(), &summary)
 	require.NotNil(stale.CommitsAhead)
 	assert.Equal(2, *stale.CommitsAhead)
 	assert.Equal("stale", stale.EnrichmentStatus)
@@ -436,7 +437,7 @@ func TestCachedWorkspaceEnrichmentReportsStaleAndFailedState(t *testing.T) {
 	srv.workspaceEnrichmentCache[summary.ID] = entry
 	srv.workspaceEnrichmentMu.Unlock()
 
-	failed := srv.toCachedWorkspaceResponse(&summary)
+	failed := srv.toCachedWorkspaceResponse(t.Context(), &summary)
 	assert.Equal("failed", failed.EnrichmentStatus)
 	require.NotNil(failed.EnrichmentError)
 	assert.Equal("tmux activity probe failed", *failed.EnrichmentError)
@@ -697,7 +698,7 @@ func TestWorkspaceEnrichmentRefreshFailurePreservesLastKnownGood(t *testing.T) {
 		entry := srv.workspaceEnrichmentCache[missingSummary.ID]
 		return !pending && !inFlight && !entry.lastAttemptAt.IsZero()
 	}, 2*time.Second, 10*time.Millisecond)
-	partial := srv.toCachedWorkspaceResponse(&missingSummary)
+	partial := srv.toCachedWorkspaceResponse(t.Context(), &missingSummary)
 	assert.Equal(tmuxActivitySourceUnknown, partial.TmuxActivitySource)
 	assert.Equal(workspaceEnrichmentFailed, partial.EnrichmentStatus)
 
@@ -706,7 +707,7 @@ func TestWorkspaceEnrichmentRefreshFailurePreservesLastKnownGood(t *testing.T) {
 	srv.workspaceEnrichmentMu.Lock()
 	srv.workspaceEnrichmentCache[synchronousSummary.ID] = lastGood
 	srv.workspaceEnrichmentMu.Unlock()
-	synchronous := srv.refreshWorkspaceResponse(context.Background(), &synchronousSummary)
+	synchronous := srv.refreshWorkspaceResponse(t.Context(), &synchronousSummary)
 	assert.Equal(workspaceEnrichmentFailed, synchronous.EnrichmentStatus)
 	require.NotNil(synchronous.EnrichmentError)
 	assert.Contains(*synchronous.EnrichmentError, "tmux display-message:")
@@ -1090,4 +1091,157 @@ func TestWorkspaceRuntimeExitInvalidatesCachedTmuxEnrichment(t *testing.T) {
 		workspace, []string{"agent-runtime"},
 	)
 	assert.False(ok)
+}
+
+func TestRuntimeExitForgetsSessionWithoutTmuxAfterWaitingForBusyWriter(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	ctx := t.Context()
+	srv := newEnrichmentTestHandler(t, "")
+	require.NoError(srv.db.InsertWorkspace(ctx, &db.Workspace{
+		ID: "ws-busy", Platform: "github", PlatformHost: "github.com",
+		RepoOwner: "acme", RepoName: "widget", ItemType: db.WorkspaceItemTypeAdHoc,
+		ItemKey: db.AdHocWorkspaceItemKey("work/busy"), GitHeadRef: "work/busy",
+		WorkspaceBranch: "work/busy", WorktreePath: t.TempDir(), Status: "ready",
+	}))
+	createdAt := time.Date(2026, 11, 12, 3, 37, 1, 0, time.UTC)
+	require.NoError(srv.db.RecordWorkspaceRuntimeSession(ctx, &db.WorkspaceRuntimeSession{
+		WorkspaceID: "ws-busy", SessionKey: "ws-busy_agent", TargetKey: "helper",
+		Label: "Helper", Kind: string(localruntime.LaunchTargetAgent), CreatedAt: createdAt,
+	}))
+
+	// SQLite has one writer. Busy machines have kept it longer than the two
+	// seconds the exit handler once gave its delete, which left the row of a
+	// finished agent for recovery to resume. Hold it longer than that.
+	held := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan error, 1)
+	go func() {
+		holderDone <- srv.db.Tx(context.WithoutCancel(ctx), func(*sql.Tx) error {
+			close(held)
+			<-release
+			return nil
+		})
+	}()
+	<-held
+	releaseTimer := time.AfterFunc(3*time.Second, func() { close(release) })
+	defer releaseTimer.Stop()
+
+	srv.HandleRuntimeSessionExit(localruntime.SessionInfo{
+		WorkspaceID: "ws-busy", Key: "ws-busy_agent",
+		Kind: localruntime.LaunchTargetAgent, CreatedAt: createdAt,
+	})
+
+	require.NoError(<-holderDone)
+	stored, err := srv.db.ListWorkspaceRuntimeSessions(ctx, "ws-busy")
+	require.NoError(err)
+	require.Empty(stored)
+}
+
+func TestWorkspaceEnrichmentCachesWorkingActivityDespiteSlowSession(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	scriptPath := filepath.Join(dir, "fake-tmux")
+	// The slow session outlasts the whole probe budget; the others answer
+	// immediately.
+	script := `#!/bin/sh
+mode="$1"
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "-t" ]; then shift; session="$1"; break; fi
+  shift
+done
+if [ "$session" = "slow" ]; then exec sleep 5; fi
+if [ "$mode" = "display-message" ]; then
+  case "$session" in
+    working) printf '⠴ agent-working\n' ;;
+    *) printf 'idle\n' ;;
+  esac
+else
+  printf 'stable\n'
+fi
+`
+	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o755))
+	priorTitle := "prior title"
+	for _, tc := range []struct {
+		name        string
+		sibling     string
+		slowSample  bool
+		wantTitle   string
+		wantWorking bool
+	}{
+		// A session that answered shows the agent working, so the missing
+		// session cannot make that wrong.
+		{name: "answered working", sibling: "working", wantTitle: "⠴ agent-working", wantWorking: true},
+		// The slow session may be the one working, so an idle partial
+		// result must not replace the last good sample.
+		{name: "answered idle", sibling: "idle", wantTitle: priorTitle, wantWorking: true},
+		// An old working sample from the failed session is a fallback, not
+		// an answer, so it must not count as a working signal.
+		{name: "failed session's old sample", sibling: "idle", slowSample: true, wantTitle: priorTitle, wantWorking: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			assert := assert.New(t)
+			ctx := t.Context()
+			database := dbtest.Open(t)
+			workspaceID := "ws-slow-sibling"
+			require.NoError(database.InsertWorkspace(ctx, &db.Workspace{
+				ID:              workspaceID,
+				Platform:        "github",
+				PlatformHost:    "github.com",
+				RepoOwner:       "acme",
+				RepoName:        "widgets",
+				ItemType:        db.WorkspaceItemTypePullRequest,
+				ItemNumber:      7,
+				GitHeadRef:      "feature/slow",
+				WorkspaceBranch: "feature/slow",
+				WorktreePath:    t.TempDir(),
+				TmuxSession:     "slow",
+				Status:          "ready",
+			}))
+			require.NoError(database.UpsertWorkspaceRuntimeSession(ctx, &db.WorkspaceRuntimeSession{
+				WorkspaceID: workspaceID, SessionKey: "sibling", TargetKey: "worker",
+				Label: "Worker", Kind: "agent", Scope: "session", TmuxSession: tc.sibling,
+			}))
+			manager := workspacetest.NewManager(t, database, t.TempDir())
+			manager.SetTmuxCommand([]string{scriptPath})
+			handler := New(Deps{DB: database, Workspaces: manager})
+			if tc.slowSample {
+				now := time.Now()
+				trackerNow := now.Add(-tmuxSampleMinInterval - time.Second)
+				handler.tmuxActivity = newTmuxActivityTracker(func() time.Time { return trackerNow })
+				handler.tmuxActivity.Update("slow", tmuxActivityObservation{
+					PaneTitle: "⠴ slow-working",
+					Output:    "old output",
+					HasOutput: true,
+				})
+				trackerNow = now
+			}
+			summary, err := database.GetWorkspaceSummary(ctx, workspaceID)
+			require.NoError(err)
+			handler.workspaceEnrichmentMu.Lock()
+			handler.workspaceEnrichmentGenerations[workspaceID] = 1
+			handler.workspaceEnrichmentCache[workspaceID] = workspaceEnrichmentCacheEntry{
+				response: workspaceResponse{
+					TmuxPaneTitle:      &priorTitle,
+					TmuxWorking:        true,
+					TmuxActivitySource: tmuxActivitySourceTitle,
+				},
+				hasTmux: true,
+			}
+			handler.workspaceEnrichmentMu.Unlock()
+
+			result := handler.workspaceResponseWithTmuxEnrichment(ctx, summary)
+			_, recorded, _ := handler.recordWorkspaceEnrichmentResult(workspaceID, 1, result)
+			require.True(recorded)
+
+			got := handler.toCachedWorkspaceResponse(t.Context(), summary)
+			require.NotNil(got.TmuxPaneTitle)
+			assert.Equal(tc.wantTitle, *got.TmuxPaneTitle)
+			assert.Equal(tc.wantWorking, got.TmuxWorking)
+			require.NotNil(got.EnrichmentError, "the slow session's failure stays visible")
+			assert.Contains(*got.EnrichmentError, `tmux session "slow"`)
+		})
+	}
 }

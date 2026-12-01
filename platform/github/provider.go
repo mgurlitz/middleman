@@ -11,7 +11,7 @@ import (
 	"sync"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"go.kenn.io/forge/platform"
 )
 
@@ -36,6 +36,8 @@ type API interface {
 	GetCombinedStatus(ctx context.Context, owner, repo, ref string) (*gh.CombinedStatus, error)
 	ListCheckRunsForRef(ctx context.Context, owner, repo, ref string) ([]*gh.CheckRun, error)
 	ListWorkflowRunsForHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]*gh.WorkflowRun, error)
+	ListAllWorkflowRunsForHeadSHA(ctx context.Context, owner, repo, headSHA string) ([]*gh.WorkflowRun, error)
+	GetRequiredChecks(ctx context.Context, owner, repo, branch string) (RequiredChecks, error)
 	ApproveWorkflowRun(ctx context.Context, owner, repo string, runID int64) error
 	CreateIssueComment(ctx context.Context, owner, repo string, number int, body string) (*gh.IssueComment, error)
 	EditIssueComment(ctx context.Context, owner, repo string, commentID int64, body string) (*gh.IssueComment, error)
@@ -65,7 +67,8 @@ type API interface {
 	DismissReview(ctx context.Context, owner, repo string, number int, reviewID int64, message string) (*gh.PullRequestReview, error)
 	MarkPullRequestReadyForReview(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, error)
 	ConvertPullRequestToDraft(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, error)
-	MergePullRequest(ctx context.Context, owner, repo string, number int, commitTitle, commitMessage, method, expectedHeadSHA string) (*gh.PullRequestMergeResult, error)
+	MergePullRequest(ctx context.Context, owner, repo string, number int, commitTitle, commitMessage, method, expectedHeadSHA string, bypassRules bool) (*gh.PullRequestMergeResult, error)
+	MergePullRequestSync(ctx context.Context, owner, repo string, number int, commitTitle, commitMessage, method, expectedHeadSHA string) (*gh.PullRequestMergeResult, error)
 	EditPullRequest(ctx context.Context, owner, repo string, number int, opts EditPullRequestOpts) (*gh.PullRequest, error)
 	EditIssue(ctx context.Context, owner, repo string, number int, state string) (*gh.Issue, error)
 	EditIssueContent(ctx context.Context, owner, repo string, number int, title *string, body *string) (*gh.Issue, error)
@@ -92,6 +95,14 @@ type markdownImageClient interface {
 	) (platform.MarkdownImage, error)
 }
 
+// markdownMediaClient streams video attachments with the repository's
+// credential, for the same reason markdownImageClient carries the repository.
+type markdownMediaClient interface {
+	OpenMarkdownMedia(
+		ctx context.Context, owner, repo, sourceURL, byteRange string,
+	) (platform.MarkdownMedia, error)
+}
+
 type Provider struct {
 	host           string
 	client         API
@@ -109,6 +120,10 @@ type authenticatedViewerLoginCacheEntry struct {
 
 type ViewerAPI interface {
 	AuthenticatedViewerLogin(ctx context.Context) (string, error)
+}
+
+type UserRepositoriesAPI interface {
+	ListUserRepositoriesPage(ctx context.Context, page, perPage int) ([]*gh.Repository, error)
 }
 
 type ViewerCacheKeyAPI interface {
@@ -146,28 +161,39 @@ func (p *Provider) Capabilities() platform.Capabilities {
 	_, reviewers := p.client.(ReviewerAPI)
 	_, archivePages := p.client.(InventoryAPI)
 	_, markdownImages := p.client.(markdownImageClient)
+	_, markdownMedia := p.client.(markdownMediaClient)
 	_, directViewer := p.client.(ViewerAPI)
+	_, mergeQueue := p.client.(MergeQueueAPI)
+	_, updateBranch := p.client.(BranchUpdateAPI)
+	_, dependabot := p.client.(DependabotAlertAPI)
 	_, routedViewer := p.client.(interface {
 		AuthenticatedViewerLoginForRepo(context.Context, string, string) (string, error)
 	})
 	return platform.Capabilities{
-		ReadRepositories:            true,
-		ReadMergeRequests:           true,
-		ReadIssues:                  true,
-		ReadIssuePRReferences:       true,
-		ReadComments:                true,
-		ReadReleases:                true,
-		ReadCI:                      true,
-		ReadLabels:                  labels,
-		ReadMarkdownImages:          markdownImages,
-		ReadAuthenticatedUser:       directViewer || routedViewer,
-		ReadNotifications:           true,
-		ReadWorkflows:               workflows,
-		ReadWorkflowRuns:            workflowRuns,
-		WorkflowDispatch:            workflowDispatch,
-		CommentMutation:             true,
-		StateMutation:               true,
-		MergeMutation:               true,
+		ReadRepositories:      true,
+		ReadMergeRequests:     true,
+		ReadIssues:            true,
+		ReadIssuePRReferences: true,
+		ReadComments:          true,
+		ReadReleases:          true,
+		ReadCI:                true,
+		ReadLabels:            labels,
+		ReadMarkdownImages:    markdownImages,
+		ReadMarkdownMedia:     markdownMedia,
+		ReadAuthenticatedUser: directViewer || routedViewer,
+		ReadNotifications:     true,
+		ReadSecurityAlerts:    dependabot,
+		ReadWorkflows:         workflows,
+		ReadWorkflowRuns:      workflowRuns,
+		WorkflowDispatch:      workflowDispatch,
+		CommentMutation:       true,
+		StateMutation:         true,
+		MergeMutation:         true,
+		UpdateBranch:          updateBranch,
+		MergeQueueMutation:    mergeQueue && p.host == "github.com",
+		// Enterprise Server has only the synchronous merge, which bypasses
+		// rules for an actor allowed to bypass without asking.
+		MergeCredentialRules:        p.host == "github.com",
 		ReviewMutation:              true,
 		MutationHeadBinding:         true,
 		WorkflowApproval:            true,
@@ -217,6 +243,18 @@ func (p *Provider) GetMarkdownImage(
 	return reader.GetMarkdownImage(ctx, ref.Owner, ref.Name, sourceURL)
 }
 
+func (p *Provider) OpenMarkdownMedia(
+	ctx context.Context,
+	ref platform.RepoRef,
+	sourceURL, byteRange string,
+) (platform.MarkdownMedia, error) {
+	reader, ok := p.client.(markdownMediaClient)
+	if !ok {
+		return platform.MarkdownMedia{}, platform.UnsupportedCapability(platform.KindGitHub, p.host, "read_markdown_media")
+	}
+	return reader.OpenMarkdownMedia(ctx, ref.Owner, ref.Name, sourceURL, byteRange)
+}
+
 func (p *Provider) OperationRateLimitBuckets(
 	operation platform.OperationName,
 ) ([]platform.RateLimitBucket, bool) {
@@ -247,7 +285,12 @@ func (p *Provider) ViewerAuthoredMergeRequest(
 	if err != nil {
 		return false, err
 	}
-	return strings.EqualFold(viewer, author), nil
+	return p.MergeRequestAuthoredBy(mr, viewer), nil
+}
+
+func (p *Provider) MergeRequestAuthoredBy(mr platform.MergeRequest, viewer string) bool {
+	author := strings.TrimSpace(mr.Author)
+	return strings.EqualFold(viewer, author)
 }
 
 func (p *Provider) authenticatedViewerLoginForRepo(
@@ -440,7 +483,7 @@ func GitHubPlatformRepository(
 			DefaultBranch: repo.GetDefaultBranch(),
 		},
 		Description:    repo.GetDescription(),
-		Private:        repo.GetPrivate(),
+		Private:        RepositoryPrivate(repo.Visibility, repo.Private),
 		Archived:       repo.GetArchived(),
 		MergeSettings:  mergeSettings,
 		ViewerCanMerge: viewerCanMerge,
@@ -448,6 +491,15 @@ func GitHubPlatformRepository(
 		WebURL:         repo.GetHTMLURL(),
 		CloneURL:       repo.GetCloneURL(),
 	}
+}
+
+// RepositoryPrivate reads GitHub's repository privacy report. Visibility wins
+// because it separates internal repositories from private ones.
+func RepositoryPrivate(visibility *string, private *bool) *bool {
+	if visibility != nil && *visibility != "" {
+		return new(*visibility == "private")
+	}
+	return private
 }
 
 func GitHubViewerCanMerge(repo *gh.Repository) *bool {
@@ -489,7 +541,7 @@ func (p *Provider) ListRepositories(
 				DefaultBranch: repo.GetDefaultBranch(),
 			},
 			Description:   repo.GetDescription(),
-			Private:       repo.GetPrivate(),
+			Private:       RepositoryPrivate(repo.Visibility, repo.Private),
 			Archived:      repo.GetArchived(),
 			DefaultBranch: repo.GetDefaultBranch(),
 			WebURL:        repo.GetHTMLURL(),
@@ -660,6 +712,7 @@ func (p *Provider) ListMergeRequestEvents(
 			NodeID:               timelineEvent.NodeID,
 			EventType:            timelineEvent.EventType,
 			Actor:                timelineEvent.Actor,
+			ActorAccountType:     timelineEvent.ActorAccountType,
 			Assignee:             timelineEvent.Assignee,
 			CreatedAt:            timelineEvent.CreatedAt,
 			DeletedCommentAuthor: timelineEvent.DeletedCommentAuthor,
@@ -673,6 +726,7 @@ func (p *Provider) ListMergeRequestEvents(
 			SourceType:           timelineEvent.SourceType,
 			SourceOwner:          timelineEvent.SourceOwner,
 			SourceRepo:           timelineEvent.SourceRepo,
+			SourceRepoID:         timelineEvent.SourceRepoID,
 			SourceNumber:         timelineEvent.SourceNumber,
 			SourceTitle:          timelineEvent.SourceTitle,
 			SourceURL:            timelineEvent.SourceURL,
@@ -887,6 +941,7 @@ func (p *Provider) ListIssueEvents(
 			SourceType:        timelineEvent.SourceType,
 			SourceOwner:       timelineEvent.SourceOwner,
 			SourceRepo:        timelineEvent.SourceRepo,
+			SourceRepoID:      timelineEvent.SourceRepoID,
 			SourceNumber:      timelineEvent.SourceNumber,
 			SourceTitle:       timelineEvent.SourceTitle,
 			SourceURL:         timelineEvent.SourceURL,
@@ -1052,14 +1107,47 @@ func (p *Provider) MergeMergeRequest(
 	commitMessage string,
 	method string,
 	expectedHeadSHA string,
+	bypassRules bool,
 ) (platform.MergeResult, error) {
 	result, err := p.client.MergePullRequest(
+		ctx, ref.Owner, ref.Name, number, commitTitle, commitMessage, method, expectedHeadSHA, bypassRules,
+	)
+	return p.mergeResult(result, err, expectedHeadSHA)
+}
+
+// MergeMergeRequestSync merges through GitHub's synchronous merge endpoint,
+// binding the merge to expectedHeadSHA like MergeMergeRequest.
+func (p *Provider) MergeMergeRequestSync(
+	ctx context.Context,
+	ref platform.RepoRef,
+	number int,
+	commitTitle string,
+	commitMessage string,
+	method string,
+	expectedHeadSHA string,
+) (platform.MergeResult, error) {
+	result, err := p.client.MergePullRequestSync(
 		ctx, ref.Owner, ref.Name, number, commitTitle, commitMessage, method, expectedHeadSHA,
 	)
+	return p.mergeResult(result, err, expectedHeadSHA)
+}
+
+func (p *Provider) mergeResult(
+	result *gh.PullRequestMergeResult, err error, expectedHeadSHA string,
+) (platform.MergeResult, error) {
 	if err != nil {
 		if expectedHeadSHA != "" && IsGitHubHeadModified(err) {
 			return platform.MergeResult{}, &platform.Error{
 				Code:         platform.ErrCodeStaleState,
+				Provider:     platform.KindGitHub,
+				PlatformHost: p.host,
+				Capability:   "merge_merge_request",
+				Err:          err,
+			}
+		}
+		if IsGitHubMergeQueueRequired(err) {
+			return platform.MergeResult{}, &platform.Error{
+				Code:         platform.ErrCodeMergeQueueRequired,
 				Provider:     platform.KindGitHub,
 				PlatformHost: p.host,
 				Capability:   "merge_merge_request",
@@ -1076,6 +1164,54 @@ func (p *Provider) MergeMergeRequest(
 		SHA:     result.GetSHA(),
 		Message: result.GetMessage(),
 	}, nil
+}
+
+// MergeQueueAPI adds pull requests to a merge queue and removes them. Only
+// GitHub.com exposes the asynchronous merge API enqueueing uses.
+type MergeQueueAPI interface {
+	EnqueuePullRequest(ctx context.Context, owner, repo string, number int, expectedHeadSHA string) (platform.MergeResult, error)
+	DequeuePullRequest(ctx context.Context, owner, repo string, number int) error
+}
+
+// EnqueueMergeRequest adds the pull request to its base branch's merge queue.
+// expectedHeadSHA binds the request the same way it binds a direct merge.
+func (p *Provider) EnqueueMergeRequest(
+	ctx context.Context,
+	ref platform.RepoRef,
+	number int,
+	expectedHeadSHA string,
+) (platform.MergeResult, error) {
+	client, ok := p.client.(MergeQueueAPI)
+	if !ok || p.host != "github.com" {
+		return platform.MergeResult{}, platform.UnsupportedCapability(
+			platform.KindGitHub, p.host, "merge_queue_mutation",
+		)
+	}
+	result, err := client.EnqueuePullRequest(ctx, ref.Owner, ref.Name, number, expectedHeadSHA)
+	if err != nil {
+		if expectedHeadSHA != "" && IsGitHubHeadModified(err) {
+			return platform.MergeResult{}, &platform.Error{
+				Code:         platform.ErrCodeStaleState,
+				Provider:     platform.KindGitHub,
+				PlatformHost: p.host,
+				Capability:   "merge_queue_mutation",
+				Err:          err,
+			}
+		}
+		return platform.MergeResult{}, err
+	}
+	return result, nil
+}
+
+// IsGitHubMergeQueueRequired reports whether GitHub refused a direct merge
+// because a repository rule requires the merge queue ("Changes must be made
+// through the merge queue"). GitHub reports it only as message text.
+func IsGitHubMergeQueueRequired(err error) bool {
+	ghErr, ok := errors.AsType[*gh.ErrorResponse](err)
+	if !ok || ghErr == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(ghErr.Message), "must be made through the merge queue") // GitHub exposes this rule only as message text
 }
 
 // IsGitHubHeadModified reports whether a GitHub merge rejection is the
@@ -1395,9 +1531,9 @@ func GithubReviewThreadComment(
 		DirectURL:         comment.URL,
 		Range:             GithubReviewLineRange(thread, comment),
 		Resolved:          thread.IsResolved,
-		MetadataJSON: NormalizeCommentVisibilityMetadata(CommentVisibility{
+		MetadataJSON: WithActorAccountType(NormalizeCommentVisibilityMetadata(CommentVisibility{
 			Hidden: comment.IsMinimized, Reason: comment.MinimizedReason,
-		}),
+		}), comment.AuthorAccountType),
 		CreatedAt: createdAt,
 		UpdatedAt: updatedAt,
 	}
@@ -1863,3 +1999,45 @@ func githubWorkflowTimestamp(timestamp *gh.Timestamp) time.Time {
 	}
 	return timestamp.UTC()
 }
+
+var (
+	_ platform.AssigneeMutator                   = (*Provider)(nil)
+	_ platform.AuthenticatedUserCacheKeyResolver = (*Provider)(nil)
+	_ platform.AuthenticatedUserResolver         = (*Provider)(nil)
+	_ platform.BranchUpdateMutator               = (*Provider)(nil)
+	_ platform.CommentMutator                    = (*Provider)(nil)
+	_ platform.DiffReviewDraftMutator            = (*Provider)(nil)
+	_ platform.DraftMutator                      = (*Provider)(nil)
+	_ platform.IssueContentMutator               = (*Provider)(nil)
+	_ platform.IssueMutator                      = (*Provider)(nil)
+	_ platform.IssueReader                       = (*Provider)(nil)
+	_ platform.LabelMutator                      = (*Provider)(nil)
+	_ platform.LabelReader                       = (*Provider)(nil)
+	_ platform.LandingEvidenceReader             = (*Provider)(nil)
+	_ platform.LandingInventoryReader            = (*Provider)(nil)
+	_ platform.MarkdownImageReader               = (*Provider)(nil)
+	_ platform.MarkdownMediaReader               = (*Provider)(nil)
+	_ platform.MergeMutator                      = (*Provider)(nil)
+	_ platform.MergeQueueMutator                 = (*Provider)(nil)
+	_ platform.MergeRequestContentMutator        = (*Provider)(nil)
+	_ platform.MergeRequestReader                = (*Provider)(nil)
+	_ platform.MergeRequestReviewThreadReader    = (*Provider)(nil)
+	_ platform.MergeRequestViewerResolver        = (*Provider)(nil)
+	_ platform.NotificationMutator               = (*Provider)(nil)
+	_ platform.NotificationReader                = (*Provider)(nil)
+	_ platform.OperationRateLimitReporter        = (*Provider)(nil)
+	_ platform.ReadyForReviewMutator             = (*Provider)(nil)
+	_ platform.RepositoryReader                  = (*Provider)(nil)
+	_ platform.RequestChangesMutator             = (*Provider)(nil)
+	_ platform.ReviewMutator                     = (*Provider)(nil)
+	_ platform.ReviewSuggestionApplier           = (*Provider)(nil)
+	_ platform.ReviewerMutator                   = (*Provider)(nil)
+	_ platform.SecurityScannerReader             = (*Provider)(nil)
+	_ platform.StateMutator                      = (*Provider)(nil)
+	_ platform.SynchronousMergeMutator           = (*Provider)(nil)
+	_ platform.ThreadReplier                     = (*Provider)(nil)
+	_ platform.WorkflowApprovalMutator           = (*Provider)(nil)
+	_ platform.WorkflowCatalogReader             = (*Provider)(nil)
+	_ platform.WorkflowDispatcher                = (*Provider)(nil)
+	_ platform.WorkflowRunReader                 = (*Provider)(nil)
+)

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -194,7 +195,7 @@ func TestDevboxWorkspaceViewStatePersistsOnWorker(t *testing.T) {
 	}))
 	workerMux := http.NewServeMux()
 	workspaceAPI := workspaceapi.New(workspaceapi.Deps{DB: database})
-	t.Cleanup(func() { require.NoError(workspaceAPI.Shutdown(context.Background())) })
+	t.Cleanup(func() { require.NoError(workspaceAPI.Shutdown(context.WithoutCancel(t.Context()))) })
 	workspaceAPI.RegisterExecution(humago.NewWithPrefix(workerMux, "/api/v1", huma.DefaultConfig("worker", "1")))
 	worker := httptest.NewServer(workerMux)
 	t.Cleanup(worker.Close)
@@ -293,10 +294,134 @@ func TestDevboxShellLaunchDoesNotRefreshSourceContext(t *testing.T) {
 	}
 }
 
+func TestDevboxHandoffToLiveSessionDoesNotRefreshSourceContext(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	tests := []struct {
+		name, body string
+		forwarded  bool
+	}{
+		{name: "live session", body: `{"session_key":"agent-a","message":"review this"}`, forwarded: true},
+		{name: "launch", body: `{"target_key":"codex","message":"review this"}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert, require := assert.New(t), require.New(t)
+			var handoffs, contextReads atomic.Int32
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v1/workspaces/work-a":
+					contextReads.Add(1)
+					http.Error(w, "source context unavailable", http.StatusServiceUnavailable)
+				case "POST /api/v1/workspaces/work-a/runtime/agent-handoffs":
+					handoffs.Add(1)
+					raw, err := io.ReadAll(r.Body)
+					if !assert.NoError(err) {
+						return
+					}
+					assert.Equal(tc.body, string(raw), "forward the complete original handoff request")
+					_, _ = w.Write([]byte(`{"session":{"key":"agent-a"}}`))
+				default:
+					assert.Fail("unexpected worker request", "%s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(worker.Close)
+			directory := t.TempDir()
+			raw, err := json.Marshal([]any{map[string]any{
+				"id": "compute-a", "profile": devbox.Profile{
+					Assignment: devbox.Assignment{URL: worker.URL}, Token: "worker-test-token",
+				},
+			}})
+			require.NoError(err)
+			require.NoError(os.WriteFile(filepath.Join(directory, "devbox-connections.json"), raw, 0o600))
+			connections, err := devbox.OpenConnections(directory)
+			require.NoError(err)
+			t.Cleanup(connections.Close)
+			controller := wiredServer(&Server{options: ServerOptions{Devboxes: connections}})
+			mux := http.NewServeMux()
+			controller.registerDevboxAPI(humago.New(mux, huma.DefaultConfig("test", "1")))
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/devboxes/compute-a/workspaces/work-a/runtime/agent-handoffs", strings.NewReader(tc.body))
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			mux.ServeHTTP(response, request)
+			if tc.forwarded {
+				assert.Equal(http.StatusOK, response.Code, response.Body.String())
+				assert.JSONEq(`{"session":{"key":"agent-a"}}`, response.Body.String())
+				assert.Equal(int32(1), handoffs.Load())
+				assert.Zero(contextReads.Load())
+			} else {
+				assert.Equal(http.StatusConflict, response.Code, response.Body.String())
+				assert.Zero(handoffs.Load())
+				assert.Equal(int32(1), contextReads.Load())
+			}
+		})
+	}
+}
+
+func TestDevboxHandoffReportsAWorkspaceTheWorkerNoLongerHas(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	tests := []struct {
+		name         string
+		workerStatus int
+		workerBody   string
+		status       int
+		code         string
+	}{
+		{name: "deleted", workerStatus: http.StatusNotFound, workerBody: `{"status":404,"code":"workspaceNotFound","detail":"workspace not found"}`, status: http.StatusNotFound, code: "workspaceNotFound"},
+		{name: "other not found", workerStatus: http.StatusNotFound, workerBody: `{"status":404,"code":"notFound","detail":"no route"}`, status: http.StatusConflict, code: "conflict"},
+		{name: "unavailable", workerStatus: http.StatusServiceUnavailable, workerBody: `{"detail":"source context unavailable"}`, status: http.StatusConflict, code: "conflict"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			assert, require := assert.New(t), require.New(t)
+			var handoffs atomic.Int32
+			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.Method + " " + r.URL.Path {
+				case "GET /api/v1/workspaces/work-a":
+					w.Header().Set("Content-Type", "application/problem+json")
+					w.WriteHeader(tc.workerStatus)
+					_, _ = w.Write([]byte(tc.workerBody))
+				case "POST /api/v1/workspaces/work-a/runtime/agent-handoffs":
+					handoffs.Add(1)
+				default:
+					assert.Fail("unexpected worker request", "%s %s", r.Method, r.URL.Path)
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			t.Cleanup(worker.Close)
+			directory := t.TempDir()
+			raw, err := json.Marshal([]any{map[string]any{
+				"id": "compute-a", "profile": devbox.Profile{
+					Assignment: devbox.Assignment{URL: worker.URL}, Token: "worker-test-token",
+				},
+			}})
+			require.NoError(err)
+			require.NoError(os.WriteFile(filepath.Join(directory, "devbox-connections.json"), raw, 0o600))
+			connections, err := devbox.OpenConnections(directory)
+			require.NoError(err)
+			t.Cleanup(connections.Close)
+			controller := wiredServer(&Server{options: ServerOptions{Devboxes: connections}})
+			mux := http.NewServeMux()
+			controller.registerDevboxAPI(humago.New(mux, huma.DefaultConfig("test", "1")))
+			request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/devboxes/compute-a/workspaces/work-a/runtime/agent-handoffs", strings.NewReader(`{"target_key":"codex","message":"review this"}`))
+			request.Header.Set("Content-Type", "application/json")
+			response := httptest.NewRecorder()
+			mux.ServeHTTP(response, request)
+			require.Equal(tc.status, response.Code, response.Body.String())
+			var problem struct {
+				Code string `json:"code"`
+			}
+			require.NoError(json.Unmarshal(response.Body.Bytes(), &problem))
+			assert.Equal(tc.code, problem.Code)
+			assert.Zero(handoffs.Load())
+		})
+	}
+}
+
 func TestDevboxSnapshotMaintenanceBlocksCreation(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	for _, maintenance := range []bool{false, true} {
-		t.Run(fmt.Sprint(maintenance), func(t *testing.T) {
+		t.Run(strconv.FormatBool(maintenance), func(t *testing.T) {
 			assert, require := assert.New(t), require.New(t)
 			worker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal("Bearer worker-test-token", r.Header.Get("Authorization"))
@@ -306,7 +431,7 @@ func TestDevboxSnapshotMaintenanceBlocksCreation(t *testing.T) {
 			directory := t.TempDir()
 			raw, err := json.Marshal([]any{map[string]any{
 				"id": "compute-a", "profile": devbox.Profile{
-					Assignment: devbox.Assignment{URL: worker.URL, Maintenance: maintenance, WorkerIdentity: devbox.WorkerIdentity{NodeID: "worker-a"}},
+					Assignment: devbox.Assignment{URL: worker.URL, Maintenance: maintenance, NodeID: "worker-a"},
 					Token:      "worker-test-token",
 				},
 			}})
@@ -400,7 +525,10 @@ func TestDevboxTerminalsBypassDefaultHTTPProxy(t *testing.T) { //nolint:parallel
 	direct := &http.Transport{}
 	t.Cleanup(direct.CloseIdleConnections)
 	for _, path := range []string{"/workspaces/work-a/terminal", "/workspaces/work-a/runtime/sessions/session-a/terminal"} {
-		conn, _, err := terminalwebsocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http")+"/ws/v1/devboxes/compute-a"+path+"?protocol=acp", nil, &http.Client{Transport: direct})
+		conn, resp, err := terminalwebsocket.Dial(t.Context(), "ws"+strings.TrimPrefix(server.URL, "http")+"/ws/v1/devboxes/compute-a"+path+"?protocol=acp", nil, &http.Client{Transport: direct})
+		if err != nil && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		require.NoError(err)
 		_, message, err := conn.Read(t.Context())
 		require.NoError(err)

@@ -1,6 +1,7 @@
+import { startTestTelemetry } from "../testing/telemetry.js";
 import { Effect } from "effect";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
-import type { PullRequest } from "../api/types.js";
+import type { PullRequest, PullsParams } from "../api/types.js";
 import type { GeneratedClient } from "../api/generated-api.js";
 import type { OwnedAppRuntime } from "../app/runtime.js";
 import { makeTestAppRuntime } from "../testing/effect-layers.js";
@@ -8,6 +9,7 @@ import { makeGeneratedClient } from "../testing/generated-client.js";
 import { GeneratedProblemResponse } from "../api/runtime.js";
 import {
   createPullsStore as createRuntimePullsStore,
+  PULL_FILTERS_STORAGE_KEY,
   type PullsStore,
   type PullsStoreOptions,
 } from "./pulls.svelte.js";
@@ -67,7 +69,6 @@ function pull(id: number, repoName: string, lastActivityAt: string, overrides: P
     CIStatus: "success",
     CIChecksJSON: "[]",
     MergeableState: "clean",
-    KanbanStatus: "new",
     ...overrides,
   } as PullRequest;
 }
@@ -77,6 +78,120 @@ function clientWithPulls(data: PullRequest[]): GeneratedClient {
 }
 
 describe("pulls store display order", () => {
+  it.each(["closed", "all", "open"])("bounds the %s list unless it is open", async (state) => {
+    const get = vi.fn(async () => []);
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    store.setFilterState(state);
+    await loadPulls(store);
+    expect(get).toHaveBeenLastCalledWith(
+      state === "open" ? { state: "open" } : { state, limit: 200 },
+      expect.anything(),
+    );
+  });
+
+  it("keeps the grown page during polls and reconciliation", async () => {
+    const rows = Array.from({ length: 450 }, (_, index) => pull(index + 1, "api", "2026-05-20T15:00:00Z"));
+    const get = vi.fn(async (query?: PullsParams) => rows.slice(0, query?.limit));
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    store.setFilterState("closed");
+    await loadPulls(store);
+
+    const reply = Promise.withResolvers<PullRequest[]>();
+    get.mockImplementationOnce(() => reply.promise);
+    store.loadMorePulls();
+    expect(store.isLoadingMore()).toBe(true);
+    await vi.waitFor(() => expect(get).toHaveBeenCalledTimes(2));
+    store.loadPulls();
+    expect(store.isLoadingMore()).toBe(true);
+    reply.resolve(rows.slice(0, 400));
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenLastCalledWith({ state: "closed", limit: 400 }, expect.anything());
+    expect(store.getPulls()).toHaveLength(400);
+
+    await runtime!.runCommand(store.reconcilePullsEffect(), {
+      operation: "reconcile paged pulls",
+      safeContext: {},
+      onFailure: () => {},
+    }).exit;
+    expect(get).toHaveBeenLastCalledWith({ state: "closed", limit: 400 }, expect.anything());
+
+    store.loadMorePulls();
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(store.getPulls()).toHaveLength(450);
+    expect(store.isListCapped()).toBe(false);
+    get.mockClear();
+    store.loadMorePulls();
+    expect(get).not.toHaveBeenCalled();
+  });
+
+  it.each(["search", "state"])("resets the grown page after changing %s", async (filter) => {
+    const get = vi.fn(async (query?: PullsParams) =>
+      Array.from({ length: query?.limit ?? 0 }, (_, index) => pull(index + 1, "api", "2026-05-20T15:00:00Z")),
+    );
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    store.setFilterState("closed");
+    await loadPulls(store);
+    store.loadMorePulls();
+    await vi.waitFor(() => expect(store.getPulls()).toHaveLength(400));
+
+    if (filter === "search") store.setSearchQuery("parser");
+    if (filter === "state") store.setFilterState("all");
+    await loadPulls(store);
+    expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ limit: 200 }), expect.anything());
+    expect(store.getPulls()).toHaveLength(200);
+  });
+
+  it("reloads from the first page with an attribute filter applied on the server", async () => {
+    const rows = Array.from({ length: 600 }, (_, index) => pull(index + 1, "api", "2026-05-20T15:00:00Z"));
+    const get = vi.fn(async (query?: PullsParams) => rows.slice(0, query?.limit));
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    store.setFilterState("closed");
+    await loadPulls(store);
+    store.loadMorePulls();
+    await vi.waitFor(() => expect(store.getPulls()).toHaveLength(400));
+    get.mockClear();
+    // A filter change is a new query, so it starts again from the first page.
+    store.toggleAttributeFilter("draft");
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(get).toHaveBeenLastCalledWith({ state: "closed", limit: 200, attributes: "draft" }, expect.anything());
+  });
+
+  it("rolls back the page after a failed load more and allows retry", async () => {
+    const rows = Array.from({ length: 400 }, (_, index) => pull(index + 1, "api", "2026-05-20T15:00:00Z"));
+    const get = vi.fn(async (query?: PullsParams) => rows.slice(0, query?.limit));
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    store.setFilterState("closed");
+    await loadPulls(store);
+    get.mockRejectedValueOnce(
+      new GeneratedProblemResponse({ status: 400, title: "Bad request" }, Response.json({}, { status: 400 })),
+    );
+    store.loadMorePulls();
+    await vi.waitFor(() => expect(store.isLoadingMore()).toBe(false));
+    expect(store.getError()).not.toBeNull();
+    expect(store.getMoreRows().problem).toMatchObject({ retryable: true });
+    expect(getFlash()).toBeNull();
+    expect(store.getPulls()).toHaveLength(200);
+    await loadPulls(store);
+    expect(get).toHaveBeenLastCalledWith({ state: "closed", limit: 200 }, expect.anything());
+    expect(store.getMoreRows().problem).toBeNull();
+    store.getMoreRows().retry(store.loadMorePulls);
+    expect(store.isLoadingMore()).toBe(true);
+    await vi.waitFor(() => expect(store.getPulls()).toHaveLength(400));
+    expect(store.isLoadingMore()).toBe(false);
+    expect(get).toHaveBeenLastCalledWith({ state: "closed", limit: 400 }, expect.anything());
+    get.mockRejectedValueOnce(
+      new GeneratedProblemResponse({ status: 400, title: "Bad request" }, Response.json({}, { status: 400 })),
+    );
+    store.loadMorePulls();
+    await vi.waitFor(() => expect(store.isLoadingMore()).toBe(false));
+    expect(store.getMoreRows().problem).toMatchObject({ retryable: true });
+    store.setFilterState("all");
+    store.loadPulls();
+    expect(store.getMoreRows().problem).toBeNull();
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+  });
+
   it("reports when a bounded list filled the requested chunk", async () => {
     const get = vi.fn(async () =>
       Array.from({ length: 30 }, (_, index) => pull(index + 1, "api", "2026-05-20T15:00:00Z")),
@@ -131,7 +246,7 @@ describe("pulls store display order", () => {
     const get = vi.fn(async () => []);
     const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
 
-    store.setInvolvesMe(true);
+    store.setInvolvesMe("require");
     await loadPulls(store);
 
     expect(localStorage.getItem(involvesMeFilterStorageKey("pulls"))).toBe("1");
@@ -142,11 +257,125 @@ describe("pulls store display order", () => {
     const get = vi.fn(async () => []);
     const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
 
-    store.setUnassigned(true);
+    store.setUnassigned("require");
     await loadPulls(store);
 
     expect(localStorage.getItem(unassignedFilterStorageKey("pulls"))).toBe("1");
     expect(get).toHaveBeenCalledWith(expect.objectContaining({ unassigned: true }), expect.anything());
+  });
+
+  it("persists and sends the opposite of Involves me and Unassigned", async () => {
+    const get = vi.fn(async () => []);
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+
+    store.setInvolvesMe("exclude");
+    store.setUnassigned("exclude");
+    await loadPulls(store);
+
+    expect(localStorage.getItem(involvesMeFilterStorageKey("pulls"))).toBe("0");
+    expect(localStorage.getItem(unassignedFilterStorageKey("pulls"))).toBe("0");
+    const query = get.mock.calls.at(-1)![0] as Record<string, unknown>;
+    expect(query).toMatchObject({ not_involves_me: true, assigned: true });
+    expect(query).not.toHaveProperty("involves_me");
+    expect(query).not.toHaveProperty("unassigned");
+
+    const reloaded = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    expect(reloaded.getInvolvesMe()).toBe("exclude");
+    expect(reloaded.getUnassigned()).toBe("exclude");
+
+    store.setInvolvesMe(undefined);
+    expect(store.getInvolvesMe()).toBeUndefined();
+    expect(localStorage.getItem(involvesMeFilterStorageKey("pulls"))).toBeNull();
+  });
+
+  it("persists state, starred, attribute, and label filters across reload and clears storage at defaults", async () => {
+    const get = vi.fn(async () => []);
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+
+    store.setFilterState("closed");
+    store.setFilterStarred(true);
+    store.cycleAttributeFilter("draft", "not_draft");
+    store.cycleAttributeFilter("draft", "not_draft");
+    store.toggleAttributeFilter("passed_ci");
+    store.cycleLabelFilter("Bug");
+    store.cycleLabelFilter("Docs");
+    store.cycleLabelFilter("Docs");
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+
+    get.mockClear();
+    const reloaded = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    expect(reloaded.getFilterState()).toBe("closed");
+    expect(reloaded.getFilterStarred()).toBe(true);
+    expect(reloaded.getAttributeFilters()).toEqual(["not_draft", "passed_ci"]);
+    expect([...reloaded.getLabelFilters().values()]).toEqual([
+      { name: "Bug", mode: "require" },
+      { name: "Docs", mode: "exclude" },
+    ]);
+
+    await loadPulls(reloaded);
+    expect(get).toHaveBeenLastCalledWith(
+      expect.objectContaining({
+        state: "closed",
+        starred: true,
+        attributes: "not_draft,passed_ci",
+        labels: ["Bug"],
+        exclude_labels: ["Docs"],
+      }),
+      expect.anything(),
+    );
+
+    reloaded.setFilterState("open");
+    reloaded.setFilterStarred(false);
+    reloaded.clearAttributeFilters();
+    reloaded.clearLabelFilters();
+    await vi.waitFor(() => expect(reloaded.isLoading()).toBe(false));
+    expect(localStorage.getItem(PULL_FILTERS_STORAGE_KEY)).toBeNull();
+  });
+
+  it("normalizes corrupt or conflicting stored pull filters", () => {
+    const get = vi.fn(async () => []);
+
+    localStorage.setItem(PULL_FILTERS_STORAGE_KEY, "{not valid json");
+    const fromCorrupt = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    expect(fromCorrupt.getFilterState()).toBe("open");
+    expect(fromCorrupt.getFilterStarred()).toBe(false);
+    expect(fromCorrupt.getAttributeFilters()).toEqual([]);
+    expect(fromCorrupt.getLabelFilters().size).toBe(0);
+
+    localStorage.setItem(
+      PULL_FILTERS_STORAGE_KEY,
+      JSON.stringify({
+        state: "bogus",
+        starred: "yes",
+        attributes: ["ready", "draft", "not_draft", "unknown_attr", "passed_ci", "failed_ci", "approved", "approved"],
+        labels: [
+          { name: "Bug", mode: "require" },
+          { name: "bug", mode: "exclude" },
+          { name: "   ", mode: "require" },
+          { name: "docs", mode: "invalid" },
+          null,
+        ],
+      }),
+    );
+    const normalized = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    expect(normalized.getFilterState()).toBe("open");
+    expect(normalized.getFilterStarred()).toBe(false);
+    expect(normalized.getAttributeFilters()).toEqual(["not_draft", "failed_ci", "approved"]);
+    expect([...normalized.getLabelFilters().values()]).toEqual([{ name: "bug", mode: "exclude" }]);
+  });
+
+  it("drops stored attribute filters the PR menu cannot display or clear", async () => {
+    const draftPR = pull(1, "api", "2026-05-20T15:00:00Z", { IsDraft: true });
+    const readyPR = pull(2, "api", "2026-05-20T14:00:00Z", { IsDraft: false });
+    const get = vi.fn(async () => [draftPR, readyPR]);
+
+    localStorage.setItem(PULL_FILTERS_STORAGE_KEY, JSON.stringify({ attributes: ["ready"] }));
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+
+    expect(store.getAttributeFilters()).toEqual([]);
+    await loadPulls(store);
+    expect(get).toHaveBeenLastCalledWith({ state: "open" }, expect.anything());
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([1, 2]);
   });
 
   it("aborts a list request when its query changes", async () => {
@@ -364,21 +593,19 @@ describe("pulls store display order", () => {
     }
   });
 
-  it("keeps filtered and status-grouped stack members within their view", async () => {
+  it("keeps filtered stack members within their view", async () => {
     const store = createPullsStore({
-      getGroupByWorkflow: () => true,
       client: clientWithPulls([
         pull(3, "api", "2026-05-20T15:00:00Z", { stack: { stack_id: 7, position: 3, size: 3 }, IsDraft: true }),
         pull(1, "api", "2026-05-20T13:00:00Z", {
           stack: { stack_id: 7, position: 1, size: 3 },
-          KanbanStatus: "reviewing",
         }),
         pull(2, "api", "2026-05-20T12:00:00Z", { stack: { stack_id: 7, position: 2, size: 3 }, IsDraft: true }),
       ]),
     });
     await loadPulls(store);
     store.setStackTree(true);
-    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([2, 1]);
+    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([1]);
     store.toggleAttributeFilter("draft");
     const rows = store.getSidebarRows(store.getFilteredPulls());
     expect(rows.map((row) => [row.pr.ID, row.memberCount])).toEqual([[2, 2]]);
@@ -399,24 +626,20 @@ describe("pulls store display order", () => {
     expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([1, 2]);
   });
 
-  it("filters pull requests by review state, readiness, CI, merge conflicts, and multiple kanban statuses", async () => {
+  it("filters pull requests by review state, readiness, CI, and merge conflicts", async () => {
     const store = createPullsStore({
       client: clientWithPulls([
         pull(1, "api", "2026-05-20T15:00:00Z", {
           ReviewDecision: "APPROVED",
-          KanbanStatus: "reviewing",
         }),
         pull(2, "web", "2026-05-20T14:00:00Z", {
           IsDraft: true,
-          KanbanStatus: "waiting",
         }),
         pull(3, "worker", "2026-05-20T13:00:00Z", {
           CIStatus: "failure",
-          KanbanStatus: "awaiting_merge",
         }),
         pull(4, "api", "2026-05-20T12:00:00Z", {
           MergeableState: "dirty",
-          KanbanStatus: "new",
         }),
       ]),
     });
@@ -424,49 +647,233 @@ describe("pulls store display order", () => {
     await loadPulls(store);
 
     store.toggleAttributeFilter("ready");
-    store.toggleKanbanStatusFilter("reviewing");
-    store.toggleKanbanStatusFilter("awaiting_merge");
 
-    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([1, 3]);
+    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([1, 3, 4]);
 
     store.toggleAttributeFilter("failed_ci");
 
-    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([1, 3]);
+    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([3]);
 
     store.toggleAttributeFilter("ready");
     store.toggleAttributeFilter("failed_ci");
     store.toggleAttributeFilter("merge_conflicts");
-    store.toggleKanbanStatusFilter("reviewing");
-    store.toggleKanbanStatusFilter("awaiting_merge");
 
     expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([4]);
   });
 
-  it("keeps server OR matches when combining involvement and PR attributes", async () => {
-    const viewerPull = pull(1, "api", "2026-05-20T15:00:00Z", { IsDraft: true });
-    const failingPull = pull(2, "api", "2026-05-20T14:00:00Z", { CIStatus: "failure" });
-    const get = vi.fn().mockResolvedValueOnce([viewerPull]).mockResolvedValue([viewerPull, failingPull]);
-    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
-    store.setInvolvesMe(true);
+  it("filters pull requests to green CI, excluding failed, running, and unreported CI", async () => {
+    const store = createPullsStore({
+      client: clientWithPulls([
+        pull(1, "api", "2026-05-20T15:00:00Z", {
+          CIChecksJSON: JSON.stringify([
+            { name: "test", status: "completed", conclusion: "success" },
+            { name: "docs", status: "completed", conclusion: "skipped" },
+          ]),
+        }),
+        pull(2, "web", "2026-05-20T14:00:00Z", { CIStatus: "failure" }),
+        pull(3, "worker", "2026-05-20T13:00:00Z", {
+          CIStatus: "pending",
+          CIChecksJSON: JSON.stringify([{ name: "test", status: "in_progress", conclusion: "" }]),
+        }),
+        pull(4, "api", "2026-05-20T12:00:00Z", { CIStatus: "", CIChecksJSON: "[]" }),
+        pull(5, "web", "2026-05-20T11:00:00Z", {
+          CIStatus: "",
+          CIChecksJSON: JSON.stringify([{ name: "build", status: "completed", conclusion: "success" }]),
+        }),
+      ]),
+    });
+
     await loadPulls(store);
+    store.toggleAttributeFilter("passed_ci");
+
+    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([1, 5]);
+  });
+
+  it("requires every selected filter and picks one of each pair of opposites", async () => {
+    const passing = JSON.stringify([{ name: "test", status: "completed", conclusion: "success" }]);
+    const store = createPullsStore({
+      client: clientWithPulls([
+        pull(1, "api", "2026-05-20T15:00:00Z", { CIChecksJSON: passing }),
+        pull(2, "api", "2026-05-20T14:00:00Z", { IsDraft: true, CIChecksJSON: passing }),
+        pull(3, "api", "2026-05-20T13:00:00Z", { CIStatus: "failure" }),
+        pull(4, "api", "2026-05-20T12:00:00Z", { ReviewDecision: "APPROVED", CIChecksJSON: passing }),
+      ]),
+    });
+    await loadPulls(store);
+
+    store.toggleAttributeFilter("ready");
+    store.toggleAttributeFilter("passed_ci");
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([1, 4]);
+
+    store.toggleAttributeFilter("approved");
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([4]);
+
+    store.toggleAttributeFilter("approved");
+    store.toggleAttributeFilter("draft");
+    expect(store.getAttributeFilters()).toEqual(["passed_ci", "draft"]);
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([2]);
+
     store.toggleAttributeFilter("failed_ci");
+    expect(store.getAttributeFilters()).toEqual(["draft", "failed_ci"]);
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([]);
+  });
+
+  it("filters pull requests by the roborev verdict of the current head, picking one verdict", async () => {
+    const store = createPullsStore({
+      client: clientWithPulls([
+        pull(1, "api", "2026-05-20T15:00:00Z", { roborev_verdict: "findings" }),
+        pull(2, "api", "2026-05-20T14:00:00Z", { roborev_verdict: "clean" }),
+        pull(3, "api", "2026-05-20T13:00:00Z"),
+      ]),
+    });
+    await loadPulls(store);
+
+    store.toggleAttributeFilter("roborev_findings");
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([1]);
+
+    store.toggleAttributeFilter("roborev_clean");
+    expect(store.getAttributeFilters()).toEqual(["roborev_clean"]);
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([2]);
+  });
+
+  it("refetches attribute matches from the server when it applies them with involvement", async () => {
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce([pull(1, "api", "2026-05-20T15:00:00Z")])
+      .mockResolvedValue([pull(2, "api", "2026-05-20T14:00:00Z", { MergeableState: "dirty" })]);
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    store.setInvolvesMe("require");
+    await loadPulls(store);
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([1]);
+    store.toggleAttributeFilter("merge_conflicts");
     await vi.waitFor(() => expect(store.isLoading()).toBe(false));
     expect(get).toHaveBeenLastCalledWith(
-      expect.objectContaining({ involves_me: true, attributes: "failed_ci" }),
+      expect.objectContaining({ involves_me: true, attributes: "merge_conflicts" }),
       expect.anything(),
     );
-    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([1, 2]);
-    const refresh = runtime!.runCommand(store.reconcilePullsEffect(), {
-      operation: "reconcile OR filters",
-      safeContext: {},
-      onFailure: () => {},
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([2]);
+  });
+
+  it("hides loaded rows that no longer match when the server refresh fails", async () => {
+    const ready = pull(1, "api", "2026-05-20T15:00:00Z");
+    const get = vi
+      .fn()
+      .mockResolvedValueOnce([ready, pull(2, "api", "2026-05-20T14:00:00Z", { IsDraft: true })])
+      .mockResolvedValueOnce([ready])
+      .mockRejectedValueOnce(
+        new GeneratedProblemResponse({ status: 400, title: "Bad request" }, Response.json({}, { status: 400 })),
+      );
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    store.setInvolvesMe("require");
+    await loadPulls(store);
+    store.toggleAttributeFilter("ready");
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([1]);
+
+    store.toggleAttributeFilter("draft");
+    await vi.waitFor(() => expect(store.getError()).not.toBeNull());
+    expect(store.getAttributeFilters()).toEqual(["draft"]);
+    expect(store.getFilteredPulls()).toEqual([]);
+  });
+
+  it("cycles a condition through required, its opposite, and off", async () => {
+    const store = createPullsStore({
+      client: clientWithPulls([
+        pull(1, "api", "2026-05-20T15:00:00Z", {
+          workspace: { id: "ws-1", status: "ready" },
+          ReviewDecision: "APPROVED",
+          MergeableState: "dirty",
+        }),
+        pull(2, "web", "2026-05-20T14:00:00Z", { ReviewDecision: "", MergeableState: "clean" }),
+      ]),
     });
-    await refresh.exit;
+    await loadPulls(store);
+    const shown = () => store.getDisplayOrderPRs().map((pr) => pr.ID);
+
+    for (const [filter, opposite] of [
+      ["has_workspace", "no_workspace"],
+      ["approved", "not_approved"],
+      ["merge_conflicts", "no_merge_conflicts"],
+    ] as const) {
+      store.cycleAttributeFilter(filter, opposite);
+      expect(store.getAttributeFilters()).toEqual([filter]);
+      expect(shown()).toEqual([1]);
+
+      store.cycleAttributeFilter(filter, opposite);
+      expect(store.getAttributeFilters()).toEqual([opposite]);
+      expect(shown()).toEqual([2]);
+
+      store.cycleAttributeFilter(filter, opposite);
+      expect(store.getAttributeFilters()).toEqual([]);
+      expect(shown()).toEqual([1, 2]);
+    }
+  });
+
+  it("matches merge queued for a merge queue entry or a pending merge after CI", async () => {
+    const enqueuedAt = "2026-05-20T13:00:00Z";
+    const store = createPullsStore({
+      client: clientWithPulls([
+        pull(1, "api", "2026-05-20T15:00:00Z", {
+          merge_queue: { position: 1, state: "queued", enqueued_at: enqueuedAt, observed_at: enqueuedAt },
+        }),
+        pull(2, "api", "2026-05-20T14:00:00Z", { deferred_merge_pending: true }),
+        pull(3, "web", "2026-05-20T13:00:00Z"),
+      ]),
+    });
+    await loadPulls(store);
+    const shown = () => store.getDisplayOrderPRs().map((pr) => pr.ID);
+
+    store.cycleAttributeFilter("merge_queued", "not_merge_queued");
+    expect(shown()).toEqual([1, 2]);
+    store.cycleAttributeFilter("merge_queued", "not_merge_queued");
+    expect(shown()).toEqual([3]);
+  });
+
+  it("sends every attribute, workspace included, to the server and reloads", async () => {
+    const get = vi.fn().mockResolvedValue([]);
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    await loadPulls(store);
+    const reads = () => get.mock.calls.length;
+
+    let before = reads();
+    store.cycleAttributeFilter("approved", "not_approved");
+    store.cycleAttributeFilter("approved", "not_approved");
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(reads()).toBeGreaterThan(before);
+    expect(get).toHaveBeenLastCalledWith(expect.objectContaining({ attributes: "not_approved" }), expect.anything());
+
+    before = reads();
+    store.cycleAttributeFilter("has_workspace", "no_workspace");
+    store.cycleAttributeFilter("has_workspace", "no_workspace");
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(store.getAttributeFilters()).toEqual(["not_approved", "no_workspace"]);
+    // A page of 30 phone rows must already match, so the server applies Has workspace too.
+    expect(reads()).toBeGreaterThan(before);
     expect(get).toHaveBeenLastCalledWith(
-      expect.objectContaining({ involves_me: true, attributes: "failed_ci" }),
+      expect.objectContaining({ attributes: "not_approved,no_workspace" }),
       expect.anything(),
     );
-    expect(store.getFilteredPulls().map((pr) => pr.ID)).toEqual([1, 2]);
+  });
+
+  it("sends required and excluded labels to the server and reloads on each change", async () => {
+    const get = vi.fn().mockResolvedValue([]);
+    const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+    await loadPulls(store);
+    const lastQuery = () => get.mock.calls.at(-1)![0] as Record<string, unknown>;
+
+    store.cycleLabelFilter("Bug");
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(lastQuery()).toMatchObject({ labels: ["Bug"] });
+
+    store.cycleLabelFilter("Docs");
+    store.cycleLabelFilter("Docs");
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(lastQuery()).toMatchObject({ labels: ["Bug"], exclude_labels: ["Docs"] });
+
+    store.clearLabelFilters();
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+    expect(lastQuery()).not.toHaveProperty("labels");
+    expect(lastQuery()).not.toHaveProperty("exclude_labels");
   });
 
   it("filters pull requests to entries with a workspace", async () => {
@@ -482,23 +889,133 @@ describe("pulls store display order", () => {
 
     expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([1]);
   });
+});
 
-  it("matches empty, missing, and unknown kanban statuses as New", async () => {
+it("counts settled empty submissions while excluding previews and failures", async () => {
+  const get = vi.fn().mockResolvedValue([]);
+  const store = createPullsStore({ client: makeGeneratedClient({ PullRequestsService: { listPulls: get } }) });
+  const sent = vi.fn();
+  await startTestTelemetry(runtime!, sent).ready;
+  const search = async (query: string, submitted = true) => {
+    store.setSearchQuery(query);
+    store.loadPulls(undefined, { submitted });
+    await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+  };
+  await search("preview", false);
+  expect(sent).not.toHaveBeenCalled();
+  for (const query of ["A", "A", "B", "A"]) await search(query);
+  expect(sent).toHaveBeenCalledTimes(3);
+  expect(sent).toHaveBeenLastCalledWith({ event: "search_empty", properties: { surface: "web" } }, {});
+  get.mockResolvedValueOnce([pull(1, "widgets", "2026-10-01T00:00:00Z")]);
+  await search("found");
+  get.mockRejectedValueOnce(
+    new GeneratedProblemResponse({ detail: "unavailable" }, new Response(null, { status: 403 })),
+  );
+  await search("failed");
+  expect(sent).toHaveBeenCalledTimes(3);
+
+  get.mockResolvedValue([pull(1, "widgets", "2026-10-01T00:00:00Z")]);
+  store.toggleAttributeFilter("draft");
+  store.setSearchQuery("widgets");
+  store.loadPulls(undefined, { submitted: true });
+  await vi.waitFor(() => expect(store.isLoading()).toBe(false));
+  expect(store.getFilteredPulls()).toEqual([]);
+  expect(sent).toHaveBeenCalledTimes(3);
+});
+
+describe("pulls store visible refresh", () => {
+  it("asks the server to refresh the opened pull request and the rows around it", async () => {
+    const refreshVisiblePulls = vi.fn(async () => undefined);
+    const data = [
+      pull(1, "api", "2024-06-01T12:03:00Z"),
+      pull(2, "api", "2024-06-01T12:02:00Z"),
+      pull(3, "web", "2024-06-01T12:01:00Z", {
+        repo: {
+          provider: "gitlab",
+          platform_host: "gitlab.example.com",
+          owner: "acme",
+          name: "web",
+          repo_path: "acme/web",
+        },
+      }),
+    ];
     const store = createPullsStore({
-      client: clientWithPulls([
-        pull(1, "api", "2026-05-20T15:00:00Z", { KanbanStatus: "" as PullRequest["KanbanStatus"] }),
-        pull(2, "web", "2026-05-20T14:00:00Z", {
-          KanbanStatus: undefined as unknown as PullRequest["KanbanStatus"],
-        }),
-        pull(3, "worker", "2026-05-20T13:00:00Z", { KanbanStatus: "later" as PullRequest["KanbanStatus"] }),
-        pull(4, "api", "2026-05-20T12:00:00Z", { KanbanStatus: "reviewing" }),
-      ]),
+      client: makeGeneratedClient({
+        PullRequestsService: { listPulls: vi.fn(async () => data), refreshVisiblePulls },
+      }),
     });
-
     await loadPulls(store);
 
-    store.toggleKanbanStatusFilter("new");
+    store.selectPR("acme", "api", 2, "github", "github.com", "acme/api");
+    await vi.waitFor(() => expect(refreshVisiblePulls).toHaveBeenCalledTimes(1));
+    expect(refreshVisiblePulls.mock.calls[0]?.[0]).toEqual({
+      focus: { provider: "github", platform_host: "github.com", owner: "acme", name: "api", number: 2 },
+      visible: [
+        { provider: "github", platform_host: "github.com", owner: "acme", name: "api", number: 1 },
+        { provider: "github", platform_host: "github.com", owner: "acme", name: "api", number: 2 },
+        { provider: "gitlab", platform_host: "gitlab.example.com", owner: "acme", name: "web", number: 3 },
+      ],
+    });
 
-    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).toEqual([1, 2, 3]);
+    // Reselecting the open pull request is not a new visit.
+    store.selectPR("acme", "api", 2, "github", "github.com", "acme/api");
+    store.selectPR("acme", "api", 1, "github", "github.com", "acme/api");
+    await vi.waitFor(() => expect(refreshVisiblePulls).toHaveBeenCalledTimes(2));
+  });
+});
+
+describe("pulls store visible refresh around a collapsed stack", () => {
+  it("covers the rows around a stacked pull request opened from a collapsed stack", async () => {
+    const refreshVisiblePulls = vi.fn(async () => undefined);
+    // 60 unstacked rows come first, so the stack sits beyond the first window.
+    const data = Array.from({ length: 60 }, (_, i) =>
+      pull(100 + i, "api", `2026-05-20T15:${String(59 - i).padStart(2, "0")}:00Z`),
+    );
+    data.push(
+      pull(1, "api", "2026-05-20T13:00:00Z", { stack: { stack_id: 7, position: 1, size: 2 } }),
+      pull(2, "api", "2026-05-20T12:00:00Z", { stack: { stack_id: 7, position: 2, size: 2 } }),
+    );
+    const store = createPullsStore({
+      client: makeGeneratedClient({
+        PullRequestsService: { listPulls: vi.fn(async () => data), refreshVisiblePulls },
+      }),
+    });
+    await loadPulls(store);
+    store.setStackTree(true);
+    expect(store.getDisplayOrderPRs().map((pr) => pr.ID)).not.toContain(2);
+
+    store.selectPR("acme", "api", 2, "github", "github.com", "acme/api");
+    await vi.waitFor(() => expect(refreshVisiblePulls).toHaveBeenCalledTimes(1));
+    const visible = (refreshVisiblePulls.mock.calls[0]?.[0] as { visible: { number: number }[] }).visible.map(
+      (ref) => ref.number,
+    );
+    expect(visible).toContain(2);
+    expect(visible).toContain(1);
+    expect(visible).not.toContain(100);
+  });
+});
+
+describe("pulls store visible refresh before the list loads", () => {
+  it("refreshes the opened pull request's neighbors once the list arrives", async () => {
+    const refreshVisiblePulls = vi.fn(async () => undefined);
+    const data = [pull(1, "api", "2024-06-01T12:03:00Z"), pull(2, "api", "2024-06-01T12:02:00Z")];
+    const store = createPullsStore({
+      client: makeGeneratedClient({
+        PullRequestsService: { listPulls: vi.fn(async () => data), refreshVisiblePulls },
+      }),
+    });
+
+    store.selectPR("acme", "api", 2, "github", "github.com", "acme/api");
+    await vi.waitFor(() => expect(refreshVisiblePulls).toHaveBeenCalledTimes(1));
+    expect((refreshVisiblePulls.mock.calls[0]?.[0] as { visible: unknown[] }).visible).toEqual([]);
+
+    await loadPulls(store);
+    await vi.waitFor(() => expect(refreshVisiblePulls).toHaveBeenCalledTimes(2));
+    const visible = (refreshVisiblePulls.mock.calls[1]?.[0] as { visible: { number: number }[] }).visible;
+    expect(visible.map((ref) => ref.number)).toEqual([1, 2]);
+
+    // Later loads do not repeat it.
+    await loadPulls(store);
+    expect(refreshVisiblePulls).toHaveBeenCalledTimes(2);
   });
 });

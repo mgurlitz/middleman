@@ -20,7 +20,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/apiclient"
@@ -101,55 +101,173 @@ func TestAPIListPulls(t *testing.T) {
 	assert.Equal("acme/widget", body[0].Repo.RepoPath)
 }
 
-func TestAPIPullResponsesNormalizeMissingKanbanStateToNew(t *testing.T) {
+func TestAPIListPullsReportsLineKindsForCurrentDiff(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	assert := assert.New(t)
+	ctx := t.Context()
+	srv, database := servertest.SetupTestServer(t)
+	counted := seedPRWithHeadSHA(t, database, "acme", "widget", 1, "head-1")
+	stale := seedPRWithHeadSHA(t, database, "acme", "widget", 2, "head-2")
+	kinds := gitclone.LineKinds{
+		Code: gitclone.LineCounts{Additions: 40, Deletions: 12},
+		Docs: gitclone.LineCounts{Additions: 6},
+		Data: gitclone.LineCounts{Additions: 300, Deletions: 280},
+	}
+	require.NoError(database.SetMergeRequestLineKinds(ctx, counted, "merge-base", "head-1", kinds, time.Now()))
+	require.NoError(database.SetMergeRequestLineKinds(ctx, stale, "merge-base", "older-head", kinds, time.Now()))
+	// The provider reports a push the diff has not caught up with.
+	pushed := seedPRWithHeadSHA(t, database, "acme", "widget", 3, "head-3")
+	require.NoError(database.SetMergeRequestLineKinds(ctx, pushed, "merge-base", "head-3", kinds, time.Now()))
+	// A merged pull request's base branch moves on, but its diff stays the same.
+	mergedAt := time.Now()
+	merged := serverfake.SeedPR(t, database, "acme", "widget", 4,
+		serverfake.WithSeedPRHeadSHA("head-4"), serverfake.WithSeedPRBaseSHA("base-4"),
+		serverfake.WithSeedPRLifecycle(db.MergeRequestStateMerged, &mergedAt, &mergedAt))
+	require.NoError(database.SetMergeRequestLineKinds(ctx, merged, "merge-base", "head-4", kinds, time.Now()))
+	repos, err := database.ListRepos(ctx)
+	require.NoError(err)
+	require.Len(repos, 1)
+	require.NoError(database.UpdatePlatformSHAs(ctx, repos[0].ID, 3, "head-3-pushed", ""))
+	require.NoError(database.UpdatePlatformSHAs(ctx, repos[0].ID, 4, "head-4", "base-4-later"))
+	client := servertest.SetupTestClient(t, srv)
+
+	resp, err := client.HTTP.ListPullsWithResponse(ctx, &generated.ListPullsRequestOptions{})
+	require.NoError(err)
+	require.Equal(http.StatusOK, resp.StatusCode)
+	require.NotNil(resp.JSON200)
+	byNumber := map[int64]*generated.LineKinds{}
+	for _, pull := range *resp.JSON200 {
+		byNumber[pull.Number] = pull.LineKinds
+	}
+	require.Len(byNumber, 3)
+	want := &generated.LineKinds{
+		Code:      generated.LineCounts{Additions: 40, Deletions: 12},
+		Docs:      generated.LineCounts{Additions: 6},
+		Data:      generated.LineCounts{Additions: 300, Deletions: 280},
+		Generated: generated.LineCounts{},
+	}
+	assert.Equal(want, byNumber[1])
+	assert.Nil(byNumber[2], "counts for an older head must not describe the current diff")
+	assert.Nil(byNumber[3], "counts for a diff the provider has moved past must not be reported")
+
+	// The open list leaves out the merged pull request, so read its counts directly.
+	mergedKinds, err := database.ListLineKindsForMRs(ctx, []int64{merged})
+	require.NoError(err)
+	assert.Equal(map[int64]gitclone.LineKinds{merged: kinds}, mergedKinds)
+}
+
+func TestAPIListPullsClassifiesHeadRepository(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	srv, database := servertest.SetupTestServer(t)
+	withHeadRepo := func(cloneURL string) serverfake.SeedPROpt {
+		return func(pr *db.MergeRequest) { pr.HeadRepoCloneURL = cloneURL }
+	}
+	serverfake.SeedPR(t, database, "acme", "widget", 1)
+	serverfake.SeedPR(t, database, "acme", "widget", 2, withHeadRepo("https://github.com/contributor/widget.git"))
+	serverfake.SeedPR(t, database, "acme", "widget", 3, withHeadRepo(""))
+	client := servertest.SetupTestClient(t, srv)
+
+	resp, err := client.HTTP.ListPullsWithResponse(t.Context(), &generated.ListPullsRequestOptions{})
+	require.NoError(err)
+	require.Equal(http.StatusOK, resp.StatusCode, string(resp.Body))
+	require.NotNil(resp.JSON200)
+	kinds := map[int64]generated.MergeRequestResponseHeadRepoKind{}
+	for _, pull := range *resp.JSON200 {
+		kinds[pull.Number] = pull.HeadRepoKind
+	}
+	assert.Equal(t, map[int64]generated.MergeRequestResponseHeadRepoKind{
+		1: generated.MergeRequestResponseHeadRepoKindSameRepo,
+		2: generated.MergeRequestResponseHeadRepoKindFork,
+		3: generated.MergeRequestResponseHeadRepoKindUnknown,
+	}, kinds)
+}
+
+// Workspace, fork, and label filters reach the pull request query and apply before the limit.
+func TestAPIListPullsServerFilters(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	srv, database := servertest.SetupTestServer(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	seed := func(number int, head string, labels ...string) {
+		at := now.Add(time.Duration(number) * time.Minute)
+		serverfake.SeedPR(t, database, "acme", "widget", number, serverfake.WithSeedPRTimes(at, at, at),
+			func(pr *db.MergeRequest) {
+				pr.HeadRepoCloneURL = head
+				for _, name := range labels {
+					pr.Labels = append(pr.Labels, db.Label{Name: name, Color: "ffffff"})
+				}
+			})
+	}
+	seed(1, "https://github.com/acme/widget.git", "needs,ops")
+	seed(2, "https://github.com/contributor/widget.git", "Bug")
+	seed(3, "", "bug", "wontfix")
+	require.NoError(database.InsertWorkspace(t.Context(), &db.Workspace{
+		ID: "ws-pull-1", Platform: "github", PlatformHost: "github.com",
+		RepoOwner: "acme", RepoName: "widget", ItemType: db.WorkspaceItemTypePullRequest,
+		ItemNumber: 1, WorktreePath: t.TempDir(), Status: "ready",
+	}))
+	list := func(query string) []int {
+		rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls?"+query, nil)
+		require.Equal(http.StatusOK, rr.Code, rr.Body.String())
+		var rows []pullapi.MergeRequestResponse
+		require.NoError(json.Unmarshal(rr.Body.Bytes(), &rows))
+		numbers := []int{}
+		for _, row := range rows {
+			numbers = append(numbers, row.Number)
+		}
+		return numbers
+	}
+
+	assert.Equal(t, []int{2}, list("attributes=fork"))
+	assert.Equal(t, []int{3, 1}, list("attributes=not_fork"), "an unknown head repository is not a known fork")
+	assert.Equal(t, []int{1}, list("attributes=has_workspace&limit=1"))
+	assert.Equal(t, []int{3, 2}, list("attributes=no_workspace"))
+	assert.Equal(t, []int{3, 2}, list("labels=BUG"))
+	assert.Equal(t, []int{2}, list("labels=bug&exclude_labels=WontFix&limit=1"))
+	assert.Equal(t, []int{1}, list("exclude_labels=bug"))
+	assert.Equal(t, []int{1}, list("labels=needs%2Cops"), "a comma stays inside its label name")
+	assert.Equal(t, []int{}, list("labels=needs&labels=ops"))
+	assert.Equal(t, []int{3}, list("label=bug"), "the exact label filter stays case-sensitive")
+	invalid := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls?attributes=forked", nil)
+	assert.Equal(t, http.StatusBadRequest, invalid.Code, invalid.Body.String())
+}
+
+func TestAPIListPullsReportsRepositoryPrivacy(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	require := require.New(t)
 	assert := assert.New(t)
 	srv, database := servertest.SetupTestServer(t)
 	ctx := t.Context()
-
-	repoID, err := reposeed.Seed(ctx, database, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	serverfake.SeedPR(t, database, "acme", "secret", 1)
+	serverfake.SeedPR(t, database, "acme", "open", 2)
+	serverfake.SeedPR(t, database, "acme", "unknown", 3)
+	repos, err := database.ListRepos(ctx)
 	require.NoError(err)
-	now := time.Now().UTC().Truncate(time.Second)
-	mrID, err := database.UpsertMergeRequest(ctx, &db.MergeRequest{
-		RepoID:         repoID,
-		PlatformID:     7000,
-		Number:         7,
-		URL:            "https://github.com/acme/widget/pull/7",
-		Title:          "Default kanban PR",
-		Author:         "alice",
-		State:          "open",
-		HeadBranch:     "feature/default-kanban",
-		BaseBranch:     "main",
-		CreatedAt:      now,
-		UpdatedAt:      now,
-		LastActivityAt: now,
-	})
-	require.NoError(err)
-	kanbanState, err := database.GetKanbanState(ctx, mrID)
-	require.NoError(err)
-	require.Nil(kanbanState)
+	for _, repo := range repos {
+		switch repo.Name {
+		case "secret":
+			require.NoError(database.UpdateRepoProviderObservation(ctx, repo.ID, db.RepoProviderMetadata{Private: new(true)}, nil, nil))
+		case "open":
+			require.NoError(database.UpdateRepoProviderObservation(ctx, repo.ID, db.RepoProviderMetadata{Private: new(false)}, nil, nil))
+		}
+	}
 
-	rawList := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls", nil)
-	require.Equal(http.StatusOK, rawList.Code)
-	var list []pullapi.MergeRequestResponse
-	require.NoError(json.Unmarshal(rawList.Body.Bytes(), &list))
-	require.Len(list, 1)
-	assert.Equal(db.KanbanStatusNew, list[0].KanbanStatus)
-
-	rawNewList := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls?kanban=new", nil)
-	require.Equal(http.StatusOK, rawNewList.Code)
-	var newList []pullapi.MergeRequestResponse
-	require.NoError(json.Unmarshal(rawNewList.Body.Bytes(), &newList))
-	require.Len(newList, 1)
-	assert.Equal(db.KanbanStatusNew, newList[0].KanbanStatus)
-
-	rawDetail := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls/gh/acme/widget/7", nil)
-	require.Equal(http.StatusOK, rawDetail.Code)
-	var detail pullapi.MergeRequestDetailResponse
-	require.NoError(json.Unmarshal(rawDetail.Body.Bytes(), &detail))
-	require.NotNil(detail.MergeRequest)
-	assert.Equal(db.KanbanStatusNew, detail.MergeRequest.KanbanStatus)
+	raw := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/pulls", nil)
+	require.Equal(http.StatusOK, raw.Code)
+	var body []struct {
+		Repo map[string]any `json:"repo"`
+	}
+	require.NoError(json.Unmarshal(raw.Body.Bytes(), &body))
+	require.Len(body, 3)
+	byName := map[string]map[string]any{}
+	for _, row := range body {
+		byName[row.Repo["name"].(string)] = row.Repo
+	}
+	assert.Equal(true, byName["secret"]["private"])
+	assert.Equal(false, byName["open"]["private"])
+	assert.NotContains(byName["unknown"], "private", "unknown privacy is absent from the wire")
 }
 
 // TestAPIGetPullIncludesCIChecks confirms the PR-detail response decodes the
@@ -397,7 +515,7 @@ func TestAPIEnqueuePRSyncQueuesOneRerun(t *testing.T) {
 				}
 			}
 
-			id := int64(2000 + call)
+			id := (2000 + call)
 			sha := fmt.Sprintf("head-%d", call)
 			state := "open"
 			title := "Async synced PR"
@@ -907,7 +1025,7 @@ func TestAPISyncPRSanitizesDiffFailureWarning(t *testing.T) {
 	_, err := reposeed.Seed(t.Context(), database, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
 	require.NoError(err)
 	client := servertest.SetupTestClient(t, srv)
-	resp, err := client.HTTP.SyncPullWithResponse(t.Context(), &generated.SyncPullRequestOptions{PathParams: &generated.SyncPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(int64(prNumber))}})
+	resp, err := client.HTTP.SyncPullWithResponse(t.Context(), &generated.SyncPullRequestOptions{PathParams: &generated.SyncPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(prNumber)}})
 	require.NoError(err)
 	// Diff-sync failures are non-fatal: the handler must return 200
 	// with the PR row and a warning, not a 502.
@@ -1162,6 +1280,13 @@ func TestAPIGitHubSyncReadsCloneTokenFileAfterRotation(t *testing.T) {
 	for _, token := range firstCredentials {
 		assert.Equal("first-token", token)
 	}
+
+	// A per-PR sync fetches only when the clone lacks the PR's head, so
+	// push a new head to make the second sync authenticate again.
+	require.NoError(os.WriteFile(filepath.Join(work, "feature.txt"), []byte("feature v2\n"), 0o644))
+	gitfixture.Run(t, work, "commit", "-am", "feature update")
+	gitfixture.Run(t, work, "push", "origin", "feature/token-rotation")
+	headSHA = gitOutput(t, work, "rev-parse", "HEAD")
 
 	require.NoError(os.WriteFile(tokenPath, []byte("second-token\n"), 0o600))
 	secondRR := testutil.DoJSON(t, srv, http.MethodPost, "/api/v1/pulls/gh/acme/widget/7/sync", nil)
@@ -3133,6 +3258,8 @@ func seedStackedPRMergeable(
 	owner, name string, number int,
 	head, base string, state db.MergeRequestState, ci, review, mergeableState string,
 ) int64 {
+	t.Helper()
+
 	return serverfake.SeedStackedPRState(t, database, owner, name, number, head, base, state, ci, review, false, mergeableState)
 }
 
@@ -3461,7 +3588,7 @@ func TestAPIStacks_GitLabUnknownForkHeadSyncsButSkipsStackEdges(t *testing.T) {
 	t.Cleanup(func() { serverfake.GracefulShutdown(t, srv) })
 	client := servertest.SetupTestClient(t, srv)
 
-	syncer.SetOnSyncCompleted(stacks.SyncCompletedHook(ctx, database, nil))
+	syncer.SetOnRepoSynced(stacks.DetectionHook(ctx, database, nil))
 	syncer.RunOnce(ctx)
 
 	pullsResp, err := client.HTTP.ListPullsWithResponse(ctx, &generated.ListPullsRequestOptions{Query: &generated.ListPullsQuery{}})
@@ -3648,7 +3775,7 @@ func TestCICheckDedupLatestRunWinsE2E(t *testing.T) {
 		serverfake.WithSeedPRTimes(older, older, older),
 	)
 
-	resp, err := client.HTTP.SyncPullWithResponse(context.Background(), &generated.SyncPullRequestOptions{PathParams: &generated.SyncPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(int64(prNumber))}})
+	resp, err := client.HTTP.SyncPullWithResponse(t.Context(), &generated.SyncPullRequestOptions{PathParams: &generated.SyncPullPath{Provider: "gh", Owner: "acme", Name: "widget", Number: int64(prNumber)}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, resp.StatusCode)
 	require.NotNil(resp.JSON200)

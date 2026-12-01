@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/tokenauth"
@@ -96,21 +97,23 @@ func TestHTTPIdentityResolverRejectsInvalidResponsesSafely(t *testing.T) { //nol
 }
 
 func TestHTTPIdentityResolverBoundsLookupDuration(t *testing.T) { //nolint:paralleltest // t.Setenv writes TIMEOUT_TOKEN
-	resolver := HTTPIdentityResolver{
-		Timeout: 20 * time.Millisecond,
-		Lookup: func(ctx context.Context, _ string, _ tokenauth.Source) (*gh.User, error) {
-			<-ctx.Done()
-			return nil, ctx.Err()
-		},
-	}
+	synctest.Test(t, func(t *testing.T) {
+		resolver := HTTPIdentityResolver{
+			Timeout: 20 * time.Millisecond,
+			Lookup: func(ctx context.Context, _ string, _ tokenauth.Source) (*gh.User, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+		}
 
-	started := time.Now()
-	_, _, err := resolver.ResolvePAT(
-		t.Context(), "github.com", identityTestSource(t, "TIMEOUT_TOKEN", "token"),
-	)
+		started := time.Now()
+		_, _, err := resolver.ResolvePAT(
+			t.Context(), "github.com", identityTestSource(t, "TIMEOUT_TOKEN", "token"),
+		)
 
-	require.ErrorIs(t, err, context.DeadlineExceeded)
-	assert.Less(t, time.Since(started), time.Second)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		assert.Less(t, time.Since(started), time.Second)
+	})
 }
 
 func TestIdentityBoundSourceRejectsCrossUserRotation(t *testing.T) {

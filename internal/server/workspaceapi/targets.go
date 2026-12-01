@@ -3,10 +3,12 @@ package workspaceapi
 import (
 	"context"
 	"strings"
+	"sync"
 
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/platform"
+	"golang.org/x/sync/errgroup"
 )
 
 type WorkspaceTargetInput struct {
@@ -38,12 +40,84 @@ type WorkspaceTargetMetadata struct{ URL, Title, State string }
 
 // WorkspaceTargetSource reads hub-owned metadata without changing provider state.
 type WorkspaceTargetSource interface {
+	ObserveWorkspaceTargetRepository(context.Context, platform.RepositoryIdentity) error
 	ReadWorkspaceTarget(context.Context, db.Repo, string, int) (WorkspaceTargetMetadata, error)
 }
 
 func (s *Handler) listWorkspaceTargets(ctx context.Context, in *getWorkspaceInput) (*httpapi.BodyOutput[WorkspaceTargetsResponse], error) {
 	out, err := s.ListWorkspaceTargetsService(ctx, in.ID)
 	return &httpapi.BodyOutput[WorkspaceTargetsResponse]{Body: out}, err
+}
+
+type WorkspaceTargetSelection struct {
+	Repository platform.RepositoryIdentity `json:"repository"`
+	Type       string                      `json:"type" enum:"pr,issue"`
+	Number     int                         `json:"number" minimum:"1"`
+	Hidden     bool                        `json:"hidden"`
+}
+
+type updateWorkspaceTargetInput struct {
+	ID   string `path:"id"`
+	Body WorkspaceTargetSelection
+}
+
+func (s *Handler) updateWorkspaceTarget(ctx context.Context, in *updateWorkspaceTargetInput) (*struct{}, error) {
+	ws, err := s.db.GetWorkspace(ctx, in.ID)
+	if err != nil {
+		return nil, httpapi.Internal("get workspace failed")
+	}
+	if ws == nil {
+		return nil, httpapi.NotFound(httpapi.CodeWorkspaceNotFound, "workspace not found", nil)
+	}
+	repo, metadata, err := s.ResolveWorkspaceTargetService(ctx, in.Body)
+	if err != nil {
+		return nil, err
+	}
+	return nil, s.saveWorkspaceTarget(ctx, in.ID, repo.ID, in.Body, metadata.URL)
+}
+
+// ResolveWorkspaceTargetService reads provider-owned identity and display metadata.
+// Controllers use it before sending a target to a worker with no provider replicas.
+func (s *Handler) ResolveWorkspaceTargetService(ctx context.Context, selection WorkspaceTargetSelection) (db.Repo, WorkspaceTargetMetadata, error) {
+	if !selection.Repository.Valid() {
+		return db.Repo{}, WorkspaceTargetMetadata{}, httpapi.Validation("body.repository", "verified repository identity is required")
+	}
+	if s.workspaceTargetSource != nil && !selection.Hidden {
+		if err := s.workspaceTargetSource.ObserveWorkspaceTargetRepository(ctx, selection.Repository); err != nil {
+			return db.Repo{}, WorkspaceTargetMetadata{}, err
+		}
+	}
+	repo, err := s.db.GetRepositoryByProviderID(ctx, selection.Repository)
+	if err != nil {
+		return db.Repo{}, WorkspaceTargetMetadata{}, httpapi.Internal("get target repository failed")
+	}
+	if repo == nil {
+		return db.Repo{}, WorkspaceTargetMetadata{}, httpapi.NotFound(httpapi.CodeRepoNotFound, "target repository not found", nil)
+	}
+	var metadata WorkspaceTargetMetadata
+	if !selection.Hidden {
+		kind := db.WorkspaceItemTypeIssue
+		if selection.Type == "pr" {
+			kind = db.WorkspaceItemTypePullRequest
+		}
+		metadata, err = s.readWorkspaceTarget(ctx, repo.Repository, kind, selection.Number, false)
+	}
+	return repo.Repository, metadata, err
+}
+
+func (s *Handler) saveWorkspaceTarget(ctx context.Context, id string, repoID int64, selection WorkspaceTargetSelection, targetURL string) error {
+	kind := db.WorkspaceItemTypeIssue
+	if selection.Type == "pr" {
+		kind = db.WorkspaceItemTypePullRequest
+	}
+	_, err := s.db.AddWorkspaceTarget(ctx, db.WorkspaceTarget{
+		WorkspaceID: id, RepoID: repoID, ItemType: kind, ItemNumber: selection.Number, URL: targetURL, Hidden: selection.Hidden,
+	})
+	if err != nil {
+		return httpapi.Internal("save workspace target failed")
+	}
+	s.broadcastWorkspaceStatus(id)
+	return nil
 }
 
 func (s *Handler) AddWorkspaceTargetService(ctx context.Context, id string, in WorkspaceTargetInput) (WorkspaceTarget, error) {
@@ -142,41 +216,78 @@ func (s *Handler) ListWorkspaceTargetsService(ctx context.Context, id string) (W
 		implicit = append(implicit, db.WorkspaceTarget{RepoID: ws.RepoID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: *ws.AssociatedPRNumber})
 	}
 	seen := make(map[db.WorkspaceSubjectKey]bool)
+	visible := make([]db.WorkspaceTarget, 0, len(rows)+len(implicit))
 	for _, row := range append(rows, implicit...) {
 		key := db.WorkspaceSubjectKey{RepoID: row.RepoID, ItemType: row.ItemType, ItemNumber: row.ItemNumber}
 		if seen[key] {
 			continue
 		}
 		seen[key] = true
-		repo, err := s.db.GetRepoByID(ctx, row.RepoID)
-		if err != nil {
-			return out, httpapi.Internal("get target repository failed")
-		}
-		if repo == nil {
+		if row.Hidden {
 			continue
 		}
-		kind := "issue"
-		if row.ItemType == db.WorkspaceItemTypePullRequest {
-			kind = "pr"
-		}
-		metadata, readErr := s.readWorkspaceTarget(ctx, *repo, row.ItemType, row.ItemNumber, false)
-		source := workspaceTargetSource(*ws, row.RepoID, row.ItemType, row.ItemNumber)
-		target := workspaceTargetResponse(row.ID, *repo, kind, row.ItemNumber, source, metadata)
-		if readErr != nil {
-			target.Unavailable = true
-			target.URL = row.URL
-		}
-		out.Targets = append(out.Targets, target)
+		visible = append(visible, row)
 	}
+
+	// Each target is read independently (on a spoke, a hub round trip each),
+	// and the Kata targets do not depend on them, so read them together.
+	// Kata runs outside the group so a Kata failure cannot cancel target
+	// reads and change which error the caller sees.
+	var (
+		kataTargets []WorkspaceTarget
+		kataErr     error
+		kataWG      sync.WaitGroup
+	)
 	if s.kataTargets != nil {
-		targets, err := s.kataTargets.ListWorkspaceKataTargets(ctx, id)
-		if err != nil {
-			return out, err
-		}
-		out.Targets = append(out.Targets, targets...)
+		kataWG.Go(func() { kataTargets, kataErr = s.kataTargets.ListWorkspaceKataTargets(ctx, id) })
 	}
+	resolved := make([]*WorkspaceTarget, len(visible))
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(workspaceTargetReadConcurrency)
+	for i, row := range visible {
+		group.Go(func() error {
+			repo, err := s.db.GetRepoByID(groupCtx, row.RepoID)
+			if err != nil {
+				return httpapi.Internal("get target repository failed")
+			}
+			if repo == nil {
+				return nil
+			}
+			kind := "issue"
+			if row.ItemType == db.WorkspaceItemTypePullRequest {
+				kind = "pr"
+			}
+			metadata, readErr := s.readWorkspaceTarget(groupCtx, *repo, row.ItemType, row.ItemNumber, false)
+			source := workspaceTargetSource(*ws, row.RepoID, row.ItemType, row.ItemNumber)
+			target := workspaceTargetResponse(row.ID, *repo, kind, row.ItemNumber, source, metadata)
+			if readErr != nil {
+				target.Unavailable = true
+				target.URL = row.URL
+			}
+			resolved[i] = &target
+			return nil
+		})
+	}
+	targetsErr := group.Wait()
+	kataWG.Wait()
+	if targetsErr != nil {
+		return out, targetsErr
+	}
+	for _, target := range resolved {
+		if target != nil {
+			out.Targets = append(out.Targets, *target)
+		}
+	}
+	if kataErr != nil {
+		return out, kataErr
+	}
+	out.Targets = append(out.Targets, kataTargets...)
 	return out, nil
 }
+
+// workspaceTargetReadConcurrency bounds the target reads one list request
+// runs at once; it matches the SQLite read pool size.
+const workspaceTargetReadConcurrency = 4
 
 func (s *Handler) RemoveWorkspaceTargetService(ctx context.Context, id, kind string, targetID int64) error {
 	if kind == "kata" {
@@ -267,11 +378,20 @@ type WorkspaceKataTargets interface {
 	WorkspaceKataTargetsAvailable() bool
 	ListWorkspaceKataTargets(context.Context, string) ([]WorkspaceTarget, error)
 	AddWorkspaceKataTarget(context.Context, string, WorkspaceKataTarget) (WorkspaceTarget, error)
+	CreateKataWorkspace(context.Context, WorkspaceKataTarget) (WorkspaceResult, error)
 	RemoveWorkspaceKataTarget(context.Context, string, int64) error
 }
 
 // SetKataTargets connects the separate Kata domain during server composition.
 func (s *Handler) SetKataTargets(source WorkspaceKataTargets) { s.kataTargets = source }
+
+// CreateKataWorkspaceService creates or reuses the Kata-task workspace the UI would create.
+func (s *Handler) CreateKataWorkspaceService(ctx context.Context, target WorkspaceKataTarget) (WorkspaceResult, error) {
+	if s.kataTargets == nil {
+		return WorkspaceResult{}, httpapi.ServiceUnavailable("Kata workspaces are unavailable")
+	}
+	return s.kataTargets.CreateKataWorkspace(ctx, target)
+}
 
 func (s *Handler) KataTargetsAvailable() bool {
 	return s.kataTargets != nil && s.kataTargets.WorkspaceKataTargetsAvailable()

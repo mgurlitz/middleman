@@ -4,16 +4,18 @@ VERSION := $(shell git describe --tags --always --dirty 2>/dev/null || echo "dev
 # Source archive builds supply COMMIT=<full source revision> on the command line.
 COMMIT := $(shell git rev-parse HEAD 2>/dev/null || echo "unknown")
 BUILD_DATE := $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
+# Public PostHog ingest key. Builds without it send no telemetry.
+POSTHOG_PROJECT_KEY ?= phc_AzHd9YvuHR7M5poKzC6eW654d3SgKyBdoQPuwkWhimUf
 
 LDFLAGS := -X main.version=$(VERSION) \
            -X main.commit=$(COMMIT) \
-           -X main.buildDate=$(BUILD_DATE)
+           -X main.buildDate=$(BUILD_DATE) \
+           -X go.kenn.io/kit/telemetry/posthog.projectKey=$(POSTHOG_PROJECT_KEY)
 
 LDFLAGS_RELEASE := $(LDFLAGS) -s -w
 
 EXE_SUFFIX := $(if $(filter windows,$(shell go env GOOS)),.exe,)
 BINARY := kenn-forge$(EXE_SUFFIX)
-GHAPP_BINARY := kenn-forge-github-app$(EXE_SUFFIX)
 GOPATH_FIRST := $(shell go env GOPATH | sed -E 's/^([A-Za-z]:)?([^;:]*).*/\1\2/')
 
 ROBOREV_SRC ?= $(HOME)/code/roborev
@@ -26,14 +28,13 @@ GOLANGCI_LINT_VERSION ?= v2.13.2
 GOLANGCI_LINT_CACHE ?= $(CURDIR)/.golangci-cache
 export GOLANGCI_LINT_CACHE
 CUSTOM_GCL := ./custom-gcl
+DOWNLOAD_RETRY ?= ./scripts/retry-linter-build.sh
 KIT_MODULE := go.kenn.io/kit
-KIT_VERSION := $(shell go list -m -f '{{.Version}}' $(KIT_MODULE))
+# Tooling pin must match .custom-gcl.yml; the app's go.mod intentionally stays at v0.47.1.
+KIT_VERSION := v0.48.1
 KENNLINT := go run $(KIT_MODULE)/cmd/kennlint@$(KIT_VERSION)
-# Static-analysis and code-generation tools run with -trimpath. Without it the
-# Go build cache is keyed by absolute source path, so every new worktree
-# recompiles the whole module (~15s) before any check or generator runs.
-# Tests keep real paths because runtime.Caller-based fixtures depend on them.
-GO_ANALYSIS_ENV = GOFLAGS="$${GOFLAGS:+$$GOFLAGS }-trimpath -buildvcs=false"
+# Static-analysis and code-generation tools do not need VCS stamping.
+GO_ANALYSIS_ENV = GOFLAGS="$${GOFLAGS:+$$GOFLAGS }-buildvcs=false"
 AIR_BIN := $(shell if command -v air >/dev/null 2>&1; then command -v air; \
 	elif [ -n "$$(go env GOBIN)" ] && [ -x "$$(go env GOBIN)/air$(EXE_SUFFIX)" ]; then printf "%s" "$$(go env GOBIN)/air$(EXE_SUFFIX)"; \
 	elif [ -x "$(GOPATH_FIRST)/bin/air$(EXE_SUFFIX)" ]; then printf "%s" "$(GOPATH_FIRST)/bin/air$(EXE_SUFFIX)"; \
@@ -41,14 +42,26 @@ AIR_BIN := $(shell if command -v air >/dev/null 2>&1; then command -v air; \
 # Resolve the real NilAway binary, not a mise shim: go vet runs the tool from
 # dependency directories in the module cache, where a shim cannot find the
 # repository's mise.toml.
-NILAWAY_BIN := $(shell if command -v mise >/dev/null 2>&1 && mise which nilaway >/dev/null 2>&1; then mise which nilaway; \
+NILAWAY_BIN := $(shell if command -v mise >/dev/null 2>&1; then mise which nilaway 2>/dev/null; \
 	elif command -v nilaway >/dev/null 2>&1; then command -v nilaway; \
 	elif [ -n "$$(go env GOBIN)" ] && [ -x "$$(go env GOBIN)/nilaway$(EXE_SUFFIX)" ]; then printf "%s" "$$(go env GOBIN)/nilaway$(EXE_SUFFIX)"; \
 	elif [ -x "$(GOPATH_FIRST)/bin/nilaway$(EXE_SUFFIX)" ]; then printf "%s" "$(GOPATH_FIRST)/bin/nilaway$(EXE_SUFFIX)"; \
 	fi)
+# Compile without absolute source paths so every checkout and worktree shares
+# one Go build cache instead of each compiling its own copy of every package.
+# Read `go env` first so flags saved with `go env -w GOFLAGS=...` survive the
+# export. GOFLAGS=-trimpath=false opts out. Debuggers need a source mapping:
+# context/testing-basics.md#build-cache-and-debugging.
+ifeq ($(origin GOFLAGS),undefined)
+GOFLAGS := $(shell go env GOFLAGS)
+endif
+ifeq ($(filter -trimpath -trimpath=%,$(GOFLAGS)),)
+override GOFLAGS += -trimpath
+endif
+export GOFLAGS
 DEV_LOG_DIR ?= tmp/logs
 DEV_BACKEND_LOG ?= $(DEV_LOG_DIR)/backend-dev.log
-VITE_PLUS_VERSION := 0.1.24
+VITE_PLUS_VERSION := 1.5.0
 VITE_PLUS_BIN := node ./node_modules/vite-plus/bin/vp
 VITE_PLUS_FRONTEND_BIN := node ../node_modules/vite-plus/bin/vp
 VITE_PLUS_PACKAGE_BIN := node ../../node_modules/vite-plus/bin/vp
@@ -60,9 +73,9 @@ DEV_CLONE_FRONTEND_PORT ?= 5175
 .PHONY: ensure-embed-dir ensure-tmp-dir check-air air-install build build-release install \
         rust-pty-manager rust-test vite-plus-install frontend-deps check-vite-plus-bin frontend githubapp-frontend frontend-dev frontend-dev-bun frontend-check frontend-check-no-deps frontend-check-core-no-deps frontend-effect-diagnostics api-generate roborev-api-generate \
         docs-build docs-check docs-screenshots docs-vercel-build docs-branding-check docs-deploy-staging docs-deploy \
-        dev dev-ephemeral dev-ephemeral-stop test test-short test-integration test-e2e test-e2e-roborev huma-check test-fleet-container test-fleet-drive-container test-gitlab-container gitlab-fixture-bake vet check-mise lint lint-check lint-config lint-config-check custom-gcl fmt fmt-check nilaway \
-        profile-workspace-switch otel-lgtm \
-        frontend-api-client-check font-size-token-check huma-route-check git-test-fixture-check migration-history-check playwright-version-check script-tests guardrail-check race-times tidy svelte-skills svelte-skills-sync clean install-hooks help \
+        dev dev-ephemeral dev-ephemeral-stop test test-short test-integration test-e2e test-e2e-roborev huma-check test-reboot-sim test-fleet-container test-fleet-drive-container test-gitlab-container gitlab-fixture-bake vet check-mise lint lint-check lint-config lint-config-check custom-gcl fmt fmt-check nilaway \
+        profile-workspace-switch otel-lgtm test-custom-gcl \
+        frontend-api-client-check font-size-token-check huma-route-check git-test-fixture-check migration-history-check playwright-version-check context-check gh-actions-lock-install actions-lock actions-lock-check-local actions-lock-check script-tests guardrail-check race-times tidy svelte-skills svelte-skills-sync clean install-hooks help \
         dev-clone-db frontend-dev-clone-db
 
 # gotestsum prints package names on success and full output on failure,
@@ -87,7 +100,6 @@ ensure-tmp-dir:
 # Build the binary (debug, with embedded frontend)
 build: frontend githubapp-frontend
 	go build -ldflags="$(LDFLAGS)" -o $(BINARY) ./cmd/kenn-forge
-	go build -ldflags="$(LDFLAGS)" -o $(GHAPP_BINARY) ./cmd/kenn-forge-github-app
 
 # The relay has no frontend dependency.
 .PHONY: build-relay
@@ -99,7 +111,6 @@ build-release: frontend githubapp-frontend
 	@printf '%s\n' "$(COMMIT)" | grep -Eq '^[0-9a-f]{40}$$' || \
 		{ echo 'Release builds require COMMIT=<full source revision>.' >&2; exit 1; }
 	go build -ldflags="$(LDFLAGS_RELEASE)" -trimpath -o $(BINARY) ./cmd/kenn-forge
-	go build -ldflags="$(LDFLAGS_RELEASE)" -trimpath -o $(GHAPP_BINARY) ./cmd/kenn-forge-github-app
 
 rust-pty-manager:
 	cargo build -p kenn-forge-pty-manager
@@ -109,20 +120,23 @@ rust-test:
 
 # Install to ~/.local/bin, $GOBIN, or $GOPATH/bin
 install: build-release
-	@if [ -d "$(HOME)/.local/bin" ]; then \
-		echo "Installing to ~/.local/bin/$(BINARY)"; \
-		cp $(BINARY) "$(HOME)/.local/bin/$(BINARY)"; \
-		cp $(GHAPP_BINARY) "$(HOME)/.local/bin/$(GHAPP_BINARY)"; \
+	@set -e; \
+	if [ -d "$(HOME)/.local/bin" ]; then \
+		INSTALL_DIR="$(HOME)/.local/bin"; \
 	else \
 		INSTALL_DIR="$${GOBIN:-$$(go env GOBIN)}"; \
 		if [ -z "$$INSTALL_DIR" ]; then \
 			INSTALL_DIR="$(GOPATH_FIRST)/bin"; \
 		fi; \
 		mkdir -p "$$INSTALL_DIR"; \
-		echo "Installing to $$INSTALL_DIR/$(BINARY)"; \
-		cp $(BINARY) "$$INSTALL_DIR/$(BINARY)"; \
-		cp $(GHAPP_BINARY) "$$INSTALL_DIR/$(GHAPP_BINARY)"; \
-	fi
+	fi; \
+	echo "Installing to $$INSTALL_DIR/$(BINARY)"; \
+	tmp="$$(mktemp "$$INSTALL_DIR/$(BINARY).tmp.XXXXXX")"; \
+	trap 'rm -f "$$tmp"' EXIT HUP INT TERM; \
+	cp "$(BINARY)" "$$tmp"; \
+	chmod 755 "$$tmp"; \
+	mv -f "$$tmp" "$$INSTALL_DIR/$(BINARY)"; \
+	echo "If a daemon is running, run kenn-forge daemon restart to use this build. For a custom config, add --config PATH."
 
 # Install Bun workspace dependencies for the frontend packages
 frontend-deps:
@@ -213,8 +227,15 @@ docs-check: frontend-deps docs-build
 	node scripts/verify-docs-site.mjs
 
 # Generate the complete screenshot set for publication on docs-assets.
+# With DOCS_SCREENSHOTS_OUTPUT set, write the published docs-assets set to
+# $(DOCS_SCREENSHOTS_OUTPUT)/assets using only Docker on the host.
+ifdef DOCS_SCREENSHOTS_OUTPUT
+docs-screenshots:
+	bash docs/screenshots/run-in-docker.sh "$(DOCS_SCREENSHOTS_OUTPUT)"
+else
 docs-screenshots: frontend-deps
 	node scripts/generate-docs-screenshots.mjs $(OUTPUT_DIR)
+endif
 
 # Reproduce Vercel's remote static docs build after its install command has
 # populated the repository-local uv tool directory.
@@ -246,10 +267,40 @@ huma-route-check:
 playwright-version-check: check-vite-plus-bin
 	$(VITE_PLUS_BIN) exec -- node scripts/check-playwright-version.mjs
 
+# Workflow actions run at the commits in .github/workflows/actions.lock,
+# including actions that other actions call. The organization requires
+# SHA-pinned actions, and the lockfile is what satisfies that for nested refs.
+# The version comes from constraints.ghActionsLock in renovate.json.
+# Renovate uses the same version when it regenerates the lockfile after
+# bumping an action.
+GH_ACTIONS_LOCK_VERSION ?= $(shell sed -nE "s/^[[:space:]]*\"?ghActionsLock\"?:[[:space:]]*[\"']([^\"']*)[\"'].*/\1/p" renovate.json)
+
+gh-actions-lock-install:
+	@test -n "$(GH_ACTIONS_LOCK_VERSION)" || { echo "constraints.ghActionsLock is missing from renovate.json" >&2; exit 1; }
+	@if [ "$$(gh actions-lock --version 2>/dev/null)" != "actions-lock version $(GH_ACTIONS_LOCK_VERSION)" ]; then \
+		gh extension remove actions-lock >/dev/null 2>&1 || true; \
+		gh extension install github/gh-actions-lock --pin $(GH_ACTIONS_LOCK_VERSION); \
+	fi
+
+# Lock every workflow action after adding or bumping a `uses:` line
+actions-lock: gh-actions-lock-install
+	gh actions-lock --no-interactive
+
+# Offline check that every workflow action has a lockfile entry
+actions-lock-check-local: gh-actions-lock-install
+	gh actions-lock --verify-local
+
+# Network check that the lockfile is complete and every locked commit is still valid
+actions-lock-check: gh-actions-lock-install
+	gh actions-lock --verify
+
 # Run lightweight script regression tests
 script-tests: check-vite-plus-bin
 	$(VITE_PLUS_BIN) exec -- node --test scripts/*.test.mjs scripts/*.test.ts
 	python3 -m unittest discover -s scripts -p 'test_*.py'
+
+test-custom-gcl: check-vite-plus-bin
+	$(VITE_PLUS_BIN) exec -- node --test scripts/retry-linter-build.test.mjs
 
 # Run lightweight generated-client/Huma guardrails.
 # Guard on vite-plus being present (check-vite-plus-bin) rather than running
@@ -264,8 +315,11 @@ migration-history-check:
 git-test-fixture-check:
 	$(GO_ANALYSIS_ENV) go run ./tools/norawgittest ./...
 
+context-check:
+	./scripts/context-sync --check
+
 guardrail-check: check-vite-plus-bin
-	$(MAKE) frontend-api-client-check font-size-token-check huma-route-check git-test-fixture-check migration-history-check playwright-version-check script-tests docs-branding-check
+	$(MAKE) frontend-api-client-check font-size-token-check huma-route-check git-test-fixture-check migration-history-check playwright-version-check context-check script-tests docs-branding-check
 
 
 # Regenerate the checked-in OpenAPI document and generated clients. Client
@@ -366,15 +420,19 @@ profile-workspace-switch: frontend
 	GOFLAGS="$${GOFLAGS:+$$GOFLAGS }-buildvcs=false" go build -o ./cmd/e2e-server/e2e-server$(EXE_SUFFIX) ./cmd/e2e-server
 	$(VITE_PLUS_BIN) run kenn-forge-frontend#profile:workspace-switch
 
-# Run the local all-in-one OTLP collector + Grafana/Tempo UI for
-# kenn-forge trace export. See frontend/tests/profiling/README.md.
+# Start the persistent local OTLP collector + Grafana stack that kenn-forge
+# exports traces and metrics to. See tools/observability/README.md.
 otel-lgtm:
-	docker run --rm -ti -p 3000:3000 -p 4317:4317 -p 4318:4318 grafana/otel-lgtm
+	docker compose -f tools/observability/compose.yaml up -d
 
 # Run roborev e2e tests with Docker (ROBOREV_SRC, ROBOREV_REF, ROBOREV_PORT configurable)
 test-e2e-roborev:
 	ROBOREV_SRC="$(ROBOREV_SRC)" ROBOREV_REF="$(ROBOREV_REF)" \
 		./scripts/run-roborev-e2e.sh
+
+# Simulate host reboots in Docker and check that agent sessions resume.
+test-reboot-sim: ensure-embed-dir
+	scripts/reboot-sim.sh $(ARGS)
 
 # Run opt-in fleet federation container tests.
 test-fleet-container: ensure-embed-dir ensure-tmp-dir
@@ -429,20 +487,19 @@ lint-config-check:
 custom-gcl: check-mise
 	@if [ -x "$(CUSTOM_GCL)" ] && [ "$(CUSTOM_GCL)" -nt .custom-gcl.yml ]; then case "$$($(CUSTOM_GCL) version --short 2>/dev/null)" in "$(GOLANGCI_LINT_VERSION)"-custom-gcl-*) exit 0;; esac; fi; \
 	unset_args=$$(git rev-parse --local-env-vars 2>/dev/null | sed 's/^/-u /' | tr '\n' ' '); \
-	env $$unset_args GOFLAGS=-buildvcs=false \
+	$(DOWNLOAD_RETRY) env $$unset_args GOFLAGS=-buildvcs=false \
 	$(GOLANGCI) custom --destination . --name custom-gcl --version "$(GOLANGCI_LINT_VERSION)"
 
 # Lint Go code and auto-fix where possible. Runs kit's shared policy through
-# custom-gcl (canonical golangci-lint plus kennlint analyzers). -trimpath lets
-# a fresh worktree reuse cached export data.
+# custom-gcl (canonical golangci-lint plus kennlint analyzers).
 lint: ensure-embed-dir lint-config-check custom-gcl
 	$(GO_ANALYSIS_ENV) $(CUSTOM_GCL) run --fix ./...
 
 # Check Go lint without mutating files; used by CI and pre-push.
-lint-check: ensure-embed-dir lint-config-check custom-gcl
+lint-check: ensure-embed-dir lint-config-check custom-gcl lint-workflow-retries
 	$(GO_ANALYSIS_ENV) $(CUSTOM_GCL) run ./...
 
-# Apply the v2 formatters (gofmt, goimports, gofumpt) to every file in place.
+# Apply the v2 formatters (gofmt, gofumpt) to every file in place.
 fmt: custom-gcl
 	$(CUSTOM_GCL) fmt ./...
 
@@ -539,6 +596,7 @@ help:
 	@echo "  test-short     - Run fast tests only"
 	@echo "  test-e2e       - Run full-stack E2E Playwright tests"
 	@echo "  test-e2e-roborev - Run roborev e2e tests with Docker (ROBOREV_SRC, ROBOREV_REF)"
+	@echo "  test-reboot-sim - Simulate host reboots in Docker and check that agent sessions resume (ARGS=daemon-first|agents-first|agents-killed)"
 	@echo "  test-fleet-container - Run opt-in fleet container e2e tests"
 	@echo "  test-fleet-drive-container - Run opt-in fleet drive container e2e tests"
 	@echo "  test-gitlab-container - Run opt-in GitLab CE container e2e tests"
@@ -547,7 +605,7 @@ help:
 	@echo "  lint           - Run kit shared Go lint policy (auto-fix)"
 	@echo "  lint-check     - Run kit shared Go lint policy without modifying files"
 	@echo "  lint-config    - Render .golangci.yml from kit plus the overlay"
-	@echo "  fmt            - Apply gofmt, goimports, and gofumpt"
+	@echo "  fmt            - Apply gofmt and gofumpt"
 	@echo "  fmt-check      - Check Go formatters without modifying files"
 	@echo "  nilaway        - Run NilAway against first-party Go packages"
 	@echo "  huma-route-check - Prevent non-Huma Go route registrations"
@@ -563,3 +621,7 @@ help:
 # Enforce the shared API contract without rewriting files during verification.
 huma-check:
 	$(GO_ANALYSIS_ENV) go run go.kenn.io/kit/cmd/huma-check@$(HUMA_CHECK_VERSION) -fix=false ./...
+
+.PHONY: lint-workflow-retries
+lint-workflow-retries:
+	GOOS= GOARCH= go run go.kenn.io/kit/cmd/kennlint@v0.47.3 workflow-retries

@@ -24,13 +24,17 @@ import type {
   GetDevboxFilePreviewPathParameters,
   GetDevboxFilesParams,
   GetDevboxFilesPathParameters,
+  GetDevboxRuntimeParams,
   GetDevboxRuntimePathParameters,
   GetDevboxWorkspacePathParameters,
   GetDevboxWorkspaceViewStatePathParameters,
+  GetWorkerWorkspaceSourcePathParameters,
   LaunchDevboxHandoffPathParameters,
   LaunchDevboxSessionPathParameters,
   LaunchWorkspaceAgentHandoffInputBody,
   LaunchWorkspaceRuntimeSessionInputBody,
+  ListDevboxAcpSessionsParams,
+  ListDevboxAcpSessionsPathParameters,
   ListDevboxAgentSessionsPathParameters,
   ListDevboxWorkspaceTargetsPathParameters,
   ListDevboxWorkspacesPathParameters,
@@ -48,21 +52,27 @@ import type {
   RuntimeAttachSpecResponse,
   SendDevboxInitialMessagePathParameters,
   SessionInfo,
+  SourceState,
   StopDevboxSessionPathParameters,
   StoreDevboxPasteImageHeaders,
   StoreDevboxPasteImagePathParameters,
   SubmitInitialMessageInputBody,
   TerminalPasteImageOutputBody,
+  UpdateDevboxWorkspaceTargetPathParameters,
   UpdateDevboxWorkspaceViewStatePathParameters,
+  UpdateWorkerWorkspaceTargetPathParameters,
   WatchDevboxDiffParams,
   WatchDevboxDiffPathParameters,
   WorkerCreateRequest,
   WorkerIdentity,
+  WorkerWorkspaceTargetRequest,
+  WorkspaceACPSessionsResponse,
   WorkspaceAgentHandoffResponse,
   WorkspaceDiffWatchResponse,
   WorkspaceLaunchSpec,
   WorkspaceResponse,
   WorkspaceRuntimeResponse,
+  WorkspaceTargetSelection,
   WorkspaceTargetsResponse,
   WorkspaceViewState,
 } from "../models";
@@ -114,8 +124,16 @@ export const connectDevbox = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<Connection>(getConnectDevboxUrl(), {
     ...options,
@@ -202,8 +220,16 @@ export const storeDevboxPasteImage = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<TerminalPasteImageOutputBody>(getStoreDevboxPasteImageUrl({ connectionId }), {
     ...options,
@@ -245,8 +271,16 @@ export const createDevboxWorkspace = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<WorkspaceResponse>(getCreateDevboxWorkspaceUrl({ connectionId }), {
     ...options,
@@ -540,8 +574,23 @@ export const retryDevboxWorkspace = async (
   });
 };
 
-export const getGetDevboxRuntimeUrl = ({ connectionId, id }: GetDevboxRuntimePathParameters) => {
-  return `/devboxes/${encodeURIComponent(String(connectionId))}/workspaces/${encodeURIComponent(String(id))}/runtime`;
+export const getGetDevboxRuntimeUrl = (
+  { connectionId, id }: GetDevboxRuntimePathParameters,
+  params?: GetDevboxRuntimeParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/devboxes/${encodeURIComponent(String(connectionId))}/workspaces/${encodeURIComponent(String(id))}/runtime?${stringifiedParams}`
+    : `/devboxes/${encodeURIComponent(String(connectionId))}/workspaces/${encodeURIComponent(String(id))}/runtime`;
 };
 
 /**
@@ -549,9 +598,43 @@ export const getGetDevboxRuntimeUrl = ({ connectionId, id }: GetDevboxRuntimePat
  */
 export const getDevboxRuntime = async (
   { connectionId, id }: GetDevboxRuntimePathParameters,
+  params?: GetDevboxRuntimeParams,
   options?: Parameters<typeof orvalFetch>[1],
 ): Promise<WorkspaceRuntimeResponse> => {
-  return orvalFetch<WorkspaceRuntimeResponse>(getGetDevboxRuntimeUrl({ connectionId, id }), {
+  return orvalFetch<WorkspaceRuntimeResponse>(getGetDevboxRuntimeUrl({ connectionId, id }, params), {
+    ...options,
+    method: "GET",
+  });
+};
+
+export const getListDevboxAcpSessionsUrl = (
+  { connectionId, id }: ListDevboxAcpSessionsPathParameters,
+  params: ListDevboxAcpSessionsParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/devboxes/${encodeURIComponent(String(connectionId))}/workspaces/${encodeURIComponent(String(id))}/runtime/acp-sessions?${stringifiedParams}`
+    : `/devboxes/${encodeURIComponent(String(connectionId))}/workspaces/${encodeURIComponent(String(id))}/runtime/acp-sessions`;
+};
+
+/**
+ * @summary Forward an execution operation to its owning devbox
+ */
+export const listDevboxAcpSessions = async (
+  { connectionId, id }: ListDevboxAcpSessionsPathParameters,
+  params: ListDevboxAcpSessionsParams,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<WorkspaceACPSessionsResponse> => {
+  return orvalFetch<WorkspaceACPSessionsResponse>(getListDevboxAcpSessionsUrl({ connectionId, id }, params), {
     ...options,
     method: "GET",
   });
@@ -572,8 +655,16 @@ export const launchDevboxHandoff = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<WorkspaceAgentHandoffResponse>(getLaunchDevboxHandoffUrl({ connectionId, id }), {
     ...options,
@@ -598,8 +689,16 @@ export const launchDevboxSession = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<SessionInfo>(getLaunchDevboxSessionUrl({ connectionId, id }), {
     ...options,
@@ -641,8 +740,16 @@ export const renameDevboxSession = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<SessionInfo>(getRenameDevboxSessionUrl({ connectionId, id, sessionKey }), {
     ...options,
@@ -688,8 +795,16 @@ export const sendDevboxInitialMessage = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<AgentInitialMessageStatusResponse>(
     getSendDevboxInitialMessageUrl({ connectionId, id, sessionKey }),
@@ -707,7 +822,7 @@ export const getListDevboxWorkspaceTargetsUrl = ({ connectionId, id }: ListDevbo
 };
 
 /**
- * @summary Forward an execution operation to its owning devbox
+ * @summary Read worker targets with controller metadata
  */
 export const listDevboxWorkspaceTargets = async (
   { connectionId, id }: ListDevboxWorkspaceTargetsPathParameters,
@@ -716,6 +831,40 @@ export const listDevboxWorkspaceTargets = async (
   return orvalFetch<WorkspaceTargetsResponse>(getListDevboxWorkspaceTargetsUrl({ connectionId, id }), {
     ...options,
     method: "GET",
+  });
+};
+
+export const getUpdateDevboxWorkspaceTargetUrl = ({ connectionId, id }: UpdateDevboxWorkspaceTargetPathParameters) => {
+  return `/devboxes/${encodeURIComponent(String(connectionId))}/workspaces/${encodeURIComponent(String(id))}/targets`;
+};
+
+/**
+ * @summary Update a target on its owning devbox
+ */
+export const updateDevboxWorkspaceTarget = async (
+  { connectionId, id }: UpdateDevboxWorkspaceTargetPathParameters,
+  workspaceTargetSelection: NonReadonly<WorkspaceTargetSelection>,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<void> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<void>(getUpdateDevboxWorkspaceTargetUrl({ connectionId, id }), {
+    ...options,
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
+    body: JSON.stringify(workspaceTargetSelection),
   });
 };
 
@@ -754,8 +903,16 @@ export const updateDevboxWorkspaceViewState = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<WorkspaceViewState>(getUpdateDevboxWorkspaceViewStateUrl({ connectionId, id }), {
     ...options,
@@ -807,8 +964,16 @@ export const createWorkerWorkspace = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<WorkspaceResponse>(getCreateWorkerWorkspaceUrl(), {
     ...options,
@@ -833,13 +998,72 @@ export const refreshWorkerContext = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<void>(getRefreshWorkerContextUrl({ id }), {
     ...options,
     method: "PUT",
     headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
     body: JSON.stringify(workspaceLaunchSpec),
+  });
+};
+
+export const getGetWorkerWorkspaceSourceUrl = ({ id }: GetWorkerWorkspaceSourcePathParameters) => {
+  return `/worker/workspaces/${encodeURIComponent(String(id))}/source`;
+};
+
+/**
+ * @summary Read the requested and checked-out commit
+ */
+export const getWorkerWorkspaceSource = async (
+  { id }: GetWorkerWorkspaceSourcePathParameters,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<SourceState> => {
+  return orvalFetch<SourceState>(getGetWorkerWorkspaceSourceUrl({ id }), {
+    ...options,
+    method: "GET",
+  });
+};
+
+export const getUpdateWorkerWorkspaceTargetUrl = ({ id }: UpdateWorkerWorkspaceTargetPathParameters) => {
+  return `/worker/workspaces/${encodeURIComponent(String(id))}/targets`;
+};
+
+/**
+ * @summary Save a workspace target verified by the controller
+ */
+export const updateWorkerWorkspaceTarget = async (
+  { id }: UpdateWorkerWorkspaceTargetPathParameters,
+  workerWorkspaceTargetRequest: NonReadonly<WorkerWorkspaceTargetRequest>,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<void> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<void>(getUpdateWorkerWorkspaceTargetUrl({ id }), {
+    ...options,
+    method: "PUT",
+    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
+    body: JSON.stringify(workerWorkspaceTargetRequest),
   });
 };

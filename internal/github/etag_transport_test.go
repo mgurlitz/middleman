@@ -7,7 +7,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	platformgithub "go.kenn.io/forge/platform/github"
@@ -220,8 +220,7 @@ func TestETagTransport_MultiPageEvictsPageOneETag(t *testing.T) {
 	if resp != nil {
 		defer resp.Body.Close()
 	}
-	_, ok = et.cache.Load(url)
-	assert.False(t, ok, "multi-page page 1 ETag should not be cached")
+	assertPaginatedMarkerOnly(t, et, url)
 }
 
 func TestETagTransport_MultiHeaderLinkEvictsETag(t *testing.T) {
@@ -319,27 +318,6 @@ func TestETagTransport_NonAllowlistedPathBypassesCache(t *testing.T) {
 	require.NoError(t, err)
 }
 
-func TestETagTransport_AllowlistedPathPositiveControl(t *testing.T) {
-	t.Parallel()
-
-	et := &etagTransport{base: roundTripFunc(func(r *http.Request) (*http.Response, error) {
-		rec := httptest.NewRecorder()
-		rec.Header().Set("ETag", `"allowed"`)
-		rec.WriteHeader(http.StatusOK)
-		return rec.Result(), nil
-	})}
-
-	req, _ := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://api.github.com/repos/o/n/pulls", nil)
-	resp, err := et.RoundTrip(req)
-	if resp != nil {
-		defer resp.Body.Close()
-	}
-	require.NoError(t, err)
-
-	_, ok := et.cache.Load("https://api.github.com/repos/o/n/pulls")
-	assert.True(t, ok, "allowlisted path should be cached")
-}
-
 func TestETagTransport_SingleMultiSingleTransition(t *testing.T) {
 	t.Parallel()
 
@@ -381,8 +359,7 @@ func TestETagTransport_SingleMultiSingleTransition(t *testing.T) {
 	if resp != nil {
 		defer resp.Body.Close()
 	}
-	_, ok = et.cache.Load(url)
-	assert.False(ok, "phase 1: multi-page should not cache page 1")
+	assertPaginatedMarkerOnly(t, et, url)
 
 	// Phase 2: back to single-page, should re-cache
 	phase = 2
@@ -448,10 +425,21 @@ func TestETagTransport_TTLDrivenMultiPageDetection(t *testing.T) {
 	}
 	assert.Equal(200, resp.StatusCode)
 
-	// Cache should now be empty because a page 1 validator is not enough
-	// to prove the complete paginated collection is unchanged.
-	_, ok := et.cache.Load(url)
-	require.False(ok, "multi-page detection after TTL should evict page 1")
+	// A page 1 validator is not enough to prove the complete paginated
+	// collection is unchanged, so only the paginated marker remains.
+	assertPaginatedMarkerOnly(t, et, url)
+	require.NotNil(resp)
+}
+
+// assertPaginatedMarkerOnly checks that a multi-page list keeps no page
+// validator, only the marker that routes its next read through the detector.
+func assertPaginatedMarkerOnly(t *testing.T, et *etagTransport, url string) {
+	t.Helper()
+	val, ok := et.cache.Load(url)
+	require.True(t, ok, "multi-page list should keep its paginated marker")
+	entry := val.(etagEntry)
+	assert.True(t, entry.paginated)
+	assert.Empty(t, entry.etag, "multi-page page 1 ETag should not be cached")
 }
 
 func TestETagTransport_ExpiredEntryTreatedAsUncached(t *testing.T) {
@@ -670,8 +658,6 @@ func TestETagTransport_GHEPathCaches(t *testing.T) {
 func TestETagTransport_InvalidateRepo(t *testing.T) {
 	t.Parallel()
 
-	assert := assert.New(t)
-
 	seed := func(et *etagTransport) {
 		now := time.Now()
 		et.cache.Store("https://api.github.com/repos/o/n/pulls", etagEntry{etag: `"1"`, cachedAt: now})
@@ -682,6 +668,8 @@ func TestETagTransport_InvalidateRepo(t *testing.T) {
 	}
 
 	t.Run("all endpoints", func(t *testing.T) {
+		t.Parallel()
+		assert := assert.New(t)
 		et := &etagTransport{}
 		seed(et)
 		et.invalidateRepo("o", "n", "pulls", "issues")
@@ -700,6 +688,8 @@ func TestETagTransport_InvalidateRepo(t *testing.T) {
 	})
 
 	t.Run("pulls only", func(t *testing.T) {
+		t.Parallel()
+		assert := assert.New(t)
 		et := &etagTransport{}
 		seed(et)
 		et.invalidateRepo("o", "n", "pulls")
@@ -717,6 +707,8 @@ func TestETagTransport_InvalidateRepo(t *testing.T) {
 	})
 
 	t.Run("issues only", func(t *testing.T) {
+		t.Parallel()
+		assert := assert.New(t)
 		et := &etagTransport{}
 		seed(et)
 		et.invalidateRepo("o", "n", "issues")
@@ -731,6 +723,8 @@ func TestETagTransport_InvalidateRepo(t *testing.T) {
 	})
 
 	t.Run("empty endpoints clears every supported path", func(t *testing.T) {
+		t.Parallel()
+		assert := assert.New(t)
 		et := &etagTransport{}
 		now := time.Now()
 		et.cache.Store("https://api.github.com/repos/o/n/pulls", etagEntry{etag: `"1"`, cachedAt: now})

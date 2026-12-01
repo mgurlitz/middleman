@@ -27,6 +27,7 @@ import { createGroupingStore } from "./stores/grouping.svelte.js";
 import { createDetailActivityViewStore } from "./stores/detail-activity-view.svelte.js";
 import { createCollapsedReposStore } from "./stores/collapsedRepos.svelte.js";
 import { createSettingsStore } from "./stores/settings.svelte.js";
+import { SettingsWorkflow } from "./stores/settings-workflow.js";
 import { createWorkflowActionsStore } from "./stores/workflow-actions.svelte.js";
 import { ExternalContextWorkflow } from "./stores/external-context-workflow.svelte.js";
 import { createWorkspaceItemSearchStore } from "./stores/workspace-item-search.svelte.js";
@@ -36,8 +37,10 @@ import { beginRoborevSettingsHydration } from "./stores/roborev-settings-persist
 import { beginACPSettingsHydration } from "./stores/acp-settings-persistence.js";
 import { applySettingsHydration } from "./stores/settings-hydration.js";
 import { createEventsStore } from "./stores/events.svelte.js";
-import type { RoutedItemRef } from "./routes.js";
+import { createWorklistsStore } from "./stores/worklists.svelte.js";
+import type { PullRequestRouteRef, RoutedItemRef } from "./routes.js";
 import { notifyWorkspaceDeleted } from "./stores/workspace-host.svelte.js";
+import { isWorkspacePage, type Page } from "./stores/router.svelte.js";
 
 export interface AppStoreOptions {
   runtime: AppRuntime;
@@ -46,7 +49,8 @@ export interface AppStoreOptions {
   getPage?: () => string;
   getActivitySelection?: () => RoutedItemRef | null;
   roborevBaseUrl?: string;
-  onError?: (msg: string) => void;
+  /** `pullRequest` names the pull request an error is about, so the message can open it. */
+  onError?: (msg: string, pullRequest?: PullRequestRouteRef) => void;
   onWarning?: (msg: string) => void;
   onNotification?: (msg: string) => void;
 }
@@ -55,6 +59,14 @@ export interface AppStoreComposition {
   readonly stores: StoreInstances;
   readonly listAgentStatusPolling: Effect.Effect<void, never, AppServices>;
   readonly roborevClient?: RoborevClient;
+}
+
+// Each read keeps its own cadence, so one that stays pending cannot hold back the others.
+function pollEachWhileVisible<R>(polls: ReadonlyArray<Effect.Effect<void, never, R>>) {
+  return Effect.all(
+    polls.map((poll) => pollWhileVisible(poll, "5 seconds", { immediate: true })),
+    { concurrency: "unbounded", discard: true },
+  );
 }
 
 export function createAppStores(options: AppStoreOptions): AppStoreComposition {
@@ -84,6 +96,9 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
   const settingsStore = createSettingsStore();
   const workflowActions = createWorkflowActionsStore({ runtime: appRuntime });
   const workspaceItemSearch = createWorkspaceItemSearchStore(appRuntime);
+  // Startup, the worklists view, and live updates all read worklists; the store
+  // reports each failed read here so a hub outage raises the same banner.
+  const worklistsStore = createWorklistsStore({ onReadFailure: noteHubFailure });
   const detailStarProjection: {
     current?: (ref: ProviderRouteRef, number: number, starred: boolean, envelopeTick: number) => void;
   } = {};
@@ -96,13 +111,17 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
   pullsOpts.optimisticDetailStarUpdate = (ref, number, starred, envelopeTick) => {
     detailStarProjection.current?.(ref, number, starred, envelopeTick);
   };
-  pullsOpts.getGroupByWorkflow = () => grouping.getGroupingMode() === "byWorkflow";
-  pullsOpts.getUseWorkspaceActivityForRecency = () => activityStore.getUseWorkspaceActivityForRecency();
   const pullsStore = createPullsStore(pullsOpts);
 
   const syncStore = createSyncStore({
     runtime: appRuntime,
     getPriorityRepos: hs.getGlobalRepo,
+    onHubAnswered: () =>
+      reconcileProviderStateAfterHubConnection().pipe(
+        Effect.catch(() =>
+          Effect.sync(() => errorCb?.("Forge reached the hub again but could not refresh the current view.")),
+        ),
+      ),
   });
 
   const activityOpts: ActivityStoreOptions = { runtime: appRuntime };
@@ -116,7 +135,10 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
   const activityStore = createActivityStore(activityOpts);
 
   function reconcileActivityAfterDetailSync(): void {
-    if (gp() !== "activity" && gp() !== "mobile-activity" && !activityStore.isInitialized()) return;
+    if (gp() !== "activity" && gp() !== "mobile-activity") {
+      activityStore.markActivityStale();
+      return;
+    }
     appRuntime.runCommand(activityStore.reconcileActivityEffect(), {
       operation: "reconcile activity after detail sync",
       safeContext: {},
@@ -131,8 +153,6 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
     onDetailSynchronized: reconcileActivityAfterDetailSync,
     pulls: {
       loadPulls: pullsStore.loadPulls,
-      optimisticKanbanUpdate: pullsStore.optimisticKanbanUpdate,
-      getPullKanbanStatus: pullsStore.getPullKanbanStatus,
       optimisticStarUpdate: pullsStore.optimisticStarUpdate,
     },
     sync: syncStore,
@@ -198,8 +218,10 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
           acpHydration,
         );
       });
-      yield* refreshVisibleData();
-      yield* workspaceItemSearch.refreshEffect;
+      yield* Effect.all([refreshVisibleData(), refreshWorkspaceItemSearch(), refreshWorklistSummaries()], {
+        concurrency: "unbounded",
+        discard: true,
+      });
     });
   }
 
@@ -214,14 +236,28 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
     });
   }
 
+  function noteHubFailure(failure: unknown): void {
+    if (failure instanceof ApiProblemError && failure.problem.code === ProblemCodes.hubUnavailable) {
+      syncStore.setProviderAvailable(false);
+    }
+  }
+
   function observeHubFailure<A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> {
-    return effect.pipe(
-      Effect.tapError((failure) =>
-        failure instanceof ApiProblemError && failure.problem.code === ProblemCodes.hubUnavailable
-          ? Effect.sync(() => syncStore.setProviderAvailable(false))
-          : Effect.void,
-      ),
-    );
+    return effect.pipe(Effect.tapError((failure) => Effect.sync(() => noteHubFailure(failure))));
+  }
+
+  // Workspace pages show counts from the search cache in the status bar;
+  // elsewhere only the picker reads it, so a change just marks it stale.
+  function refreshWorkspaceItemSearch() {
+    return isWorkspacePage(gp() as Page)
+      ? workspaceItemSearch.refreshEffect
+      : Effect.sync(workspaceItemSearch.markStale);
+  }
+
+  // The store records a failed read and reports a hub outage, so it must not
+  // fail the refresh it rides on.
+  function refreshWorklistSummaries() {
+    return worklistsStore.refreshSummariesEffect().pipe(Effect.ignore);
   }
 
   function refreshVisibleData(refreshDetail = true): Effect.Effect<void, ProviderEventsError, AppServices> {
@@ -246,6 +282,9 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
             },
           ),
         );
+      case "worklists":
+      case "mobile-worklists":
+        return worklistsStore.refreshOpenDetailEffect();
       case "focus":
         return observeHubFailure(
           Effect.all([pullsStore.reconcilePullsEffect(), issuesStore.reconcileIssuesEffect()], {
@@ -258,9 +297,11 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
     }
   }
 
+  // The visible Activity page refreshes through refreshVisibleData; a hidden
+  // retained feed is only marked and reconciles when it is shown again.
   function refreshRetainedActivity() {
-    return gp() !== "activity" && gp() !== "mobile-activity" && activityStore.isInitialized()
-      ? activityStore.reconcileActivityEffect()
+    return gp() !== "activity" && gp() !== "mobile-activity"
+      ? Effect.sync(activityStore.markActivityStale)
       : Effect.void;
   }
 
@@ -271,12 +312,16 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
         refreshRetainedActivity(),
         issuesStore.refreshActiveIssueDetailEffect(),
         syncStore.reconcileSyncStatusEffect,
-        workspaceItemSearch.refreshEffect,
+        refreshWorkspaceItemSearch(),
+        refreshWorklistSummaries(),
       ],
       { concurrency: "unbounded", discard: true },
     );
   }
 
+  // A connected hub leaves availability as it is while the visible view
+  // reconciles: a banner already shown stays until the refresh lands, and a
+  // reconnect that found the hub connected never raises one.
   function reconcileProviderStateAfterHubConnection() {
     return reconcileProviderState().pipe(
       Effect.tapError(() =>
@@ -287,6 +332,7 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
           Effect.catch(() => Effect.void),
         ),
       ),
+      Effect.andThen(Effect.sync(() => syncStore.setProviderAvailable(true))),
     );
   }
 
@@ -303,7 +349,8 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
             refreshVisibleData(),
             refreshRetainedActivity(),
             issuesStore.refreshActiveIssueDetailEffect(),
-            workspaceItemSearch.refreshEffect,
+            refreshWorkspaceItemSearch(),
+            refreshWorklistSummaries(),
           ],
           {
             concurrency: "unbounded",
@@ -315,16 +362,10 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
       settingsStore.getWorkspaceSettings().show_agent_status_in_lists ? refreshVisibleData(false) : Effect.void,
     onConnectionStateChange: (state) => syncStore.setLiveUpdatesConnected(state === "connected"),
     onSyncStatus: (status) => Effect.sync(() => syncStore.setSyncStatus(status)),
-    onHubConnectionChanged: ({ connected }) => {
-      if (!connected) {
-        return Effect.sync(() => syncStore.setProviderAvailable(false));
-      }
-      return Effect.sync(() => syncStore.setProviderAvailable(false)).pipe(
-        Effect.andThen(reconcileProviderStateAfterHubConnection()),
-        Effect.andThen(Effect.sync(() => syncStore.setProviderAvailable(true))),
-      );
-    },
+    onHubConnectionChanged: ({ connected }) =>
+      connected ? reconcileProviderStateAfterHubConnection() : Effect.sync(() => syncStore.setProviderAvailable(false)),
     onConfigChanged: handleConfigChanged,
+    onWorklistsChanged: () => worklistsStore.refreshAllEffect(),
     onWorkspaceDeleted: (event) =>
       Effect.gen(function* () {
         yield* Effect.sync(() =>
@@ -411,24 +452,32 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
             } else {
               notificationCb?.(`${event.owner}/${event.name}#${event.number} merged after CI passed.`);
             }
+          } else if (event.status === "queued") {
+            notificationCb?.(
+              `${event.owner}/${event.name}#${event.number} was added to the merge queue after CI passed.`,
+            );
           } else {
             errorCb?.(
               `Deferred merge for ${event.owner}/${event.name}#${event.number} failed: ${event.error ?? "checks did not pass"}`,
+              {
+                provider: event.provider,
+                platformHost: event.platform_host,
+                repoPath: event.repo_path,
+                owner: event.owner,
+                name: event.name,
+                number: event.number,
+              },
             );
           }
         });
       }),
-    onReconnectStale: ({ hub_connected }) => {
-      const markUnavailable = Effect.sync(() => syncStore.setProviderAvailable(false));
-      if (hub_connected === false) return markUnavailable;
-      // The replay ring rolled past the client's cursor while it was
-      // disconnected. Keep cached provider projections visible and marked stale until
-      // the visible view is reconciled; missed events cannot be assumed to replay.
-      return markUnavailable.pipe(
-        Effect.andThen(reconcileProviderStateAfterHubConnection()),
-        Effect.andThen(Effect.sync(() => syncStore.setProviderAvailable(true))),
-      );
-    },
+    // The replay ring rolled past the client's cursor while it was
+    // disconnected. Missed events cannot be assumed to replay, so reconcile
+    // the visible view.
+    onReconnectStale: ({ hub_connected }) =>
+      hub_connected === false
+        ? Effect.sync(() => syncStore.setProviderAvailable(false))
+        : reconcileProviderStateAfterHubConnection(),
   });
 
   const si: StoreInstances = {
@@ -447,6 +496,7 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
     settings: settingsStore,
     events: eventsStore,
     workflowActions,
+    worklists: worklistsStore,
   };
 
   let roborevClient: RoborevClient | undefined;
@@ -455,11 +505,22 @@ export function createAppStores(options: AppStoreOptions): AppStoreComposition {
     roborevClient = createRoborevClient(bp + roborevBase);
   }
 
-  const listAgentStatusPolling = pollWhileVisible(
-    Effect.suspend(() => refreshVisibleData(false)).pipe(Effect.catch(() => Effect.void)),
-    "5 seconds",
-    { immediate: true },
-  );
+  // Agent hook reports do not emit workspace events. Refresh Activity badges
+  // from workspaces without downloading the feed's event history again.
+  const listAgentStatusPolling = pollEachWhileVisible([
+    Effect.gen(function* () {
+      const previous = settingsStore.getLaunchTargets();
+      const workflow = yield* SettingsWorkflow;
+      const local = yield* workflow.readLocal;
+      if (settingsStore.getLaunchTargets() === previous) settingsStore.setLaunchTargets(local.launch_targets ?? []);
+    }).pipe(Effect.catch(() => Effect.void)),
+    Effect.suspend(() => {
+      if (!settingsStore.getWorkspaceSettings().show_agent_status_in_lists) return Effect.void;
+      const page = gp();
+      if (page === "activity" || page === "mobile-activity") return activityStore.refreshAgentStatusEffect();
+      return page === "worklists" || page === "mobile-worklists" ? Effect.void : refreshVisibleData(false);
+    }).pipe(Effect.catch(() => Effect.void)),
+  ]);
 
   return { stores: si, listAgentStatusPolling, ...(roborevClient !== undefined && { roborevClient }) };
 }

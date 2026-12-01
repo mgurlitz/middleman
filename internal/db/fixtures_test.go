@@ -67,10 +67,27 @@ func withMRAuthor(author string) testMROpt {
 	return func(mr *MergeRequest) { mr.Author = author }
 }
 
+func withMRDraft() testMROpt {
+	return func(mr *MergeRequest) { mr.IsDraft = true }
+}
+
 func insertTestMRWithOptions(t *testing.T, d *DB, mr *MergeRequest) int64 {
 	t.Helper()
 	id, err := d.UpsertMergeRequest(t.Context(), mr)
 	require.NoErrorf(t, err, "UpsertMergeRequest %d", mr.Number)
+	return id
+}
+
+func insertTestMRBeforeAuthorType(t *testing.T, d *DB, mr *MergeRequest) int64 {
+	t.Helper()
+	var id int64
+	err := d.WriteDB().QueryRowContext(t.Context(), `INSERT INTO forge_merge_requests
+		(repo_id, platform_id, number, url, title, author, state, head_branch, base_branch,
+		 created_at, updated_at, last_activity_at, merged_at, closed_at, auto_merge_enabled)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+		mr.RepoID, mr.PlatformID, mr.Number, mr.URL, mr.Title, mr.Author, mr.State, mr.HeadBranch, mr.BaseBranch,
+		mr.CreatedAt, mr.UpdatedAt, mr.LastActivityAt, mr.MergedAt, mr.ClosedAt, mr.AutoMergeEnabled).Scan(&id)
+	require.NoError(t, err)
 	return id
 }
 

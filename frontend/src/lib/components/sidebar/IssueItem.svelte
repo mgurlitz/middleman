@@ -1,4 +1,6 @@
 <script lang="ts">
+  import RepoPrivateIcon from "../shared/RepoPrivateIcon.svelte";
+  import { preventShiftTextSelection } from "../../utils/range-selection.svelte.js";
   import type { Issue } from "../../api/types.js";
   import { getStores } from "../../context.js";
   import { formatRelativeTime } from "@kenn-io/kit-ui";
@@ -8,7 +10,7 @@
   import WorkspaceIndicator from "../shared/WorkspaceIndicator.svelte";
   import AgentStatusIndicator from "../shared/AgentStatusIndicator.svelte";
   import SidebarTitlePopover from "./SidebarTitlePopover.svelte";
-  import { repoIdentityKey } from "../../utils/repo-label.js";
+  import { repoColorKey } from "../../utils/repo-label.js";
   import { effectiveActivity } from "../../utils/effective-activity.js";
 
   const { issues, activity } = getStores();
@@ -18,10 +20,13 @@
     selected: boolean;
     showRepo: boolean;
     repoLabel: string;
-    onclick: () => void;
+    /** Part of a shift/Cmd-click multi-row selection. */
+    multiSelected?: boolean;
+    onclick: (event: MouseEvent) => void;
+    oncontextmenu?: (event: MouseEvent) => void;
   }
 
-  const { issue, selected, showRepo, repoLabel, onclick }: Props = $props();
+  const { issue, selected, showRepo, repoLabel, multiSelected = false, onclick, oncontextmenu }: Props = $props();
 
   let el = $state<HTMLButtonElement>();
 
@@ -47,7 +52,7 @@
   }
 
   const labels = $derived(issue.labels ?? []);
-  const repoColorKey = $derived(repoIdentityKey({
+  const colorKey = $derived(repoColorKey({
     provider: issue.repo.provider,
     platformHost: issue.repo.platform_host,
     owner: issue.repo.owner,
@@ -62,7 +67,16 @@
   const ago = $derived(formatRelativeTime(activityTime.at));
 </script>
 
-<button class="issue-item" class:selected bind:this={el} onclick={onclick}>
+<button
+  class="issue-item"
+  class:selected
+  class:multi-selected={multiSelected}
+  aria-pressed={multiSelected || undefined}
+  bind:this={el}
+  onmousedown={preventShiftTextSelection}
+  onclick={onclick}
+  {oncontextmenu}
+>
   <p class="title">
     <span class="title-text">{issue.Title}</span>
     <LabelRow {labels} compact />
@@ -74,7 +88,8 @@
   <div class="meta-row">
     <span class="meta-left">
       {#if showRepo}
-        <span class="repo-name" style={`color: ${hashColor(repoColorKey)}`} title={repoLabel}>{repoLabel}</span>
+        <span class="repo-name" style={`color: ${hashColor(colorKey)}`} title={repoLabel}>{repoLabel}</span>
+        <RepoPrivateIcon isPrivate={issue.repo.private} />
         <span class="meta-sep">·</span>
       {/if}
       <span class="meta-text">{issue.Author}</span>
@@ -124,6 +139,8 @@
     background: var(--sidebar-row-bg, var(--bg-surface));
     cursor: pointer;
     transition: background 0.1s;
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
     border-left: 3px solid transparent;
   }
 
@@ -138,6 +155,11 @@
 
   .issue-item.selected:hover {
     background: var(--sidebar-row-hover-bg, var(--bg-surface-hover));
+  }
+
+  .issue-item.multi-selected,
+  .issue-item.multi-selected:hover {
+    background: color-mix(in srgb, var(--accent-blue) 14%, var(--sidebar-row-bg, var(--bg-surface)));
   }
 
   .issue-item:focus-visible {
@@ -164,9 +186,14 @@
     flex-shrink: 0;
   }
 
+  /* Starts at its floor and grows only into space the labels leave, so the
+   * title gives up its room before any chip does. It shrinks below the floor
+   * only when the fixed content beside it, such as the status and number,
+   * needs the room. */
   .title-text {
-    flex: 0 1 auto;
+    flex: 1 1 3rem;
     min-width: 0;
+    max-width: max-content;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -279,6 +306,8 @@
     font-size: var(--font-size-md);
     padding: var(--focus-mobile-space-sm, 10px) var(--focus-mobile-space-md, 13px);
     border-bottom: thin solid var(--border-muted);
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
     border-left-width: 3px;
   }
 

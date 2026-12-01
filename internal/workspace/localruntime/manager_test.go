@@ -13,12 +13,13 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/cenkalti/backoff/v7"
-	"github.com/creack/pty/v2"
+	"github.com/creack/pty"
 	shellquote "github.com/kballard/go-shellquote"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -27,6 +28,8 @@ import (
 	"go.kenn.io/forge/internal/ptyowner"
 	ptyownerruntime "go.kenn.io/forge/internal/ptyowner/runtime"
 	"go.kenn.io/forge/internal/ptysize"
+	"go.kenn.io/forge/internal/runtimelock"
+	"go.kenn.io/forge/internal/testutil/gitsafe"
 	"go.kenn.io/forge/internal/testutil/processjob"
 	"go.kenn.io/forge/internal/testutil/testsignal"
 	"go.kenn.io/forge/internal/testutil/testtmux"
@@ -68,7 +71,7 @@ func TestMain(m *testing.M) {
 			fmt.Fprintf(os.Stderr, "cleanup private test tmux servers: %v\n", cleanupErr)
 		},
 	)
-	code := m.Run()
+	code := gitsafe.RunIsolatedMain(m)
 	if cleanupErr := runCleanup(); cleanupErr != nil {
 		fmt.Fprintf(os.Stderr, "cleanup private test tmux servers: %v\n", cleanupErr)
 		if code == 0 {
@@ -108,7 +111,7 @@ func TestManagerLaunchesIndependentSessionsPerWorkspaceTarget(t *testing.T) {
 	requirePTYAvailable(t)
 	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
 
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{Targets: []LaunchTarget{
 		helperTarget("helper", "sleep"),
 	}}))
@@ -132,7 +135,7 @@ func TestManagerRenamesSessionMetadata(t *testing.T) {
 	requirePTYAvailable(t)
 	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
 
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{Targets: []LaunchTarget{
 		helperTarget("helper", "sleep"),
 	}}))
@@ -158,7 +161,7 @@ func TestManagerLaunchConcurrentStartsIndependentProcesses(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	record := filepath.Join(t.TempDir(), "starts")
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{Targets: []LaunchTarget{
 		{
@@ -239,7 +242,7 @@ func TestSessionInfoSameGenerationRequiresKeyAndCreatedAt(t *testing.T) {
 }
 
 func TestManagerLaunchUnavailableTarget(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(Options{Targets: []LaunchTarget{{
 		Key: "missing", Label: "Missing", Kind: LaunchTargetAgent,
 		Available: false, DisabledReason: "not found",
@@ -251,8 +254,42 @@ func TestManagerLaunchUnavailableTarget(t *testing.T) {
 	require.Contains(t, err.Error(), "not available")
 }
 
+func TestManagerLaunchTargetsRefreshBuiltinAvailability(t *testing.T) {
+	assert := assert.New(t)
+	path := t.TempDir()
+	t.Setenv("PATH", path)
+	owner := newFakeRuntimePtyOwner()
+	disabled := false
+	targets := ResolveLaunchTargets([]config.Agent{{
+		Key: "codex", Command: []string{"claude"}, Enabled: &disabled,
+	}}, nil, nil)
+	manager := NewManager(Options{Targets: targets, PtyOwnerRuntime: owner})
+	t.Cleanup(manager.Shutdown)
+	assert.False(findTarget(t, manager.LaunchTargets(), "claude").Available)
+	assert.Equal("claude not found on PATH", findTarget(t, manager.LaunchTargets(), "claude").DisabledReason)
+	_, binary := writeFakeRuntimeTool(t, path, "claude")
+	_, err := manager.Launch(t.Context(), "ws-1", t.TempDir(), "claude")
+	require.NoError(t, err)
+	target := findTarget(t, manager.LaunchTargets(), "claude")
+	assert.True(target.Available)
+	assert.Empty(target.DisabledReason)
+	override := findTarget(t, manager.LaunchTargets(), "codex")
+	assert.False(override.Available)
+	assert.Equal("disabled by config", override.DisabledReason)
+
+	availableTargets := ResolveLaunchTargets(nil, nil, nil)
+	removalManager := NewManager(Options{Targets: availableTargets, PtyOwnerRuntime: newFakeRuntimePtyOwner()})
+	t.Cleanup(removalManager.Shutdown)
+	require.NoError(t, os.Remove(binary))
+	_, err = removalManager.Launch(t.Context(), "ws-2", t.TempDir(), "claude")
+	require.ErrorContains(t, err, `target "claude" not available`)
+	target = findTarget(t, removalManager.LaunchTargets(), "claude")
+	assert.False(target.Available)
+	assert.Equal("claude not found on PATH", target.DisabledReason)
+}
+
 func TestManagerLaunchMissingTarget(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(Options{})
 	t.Cleanup(mgr.Shutdown)
 
@@ -266,7 +303,7 @@ func TestManagerUpdateTargetsAffectsFutureLaunches(t *testing.T) {
 	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
 	assert := assert.New(t)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{Targets: []LaunchTarget{
 		helperTarget("helper", "sleep"),
 	}}))
@@ -368,7 +405,7 @@ exit 0
 `, shellquote.Join(record)), 0o755))
 	agent := helperTarget("codex", "sleep")
 	agent.Label = "Codex"
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{
 		Targets: []LaunchTarget{
 			agent,
 			{
@@ -377,13 +414,11 @@ exit 0
 				Available: true,
 			},
 		},
-		TmuxCommand:             []string{tmuxPath},
 		WrapAgentSessionsInTmux: true,
 	})
-	t.Cleanup(mgr.Shutdown)
 
 	launch, err := mgr.launchCommand(
-		context.Background(), agent, "ws:alpha", "/tmp/work tree",
+		t.Context(), agent, "ws:alpha", "/tmp/work tree",
 	)
 	require.NoError(err)
 	sessionName := tmuxSessionName("ws:alpha", "codex")
@@ -433,7 +468,7 @@ exit 0
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 	agent := helperTarget("codex", "sleep")
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{"tmux"}, Options{
 		Targets: []LaunchTarget{
 			agent,
 			{
@@ -442,12 +477,10 @@ exit 0
 				Available: true,
 			},
 		},
-		TmuxCommand:             []string{"tmux"},
 		WrapAgentSessionsInTmux: true,
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	launch, err := mgr.launchCommand(context.Background(), agent, "ws-1", t.TempDir())
+	launch, err := mgr.launchCommand(t.Context(), agent, "ws-1", t.TempDir())
 	require.NoError(err)
 
 	assert.Equal(tmuxPath, launch.Command[0])
@@ -457,7 +490,7 @@ exit 0
 
 func TestManagerLaunchCommandRejectsRelativeTmuxCommandWhenWrapped(t *testing.T) {
 	agent := helperTarget("codex", "sleep")
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{"./tmux"}, Options{
 		Targets: []LaunchTarget{
 			agent,
 			{
@@ -466,12 +499,10 @@ func TestManagerLaunchCommandRejectsRelativeTmuxCommandWhenWrapped(t *testing.T)
 				Available: true,
 			},
 		},
-		TmuxCommand:             []string{"./tmux"},
 		WrapAgentSessionsInTmux: true,
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	_, err := mgr.launchCommand(context.Background(), agent, "ws-1", t.TempDir())
+	_, err := mgr.launchCommand(t.Context(), agent, "ws-1", t.TempDir())
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "resolve tmux command")
@@ -493,11 +524,9 @@ fi
 exit 0
 `), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	mgr := NewManager(Options{
-		TmuxCommand:  config.DefaultTmuxCommand(),
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager(config.DefaultTmuxCommand(), Options{
 		TmuxGraphics: true,
 	})
-	t.Cleanup(mgr.Shutdown)
 	restored := RestoredRuntimeSession{
 		WorkspaceID: "ws-1",
 		SessionKey:  "ws-1_shell-restored",
@@ -530,8 +559,8 @@ exit 0
 func TestManagerReattachTmuxClientsLeavesCustomTmuxSessionsAttached(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	mgr := NewManager(Options{
-		TmuxCommand:  []string{"/usr/bin/tmux"},
+	tmuxPath := writeLongRunningAttachTmux(t)
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{
 		TmuxGraphics: true,
 	})
 	tmuxSession := &session{
@@ -544,6 +573,8 @@ func TestManagerReattachTmuxClientsLeavesCustomTmuxSessionsAttached(t *testing.T
 		lifecycle:   tmuxAttachLifecycle{},
 	}
 	mgr.sessions["tmux"] = tmuxSession
+	// This registry-only session has no backend for fixture cleanup to stop.
+	t.Cleanup(func() { delete(mgr.sessions, "tmux") })
 
 	require.NoError(mgr.ReattachTmuxClients(t.Context()))
 
@@ -583,7 +614,7 @@ exit 0
 	})
 	t.Cleanup(mgr.Shutdown)
 
-	launch, err := mgr.launchCommand(context.Background(), agent, "ws-1", "/tmp/work tree")
+	launch, err := mgr.launchCommand(t.Context(), agent, "ws-1", "/tmp/work tree")
 	require.NoError(err)
 	sessionName := tmuxSessionName("ws-1", "codex")
 
@@ -610,7 +641,7 @@ exit 0
 	}, records[3])
 	assert.Equal([]string{
 		"-L", "kenn-forge", "set-option", "-q", "-g", "mouse", "off",
-	}, records[5])
+	}, records[4])
 }
 
 func TestManagerLaunchPlainShellWrapsInTmuxWhenAvailable(t *testing.T) {
@@ -634,20 +665,18 @@ if [ "$1" = "has-session" ]; then
 fi
 exit 0
 `, shellquote.Join(record)), 0o755))
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{
 		Targets: []LaunchTarget{{
 			Key: "shell", Label: "Shell", Kind: LaunchTargetShell,
 			Source: "system", Command: []string{tmuxPath},
 			Available: true,
 		}, plainShellTarget()},
 		ShellCommand:    helperCommand("sleep"),
-		TmuxCommand:     []string{tmuxPath},
 		TmuxOwnerMarker: "kenn-forge:test-owner",
 	})
-	t.Cleanup(mgr.Shutdown)
 
 	session, err := mgr.Launch(
-		context.Background(), "ws:alpha", "/tmp/work tree",
+		t.Context(), "ws:alpha", "/tmp/work tree",
 		string(LaunchTargetPlainShell),
 	)
 	require.NoError(err)
@@ -697,13 +726,10 @@ func TestManagerRestoreTmuxSessionRestoresPlainShellRuntimeSession(t *testing.T)
 	require := require.New(t)
 	assert := assert.New(t)
 	tmuxPath := writeLongRunningAttachTmux(t)
-	mgr := NewManager(Options{
-		TmuxCommand: []string{tmuxPath},
-	})
-	t.Cleanup(mgr.Shutdown)
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{})
 	createdAt := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
 
-	err := mgr.RestoreRuntimeSessions(context.Background(), []RestoredRuntimeSession{{
+	err := mgr.RestoreRuntimeSessions(t.Context(), []RestoredRuntimeSession{{
 		WorkspaceID: "ws-1",
 		SessionKey:  "ws-1_shell-restored",
 		TmuxSession: "middleman-ws-1-shell",
@@ -724,10 +750,7 @@ func TestManagerRestoreTmuxSessionRestoresPlainShellRuntimeSession(t *testing.T)
 }
 
 func TestManagerRestoredRuntimeCommandForcesUTF8(t *testing.T) {
-	mgr := NewManager(Options{
-		TmuxCommand: []string{"/usr/bin/tmux", "-L", "kenn-forge-test"},
-	})
-	t.Cleanup(mgr.Shutdown)
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{"/usr/bin/tmux", "-L", "kenn-forge-test"}, Options{})
 
 	command, err := mgr.restoredRuntimeCommand(RestoredRuntimeSession{
 		TmuxSession: "kenn-forge-ws-1-shell",
@@ -747,10 +770,7 @@ func TestManagerRestoreTmuxSessionReusesExistingPlainShellRuntimeSession(t *test
 	require := require.New(t)
 	assert := assert.New(t)
 	tmuxPath := writeLongRunningAttachTmux(t)
-	mgr := NewManager(Options{
-		TmuxCommand: []string{tmuxPath},
-	})
-	t.Cleanup(mgr.Shutdown)
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{})
 	restored := RestoredRuntimeSession{
 		WorkspaceID: "ws-1",
 		SessionKey:  "ws-1_shell-restored",
@@ -760,10 +780,10 @@ func TestManagerRestoreTmuxSessionReusesExistingPlainShellRuntimeSession(t *test
 	}
 
 	require.NoError(mgr.RestoreRuntimeSessions(
-		context.Background(), []RestoredRuntimeSession{restored},
+		t.Context(), []RestoredRuntimeSession{restored},
 	))
 	require.NoError(mgr.RestoreRuntimeSessions(
-		context.Background(), []RestoredRuntimeSession{restored},
+		t.Context(), []RestoredRuntimeSession{restored},
 	))
 
 	assert.Len(mgr.ListSessions("ws-1"), 1)
@@ -785,7 +805,7 @@ func TestManagerRestorePtyOwnerSessionIgnoresRemovedTarget(t *testing.T) {
 	t.Cleanup(mgr.Shutdown)
 	createdAt := time.Date(2026, 5, 28, 12, 0, 0, 0, time.UTC)
 
-	err := mgr.RestoreRuntimeSessions(context.Background(), []RestoredRuntimeSession{{
+	err := mgr.RestoreRuntimeSessions(t.Context(), []RestoredRuntimeSession{{
 		WorkspaceID: "ws-1",
 		SessionKey:  sessionKey,
 		TargetKey:   "removed-agent",
@@ -850,7 +870,7 @@ func TestManagerRestorePtyOwnerAttachOutcomes(t *testing.T) {
 			mgr := NewManager(Options{PtyOwnerRuntime: owner, ACPSessionsDir: t.TempDir()})
 			t.Cleanup(mgr.Shutdown)
 
-			err := mgr.RestoreRuntimeSessions(context.Background(), []RestoredRuntimeSession{{
+			err := mgr.RestoreRuntimeSessions(t.Context(), []RestoredRuntimeSession{{
 				WorkspaceID: "ws-1",
 				SessionKey:  sessionKey,
 				TargetKey:   "helper",
@@ -888,13 +908,11 @@ if [ "$1" = "attach-session" ]; then
 fi
 exit 0
 `), 0o755))
-	mgr := NewManager(Options{
-		TmuxCommand:     []string{tmuxPath},
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{
 		TmuxOwnerMarker: "kenn-forge:test-owner",
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	err := mgr.RestoreRuntimeSessions(context.Background(), []RestoredRuntimeSession{{
+	err := mgr.RestoreRuntimeSessions(t.Context(), []RestoredRuntimeSession{{
 		WorkspaceID: "ws-1",
 		SessionKey:  "ws-1_shell-restored",
 		TmuxSession: "kenn-forge-ws-1-shell",
@@ -911,13 +929,11 @@ func TestManagerRestoreTmuxSessionUnavailableWhenCommandCannotResolve(
 ) {
 	require := require.New(t)
 
-	mgr := NewManager(Options{
-		TmuxCommand:     []string{"/missing/kenn-forge-test-tmux"},
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{"/missing/kenn-forge-test-tmux"}, Options{
 		TmuxOwnerMarker: "kenn-forge:test-owner",
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	err := mgr.RestoreRuntimeSessions(context.Background(), []RestoredRuntimeSession{{
+	err := mgr.RestoreRuntimeSessions(t.Context(), []RestoredRuntimeSession{{
 		WorkspaceID: "ws-1",
 		SessionKey:  "ws-1_shell-restored",
 		TmuxSession: "kenn-forge-ws-1-shell",
@@ -974,7 +990,7 @@ exit 0
 `, shellquote.Join(record)), 0o755))
 
 	agent := helperTarget("codex", "sleep")
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{
 		Targets: []LaunchTarget{
 			agent,
 			{
@@ -983,13 +999,11 @@ exit 0
 				Available: true,
 			},
 		},
-		TmuxCommand:             []string{tmuxPath},
 		TmuxOwnerMarker:         "kenn-forge:test-owner",
 		WrapAgentSessionsInTmux: true,
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	_, err := mgr.launchCommand(context.Background(), agent, "ws-1", t.TempDir())
+	_, err := mgr.launchCommand(t.Context(), agent, "ws-1", t.TempDir())
 	require.Error(err)
 	data, err := os.ReadFile(record)
 	require.NoError(err)
@@ -1027,7 +1041,7 @@ exit 0
 `, shellquote.Join(record)), 0o755))
 
 	agent := helperTarget("codex", "sleep")
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{
 		Targets: []LaunchTarget{
 			agent,
 			{
@@ -1036,13 +1050,11 @@ exit 0
 				Available: true,
 			},
 		},
-		TmuxCommand:             []string{tmuxPath},
 		TmuxOwnerMarker:         "kenn-forge:test-owner",
 		WrapAgentSessionsInTmux: true,
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	_, err := mgr.launchCommand(context.Background(), agent, "ws-1", t.TempDir())
+	_, err := mgr.launchCommand(t.Context(), agent, "ws-1", t.TempDir())
 	require.Error(err)
 	data, err := os.ReadFile(record)
 	require.NoError(err)
@@ -1054,7 +1066,7 @@ exit 0
 func TestManagerLaunchCommandRejectsRelativeAgentCommandWhenWrapped(t *testing.T) {
 	agent := helperTarget("codex", "sleep")
 	agent.Command = []string{"./codex"}
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{"/usr/bin/tmux"}, Options{
 		Targets: []LaunchTarget{
 			agent,
 			{
@@ -1063,12 +1075,10 @@ func TestManagerLaunchCommandRejectsRelativeAgentCommandWhenWrapped(t *testing.T
 				Available: true,
 			},
 		},
-		TmuxCommand:             []string{"/usr/bin/tmux"},
 		WrapAgentSessionsInTmux: true,
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	_, err := mgr.launchCommand(context.Background(), agent, "ws-1", t.TempDir())
+	_, err := mgr.launchCommand(t.Context(), agent, "ws-1", t.TempDir())
 
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "absolute path")
@@ -1114,8 +1124,7 @@ func TestManagerKillSessionWithEmptyTmuxServer(t *testing.T) {
 		"kill-session", "-t", "seed")...)
 	out, err := cmd.CombinedOutput()
 	require.NoError(err, string(out))
-	mgr := NewManager(Options{TmuxCommand: command})
-	t.Cleanup(mgr.Shutdown)
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager(command, Options{})
 	require.NoError(mgr.killTmuxSession(t.Context(), "seed"))
 }
 
@@ -1179,7 +1188,7 @@ func TestTmuxLauncherCopiesClientEnvWithoutGlobalUpdateEnvironment(t *testing.T)
 		TmuxCommand: tmuxCommand,
 		Session:     sessionName,
 		Pane:        paneEnv,
-	}.prepare(context.Background())
+	}.prepare(t.Context())
 	require.NoError(err)
 
 	// Poll for content, not existence: the shell creates the file via
@@ -1205,7 +1214,7 @@ func TestTmuxLauncherCopiesClientEnvWithoutGlobalUpdateEnvironment(t *testing.T)
 func TestManagerLaunchCommandFallsBackWhenTmuxUnavailable(t *testing.T) {
 	assert := assert.New(t)
 	agent := helperTarget("codex", "sleep")
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{"tmux"}, Options{
 		Targets: []LaunchTarget{
 			agent,
 			{
@@ -1214,12 +1223,10 @@ func TestManagerLaunchCommandFallsBackWhenTmuxUnavailable(t *testing.T) {
 				Available: false, DisabledReason: "tmux not found",
 			},
 		},
-		TmuxCommand:             []string{"tmux"},
 		WrapAgentSessionsInTmux: true,
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	launch, err := mgr.launchCommand(context.Background(), agent, "ws-1", t.TempDir())
+	launch, err := mgr.launchCommand(t.Context(), agent, "ws-1", t.TempDir())
 	require.NoError(t, err)
 
 	assert.Equal(agent.Command, launch.Command)
@@ -1229,7 +1236,7 @@ func TestManagerLaunchCommandFallsBackWhenTmuxUnavailable(t *testing.T) {
 func TestManagerLaunchUsesPtyOwnerWhenConfigured(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	backend := newFakeRuntimePtyOwner()
 	agent := helperTarget("codex", "exit")
 	mgr := NewManager(Options{
@@ -1251,7 +1258,7 @@ func TestManagerLaunchUsesPtyOwnerWhenConfigured(t *testing.T) {
 func TestManagerLaunchPassesStripEnvVarsToPtyOwner(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	backend := newFakeRuntimePtyOwner()
 	agent := helperTarget("codex", "exit")
 	mgr := NewManager(Options{
@@ -1308,7 +1315,7 @@ func TestManagerPtyOwnerShellCharacterLocale(t *testing.T) {
 func TestManagerUpdateStripEnvVarsPreservesPreviousNamesForFutureLaunches(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	backend := newFakeRuntimePtyOwner()
 	agent := helperTarget("codex", "exit")
 	mgr := NewManager(Options{
@@ -1367,7 +1374,7 @@ func TestManagerLaunchTargetsHideInternalShellTarget(t *testing.T) {
 func TestManagerLaunchCommandDoesNotWrapWhenConfigDisabled(t *testing.T) {
 	assert := assert.New(t)
 	agent := helperTarget("codex", "sleep")
-	mgr := NewManager(Options{
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{"/usr/bin/tmux"}, Options{
 		Targets: []LaunchTarget{
 			agent,
 			{
@@ -1376,96 +1383,93 @@ func TestManagerLaunchCommandDoesNotWrapWhenConfigDisabled(t *testing.T) {
 				Available: true,
 			},
 		},
-		TmuxCommand:             []string{"/usr/bin/tmux"},
 		WrapAgentSessionsInTmux: false,
 	})
-	t.Cleanup(mgr.Shutdown)
 
-	launch, err := mgr.launchCommand(context.Background(), agent, "ws-1", t.TempDir())
+	launch, err := mgr.launchCommand(t.Context(), agent, "ws-1", t.TempDir())
 	require.NoError(t, err)
 
 	assert.Equal(agent.Command, launch.Command)
 	assert.Empty(launch.TmuxSession)
 }
 
-func TestManagerStopReportsTmuxCleanupFailure(t *testing.T) {
-	require := require.New(t)
-	assert := assert.New(t)
-	tmuxPath := filepath.Join(t.TempDir(), "tmux-fails")
-	require.NoError(os.WriteFile(
-		tmuxPath,
-		[]byte("#!/bin/sh\nexit 42\n"),
-		0o755,
-	))
-	done := make(chan struct{})
-	close(done)
-	mgr := NewManager(Options{TmuxCommand: []string{tmuxPath}})
-	mgr.sessions["ws-1:codex"] = &session{
-		info: SessionInfo{
-			Key:         "ws-1:codex",
-			WorkspaceID: "ws-1",
-			TargetKey:   "codex",
-			Kind:        LaunchTargetAgent,
-		},
-		cmd:         &exec.Cmd{},
-		tmuxSession: "kenn-forge-ws-1-codex",
-		done:        done,
-	}
-
-	err := mgr.Stop(context.Background(), "ws-1", "ws-1:codex")
-
-	require.Error(err)
-	require.Contains(err.Error(), "kill tmux session")
-	assert.Empty(mgr.ListSessions("ws-1"))
-}
-
 func TestManagerStopFailedTmuxCleanupDoesNotSuppressExitCleanup(t *testing.T) {
 	requirePTYAvailable(t)
-	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
+	if privateTmuxOwner == nil {
+		t.Skip("requires private tmux")
+	}
 	require := require.New(t)
-	assert := assert.New(t)
-
-	tmuxPath := filepath.Join(t.TempDir(), "tmux-fails")
-	require.NoError(os.WriteFile(
-		tmuxPath,
-		[]byte("#!/bin/sh\nexit 42\n"),
-		0o755,
-	))
-	ctx := context.Background()
-	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{
-		Targets: []LaunchTarget{
-			helperTarget("helper", "sleep"),
-		},
-		TmuxCommand: []string{tmuxPath},
-	}))
-	t.Cleanup(mgr.Shutdown)
-
-	info, err := mgr.Launch(ctx, "ws-1", t.TempDir(), "helper")
+	tmux, err := exec.LookPath("tmux")
 	require.NoError(err)
-
+	command := privateTmuxOwner.Command(t, tmux)
+	tmuxPath := filepath.Join(t.TempDir(), "tmux-fails")
+	require.NoError(os.WriteFile(tmuxPath, []byte(`#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = kill-session ]; then exit 42; fi
+done
+exec `+shellquote.Join(command...)+` "$@"
+`), 0o755))
+	mgr := NewTmuxRuntimeFixture(t, command).NewAgentManager([]string{tmuxPath}, Options{
+		Targets: []LaunchTarget{
+			{Key: "agent", Kind: LaunchTargetAgent, Available: true, Command: []string{"/bin/sh", "-c", "exec sleep 600"}},
+			{Key: "shell", Kind: LaunchTargetShell, Available: true, Command: []string{tmuxPath}},
+		},
+	})
+	info, err := mgr.Launch(t.Context(), "ws-1", t.TempDir(), "agent")
+	require.NoError(err)
+	require.NotEmpty(info.TmuxSession)
 	mgr.mu.Lock()
-	mgr.sessions[info.Key].tmuxSession = "kenn-forge-ws-1-helper"
+	s := mgr.sessions[info.Key]
 	mgr.mu.Unlock()
+	require.NotNil(s)
+	select {
+	case <-s.done:
+		require.FailNow("the tmux attachment must be alive before Stop")
+	default:
+	}
 
-	err = mgr.Stop(ctx, "ws-1", info.Key)
+	err = mgr.Stop(t.Context(), "ws-1", info.Key)
 
-	require.Error(err)
-	require.Contains(err.Error(), "kill tmux session")
-	assert.Eventually(func() bool {
-		return len(mgr.ListSessions("ws-1")) == 0
-	}, 2*time.Second, 20*time.Millisecond)
+	require.ErrorContains(err, "kill tmux session")
+	require.Empty(mgr.ListSessions("ws-1"))
+	select {
+	case <-s.done:
+	case <-time.After(2 * time.Second):
+		require.FailNow("failed tmux cleanup left the attachment running")
+	}
 }
 
-func TestManagerStopIgnoresAbsentTmuxSession(t *testing.T) {
-	tmuxPath := filepath.Join(t.TempDir(), "tmux-absent")
-	require.NoError(t, os.WriteFile(
-		tmuxPath,
-		[]byte("#!/bin/sh\necho \"can't find session: nope\" >&2\nexit 1\n"),
-		0o755,
-	))
+func TestIsTmuxKillSessionGone(t *testing.T) {
+	for _, status := range []int{1, 2} {
+		cmd := procutil.CommandContext(t.Context(), "sh", "-c", fmt.Sprintf("exit %d", status))
+		err := procutil.Run(t.Context(), cmd, "test tmux exit status")
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
+		for _, message := range []string{
+			"can't find session: nope",
+			"no current target",
+			"no server running",
+			"error connecting to /tmp/socket (No such file or directory)",
+			"server exited unexpectedly",
+			"wrapper: server exited unexpectedly",
+			"permission denied",
+			"",
+		} {
+			t.Run(fmt.Sprintf("%s/status%d", message, status), func(t *testing.T) {
+				wrapped := fmt.Errorf("kill tmux session: %w", err)
+				want := status == 1 && message != "permission denied" && message != ""
+				assert.Equal(t, want, IsTmuxKillSessionGone([]byte(message), wrapped))
+			})
+		}
+	}
+	assert.True(t, IsTmuxKillSessionGone(nil, nil))
+	assert.False(t, IsTmuxKillSessionGone([]byte("server exited unexpectedly"), errors.New("wrapper failed")))
+}
+
+func TestManagerStopTreatsTmuxServerExitAsGone(t *testing.T) {
 	done := make(chan struct{})
 	close(done)
-	mgr := NewManager(Options{TmuxCommand: []string{tmuxPath}})
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{"sh", "-c", "echo 'server exited unexpectedly' >&2; exit 1"}, Options{})
 	mgr.sessions["ws-1:codex"] = &session{
 		info: SessionInfo{
 			Key:         "ws-1:codex",
@@ -1478,8 +1482,7 @@ func TestManagerStopIgnoresAbsentTmuxSession(t *testing.T) {
 		done:        done,
 	}
 
-	err := mgr.Stop(context.Background(), "ws-1", "ws-1:codex")
-
+	err := mgr.Stop(t.Context(), "ws-1", "ws-1:codex")
 	require.NoError(t, err)
 }
 
@@ -1498,8 +1501,7 @@ func TestManagerShutdownLeavesTmuxSessionsRunning(t *testing.T) {
 			"\nprintf '%s\\0' \"$@\" >> \"$TMUX_RECORD\"\n"),
 		0o755,
 	))
-	mgr := NewManager(Options{
-		TmuxCommand:                    []string{tmuxPath},
+	mgr := NewTmuxRuntimeFixture(t, nil).NewManager([]string{tmuxPath}, Options{
 		DetachSessionsForServerRestart: true,
 	})
 	info := SessionInfo{
@@ -1548,7 +1550,7 @@ func TestManagerRejectsUnownedRuntimeSessions(t *testing.T) {
 	}})
 	t.Cleanup(mgr.Shutdown)
 
-	_, err := mgr.Launch(context.Background(), "ws-1", t.TempDir(), "helper")
+	_, err := mgr.Launch(t.Context(), "ws-1", t.TempDir(), "helper")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "runtime sessions require tmux or ptyowner")
 }
@@ -1558,7 +1560,7 @@ func TestManagerShutdownDetachesPtyOwnerSessions(t *testing.T) {
 		require := require.New(t)
 		assert := assert.New(t)
 
-		ctx := context.Background()
+		ctx := t.Context()
 		owner := newFakeRuntimePtyOwner()
 		mgr := NewManager(Options{
 			PtyOwnerRuntime: owner,
@@ -1599,7 +1601,7 @@ func TestManagerStopWorkspaceStopsKnownPtyOwnerSessionsAfterRestart(t *testing.T
 		},
 	})
 
-	mgr.StopWorkspace(context.Background(), "ws-1")
+	mgr.StopWorkspace(t.Context(), "ws-1")
 
 	assert.ElementsMatch([]string{"ws-1_a", "ws-1_b"}, owner.stoppedSessions)
 }
@@ -1620,7 +1622,7 @@ func TestPtyOwnerLifecycleStopClosesAttachmentAfterOwnerStopFailure(t *testing.T
 		pty:     ptySession,
 	}
 
-	err := lifecycle.Stop(context.Background())
+	err := lifecycle.Stop(t.Context())
 	require.Error(err)
 	assert.Contains(err.Error(), "stop failed")
 	select {
@@ -1634,7 +1636,7 @@ func TestManagerStopKeepsPtyOwnerSessionRetryableAfterStopFailure(t *testing.T) 
 	require := require.New(t)
 	assert := assert.New(t)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	owner := newFakeRuntimePtyOwner()
 	owner.stopErr = errors.New("stop failed")
 	mgr := NewManager(Options{
@@ -1676,12 +1678,12 @@ func TestRollbackLaunchStopsOwnedNonTmuxSession(t *testing.T) {
 	t.Cleanup(mgr.Shutdown)
 
 	info, err := mgr.Launch(
-		context.Background(), "ws-1", t.TempDir(), string(LaunchTargetPlainShell),
+		t.Context(), "ws-1", t.TempDir(), string(LaunchTargetPlainShell),
 	)
 	require.NoError(err)
 	require.Empty(info.TmuxSession)
 
-	require.NoError(mgr.RollbackLaunch(context.Background(), info))
+	require.NoError(mgr.RollbackLaunch(t.Context(), info))
 	assert.Equal([]string{info.Key}, owner.stoppedSessions)
 	assert.Empty(mgr.ListSessions("ws-1"))
 }
@@ -1699,12 +1701,12 @@ func TestRollbackLaunchPreservesReusedNonTmuxSession(t *testing.T) {
 	t.Cleanup(mgr.Shutdown)
 
 	info, err := mgr.Launch(
-		context.Background(), "ws-1", t.TempDir(), string(LaunchTargetPlainShell),
+		t.Context(), "ws-1", t.TempDir(), string(LaunchTargetPlainShell),
 	)
 	require.NoError(err)
 	info.Reused = true
 
-	require.NoError(mgr.RollbackLaunch(context.Background(), info))
+	require.NoError(mgr.RollbackLaunch(t.Context(), info))
 	assert.Empty(owner.stoppedSessions)
 	assert.Len(mgr.ListSessions("ws-1"), 1)
 }
@@ -1713,7 +1715,7 @@ func TestManagerStopRemovesSession(t *testing.T) {
 	requirePTYAvailable(t)
 	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
 
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{Targets: []LaunchTarget{
 		helperTarget("helper", "sleep"),
 	}}))
@@ -1728,53 +1730,6 @@ func TestManagerStopRemovesSession(t *testing.T) {
 	assert.Error(mgr.Stop(ctx, "ws-1", session.Key))
 }
 
-func TestManagerLaunchRejectsWhileWorkspaceStopping(t *testing.T) {
-	requirePTYAvailable(t)
-	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
-	require := require.New(t)
-	assert := assert.New(t)
-
-	record := filepath.Join(t.TempDir(), "pids")
-	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{Targets: []LaunchTarget{{
-		Key: "helper", Label: "helper", Kind: LaunchTargetAgent,
-		Source: "config", Available: true,
-		Command: helperRecordCommand(record),
-	}}}))
-	t.Cleanup(mgr.Shutdown)
-
-	mgr.mu.Lock()
-	mgr.stoppingWS["ws-1"] = 1
-	mgr.mu.Unlock()
-
-	_, err := mgr.Launch(context.Background(), "ws-1", t.TempDir(), "helper")
-	require.ErrorIs(err, errWorkspaceStopping)
-	assert.Empty(mgr.ListSessions("ws-1"))
-
-	// Whatever PID the helper recorded before being killed must be
-	// gone — no orphan from the rejected launch.
-	assert.Eventually(func() bool {
-		data, err := os.ReadFile(record)
-		if err != nil || len(data) == 0 {
-			return true // helper died before recording
-		}
-		for line := range strings.SplitSeq(strings.TrimSpace(string(data)), "\n") {
-			pid, _ := strconv.Atoi(line)
-			if processAlive(pid) {
-				return false
-			}
-		}
-		return true
-	}, 5*time.Second, 25*time.Millisecond,
-		"rejected launch's helper process must be reaped")
-
-	// Launches succeed again once the marker clears.
-	mgr.mu.Lock()
-	delete(mgr.stoppingWS, "ws-1")
-	mgr.mu.Unlock()
-	_, err = mgr.Launch(context.Background(), "ws-1", t.TempDir(), "helper")
-	require.NoError(err)
-}
-
 func TestBeginStoppingRejectsLaunchUntilEnd(t *testing.T) {
 	requirePTYAvailable(t)
 	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
@@ -1786,15 +1741,15 @@ func TestBeginStoppingRejectsLaunchUntilEnd(t *testing.T) {
 	t.Cleanup(mgr.Shutdown)
 
 	mgr.BeginStopping("ws-1")
-	_, err := mgr.Launch(context.Background(), "ws-1", t.TempDir(), "helper")
+	_, err := mgr.Launch(t.Context(), "ws-1", t.TempDir(), "helper")
 	require.ErrorIs(err, errWorkspaceStopping)
 
 	// Other workspaces are unaffected.
-	_, err = mgr.Launch(context.Background(), "ws-2", t.TempDir(), "helper")
+	_, err = mgr.Launch(t.Context(), "ws-2", t.TempDir(), "helper")
 	require.NoError(err)
 
 	mgr.EndStopping("ws-1")
-	_, err = mgr.Launch(context.Background(), "ws-1", t.TempDir(), "helper")
+	_, err = mgr.Launch(t.Context(), "ws-1", t.TempDir(), "helper")
 	require.NoError(err)
 }
 
@@ -1816,7 +1771,7 @@ func TestStopWorkspaceWaitsForInflightLaunches(t *testing.T) {
 
 	stopReturned := make(chan struct{})
 	go func() {
-		mgr.StopWorkspace(context.Background(), "ws-1")
+		mgr.StopWorkspace(t.Context(), "ws-1")
 		close(stopReturned)
 	}()
 
@@ -1825,7 +1780,7 @@ func TestStopWorkspaceWaitsForInflightLaunches(t *testing.T) {
 		require.FailNow(
 			"StopWorkspace returned before inflight launch drained",
 		)
-	case <-time.After(75 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the inflight launch count keeps StopWorkspace blocked until releaseInflight
+	case <-time.After(75 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the inflight launch count keeps StopWorkspace blocked until releaseInflight
 	}
 
 	mgr.releaseInflight("ws-1")
@@ -1853,7 +1808,7 @@ func TestManagerStopKillsDescendantProcesses(t *testing.T) {
 	assert := assert.New(t)
 
 	record := filepath.Join(t.TempDir(), "pids")
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{Targets: []LaunchTarget{{
 		Key: "helper", Label: "helper", Kind: LaunchTargetAgent,
 		Source: "config", Available: true,
@@ -1994,65 +1949,78 @@ func TestSessionWatchPtyOwnerWaitsForFinalOutputDrain(t *testing.T) {
 }
 
 func TestManagerRemovesNaturallyExitedSession(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		target       LaunchTarget
+		shellCommand []string
+	}{
+		{name: "agent", target: helperTarget("helper", "sleep")},
+		{name: "shell", target: plainShellTarget(), shellCommand: []string{"/bin/sh"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				exited := make(chan SessionInfo, 1)
+				owner := newFakeRuntimePtyOwner()
+				mgr := NewManager(Options{
+					ShellCommand:    tc.shellCommand,
+					Targets:         []LaunchTarget{tc.target},
+					OnSessionExit:   func(info SessionInfo) { exited <- info },
+					PtyOwnerRuntime: owner,
+				})
+				t.Cleanup(mgr.Shutdown)
+
+				session, err := mgr.Launch(ctx, "ws-1", t.TempDir(), tc.target.Key)
+				require.NoError(t, err)
+				owner.startedPTY.exitCode = 7
+				owner.startedPTY.Close()
+				synctest.Wait()
+				got := <-exited
+
+				assert := assert.New(t)
+				assert.Equal(session.Key, got.Key)
+				assert.Equal(SessionStatusExited, got.Status)
+				assert.NotNil(got.ExitedAt)
+				assert.NotNil(got.ExitCode)
+				assert.Equal(7, *got.ExitCode)
+				assert.Empty(mgr.ListSessions("ws-1"))
+			})
+		})
+	}
+}
+
+// Exit handling that began before shutdown can be forgetting a finished
+// session's record. Shutdown waits for it, so the process does not exit or
+// close its database first.
+func TestManagerShutdownWaitsForExitHandling(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		ctx := context.Background()
-		exited := make(chan SessionInfo, 1)
+		ctx := t.Context()
+		entered := make(chan struct{})
+		release := make(chan struct{})
 		owner := newFakeRuntimePtyOwner()
 		mgr := NewManager(Options{Targets: []LaunchTarget{
 			helperTarget("helper", "sleep"),
-		}, OnSessionExit: func(info SessionInfo) {
-			exited <- info
+		}, OnSessionExit: func(SessionInfo) {
+			close(entered)
+			<-release
 		}, PtyOwnerRuntime: owner})
-		t.Cleanup(mgr.Shutdown)
 
-		session, err := mgr.Launch(ctx, "ws-1", t.TempDir(), "helper")
+		_, err := mgr.Launch(ctx, "ws-1", t.TempDir(), "helper")
 		require.NoError(t, err)
 		owner.startedPTY.Close()
+		<-entered
 
+		var returned atomic.Bool
+		go func() {
+			mgr.Shutdown()
+			returned.Store(true)
+		}()
 		synctest.Wait()
-		got := <-exited
+		assert.False(t, returned.Load(), "shutdown returned while exit handling ran")
 
-		assert := assert.New(t)
-		assert.Equal(session.Key, got.Key)
-		assert.Equal(SessionStatusExited, got.Status)
-		assert.NotNil(got.ExitedAt)
-		assert.NotNil(got.ExitCode)
-		assert.Equal(0, *got.ExitCode)
-		assert.Empty(mgr.ListSessions("ws-1"))
-	})
-}
-
-func TestManagerRemovesNaturallyExitedShell(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ctx := context.Background()
-		exited := make(chan SessionInfo, 1)
-		owner := newFakeRuntimePtyOwner()
-		mgr := NewManager(Options{
-			ShellCommand: []string{"/bin/sh"},
-			Targets:      []LaunchTarget{plainShellTarget()},
-			OnSessionExit: func(info SessionInfo) {
-				exited <- info
-			},
-			PtyOwnerRuntime: owner,
-		})
-		t.Cleanup(mgr.Shutdown)
-
-		shell, err := mgr.Launch(
-			ctx, "ws-1", t.TempDir(), string(LaunchTargetPlainShell),
-		)
-		require.NoError(t, err)
-		owner.startedPTY.Close()
-
+		close(release)
 		synctest.Wait()
-		got := <-exited
-
-		assert := assert.New(t)
-		assert.Equal(shell.Key, got.Key)
-		assert.Equal(SessionStatusExited, got.Status)
-		assert.NotNil(got.ExitedAt)
-		assert.NotNil(got.ExitCode)
-		assert.Equal(0, *got.ExitCode)
-		assert.Empty(mgr.ListSessions("ws-1"))
+		assert.True(t, returned.Load())
 	})
 }
 
@@ -2060,7 +2028,7 @@ func TestManagerLaunchPlainShellCreatesIndependentSessions(t *testing.T) {
 	requirePTYAvailable(t)
 	t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
 
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{
 		ShellCommand: helperCommand("sleep"),
 		Targets:      []LaunchTarget{plainShellTarget()},
@@ -2102,7 +2070,7 @@ func TestAttachmentSessionOutputClosedDistinguishesSubscriberDrop(t *testing.T) 
 
 	require := require.New(t)
 	assert := assert.New(t)
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{
 		ShellCommand: helperCommand("sleep"),
 		Targets:      []LaunchTarget{plainShellTarget()},
@@ -2199,7 +2167,7 @@ func TestAttachmentResizeOwnerPrefersActiveLocalUntilInactive(t *testing.T) {
 	}
 
 	remote, err := attachToSession(
-		s, "ws-1", "session-1", nil,
+		s, "ws-1", "session-1", nil, func() {},
 		AttachSessionOptions{
 			ResizePriority: ResizePriorityRemote,
 			ResizeActive:   true,
@@ -2210,7 +2178,7 @@ func TestAttachmentResizeOwnerPrefersActiveLocalUntilInactive(t *testing.T) {
 	require.NoError(remote.Resize(ptysize.Geometry{Cols: 80, Rows: 24}))
 
 	local, err := attachToSession(
-		s, "ws-1", "session-1", nil,
+		s, "ws-1", "session-1", nil, func() {},
 		AttachSessionOptions{ResizePriority: ResizePriorityLocal},
 	)
 	require.NoError(err)
@@ -2252,7 +2220,7 @@ func TestAttachmentResizeOwnerFollowsLatestDeliberateLocalClaim(t *testing.T) {
 	}
 
 	first, err := attachToSession(
-		s, "ws-1", "session-1", nil,
+		s, "ws-1", "session-1", nil, func() {},
 		AttachSessionOptions{
 			ResizePriority: ResizePriorityLocal,
 			ResizeActive:   true,
@@ -2261,7 +2229,7 @@ func TestAttachmentResizeOwnerFollowsLatestDeliberateLocalClaim(t *testing.T) {
 	require.NoError(err)
 	defer first.Close()
 	second, err := attachToSession(
-		s, "ws-1", "session-1", nil,
+		s, "ws-1", "session-1", nil, func() {},
 		AttachSessionOptions{
 			ResizePriority: ResizePriorityLocal,
 		},
@@ -2338,7 +2306,7 @@ func TestAttachmentResizeOwnerFallbackRestoresLatestRemainingClaim(t *testing.T)
 	}
 
 	first, err := attachToSession(
-		s, "ws-1", "session-1", nil,
+		s, "ws-1", "session-1", nil, func() {},
 		AttachSessionOptions{
 			ResizePriority: ResizePriorityLocal,
 			ResizeActive:   true,
@@ -2350,7 +2318,7 @@ func TestAttachmentResizeOwnerFallbackRestoresLatestRemainingClaim(t *testing.T)
 	require.NoError(err)
 
 	second, err := attachToSession(
-		s, "ws-1", "session-1", nil,
+		s, "ws-1", "session-1", nil, func() {},
 		AttachSessionOptions{
 			ResizePriority: ResizePriorityLocal,
 			ResizeActive:   true,
@@ -2362,7 +2330,7 @@ func TestAttachmentResizeOwnerFallbackRestoresLatestRemainingClaim(t *testing.T)
 	require.NoError(err)
 
 	third, err := attachToSession(
-		s, "ws-1", "session-1", nil,
+		s, "ws-1", "session-1", nil, func() {},
 		AttachSessionOptions{
 			ResizePriority: ResizePriorityLocal,
 			ResizeActive:   true,
@@ -2394,14 +2362,15 @@ func TestManagerSubmitInitialMessageWaitsForTmuxAgentInput(t *testing.T) {
 	dir := t.TempDir()
 	gate := filepath.Join(dir, "ready")
 	received := filepath.Join(dir, "received")
-	// Keep the pane in cooked mode until the agent starts reading. Tmux
-	// already advertises bracketed paste to its attached client at this point.
-	script := "while [ ! -f " + shellquote.Join(gate) + " ]; do sleep 0.02; done; " +
-		"stty raw -echo; printf '\033[?2004h'; " +
+	// Enable bracketed paste before testing the pane's cooked-to-raw gate.
+	// Wait for the following output marker so tmux has processed the mode;
+	// otherwise it can strip the paste frame before the fixture enables it.
+	script := "printf '\033[?2004hfixture ready'; " +
+		"while [ ! -f " + shellquote.Join(gate) + " ]; do sleep 0.02; done; " +
+		"stty raw -echo; " +
 		"dd bs=1 count=24 of=" + shellquote.Join(received) + " 2>/dev/null; sleep 10"
-	mgr := NewManager(Options{
-		TmuxCommand:             privateTmuxOwner.Command(t, tmuxPath),
-		WrapAgentSessionsInTmux: true,
+	tmuxCommand := privateTmuxOwner.Command(t, tmuxPath)
+	mgr := NewTmuxRuntimeFixture(t, tmuxCommand).NewAgentManager(tmuxCommand, Options{
 		Targets: []LaunchTarget{{
 			Key: "agent", Label: "agent", Kind: LaunchTargetAgent, Available: true,
 			Command: []string{"/bin/sh", "-c", script},
@@ -2409,7 +2378,6 @@ func TestManagerSubmitInitialMessageWaitsForTmuxAgentInput(t *testing.T) {
 			Key: string(LaunchTargetShell), Kind: LaunchTargetShell, Available: true,
 		}},
 	})
-	t.Cleanup(mgr.Shutdown)
 	info, err := mgr.Launch(t.Context(), "ws-1", dir, "agent")
 	require.NoError(err)
 	mgr.mu.Lock()
@@ -2421,16 +2389,23 @@ func TestManagerSubmitInitialMessageWaitsForTmuxAgentInput(t *testing.T) {
 		defer s.mu.Unlock()
 		return s.inputModes.observed[2004]
 	}, 5*time.Second, 10*time.Millisecond)
+	captureArgs := append(slices.Clone(tmuxCommand[1:]), "capture-pane", "-p", "-t", info.TmuxSession)
+	require.Eventually(func() bool {
+		output, err := exec.CommandContext(t.Context(), tmuxCommand[0], captureArgs...).Output()
+		return err == nil && bytes.Contains(output, []byte("fixture ready"))
+	}, 5*time.Second, 20*time.Millisecond)
 
-	require.ErrorIs(mgr.SubmitInitialMessage(t.Context(), "ws-1", info.Key, "review this"), ErrBracketedPasteInactive)
+	require.ErrorIs(mgr.SubmitInitialMessage(t.Context(), "ws-1", info.Key, "review this", ACPSender{Kind: ACPSenderUser}), ErrBracketedPasteInactive)
 	require.NoError(os.WriteFile(gate, nil, 0o600))
 	require.Eventually(func() bool {
-		err := mgr.SubmitInitialMessage(t.Context(), "ws-1", info.Key, "review this")
+		err := mgr.SubmitInitialMessage(t.Context(), "ws-1", info.Key, "review this", ACPSender{Kind: ACPSenderUser})
 		return err == nil
 	}, 5*time.Second, 20*time.Millisecond)
-	require.Eventually(func() bool {
+	require.EventuallyWithT(func(collect *assert.CollectT) {
 		data, err := os.ReadFile(received)
-		return err == nil && string(data) == "\x1b[200~review this\x1b[201~\r"
+		if assert.NoError(collect, err) {
+			assert.Equal(collect, "\x1b[200~review this\x1b[201~\r", string(data))
+		}
 	}, 5*time.Second, 20*time.Millisecond)
 }
 
@@ -2450,10 +2425,13 @@ func TestManagerSubmitInitialMessageWritesEnterAsSeparateKeystrokeAfterPaste(t *
 	}
 	mgr := NewManager(Options{})
 	mgr.sessions[s.info.Key] = s
+	var noted []string
+	mgr.SetInputObserver(func(workspaceID string) { noted = append(noted, workspaceID) })
 
-	err := mgr.SubmitInitialMessage(t.Context(), "ws-1", "agent-1", "review this")
+	err := mgr.SubmitInitialMessage(t.Context(), "ws-1", "agent-1", "review this", ACPSender{Kind: ACPSenderUser})
 	require.ErrorIs(err, ErrBracketedPasteInactive)
 	assert.Empty(pty.written())
+	assert.Empty(noted, "a message that wasn't written isn't input")
 
 	s.broadcast([]byte("\x1b[?2004h"))
 	submit := func(message, framed string) {
@@ -2461,7 +2439,7 @@ func TestManagerSubmitInitialMessageWritesEnterAsSeparateKeystrokeAfterPaste(t *
 		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 		defer cancel()
 
-		require.NoError(mgr.SubmitInitialMessage(ctx, "ws-1", "agent-1", message))
+		require.NoError(mgr.SubmitInitialMessage(ctx, "ws-1", "agent-1", message, ACPSender{Kind: ACPSenderUser}))
 		pty.mu.Lock()
 		writeCalls := slices.Clone(pty.writeCalls)
 		pty.mu.Unlock()
@@ -2478,7 +2456,7 @@ func TestManagerSubmitInitialMessageWritesEnterAsSeparateKeystrokeAfterPaste(t *
 func TestManagerSubmitInitialMessageClassifiesMissingSessionAsNotWritten(t *testing.T) {
 	mgr := NewManager(Options{})
 
-	err := mgr.SubmitInitialMessage(t.Context(), "ws-1", "missing-agent", "review this")
+	err := mgr.SubmitInitialMessage(t.Context(), "ws-1", "missing-agent", "review this", ACPSender{Kind: ACPSenderUser})
 
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrInitialMessageNotWritten)
@@ -2504,12 +2482,14 @@ func TestManagerSubmitInitialMessageStillSendsEnterWhenCallerStopsWaiting(t *tes
 		}
 		mgr := NewManager(Options{})
 		mgr.sessions[s.info.Key] = s
+		noted := make(chan string, 4)
+		mgr.SetInputObserver(func(workspaceID string) { noted <- workspaceID })
 		s.broadcast([]byte("\x1b[?2004h"))
 		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 		defer cancel()
 		result := make(chan error, 1)
 		go func() {
-			result <- mgr.SubmitInitialMessage(ctx, "ws-1", "agent-1", "review this")
+			result <- mgr.SubmitInitialMessage(ctx, "ws-1", "agent-1", "review this", ACPSender{Kind: ACPSenderUser})
 		}()
 		<-writeStarted
 		require.True(s.mu.TryLock(), "session lock remained held during terminal write")
@@ -2536,6 +2516,12 @@ func TestManagerSubmitInitialMessageStillSendsEnterWhenCallerStopsWaiting(t *tes
 		}
 		require.Equal([]byte("\x1b[200~review this\x1b[201~"), observe())
 		require.Equal([]byte("\r"), observe())
+		select {
+		case workspaceID := <-noted:
+			require.Equal("ws-1", workspaceID)
+		default:
+			require.FailNow("a paste written after the caller stopped waiting is still input")
+		}
 	})
 }
 
@@ -2557,12 +2543,12 @@ func TestManagerSubmitInitialMessageSerializesAttachmentInputUntilEnter(t *testi
 	mgr := NewManager(Options{})
 	mgr.sessions[s.info.Key] = s
 	s.broadcast([]byte("\x1b[?2004h"))
-	attachment, err := attachToSession(s, "ws-1", "agent-1", nil, AttachSessionOptions{})
+	attachment, err := attachToSession(s, "ws-1", "agent-1", nil, func() {}, AttachSessionOptions{})
 	require.NoError(err)
 	defer attachment.Close()
 
 	go func() {
-		_ = mgr.SubmitInitialMessage(t.Context(), "ws-1", "agent-1", "review this")
+		_ = mgr.SubmitInitialMessage(t.Context(), "ws-1", "agent-1", "review this", ACPSender{Kind: ACPSenderUser})
 	}()
 	observe := func() []byte {
 		select {
@@ -2595,7 +2581,7 @@ func TestManagerSubmitInitialMessageRejectsMultilineWithoutBracketedPaste(t *tes
 	mgr := NewManager(Options{})
 	mgr.sessions[s.info.Key] = s
 
-	err := mgr.SubmitInitialMessage(t.Context(), "ws-1", "agent-1", "first\nsecond")
+	err := mgr.SubmitInitialMessage(t.Context(), "ws-1", "agent-1", "first\nsecond", ACPSender{Kind: ACPSenderUser})
 	require.ErrorIs(err, ErrBracketedPasteInactive)
 	assert.Empty(t, pty.written())
 }
@@ -2631,6 +2617,8 @@ exit 0
 `), 0o755))
 	return tmuxPath
 }
+
+func (*fakeRuntimePtyOwner) Gone(context.Context, string) bool { return false }
 
 func (f *fakeRuntimePtyOwner) Start(
 	_ context.Context,
@@ -2681,6 +2669,7 @@ func (f *fakeRuntimePtyOwner) Stop(_ context.Context, session string) error {
 }
 
 type fakeRuntimePTY struct {
+	exitCode      int
 	mu            sync.Mutex
 	output        chan []byte
 	done          chan struct{}
@@ -2766,7 +2755,7 @@ func (f *fakeRuntimePTY) resizes() []terminalResize {
 	return slices.Clone(f.resizeCalls)
 }
 
-func (f *fakeRuntimePTY) ExitCode() int { return 0 }
+func (f *fakeRuntimePTY) ExitCode() int { return f.exitCode }
 
 func (f *fakeRuntimePTY) Close() {
 	select {
@@ -2783,7 +2772,7 @@ func TestManagerPlainShellConcurrentLaunchesStartIndependentProcesses(t *testing
 	require := require.New(t)
 	assert := assert.New(t)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	record := filepath.Join(t.TempDir(), "shell-starts")
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{
 		ShellCommand: helperRecordCommand(record),
@@ -2838,7 +2827,7 @@ func TestManagerShutdownRejectsNewLaunches(t *testing.T) {
 	mgr.Shutdown()
 
 	_, err := mgr.Launch(
-		context.Background(), "ws-1", t.TempDir(), "helper",
+		t.Context(), "ws-1", t.TempDir(), "helper",
 	)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "runtime manager is shut down")
@@ -2896,42 +2885,49 @@ func TestSessionSubscribeReplaysBufferedOutput(t *testing.T) {
 	}
 }
 
-func TestSessionSubscribeReplayTruncationPreservesUTF8Boundary(t *testing.T) {
-	s := &session{subscribers: make(map[chan []byte]struct{})}
-	// U+201B ends in 0x9b. If truncation retains only that continuation byte,
-	// the replay scanner mistakes it for a raw C1 CSI and treats the following
-	// text as a bracketed-paste mode change.
-	prefix := []byte("\xe2\x80\x9b?2004h")
-	output := append(prefix, bytes.Repeat([]byte("x"), maxSessionOutputReplay+2-len(prefix))...)
-	s.broadcast(output)
+func TestSessionSubscribeReplayTruncationPreservesControlBoundary(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		marker            string
+		firstByte         byte
+		wantNoModeRestore bool
+	}{
+		// U+201B ends in 0x9b. Retaining only that continuation byte would
+		// make the replay scanner mistake it for a raw C1 CSI.
+		{name: "utf8", marker: "\xe2\x80\x9b?2004h", firstByte: '?', wantNoModeRestore: true},
+		{name: "raw-c1", marker: "xx\x9b?2004h", firstByte: 0x9b},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, buffer := range []struct {
+				name string
+				size int
+			}{
+				{name: "trimmed", size: maxSessionOutputReplay + 2},
+				{name: "compacted", size: 2*maxSessionOutputReplay + 2},
+			} {
+				t.Run(buffer.name, func(t *testing.T) {
+					s := &session{subscribers: make(map[chan []byte]struct{})}
+					prefix := bytes.Repeat([]byte("x"), buffer.size-maxSessionOutputReplay-2)
+					prefix = append(prefix, []byte(tc.marker)...)
+					output := prefix
+					output = append(output, bytes.Repeat([]byte("x"), buffer.size-len(output))...)
+					s.broadcast(output)
 
-	ch, cancel := s.subscribe()
-	t.Cleanup(cancel)
+					ch, cancel := s.subscribe()
+					t.Cleanup(cancel)
 
-	select {
-	case data := <-ch:
-		assert := assert.New(t)
-		assert.Equal(byte('?'), data[0])
-		assert.NotContains(string(data), "\x1b[?2004l")
-	default:
-		assert.Fail(t, "subscriber did not receive replay")
-	}
-}
-
-func TestSessionSubscribeReplayTruncationPreservesRawC1(t *testing.T) {
-	s := &session{subscribers: make(map[chan []byte]struct{})}
-	prefix := []byte("xx\x9b?2004h")
-	output := append(prefix, bytes.Repeat([]byte("x"), maxSessionOutputReplay+2-len(prefix))...)
-	s.broadcast(output)
-
-	ch, cancel := s.subscribe()
-	t.Cleanup(cancel)
-
-	select {
-	case data := <-ch:
-		assert.Equal(t, byte(0x9b), data[0])
-	default:
-		assert.Fail(t, "subscriber did not receive replay")
+					select {
+					case data := <-ch:
+						assert.Equal(t, tc.firstByte, data[0])
+						if tc.wantNoModeRestore {
+							assert.NotContains(t, string(data), "\x1b[?2004l")
+						}
+					default:
+						assert.Fail(t, "subscriber did not receive replay")
+					}
+				})
+			}
+		})
 	}
 }
 
@@ -3130,6 +3126,52 @@ func TestSessionSubscribePreservesSplitTerminalData(t *testing.T) {
 				assert.Nil(data)
 			default:
 				assert.Fail("subscriber did not receive replay boundary")
+			}
+		})
+	}
+}
+
+func TestSessionTerminalSequenceTailIsChunkingInvariant(t *testing.T) {
+	for _, input := range []string{
+		"text\x1b[31mred\x1b[0",
+		"\x1b]0;title\x07text",
+		"\x1b]52;c;payload\x1b\\",
+		"\x1bPdata\x1b\\\x1bPpending",
+		"\x1b]title\x1b[31",
+		"\x1b\x1b[31m\x1b",
+		"\x1b]title\x18\x1bPdata\x1atext",
+		"\xc2\x9dtitle\xc2\x9c\xc2\x9dpending",
+		"\x1b[3\xef\xbb\xbf1m\x1b[0",
+		"\x1b[3\xed\xa0\x801m\x1b[0",
+		"x\xe2\x98\x83y\xe2\x98\x83",
+		"\x1b]" + strings.Repeat("x", maxSessionOutputReplay) + "\x1b[0",
+	} {
+		t.Run(fmt.Sprintf("%.40q", input), func(t *testing.T) {
+			var splits []int
+			if len(input) > maxSessionOutputReplay {
+				splits = []int{1, 2, maxSessionOutputReplay, maxSessionOutputReplay + 1, maxSessionOutputReplay + 2}
+			} else {
+				for split := 1; split < len(input); split++ {
+					splits = append(splits, split)
+				}
+			}
+			for i, first := range splits {
+				for _, second := range splits[i+1:] {
+					s := &session{subscribers: make(map[chan []byte]struct{})}
+					var expectedTail []byte
+					start := 0
+					for _, end := range []int{first, second, len(input)} {
+						s.broadcast([]byte(input[start:end]))
+						scan := append(slices.Clone(expectedTail), input[start:end]...)
+						pendingLen := trailingIncompleteTerminalDataLen(scan)
+						if pendingLen > maxSessionOutputReplay {
+							pendingLen = 0
+						}
+						expectedTail = slices.Clone(scan[len(scan)-pendingLen:])
+						require.Equal(t, string(expectedTail), string(s.terminalSequenceTail), "splits %d/%d, end %d", first, second, end)
+						start = end
+					}
+				}
 			}
 		})
 	}
@@ -3411,21 +3453,6 @@ func TestSessionSubscribeAfterCloseCombinesReplayAndInputModes(t *testing.T) {
 	}
 }
 
-func TestSessionSubscribeWithoutInputModesPreservesReplay(t *testing.T) {
-	s := &session{subscribers: make(map[chan []byte]struct{})}
-	s.broadcast([]byte("startup-banner\r\n$ "))
-
-	ch, cancel := s.subscribe()
-	t.Cleanup(cancel)
-
-	select {
-	case data := <-ch:
-		assert.Equal(t, "startup-banner\r\n$ ", string(data))
-	default:
-		assert.Fail(t, "subscriber did not receive replay")
-	}
-}
-
 func TestSessionInputModeReplayIsSubscriberOnly(t *testing.T) {
 	s := &session{subscribers: make(map[chan []byte]struct{})}
 	ch, cancel := s.subscribe()
@@ -3580,18 +3607,27 @@ func TestSessionOutputBufferIsBounded(t *testing.T) {
 	s := &session{
 		subscribers: make(map[chan []byte]struct{}),
 	}
-	chunk := make([]byte, 8*1024)
-	for i := range chunk {
-		chunk[i] = 'x'
-	}
-	for range 12 {
+	s.broadcast(bytes.Repeat([]byte("x"), maxSessionOutputReplay))
+	chunk := bytes.Repeat([]byte("tail"), 2*1024)
+	for i := range 24 {
 		s.broadcast(chunk)
+		if i < 7 {
+			continue
+		}
+		ch, cancel := s.subscribe()
+		select {
+		case data := <-ch:
+			assert.Equal(t, bytes.Repeat([]byte("tail"), maxSessionOutputReplay/4), data)
+		default:
+			assert.Fail(t, "subscriber did not receive replay")
+		}
+		cancel()
 	}
 
 	s.mu.Lock()
 	bufLen := len(s.outputBuffer)
 	s.mu.Unlock()
-	assert.New(t).LessOrEqual(bufLen, maxSessionOutputReplay)
+	assert.New(t).LessOrEqual(bufLen, 2*maxSessionOutputReplay)
 }
 
 func TestManagerStopWorkspaceStopsAllSessions(t *testing.T) {
@@ -3601,7 +3637,7 @@ func TestManagerStopWorkspaceStopsAllSessions(t *testing.T) {
 	require := require.New(t)
 	assert := assert.New(t)
 
-	ctx := context.Background()
+	ctx := t.Context()
 	mgr := NewManager(withTestPtyOwnerRuntime(t, Options{
 		Targets: []LaunchTarget{
 			helperTarget("agent-a", "sleep"),
@@ -3798,6 +3834,7 @@ func TestSessionEnvironmentStripsCredentials(t *testing.T) {
 		"PATH=/usr/bin",
 		"HOME=/home/me",
 		"KENN_FORGE_GITHUB_TOKEN=secret-1",
+		"KENN_FORGE_ROBOREV_AUTH_KEY=secret-roborev",
 		"GITHUB_TOKEN=secret-2",
 		"GH_TOKEN=secret-3",
 		"GITHUB_PAT=secret-4",
@@ -3824,22 +3861,6 @@ func TestSessionEnvironmentStripsCredentials(t *testing.T) {
 	}
 }
 
-func TestSessionEnvironmentStripsConfiguredTokenEnv(t *testing.T) {
-	require := require.New(t)
-	in := []string{
-		"PATH=/usr/bin",
-		"WORK_GH_BOT_TOKEN=top-secret",
-	}
-	out := sessionEnvironment(in, []string{"WORK_GH_BOT_TOKEN"})
-	require.Contains(out, "PATH=/usr/bin")
-	for _, kv := range out {
-		require.NotContains(
-			kv, "top-secret",
-			"configured token env leaked: %q", kv,
-		)
-	}
-}
-
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("KENN_FORGE_LOCALRUNTIME_HELPER") != "1" {
 		return
@@ -3855,7 +3876,7 @@ func TestHelperProcess(t *testing.T) {
 	mode := helperArgs[0]
 	switch mode {
 	case "sleep":
-		time.Sleep(time.Hour)
+		time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the helper subprocess alive until the manager stops it
 	case "sleep-record":
 		if len(helperArgs) < 2 {
 			os.Exit(2)
@@ -3870,7 +3891,7 @@ func TestHelperProcess(t *testing.T) {
 		}
 		_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
 		_ = f.Close()
-		time.Sleep(time.Hour)
+		time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the helper subprocess alive until the manager stops it
 	case "spawn-child":
 		if len(helperArgs) < 2 {
 			os.Exit(2)
@@ -3893,10 +3914,123 @@ func TestHelperProcess(t *testing.T) {
 			f, "%d\n%d\n", os.Getpid(), child.Process.Pid,
 		)
 		_ = f.Close()
-		time.Sleep(time.Hour)
+		time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the helper subprocess alive until the manager stops it
+	case "env-record":
+		if len(helperArgs) < 2 {
+			os.Exit(2)
+		}
+		values := os.Getenv("FORGE_AGENT_MARK") + " " + os.Getenv("GITHUB_TOKEN") + "\n"
+		if os.WriteFile(helperArgs[1]+".tmp", []byte(values), 0o600) != nil || os.Rename(helperArgs[1]+".tmp", helperArgs[1]) != nil {
+			os.Exit(2)
+		}
+		time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the helper subprocess alive until the manager stops it
+	case "token-record":
+		if len(helperArgs) < 2 {
+			os.Exit(2)
+		}
+		token, ok := os.LookupEnv(runtimelock.AuthTokenEnv)
+		if !ok {
+			token = "unset"
+		}
+		if os.WriteFile(helperArgs[1]+".tmp", []byte(token), 0o600) != nil || os.Rename(helperArgs[1]+".tmp", helperArgs[1]) != nil {
+			os.Exit(2)
+		}
+		time.Sleep(time.Hour) //nolint:kennlint // sleeptest: keeps the helper subprocess alive until the manager stops it
 	case "exit":
 		os.Exit(3)
 	default:
 		os.Exit(2)
+	}
+}
+
+// A terminal agent's configured environment reaches it whether a tmux pane or
+// a pty owner runs it, and wins over Forge's credential stripping.
+func TestManagerAgentEnvReachesTerminalAgents(t *testing.T) {
+	for _, backend := range []string{"ptyowner", "tmux"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
+			t.Setenv("GITHUB_TOKEN", "inherited")
+			record := filepath.Join(t.TempDir(), "env")
+			agent := LaunchTarget{
+				Key: "agent", Label: "agent", Kind: LaunchTargetAgent, Source: "config", Available: true,
+				Command: []string{os.Args[0], "-test.run=TestHelperProcess", "--", "env-record", record},
+				// A tmux pane passes only allowlisted variables; the helper's
+				// switch reaches it as configured env.
+				Env: map[string]string{"FORGE_AGENT_MARK": "terminal", "GITHUB_TOKEN": "configured", "KENN_FORGE_LOCALRUNTIME_HELPER": "1"},
+			}
+			options := Options{Targets: []LaunchTarget{agent}}
+			var tmuxCommand []string
+			if backend == "tmux" {
+				if privateTmuxOwner == nil {
+					t.Skip("private tmux unavailable")
+				}
+				tmux, err := exec.LookPath("tmux")
+				require.NoError(t, err)
+				tmuxCommand = privateTmuxOwner.Command(t, tmux)
+				options.Targets = append(options.Targets, LaunchTarget{Key: "shell", Label: "Shell", Kind: LaunchTargetShell, Source: "system", Command: tmuxCommand, Available: true})
+				options.WrapAgentSessionsInTmux = true
+			}
+			options = withTestPtyOwnerRuntime(t, options)
+			manager := NewTmuxRuntimeFixture(t, tmuxCommand).NewManager(tmuxCommand, options)
+			t.Cleanup(func() { manager.StopWorkspace(context.WithoutCancel(t.Context()), "workspace") })
+			info, err := manager.Launch(t.Context(), "workspace", t.TempDir(), "agent")
+			require.NoError(t, err)
+			assert.Equal(t, backend == "tmux", info.TmuxSession != "")
+			require.Eventually(t, func() bool {
+				data, err := os.ReadFile(record)
+				return err == nil && string(data) == "terminal configured\n"
+			}, 10*time.Second, 20*time.Millisecond)
+		})
+	}
+}
+
+func TestManagerTerminalAgentsReceiveMCPToken(t *testing.T) {
+	for _, backend := range []string{"ptyowner", "tmux"} {
+		t.Run(backend, func(t *testing.T) {
+			t.Setenv("KENN_FORGE_LOCALRUNTIME_HELPER", "1")
+			dir := t.TempDir()
+			agent := func(key string, env map[string]string, disableForgeTools bool) LaunchTarget {
+				env["KENN_FORGE_LOCALRUNTIME_HELPER"] = "1"
+				return LaunchTarget{
+					Key: key, Label: key, Kind: LaunchTargetAgent, Source: "config", Available: true,
+					Command:           []string{os.Args[0], "-test.run=TestHelperProcess", "--", "token-record", filepath.Join(dir, key)},
+					Env:               env,
+					DisableForgeTools: disableForgeTools,
+				}
+			}
+			options := Options{
+				// A Forge-launched shell running this test carries the token.
+				StripEnvVars:          []string{runtimelock.AuthTokenEnv},
+				TerminalAgentMCPToken: "companion-token",
+				Targets: []LaunchTarget{
+					agent("plain", map[string]string{}, false),
+					agent("configured", map[string]string{runtimelock.AuthTokenEnv: "configured"}, false),
+					agent("limited", map[string]string{}, true),
+				},
+			}
+			var tmuxCommand []string
+			if backend == "tmux" {
+				if privateTmuxOwner == nil {
+					t.Skip("private tmux unavailable")
+				}
+				tmux, err := exec.LookPath("tmux")
+				require.NoError(t, err)
+				tmuxCommand = privateTmuxOwner.Command(t, tmux)
+				options.Targets = append(options.Targets, LaunchTarget{Key: "shell", Label: "Shell", Kind: LaunchTargetShell, Source: "system", Command: tmuxCommand, Available: true})
+				options.WrapAgentSessionsInTmux = true
+			}
+			options = withTestPtyOwnerRuntime(t, options)
+			manager := NewTmuxRuntimeFixture(t, tmuxCommand).NewManager(tmuxCommand, options)
+			for key, want := range map[string]string{"plain": "companion-token", "configured": "configured", "limited": "unset"} {
+				workspace := "workspace-" + key
+				t.Cleanup(func() { manager.StopWorkspace(context.WithoutCancel(t.Context()), workspace) })
+				_, err := manager.Launch(t.Context(), workspace, t.TempDir(), key)
+				require.NoError(t, err)
+				require.Eventually(t, func() bool {
+					data, err := os.ReadFile(filepath.Join(dir, key))
+					return err == nil && string(data) == want
+				}, 10*time.Second, 20*time.Millisecond, key)
+			}
+		})
 	}
 }

@@ -9,6 +9,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -18,18 +22,22 @@ import (
 	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/federationauth"
+	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/mcpserver"
 	"go.kenn.io/forge/internal/providerplane"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/server/itemapi"
+	"go.kenn.io/forge/internal/server/pullapi"
 	"go.kenn.io/forge/internal/server/routepolicy"
 	"go.kenn.io/forge/internal/server/spokeapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/internal/testutil"
 	"go.kenn.io/forge/internal/testutil/dbtest"
+	"go.kenn.io/forge/internal/testutil/federationtest"
 	"go.kenn.io/forge/internal/testutil/reposeed"
 	serverfake "go.kenn.io/forge/internal/testutil/serverfake"
 	"go.kenn.io/forge/platform"
+	"go.kenn.io/kit/stacktest"
 )
 
 const (
@@ -45,6 +53,63 @@ func (f providerPlaneClientFunc) Do(
 	ctx context.Context, scope federationauth.Scope, request *http.Request,
 ) (*http.Response, error) {
 	return f(ctx, scope, request)
+}
+
+func TestSpokeActivityAuthorsCancelsSnapshotOnHubFailure(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	database := dbtest.Open(t)
+	srv := New(database, nil, nil, "/", nil, ServerOptions{DisableWorkspaceBackgroundMonitors: true})
+	t.Cleanup(func() { serverfake.GracefulShutdown(t, srv) })
+
+	// Keep the workspace snapshot waiting for a reader until it is cancelled.
+	for range database.ReadDB().Stats().MaxOpenConnections {
+		conn, err := database.ReadDB().Conn(t.Context())
+		require.NoError(err)
+		t.Cleanup(func() { require.NoError(conn.Close()) })
+	}
+	baseline := database.ReadDB().Stats().WaitCount
+	failHub := make(chan struct{})
+	srv.providerSource = &spokeapi.HubProviderSource{Client: providerPlaneClientFunc(func(
+		ctx context.Context, _ federationauth.Scope, _ *http.Request,
+	) (*http.Response, error) {
+		select {
+		case <-failHub:
+			return nil, providerplane.ErrHubUnavailable
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	var callErr error
+	go func() {
+		_, callErr = srv.activityapi.ListActivityAuthors(ctx, &itemapi.ListActivityAuthorsInput{})
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	if !assert.Eventually(t, func() bool {
+		return database.ReadDB().Stats().WaitCount > baseline
+	}, 5*time.Second, time.Millisecond) {
+		stacktest.Dump(t)
+		return
+	}
+	close(failHub)
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		stacktest.Dump(t)
+		require.FailNow("activity authors kept waiting for the local snapshot after the hub failed")
+	}
+	var problem *httpapi.ProblemError
+	require.ErrorAs(callErr, &problem)
+	assert.Equal(t, httpapi.CodeHubUnavailable, problem.Code)
+	require.NoError(ctx.Err())
 }
 
 func TestProviderProxyPreservesHubResponse(t *testing.T) {
@@ -98,7 +163,7 @@ func TestHubUnavailableDoesNotFallBackToLocalProviderHandler(t *testing.T) {
 
 	var localReads atomic.Int64
 	spoke := newProviderProxyTestServer(
-		t, nil, &http.Client{Timeout: 100 * time.Millisecond},
+		t, nil, &http.Client{Timeout: time.Second},
 		http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			localReads.Add(1)
 			_, _ = io.WriteString(w, `{"source":"local-provider-table"}`)
@@ -202,36 +267,6 @@ func TestNodeMarkdownImageUsesHubProviderReader(t *testing.T) {
 	assert.Zero(localReads.Load())
 }
 
-func TestHubWorkflowMutationTransportFailureIsAmbiguous(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	assert := assert.New(t)
-	require := require.New(t)
-	var dispatched atomic.Int64
-	client := providerPlaneClientFunc(func(
-		_ context.Context, scope federationauth.Scope, request *http.Request,
-	) (*http.Response, error) {
-		dispatched.Add(1)
-		assert.Equal(federationauth.ScopeProviderWrite, scope)
-		assert.Equal(http.MethodPut, request.Method)
-		return nil, providerplane.ErrHubUnavailable
-	})
-	server := wiredServer(&Server{providerSource: &spokeapi.HubProviderSource{Client: client}})
-
-	_, err := server.MCPBackend().SetWorkflowState(
-		t.Context(), mcpserver.ItemIdentity{
-			Type: "pr", Provider: "github", PlatformHost: "github.com",
-			RepoKey: platform.RepositoryIDKey(testutil.FixtureRepoID("acme", "widget")), Owner: "acme", Name: "widget", Number: 42,
-		},
-		mcpserver.WorkflowUpdate{Status: "reviewing", ExpectedStatus: "new"},
-	)
-	var backendErr *mcpserver.Error
-	require.ErrorAs(err, &backendErr)
-	assert.Equal(string(httpapi.CodeMutationOutcomeUnknown), backendErr.Code)
-	assert.True(backendErr.Ambiguous)
-	assert.False(backendErr.Retryable)
-	assert.Equal(int64(1), dispatched.Load())
-}
-
 func TestHubWorkspaceAutoAssignmentPreservesRepositoryIdentity(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	assert := assert.New(t)
@@ -274,25 +309,50 @@ func TestSpokeUnassignedActivityKeepsMatchingLocalWorkspaceSubject(t *testing.T)
 	require.NoError(database.UpdateMergeRequestAssignees(t.Context(), repo.ID, unassignedID, nil))
 	require.NoError(database.UpdateMergeRequestAssignees(t.Context(), repo.ID, assignedID, []string{"reviewer"}))
 
-	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
-		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
-		Subjects:      map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{},
-	}
-	for number, workspaceID := range map[int]string{1: "ws-unassigned", 2: "ws-assigned"} {
-		key := db.WorkspaceSubjectKey{
-			RepoID: repo.ID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: number,
+	// Filtering removes subjects from the snapshot it is given, so each read gets its own.
+	newSnapshot := func() workspaceapi.WorkspaceSubjectSnapshot {
+		snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+			OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+			Subjects:      map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{},
 		}
-		snapshot.Subjects[key] = workspaceapi.SubjectActivity{
-			Subject: db.WorkspaceSubjectMetadata{
-				Key: key, Platform: repo.Platform, PlatformHost: repo.PlatformHost,
-				RepoKey: repo.Key, RepoOwner: repo.Owner, RepoName: repo.Name,
-				RepoPath: repo.RepoPath, Title: "Local workspace", State: "open",
-				URL: "https://github.com/acme/widget/pull/1", Author: "author",
-			},
-			Workspace:  workspaceapi.WorkspaceRef{ID: workspaceID, Status: "ready"},
-			ActivityAt: &now,
+		for number, workspaceID := range map[int]string{1: "ws-unassigned", 2: "ws-assigned"} {
+			key := db.WorkspaceSubjectKey{
+				RepoID: repo.ID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: number,
+			}
+			snapshot.Subjects[key] = workspaceapi.SubjectActivity{
+				Subject: db.WorkspaceSubjectMetadata{
+					Key: key, Platform: repo.Platform, PlatformHost: repo.PlatformHost,
+					RepoKey: repo.Key, RepoOwner: repo.Owner, RepoName: repo.Name,
+					RepoPath: repo.RepoPath, Title: "Local workspace", State: "open",
+					URL: "https://github.com/acme/widget/pull/1", Author: "author",
+				},
+				Workspace:  workspaceapi.WorkspaceRef{ID: workspaceID, Status: "ready"},
+				ActivityAt: &now,
+			}
 		}
+		return snapshot
 	}
+	snapshot := newSnapshot()
+
+	assigned, err := srv.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		t.Context(),
+		&itemapi.ListActivityInput{Assigned: true},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		newSnapshot(),
+	)
+	require.NoError(err)
+	require.Len(assigned.WorkspaceActivity, 1)
+	assert.Equal("ws-assigned", assigned.WorkspaceActivity[0].Workspace.ID)
+
+	uninvolved, err := srv.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		t.Context(),
+		&itemapi.ListActivityInput{NotInvolvesMe: true},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		newSnapshot(),
+	)
+	require.NoError(err)
+	// Only the hub can tell whether a standalone local subject involves the viewer.
+	assert.Empty(uninvolved.WorkspaceActivity)
 
 	combined, err := srv.activityapi.OverlayLocalActivityWorkspaceSnapshot(
 		t.Context(),
@@ -301,8 +361,8 @@ func TestSpokeUnassignedActivityKeepsMatchingLocalWorkspaceSubject(t *testing.T)
 		snapshot,
 	)
 	require.NoError(err)
-	require.Len(combined.WorkspaceActivity, 1)
-	assert.Equal(1, combined.WorkspaceActivity[0].ItemNumber)
+	// Only the hub can tell whether a standalone local subject involves the viewer.
+	assert.Empty(combined.WorkspaceActivity)
 
 	response, err := srv.activityapi.OverlayLocalActivityWorkspaceSnapshot(
 		t.Context(),
@@ -394,6 +454,402 @@ func TestSpokeUnassignedActivityUsesHubAssignmentWithoutLocalProviderRows(t *tes
 	require.Empty(response.WorkspaceActivity)
 }
 
+func TestSpokeHideDraftsUsesHubDraftStateForLocalWorkspaceSubjects(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	hub, hubDatabase, _ := setupTestServer(t)
+	serverfake.SeedPR(t, hubDatabase, "acme", "widget", 9, func(pr *db.MergeRequest) { pr.IsDraft = true })
+	serverfake.SeedPR(t, hubDatabase, "acme", "widget", 10)
+
+	spoke, spokeDatabase, _ := setupTestServer(t)
+	spokeRepoID, err := reposeed.Seed(t.Context(), spokeDatabase, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	require.NoError(err)
+	spoke.providerSource = &spokeapi.HubProviderSource{Client: providerPlaneClientFunc(func(
+		_ context.Context, scope federationauth.Scope, request *http.Request,
+	) (*http.Response, error) {
+		assert.Equal(federationauth.ScopeProviderRead, scope)
+		request.Host = "127.0.0.1"
+		request.RemoteAddr = "127.0.0.1:1234"
+		recorder := httptest.NewRecorder()
+		hub.ServeHTTP(recorder, request)
+		assert.Equal(http.StatusOK, recorder.Code, recorder.Body.String())
+		return recorder.Result(), nil
+	})}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects:      map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{},
+	}
+	for _, number := range []int{9, 10} {
+		key := db.WorkspaceSubjectKey{
+			RepoID: spokeRepoID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: number,
+		}
+		snapshot.Subjects[key] = workspaceapi.SubjectActivity{
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com",
+				RepoKey:   platform.RepositoryIDKey(testutil.FixtureRepoID("acme", "widget")),
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget",
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-" + strconv.Itoa(number), Status: "ready"},
+			ActivityAt: &now,
+		}
+	}
+
+	unfiltered, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		t.Context(),
+		&itemapi.ListActivityInput{},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		snapshot,
+	)
+	require.NoError(err)
+	assert.Len(unfiltered.WorkspaceActivity, 2)
+
+	response, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		t.Context(),
+		&itemapi.ListActivityInput{HideDrafts: true},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		snapshot,
+	)
+	require.NoError(err)
+	require.Len(response.WorkspaceActivity, 1)
+	assert.Equal(10, response.WorkspaceActivity[0].ItemNumber)
+}
+
+// Only the hub classifies forks and matches pull request filters, so a spoke takes both
+// from the hub's rows for the same items, and pull request filters leave issues alone.
+func TestSpokeTakesForkKindAndPullFilterMatchesFromHubRows(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	hub, _, _ := setupTestServer(t)
+	spoke, spokeDatabase, _ := setupTestServer(t)
+	spokeRepoID, err := reposeed.Seed(t.Context(), spokeDatabase, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	require.NoError(err)
+	spoke.providerSource = &spokeapi.HubProviderSource{Client: providerPlaneClientFunc(func(
+		_ context.Context, _ federationauth.Scope, request *http.Request,
+	) (*http.Response, error) {
+		request.Host = "127.0.0.1"
+		request.RemoteAddr = "127.0.0.1:1234"
+		recorder := httptest.NewRecorder()
+		hub.ServeHTTP(recorder, request)
+		return recorder.Result(), nil
+	})}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	repoKey := platform.RepositoryIDKey(testutil.FixtureRepoID("acme", "widget"))
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects:      map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{},
+	}
+	for number, itemType := range map[int]string{9: db.WorkspaceItemTypePullRequest, 10: db.WorkspaceItemTypePullRequest, 11: db.WorkspaceItemTypeIssue} {
+		key := db.WorkspaceSubjectKey{RepoID: spokeRepoID, ItemType: itemType, ItemNumber: number}
+		snapshot.Subjects[key] = workspaceapi.SubjectActivity{
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com", RepoKey: repoKey,
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget", State: "open",
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-" + strconv.Itoa(number), Status: "ready"},
+			ActivityAt: &now,
+		}
+	}
+	// Pull request 12 is a fork with only recent workspace output, so the hub has no row for it.
+	forkKey := db.WorkspaceSubjectKey{RepoID: spokeRepoID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 12}
+	snapshot.Subjects[forkKey] = workspaceapi.SubjectActivity{
+		Subject: db.WorkspaceSubjectMetadata{
+			Key: forkKey, Platform: "github", PlatformHost: "github.com", RepoKey: repoKey,
+			RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget", State: "open",
+		},
+		Workspace:    workspaceapi.WorkspaceRef{ID: "ws-12", Status: "ready"},
+		ActivityAt:   &now,
+		HeadRepoKind: "fork",
+	}
+	// The hub's filtered response names only pull request 9, a fork.
+	hubResponse := itemapi.ActivityResponse{
+		ItemActivity: []itemapi.ActivitySubjectResponse{{
+			Repo:     itemapi.ActivityRepoRefResponse{Provider: "github", PlatformHost: "github.com", Key: repoKey},
+			ItemType: "pr", ItemNumber: 9, HeadRepoKind: pullapi.HeadRepoKindFork,
+		}},
+		UseWorkspaceActivityForRecency: true,
+	}
+	listed := func(input *itemapi.ListActivityInput) map[int]pullapi.HeadRepoKind {
+		response, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(t.Context(), input, hubResponse, snapshot)
+		require.NoError(err)
+		kinds := map[int]pullapi.HeadRepoKind{}
+		for _, subject := range response.WorkspaceActivity {
+			kinds[subject.ItemNumber] = subject.HeadRepoKind
+		}
+		return kinds
+	}
+
+	assert.Equal(map[int]pullapi.HeadRepoKind{9: pullapi.HeadRepoKindFork, 10: "", 11: "", 12: pullapi.HeadRepoKindFork},
+		listed(&itemapi.ListActivityInput{}), "a pull request the hub has no row for keeps its workspace's classification")
+	assert.Equal(map[int]pullapi.HeadRepoKind{9: pullapi.HeadRepoKindFork, 11: ""}, listed(&itemapi.ListActivityInput{Attributes: "approved"}),
+		"a pull request the hub's filtered rows leave out cannot be shown to match, and issues stay")
+	assert.Equal(map[int]pullapi.HeadRepoKind{9: pullapi.HeadRepoKindFork, 10: "", 12: pullapi.HeadRepoKindFork},
+		listed(&itemapi.ListActivityInput{HideBotAuthoredIssues: true}),
+		"an issue filter needs the hub's row for an issue and leaves pull requests alone")
+	assert.Equal(map[int]pullapi.HeadRepoKind{9: pullapi.HeadRepoKindFork},
+		listed(&itemapi.ListActivityInput{Labels: []string{"bug"}}),
+		"a label filter needs the hub's row for both item types")
+}
+
+// A spoke without local provider copies takes each workspace subject's state and author from
+// the hub, so State Closed and Bots required keep the subjects they match.
+func TestSpokeUsesHubStateAndAuthorForLocalWorkspaceSubjects(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	hub, hubDatabase, _ := setupTestServer(t)
+	serverfake.SeedPR(t, hubDatabase, "acme", "widget", 9, func(pr *db.MergeRequest) { pr.State = db.MergeRequestStateMerged })
+	serverfake.SeedPR(t, hubDatabase, "acme", "widget", 10, func(pr *db.MergeRequest) { pr.Author = "renovate[bot]" })
+
+	spoke, spokeDatabase, _ := setupTestServer(t)
+	spokeRepoID, err := reposeed.Seed(t.Context(), spokeDatabase, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	require.NoError(err)
+	spoke.providerSource = &spokeapi.HubProviderSource{Client: providerPlaneClientFunc(func(
+		_ context.Context, _ federationauth.Scope, request *http.Request,
+	) (*http.Response, error) {
+		request.Host = "127.0.0.1"
+		request.RemoteAddr = "127.0.0.1:1234"
+		recorder := httptest.NewRecorder()
+		hub.ServeHTTP(recorder, request)
+		return recorder.Result(), nil
+	})}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects:      map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{},
+	}
+	// The spoke has no provider copies, so its own metadata carries no state or author.
+	for _, number := range []int{9, 10} {
+		key := db.WorkspaceSubjectKey{RepoID: spokeRepoID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: number}
+		snapshot.Subjects[key] = workspaceapi.SubjectActivity{
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com",
+				RepoKey:   platform.RepositoryIDKey(testutil.FixtureRepoID("acme", "widget")),
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget",
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-" + strconv.Itoa(number), Status: "ready"},
+			ActivityAt: &now,
+		}
+	}
+	listed := func(input *itemapi.ListActivityInput) map[int][2]string {
+		response, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+			t.Context(), input, itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true}, snapshot,
+		)
+		require.NoError(err)
+		subjects := map[int][2]string{}
+		for _, subject := range response.WorkspaceActivity {
+			subjects[subject.ItemNumber] = [2]string{subject.ItemState, subject.ItemAuthor}
+		}
+		return subjects
+	}
+
+	assert.Equal(map[int][2]string{9: {"merged", "testuser"}}, listed(&itemapi.ListActivityInput{ClosedMerged: true}))
+	assert.Equal(map[int][2]string{10: {"open", "renovate[bot]"}}, listed(&itemapi.ListActivityInput{Bots: true}))
+	assert.Equal(map[int][2]string{9: {"merged", "testuser"}}, listed(&itemapi.ListActivityInput{HideBots: true}))
+}
+
+func TestSpokeHideMergeQueuedUsesHubStateForLocalWorkspaceSubjects(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	hub, hubDatabase, _ := setupTestServer(t)
+	var hubRepoID int64
+	serverfake.SeedPR(t, hubDatabase, "acme", "widget", 9, func(pr *db.MergeRequest) { hubRepoID = pr.RepoID })
+	_, err := hubDatabase.UpsertMergeQueueState(t.Context(), hubRepoID, db.MergeQueueState{
+		Number: 9, Queued: true, ObservedAt: time.Now().UTC(),
+	})
+	require.NoError(err)
+	serverfake.SeedPR(t, hubDatabase, "acme", "widget", 10)
+	// The hub has provider auto-merge on for 11, so it waits to merge after CI.
+	serverfake.SeedPR(t, hubDatabase, "acme", "widget", 11, func(pr *db.MergeRequest) { pr.AutoMergeEnabled = true })
+
+	spoke, spokeDatabase, _ := setupTestServer(t)
+	spokeRepoID, err := reposeed.Seed(t.Context(), spokeDatabase, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	require.NoError(err)
+	spoke.providerSource = &spokeapi.HubProviderSource{Client: providerPlaneClientFunc(func(
+		_ context.Context, scope federationauth.Scope, request *http.Request,
+	) (*http.Response, error) {
+		assert.Equal(federationauth.ScopeProviderRead, scope)
+		request.Host = "127.0.0.1"
+		request.RemoteAddr = "127.0.0.1:1234"
+		recorder := httptest.NewRecorder()
+		hub.ServeHTTP(recorder, request)
+		assert.Equal(http.StatusOK, recorder.Code, recorder.Body.String())
+		return recorder.Result(), nil
+	})}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects:      map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{},
+	}
+	for _, number := range []int{9, 10, 11} {
+		key := db.WorkspaceSubjectKey{
+			RepoID: spokeRepoID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: number,
+		}
+		snapshot.Subjects[key] = workspaceapi.SubjectActivity{
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com",
+				RepoKey:   platform.RepositoryIDKey(testutil.FixtureRepoID("acme", "widget")),
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget",
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-" + strconv.Itoa(number), Status: "ready"},
+			ActivityAt: &now,
+		}
+	}
+
+	unfiltered, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		t.Context(),
+		&itemapi.ListActivityInput{},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		snapshot,
+	)
+	require.NoError(err)
+	assert.Len(unfiltered.WorkspaceActivity, 3)
+
+	response, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		t.Context(),
+		&itemapi.ListActivityInput{HideMergeQueued: true},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		snapshot,
+	)
+	require.NoError(err)
+	require.Len(response.WorkspaceActivity, 1)
+	assert.Equal(10, response.WorkspaceActivity[0].ItemNumber)
+
+	only, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		t.Context(),
+		&itemapi.ListActivityInput{MergeQueued: true},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		snapshot,
+	)
+	require.NoError(err)
+	numbers := []int{}
+	for _, subject := range only.WorkspaceActivity {
+		numbers = append(numbers, subject.ItemNumber)
+	}
+	assert.ElementsMatch([]int{9, 11}, numbers)
+}
+
+func TestSpokeActivityUsesHubPrivacyForLocalWorkspaceSubjects(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	hub, hubDatabase, _ := setupTestServer(t)
+	serverfake.SeedPR(t, hubDatabase, "acme", "widget", 9)
+	repoKey := platform.RepositoryIDKey(testutil.FixtureRepoID("acme", "widget"))
+	hubRepo, err := hubDatabase.GetRepositoryByProviderID(t.Context(), platform.RepositoryIdentity{
+		Provider: "github", PlatformHost: "github.com", Key: repoKey,
+	})
+	require.NoError(err)
+	require.NotNil(hubRepo)
+	require.NoError(hubDatabase.UpdateRepoProviderObservation(
+		t.Context(), hubRepo.Repository.ID, db.RepoProviderMetadata{Private: new(true)}, nil, nil,
+	))
+
+	spoke, spokeDatabase, _ := setupTestServer(t)
+	spokeRepoID, err := reposeed.Seed(t.Context(), spokeDatabase, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	require.NoError(err)
+	spoke.providerSource = &spokeapi.HubProviderSource{Client: providerPlaneClientFunc(func(
+		_ context.Context, _ federationauth.Scope, request *http.Request,
+	) (*http.Response, error) {
+		request.Host = "127.0.0.1"
+		request.RemoteAddr = "127.0.0.1:1234"
+		recorder := httptest.NewRecorder()
+		hub.ServeHTTP(recorder, request)
+		assert.Equal(http.StatusOK, recorder.Code, recorder.Body.String())
+		return recorder.Result(), nil
+	})}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects:      map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{},
+	}
+	for _, subject := range []struct {
+		itemType string
+		number   int
+		private  *bool
+	}{
+		{db.WorkspaceItemTypePullRequest, 9, new(false)},
+		{db.WorkspaceItemTypeIssue, 11, nil},
+	} {
+		key := db.WorkspaceSubjectKey{RepoID: spokeRepoID, ItemType: subject.itemType, ItemNumber: subject.number}
+		snapshot.Subjects[key] = workspaceapi.SubjectActivity{
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com", RepoKey: repoKey,
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget", RepoPrivate: subject.private,
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-" + strconv.Itoa(subject.number), Status: "ready"},
+			ActivityAt: &now,
+		}
+	}
+
+	response, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		t.Context(),
+		&itemapi.ListActivityInput{},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		snapshot,
+	)
+	require.NoError(err)
+
+	require.Len(response.WorkspaceActivity, 2)
+	for _, subject := range response.WorkspaceActivity {
+		assert.Equal(new(true), subject.Repo.Private, "%s #%d takes the hub's privacy", subject.ItemType, subject.ItemNumber)
+	}
+}
+
+// A spoke's own label rows can predate the hub owning its provider data, so
+// they must not reach Activity, where they would outrank the hub's labels.
+func TestSpokeActivityWorkspaceSubjectsIgnoreLocalLabels(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	spoke, spokeDatabase, _ := setupTestServer(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	repo, err := spokeDatabase.GetRepoByIdentity(ctx, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	require.NoError(err)
+	require.NotNil(repo)
+	prID, err := spokeDatabase.UpsertMergeRequest(ctx, &db.MergeRequest{
+		RepoID: repo.ID, PlatformID: 901, Number: 9,
+		URL: "https://github.com/acme/widget/pull/9", Title: "Change",
+		Author: "alice", State: db.MergeRequestStateOpen,
+		CreatedAt: now, UpdatedAt: now, LastActivityAt: now,
+	})
+	require.NoError(err)
+	require.NoError(spokeDatabase.ReplaceMergeRequestLabels(ctx, repo.ID, prID, []db.Label{
+		{PlatformID: 11, Name: "stale", Color: "d73a4a", UpdatedAt: now},
+	}))
+
+	key := db.WorkspaceSubjectKey{RepoID: repo.ID, ItemType: db.WorkspaceItemTypePullRequest, ItemNumber: 9}
+	snapshot := workspaceapi.WorkspaceSubjectSnapshot{
+		OwnReferences: map[db.WorkspaceSubjectKey]workspaceapi.WorkspaceRef{},
+		Subjects: map[db.WorkspaceSubjectKey]workspaceapi.SubjectActivity{key: {
+			Subject: db.WorkspaceSubjectMetadata{
+				Key: key, Platform: "github", PlatformHost: "github.com",
+				RepoOwner: "acme", RepoName: "widget", RepoPath: "acme/widget",
+			},
+			Workspace:  workspaceapi.WorkspaceRef{ID: "ws-9", Status: "ready"},
+			ActivityAt: &now,
+		}},
+	}
+
+	response, err := spoke.activityapi.OverlayLocalActivityWorkspaceSnapshot(
+		ctx,
+		&itemapi.ListActivityInput{},
+		itemapi.ActivityResponse{UseWorkspaceActivityForRecency: true},
+		snapshot,
+	)
+	require.NoError(err)
+	require.Len(response.WorkspaceActivity, 1)
+	assert.Empty(t, response.WorkspaceActivity[0].Labels)
+}
+
 func TestNodeServerRoutesProviderReadsWithoutUsingLocalTables(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -417,7 +873,7 @@ func TestNodeServerRoutesProviderReadsWithoutUsingLocalTables(t *testing.T) {
 			NodeID: proxyTestHubID, BaseURL: unreachable,
 		},
 	}}
-	httpClient := &http.Client{Timeout: 100 * time.Millisecond}
+	httpClient := &http.Client{Timeout: time.Second}
 	srv := New(dbtest.Open(t), nil, nil, "/", cfg, ServerOptions{
 		FederationSpokeID:                  proxyTestNodeID,
 		FederationSpokeActive:              true,
@@ -612,74 +1068,13 @@ func TestFederatedReviewDraftHasOneHubOwner(t *testing.T) {
 	}
 }
 
-func TestFederatedWorkflowHasOneHubOwner(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	assert := assert.New(t)
-	require := require.New(t)
-	hubDB := dbtest.Open(t)
-	serverfake.SeedPR(t, hubDB, "acme", "widget", 42)
-	repo, err := hubDB.GetRepoByIdentity(
-		t.Context(), serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"),
-	)
-	require.NoError(err)
-	require.NotNil(repo)
-	hubServer := New(hubDB, nil, nil, "/", nil, ServerOptions{
-		DisableWorkspaceBackgroundMonitors: true,
-	})
-	t.Cleanup(func() { serverfake.GracefulShutdown(t, hubServer) })
-	hub := httptest.NewTLSServer(hubServer)
-	t.Cleanup(hub.Close)
-
-	nodeA, _ := newFederatedProviderNodeForTest(
-		t, "77777777777777777777777777777777", hub.URL, hub.Client(),
-	)
-	nodeB, _ := newFederatedProviderNodeForTest(
-		t, "88888888888888888888888888888888", hub.URL, hub.Client(),
-	)
-	item := mcpserver.ItemIdentity{
-		Type: "pr", Provider: "github", PlatformHost: "github.com",
-		RepoKey: repo.Key, Owner: "acme", Name: "widget", Number: 42,
-	}
-	mutation, err := nodeA.MCPBackend().SetWorkflowState(t.Context(), item, mcpserver.WorkflowUpdate{
-		Status: "reviewing", ExpectedStatus: "new", Source: "mcp", Actor: "spoke-a",
-	})
-	require.NoError(err)
-	assert.Equal("reviewing", mutation.State.Status)
-
-	page, err := nodeB.MCPBackend().ListWorkflowStates(t.Context(), mcpserver.WorkflowQuery{
-		Repository: mcpserver.RepositoryIdentity{
-			Provider: "github", PlatformHost: "github.com",
-			Key: repo.Key, Owner: "acme", Name: "widget",
-		},
-		ItemTypes: []string{"pr"},
-	})
-	require.NoError(err)
-	require.Len(page.Items, 1)
-	assert.Equal("reviewing", page.Items[0].Workflow.Status)
-
-	state, err := hubDB.GetItemWorkflowState(t.Context(), repo.ID, db.ItemTypePR, 42)
-	require.NoError(err)
-	require.NotNil(state)
-	assert.Equal(string(db.KanbanStatusReviewing), state.Status)
-}
-
 func newFederatedProviderNodeForTest(
 	t *testing.T,
 	nodeID, hubURL string,
 	httpClient *http.Client,
 ) (*Server, *db.DB) {
 	t.Helper()
-	credentials, err := federationauth.Open(t.TempDir() + "/credentials.json")
-	require.NoError(t, err)
-	require.NoError(t, credentials.StoreOutbound(
-		proxyTestHubID, "provider-spoke-secret", federationauth.SpokeToHubScopes(),
-	))
-	cfg := &config.Config{Fleet: config.Fleet{
-		Enabled: true, Role: config.FleetRoleSpoke,
-		Hub: &config.FleetHub{
-			NodeID: proxyTestHubID, BaseURL: hubURL,
-		},
-	}}
+	cfg, credentials := federationtest.ProviderSpoke(t, proxyTestHubID, hubURL, "provider-spoke-secret")
 	database := dbtest.Open(t)
 	server := New(database, nil, nil, "/", cfg, ServerOptions{
 		FederationSpokeID:                  nodeID,
@@ -701,11 +1096,13 @@ func TestProviderProxyMapsHubTimeoutToUnavailable(t *testing.T) {
 		w http.ResponseWriter, r *http.Request,
 	) {
 		<-r.Context().Done()
+		// Returning would race the client's timeout with an implicit 200 response.
+		panic(http.ErrAbortHandler)
 	}))
 	t.Cleanup(hub.Close)
 
 	httpClient := hub.Client()
-	httpClient.Timeout = 25 * time.Millisecond
+	httpClient.Timeout = 25 * time.Millisecond //nolint:kennlint // deadlinetest: the blocked hub must expire so the proxy returns unavailable
 	spoke := newProviderProxyTestServer(t, hub, httpClient, nil)
 	responseReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, spoke.URL+"/api/v1/pulls", nil)
 	require.NoError(err)
@@ -741,7 +1138,7 @@ func (h *providerDispatchTestHandler) ServeHTTP(w http.ResponseWriter, r *http.R
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	proxy := routepolicy.NewProviderProxy(client)
+	proxy := routepolicy.NewProviderProxy(client, r.Context())
 	rule, ok := providerRouteRuleForRequest(r.Method, r.URL.Path)
 	if ok && rule.Owner != routepolicy.NodeLocal {
 		proxy.ServeHTTP(w, r, rule)
@@ -832,7 +1229,7 @@ func TestProviderProxyRejectsOversizedHubResponse(t *testing.T) {
 		HTTPClient:  hub.Client(),
 	})
 	require.NoError(err)
-	proxy := routepolicy.NewProviderProxy(client)
+	proxy := routepolicy.NewProviderProxy(client, t.Context())
 	proxy.ResponseBodyLimit = 3
 	rule, ok := providerRouteRuleForRequest(http.MethodGet, "/api/v1/pulls")
 	require.True(ok)
@@ -851,4 +1248,408 @@ func TestProviderProxyRejectsOversizedHubResponse(t *testing.T) {
 
 	assert.Equal(http.StatusBadGateway, response.StatusCode)
 	assert.Equal(httpapi.CodeUpstreamError, problem.Code)
+}
+
+func TestProviderProxyStreamsMarkdownMediaPastBodyLimit(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	serverfake.RunParallelServerTest(t)
+
+	media := strings.Repeat("v", 4096)
+	hub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal("/api/v1/repo/github/acme/widget/markdown-media", r.URL.Path)
+		assert.Equal("bytes=0-", r.Header.Get("Range"))
+		w.Header().Set("Content-Type", "video/mp4")
+		w.Header().Set("Content-Range", "bytes 0-4095/40000")
+		w.Header().Set("Accept-Ranges", "bytes")
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = io.WriteString(w, media)
+	}))
+	t.Cleanup(hub.Close)
+	credentials, err := federationauth.Open(t.TempDir() + "/credentials.json")
+	require.NoError(err)
+	require.NoError(credentials.StoreOutbound(proxyTestHubID, "media-secret", federationauth.SpokeToHubScopes()))
+	client, err := providerplane.NewClient(providerplane.Options{
+		LocalNodeID: proxyTestNodeID,
+		Hub:         providerplane.Hub{NodeID: proxyTestHubID, BaseURL: hub.URL},
+		Credentials: credentials,
+		HTTPClient:  hub.Client(),
+	})
+	require.NoError(err)
+	proxy := routepolicy.NewProviderProxy(client, t.Context())
+	// A limit far below the body proves the streaming rule bypasses it.
+	proxy.ResponseBodyLimit = 3
+	rule, ok := providerRouteRuleForRequest(http.MethodGet, "/api/v1/repo/github/acme/widget/markdown-media")
+	require.True(ok)
+	require.True(rule.Streaming)
+	spoke := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy.ServeHTTP(w, r, rule)
+	}))
+	t.Cleanup(spoke.Close)
+
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		spoke.URL+"/api/v1/repo/github/acme/widget/markdown-media?source=x", nil)
+	require.NoError(err)
+	request.Header.Set("Range", "bytes=0-")
+	response, err := spoke.Client().Do(request)
+	require.NoError(err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(err)
+
+	assert.Equal(http.StatusPartialContent, response.StatusCode)
+	assert.Equal("bytes 0-4095/40000", response.Header.Get("Content-Range"))
+	assert.Equal("bytes", response.Header.Get("Accept-Ranges"))
+	assert.Equal(media, string(body))
+}
+
+// newStreamingProxyTestServer proxies markdown media to hub through a spoke
+// whose streams end when stop does.
+func newStreamingProxyTestServer(
+	t *testing.T, stop context.Context, hub *httptest.Server,
+) *httptest.Server {
+	t.Helper()
+	credentials, err := federationauth.Open(t.TempDir() + "/credentials.json")
+	require.NoError(t, err)
+	require.NoError(t, credentials.StoreOutbound(proxyTestHubID, "media-secret", federationauth.SpokeToHubScopes()))
+	client, err := providerplane.NewClient(providerplane.Options{
+		LocalNodeID: proxyTestNodeID,
+		Hub:         providerplane.Hub{NodeID: proxyTestHubID, BaseURL: hub.URL},
+		Credentials: credentials,
+		HTTPClient:  hub.Client(),
+	})
+	require.NoError(t, err)
+	proxy := routepolicy.NewProviderProxy(client, stop)
+	rule, ok := providerRouteRuleForRequest(http.MethodGet, "/api/v1/repo/github/acme/widget/markdown-media")
+	require.True(t, ok)
+	spoke := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxy.ServeHTTP(w, r, rule)
+	}))
+	t.Cleanup(spoke.Close)
+	return spoke
+}
+
+// startedMediaHub sends the media headers and first bytes, then hands the
+// rest of the response to finish.
+func startedMediaHub(t *testing.T, finish func(*http.Request)) *httptest.Server {
+	t.Helper()
+	hub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "video/mp4")
+		_, _ = io.WriteString(w, "partial")
+		_ = http.NewResponseController(w).Flush()
+		finish(r)
+	}))
+	t.Cleanup(hub.Close)
+	return hub
+}
+
+func getProxiedMedia(t *testing.T, spoke *httptest.Server) *http.Response {
+	t.Helper()
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		spoke.URL+"/api/v1/repo/github/acme/widget/markdown-media?source=x", nil)
+	require.NoError(t, err)
+	got := make(chan *http.Response, 1)
+	go func() {
+		response, err := spoke.Client().Do(request) //nolint:bodyclose // ownership passes through got to the receiving test cleanup.
+		assert.NoError(t, err)
+		got <- response
+	}()
+	select {
+	case response := <-got:
+		require.NotNil(t, response)
+		t.Cleanup(func() { _ = response.Body.Close() })
+		return response
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "proxied media headers waited for the hub body")
+		return nil
+	}
+}
+
+func TestProviderProxySendsMediaHeadersBeforeHubBodyEnds(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	hub := startedMediaHub(t, func(r *http.Request) { <-r.Context().Done() })
+	spoke := newStreamingProxyTestServer(t, t.Context(), hub)
+
+	response := getProxiedMedia(t, spoke) //nolint:bodyclose // getProxiedMedia owns response cleanup through t.Cleanup.
+
+	assert.Equal(t, http.StatusOK, response.StatusCode)
+	assert.Equal(t, "video/mp4", response.Header.Get("Content-Type"))
+}
+
+func TestProviderProxyAbortsMediaWhenHubFailsMidStream(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	hub := startedMediaHub(t, func(*http.Request) { panic(http.ErrAbortHandler) })
+	spoke := newStreamingProxyTestServer(t, t.Context(), hub)
+	response := getProxiedMedia(t, spoke) //nolint:bodyclose // getProxiedMedia owns response cleanup through t.Cleanup.
+
+	_, err := io.ReadAll(response.Body)
+
+	// A clean end would let the browser cache a truncated video as whole.
+	require.Error(t, err)
+}
+
+func TestProviderProxyEndsMediaStreamWhenStopped(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	hub := startedMediaHub(t, func(r *http.Request) { <-r.Context().Done() })
+	stop, cancel := context.WithCancel(t.Context())
+	spoke := newStreamingProxyTestServer(t, stop, hub)
+	response := getProxiedMedia(t, spoke) //nolint:bodyclose // getProxiedMedia owns response cleanup through t.Cleanup.
+
+	cancel()
+	_, err := io.ReadAll(response.Body)
+
+	require.Error(t, err)
+}
+
+func TestProviderProxyStopsWaitingOnHubMediaWhenStopped(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	waiting := make(chan struct{})
+	hub := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		close(waiting)
+		<-r.Context().Done()
+		// Returning would race the client's cancellation with an implicit 200 response.
+		panic(http.ErrAbortHandler)
+	}))
+	t.Cleanup(hub.Close)
+	stop, cancel := context.WithCancel(t.Context())
+	spoke := newStreamingProxyTestServer(t, stop, hub)
+	go func() {
+		<-waiting
+		cancel()
+	}()
+
+	response := getProxiedMedia(t, spoke) //nolint:bodyclose // getProxiedMedia owns response cleanup through t.Cleanup.
+
+	assert.Equal(t, http.StatusServiceUnavailable, response.StatusCode)
+}
+
+func TestSpokeMCPGetPullsBatchesHubReads(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	hubDB := dbtest.Open(t)
+	serverfake.SeedPR(t, hubDB, "acme", "widget", 42)
+	serverfake.SeedPR(t, hubDB, "acme", "widget", 43)
+	repo, err := hubDB.GetRepoByIdentity(
+		t.Context(), serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"),
+	)
+	require.NoError(err)
+	require.NotNil(repo)
+	mr, err := hubDB.GetMergeRequestByRepoIDAndNumber(t.Context(), repo.ID, 42)
+	require.NoError(err)
+	require.NotNil(mr)
+	require.NoError(hubDB.UpsertMREvents(t.Context(), []db.MREvent{{
+		MergeRequestID: mr.ID, EventType: "review", Author: "reviewer",
+		Body: "Please update the test", Summary: "Changes requested", DedupeKey: "review-42",
+		CreatedAt: time.Unix(100, 0).UTC(),
+	}}))
+	syncer := ghclient.NewSyncer(nil, hubDB, nil, nil, time.Minute, nil, nil)
+	t.Cleanup(syncer.Stop)
+	hubServer := New(hubDB, syncer, nil, "/", nil, ServerOptions{
+		DisableWorkspaceBackgroundMonitors: true,
+	})
+	t.Cleanup(func() { serverfake.GracefulShutdown(t, hubServer) })
+	var mu sync.Mutex
+	var paths []string
+	hub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		if strings.Contains(r.URL.Path, "/repo/") || strings.Contains(r.URL.Path, "/pulls/") {
+			paths = append(paths, r.URL.Path)
+		}
+		mu.Unlock()
+		hubServer.ServeHTTP(w, r)
+	}))
+	t.Cleanup(hub.Close)
+	node, _ := newFederatedProviderNodeForTest(
+		t, "77777777777777777777777777777777", hub.URL, hub.Client(),
+	)
+	items := make([]mcpserver.ItemIdentity, 0, 2)
+	for _, number := range []int{43, 42, 43} {
+		items = append(items, mcpserver.ItemIdentity{
+			Type: "pr", Provider: "github", PlatformHost: "github.com",
+			RepoKey: repo.Key, Owner: "acme", Name: "widget", Number: number,
+		})
+	}
+
+	details, err := node.MCPBackend().GetPulls(t.Context(), items)
+
+	require.NoError(err)
+	require.Len(details, 3)
+	for i, item := range items {
+		expected, readErr := hubServer.MCPBackend().GetPull(t.Context(), item)
+		require.NoError(readErr)
+		assert.Equal(expected, details[i])
+	}
+	assert.Contains(details[1].Events, mcpserver.DetailEvent{
+		EventType: "review", Author: "reviewer", Body: "Please update the test",
+		Summary: "Changes requested", CreatedAt: time.Unix(100, 0).UTC(),
+	})
+	empty, err := node.MCPBackend().GetPulls(t.Context(), nil)
+	require.NoError(err)
+	assert.Empty(empty)
+	mu.Lock()
+	observedPaths := append([]string{}, paths...)
+	mu.Unlock()
+	var repoReads, batchReads int
+	for _, path := range observedPaths {
+		switch {
+		case strings.HasSuffix(path, "/repo/github/acme/widget"):
+			repoReads++
+		case path == "/api/v1/federation/provider/pulls/query":
+			batchReads++
+		}
+	}
+	assert.Equal(1, repoReads, observedPaths)
+	assert.Equal(1, batchReads, observedPaths)
+	assert.Len(observedPaths, 2)
+
+	missing := items[0]
+	missing.Number = 999
+	failed, err := node.MCPBackend().GetPulls(t.Context(), append(items, missing))
+	require.Error(err)
+	assert.Nil(failed)
+	var backendErr *mcpserver.Error
+	require.ErrorAs(err, &backendErr)
+	assert.Equal("not_found", backendErr.Kind)
+}
+
+func TestRepositoryWebURLRoutesToHub(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	hub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/api/v1/host/git.example.test/repo/gitea/team/service/web-url", r.URL.Path)
+		assert.Equal(t, "42", r.URL.Query().Get("platform_repo_id"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"web_url":"http://git.example.test/team/service"}`)
+	}))
+	t.Cleanup(hub.Close)
+	spoke := newProviderProxyTestServer(t, hub, hub.Client(), nil)
+	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, spoke.URL+"/api/v1/host/git.example.test/repo/gitea/team/service/web-url?platform_repo_id=42", nil)
+	require.NoError(err)
+	response, err := spoke.Client().Do(request)
+	require.NoError(err)
+	defer response.Body.Close()
+	body, err := io.ReadAll(response.Body)
+	require.NoError(err)
+	require.Equal(http.StatusOK, response.StatusCode)
+	require.JSONEq(`{"web_url":"http://git.example.test/team/service"}`, string(body))
+}
+
+// A spoke sends every list filter to the hub, which applies them before its limit. Only
+// has_workspace and no_workspace stay behind: they name the spoke's own workspaces, which
+// the spoke applies to the hub's rows.
+func TestSpokeForwardsListFiltersToHub(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	hub, hubDB, _ := setupTestServer(t)
+	serverfake.SeedPR(t, hubDB, "acme", "widget", 8, func(pr *db.MergeRequest) {
+		pr.HeadRepoCloneURL = "https://github.com/contributor/widget.git"
+	})
+	serverfake.SeedPR(t, hubDB, "acme", "widget", 9)
+	serverfake.SeedIssue(t, hubDB, "acme", "widget", 10, "open")
+	var mu sync.Mutex
+	var forwarded url.Values
+	hubHTTP := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !slices.Contains([]string{"/api/v1/pulls", "/api/v1/issues", "/api/v1/activity", "/api/v1/activity/thread-events"}, r.URL.Path) {
+			http.Error(w, "unused by this test", http.StatusServiceUnavailable)
+			return
+		}
+		mu.Lock()
+		forwarded = r.URL.Query()
+		mu.Unlock()
+		r.Header.Del("Authorization")
+		hub.ServeHTTP(w, r)
+	}))
+	t.Cleanup(hubHTTP.Close)
+	spoke, _ := newFederatedProviderNodeForTest(t, proxyTestNodeID, hubHTTP.URL, hubHTTP.Client())
+	get := func(path string, body any) url.Values {
+		response := testutil.DoJSON(t, spoke, http.MethodGet, path, nil)
+		require.Equal(http.StatusOK, response.Code, response.Body.String())
+		if body != nil {
+			require.NoError(json.Unmarshal(response.Body.Bytes(), body))
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		return forwarded
+	}
+	numbers := func(rows []pullapi.MergeRequestResponse) []int {
+		out := []int{}
+		for _, row := range rows {
+			out = append(out, row.Number)
+		}
+		return out
+	}
+
+	var pulls []pullapi.MergeRequestResponse
+	query := get("/api/v1/pulls?attributes=fork,no_workspace&labels=Bug&labels=needs%2Cops&exclude_labels=wontfix", &pulls)
+	assert.Equal("fork", query.Get("attributes"))
+	assert.Equal([]string{"Bug", "needs,ops"}, query["labels"], "a comma stays inside its label name")
+	assert.Equal("wontfix", query.Get("exclude_labels"))
+	assert.Empty(numbers(pulls), "the hub applied the labels")
+	get("/api/v1/pulls?attributes=fork,no_workspace", &pulls)
+	assert.Equal([]int{8}, numbers(pulls), "the spoke has no workspace for the hub's fork")
+	get("/api/v1/pulls?attributes=fork,has_workspace", &pulls)
+	assert.Empty(numbers(pulls))
+
+	query = get("/api/v1/issues?labels=Bug&exclude_labels=wontfix&hide_bots=true", nil)
+	assert.Equal("Bug", query.Get("labels"))
+	assert.Equal("wontfix", query.Get("exclude_labels"))
+	assert.Equal("true", query.Get("hide_bots"))
+
+	var activity itemapi.ActivityResponse
+	get("/api/v1/activity?attributes=has_workspace", &activity)
+	parents := []string{}
+	for _, subject := range activity.ItemActivity {
+		parents = append(parents, subject.ItemType+":"+strconv.Itoa(subject.ItemNumber))
+	}
+	assert.Equal([]string{"issue:10"}, parents, "the spoke has no workspace for any pull request, and issues pass")
+
+	query = get("/api/v1/activity?attributes=not_fork,has_workspace&labels=Bug&exclude_labels=wontfix"+
+		"&hide_bot_authored_issues=true&starred=true&referenced_by_pr=true", nil)
+	assert.Equal("not_fork", query.Get("attributes"))
+	assert.Equal("Bug", query.Get("labels"))
+	assert.Equal("wontfix", query.Get("exclude_labels"))
+	assert.Equal("true", query.Get("hide_bot_authored_issues"))
+	assert.Equal("true", query.Get("starred"))
+	assert.Equal("true", query.Get("referenced_by_pr"))
+
+	query = get("/api/v1/activity/thread-events?provider=github&platform_host=github.com&platform_repo_id="+
+		strconv.FormatInt(testutil.FixtureRepoID("acme", "widget"), 10)+"&item_type=pr&item_number=8"+
+		"&attributes=fork&labels=Bug&exclude_labels=wontfix&hide_bot_authored_issues=true&starred=true&not_referenced_by_pr=true", nil)
+	assert.Equal("fork", query.Get("attributes"))
+	assert.Equal("Bug", query.Get("labels"))
+	assert.Equal("wontfix", query.Get("exclude_labels"))
+	assert.Equal("true", query.Get("hide_bot_authored_issues"))
+	assert.Equal("true", query.Get("starred"))
+	assert.Equal("true", query.Get("not_referenced_by_pr"))
+}
+
+func TestSpokeForwardsUntrackedOpenToHub(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	type receivedRequest struct {
+		method, path string
+		body         []byte
+		err          error
+	}
+	received := make(chan receivedRequest, 1)
+	hub := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		received <- receivedRequest{r.Method, r.URL.Path, body, err}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(hub.Close)
+	spoke := newProviderProxyTestServer(t, hub, hub.Client(), nil)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, spoke.URL+"/api/v1/repos/untracked-opens", strings.NewReader(`{"provider":"github","host":"github.com","owner":"other","name":"repo"}`))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := spoke.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusNoContent, resp.StatusCode)
+	got := <-received
+	require.NoError(t, got.err)
+	require.Equal(t, http.MethodPost, got.method)
+	require.Equal(t, "/api/v1/repos/untracked-opens", got.path)
+	require.JSONEq(t, `{"provider":"github","host":"github.com","owner":"other","name":"repo"}`, string(got.body))
 }

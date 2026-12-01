@@ -1,12 +1,13 @@
 name: CI
 
-# The PR dispatcher always calls the main-pinned workflow. That workflow
-# independently routes same-repository jobs to the managed public fleet
-# and fork jobs to GitHub-hosted runners.
+# Run the workflow from the same commit so PR checks exercise workflow changes.
 on:
   pull_request:
+  merge_group:
+    types: [checks_requested]
 
 permissions:
+  actions: read
   checks: write
   contents: read
   issues: read
@@ -16,4 +17,15 @@ permissions:
 
 jobs:
   run:
-    uses: kenn-io/forge/.github/workflows/ci.yml@main
+    uses: ./.github/workflows/ci.yml
+
+  gate:
+    name: CI gate
+    needs: run
+    if: always()
+    runs-on: namespace-profile-linux-1cpu
+    steps:
+      - name: Require CI success
+        env:
+          CI_RESULT: ${{ needs.run.result }}
+        run: test "$CI_RESULT" = success

@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+import { stripVTControlCharacters } from "node:util";
 import {
   expect,
   request as playwrightRequest,
@@ -10,6 +11,7 @@ import {
 } from "@playwright/test";
 import { load as loadToml } from "js-toml";
 import { startIsolatedWorkspaceE2EServer, type IsolatedE2EServer } from "./support/e2eServer";
+import { trackTerminalReadiness, waitForTerminalInputReady } from "./support/terminalReadiness";
 
 type WorkspaceStatusResponse = {
   id: string;
@@ -104,7 +106,8 @@ function sixelGraphicsCommand(): string {
 function iipGraphicsCommand(): string {
   const png = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAADklEQVR4nGP4z8DwHwQBEPgD/U6VwW8AAAAASUVORK5CYII=";
   const iipSequence = `\\033\\033]1337;File=inline=1;size=71;width=2;height=1;preserveAspectRatio=0:${png}\\033\\033\\\\`;
-  return `printf '${tmuxPassthroughFormat(iipSequence)}'`;
+  // Keep the shell prompt below the image; tmux cannot track passthrough cursor movement.
+  return `printf '${tmuxPassthroughFormat(iipSequence)}\\n'`;
 }
 
 async function expectGraphicsImage(terminal: Locator, checkColors: boolean): Promise<void> {
@@ -158,6 +161,14 @@ async function renderGraphicsThroughTmux(
   command: string,
   options: { checkColors: boolean; passthrough: boolean },
 ): Promise<void> {
+  trackTerminalReadiness(page);
+  let terminalOutput = "";
+  page.on("websocket", (socket) => {
+    if (!new URL(socket.url()).pathname.endsWith("/terminal")) return;
+    socket.on("framereceived", ({ payload }) => {
+      if (typeof payload !== "string") terminalOutput += payload.toString();
+    });
+  });
   test.skip(!hasCommand("git") || !hasCommand("tmux", ["-V"]), "git and tmux are required for the real workspace flow");
 
   let isolatedServer: IsolatedE2EServer | null = null;
@@ -200,8 +211,14 @@ async function renderGraphicsThroughTmux(
         ),
       ).toBeGreaterThan(0);
     }
-    runE2ETmuxCommand(isolatedServer, ["send-keys", "-t", tmuxSession, "-l", command]);
-    runE2ETmuxCommand(isolatedServer, ["send-keys", "-t", tmuxSession, "Enter"]);
+    await waitForTerminalInputReady(terminal);
+    await terminal.click({ position: { x: 10, y: 10 } });
+    // Browser input queues behind the initial resize and tmux redraw.
+    const echoMarker = "terminal-graphics-ready";
+    await page.keyboard.insertText(`${command} # ${echoMarker}`);
+    // Tmux can interleave redraws with the command echo; its final marker must arrive before image output.
+    await expect.poll(() => stripVTControlCharacters(terminalOutput).replace(/[\r\n]/g, "")).toContain(echoMarker);
+    await page.keyboard.press("Enter");
 
     await expectGraphicsImage(terminal, options.checkColors);
   } finally {

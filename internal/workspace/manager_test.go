@@ -18,8 +18,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
+
+	"github.com/gofrs/flock"
+	managed "go.kenn.io/kit/git/managed"
+	"go.kenn.io/kwt/worktree"
 
 	"go.kenn.io/forge/internal/testutil/gitsafe"
 	"go.kenn.io/forge/internal/testutil/reposeed"
@@ -28,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.kenn.io/forge/internal/apiclient/roborev"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/gitclone"
 	"go.kenn.io/forge/internal/procutil"
@@ -413,7 +417,7 @@ func TestRefreshWorkspaceHeadRepo(t *testing.T) {
 				ItemNumber:   42,
 				GitHeadRef:   "feature/thing",
 			}
-			mgr := NewManager(d, t.TempDir())
+			mgr := newWorkspaceTestManager(t, d, t.TempDir())
 
 			err := mgr.RefreshWorkspaceHeadRepo(t.Context(), ws)
 
@@ -448,7 +452,7 @@ func TestRefreshWorkspaceHeadRepoRejectsPersistedWorkspaceWithoutRepositoryID(t 
 		Status:       "ready",
 	}
 	require.NoError(d.InsertWorkspace(t.Context(), ws))
-	mgr := NewManager(d, t.TempDir())
+	mgr := newWorkspaceTestManager(t, d, t.TempDir())
 
 	err := mgr.RefreshWorkspaceHeadRepo(t.Context(), ws)
 
@@ -501,7 +505,7 @@ func TestRefreshWorkspaceHeadRepoFollowsStableRepositoryAfterRename(
 	})
 	require.NoError(err)
 
-	mgr := NewManager(d, t.TempDir())
+	mgr := newWorkspaceTestManager(t, d, t.TempDir())
 	require.NoError(mgr.RefreshWorkspaceHeadRepo(ctx, ws))
 
 	assert.Equal("new-group", ws.RepoOwner)
@@ -561,7 +565,7 @@ func TestRefreshWorkspaceHeadRepoRejectsReplacementAtInactiveRepositoryRoute(
 		"https://github.com/contributor/widget.git",
 	)
 
-	manager := NewManager(database, t.TempDir())
+	manager := newWorkspaceTestManager(t, database, t.TempDir())
 	err = manager.RefreshWorkspaceHeadRepo(t.Context(), workspace)
 
 	require.ErrorIs(err, ErrWorkspaceRepositoryUnresolved)
@@ -587,7 +591,7 @@ func TestRefreshWorkspaceHeadRepoRejectsLegacyWorkspaceWhenRouteAppearsLater(t *
 		Status:       "ready",
 	}
 	require.NoError(d.InsertWorkspace(t.Context(), ws))
-	mgr := NewManager(d, t.TempDir())
+	mgr := newWorkspaceTestManager(t, d, t.TempDir())
 	forkURL := "https://github.com/contributor/widget.git"
 
 	require.ErrorIs(
@@ -637,7 +641,7 @@ func TestRefreshWorkspaceHeadRepoSnapshotRetriesAfterRevisionChange(t *testing.T
 	}
 	require.NoError(d.InsertWorkspace(t.Context(), ws))
 
-	mgr := NewManager(d, t.TempDir())
+	mgr := newWorkspaceTestManager(t, d, t.TempDir())
 	var advanced bool
 	mgr.afterHeadRepoSnapshotRead = func() {
 		if advanced {
@@ -705,7 +709,7 @@ func TestRefreshWorkspaceHeadRepoSnapshotRetriesAfterRemoval(t *testing.T) {
 	}
 	require.NoError(d.InsertWorkspace(ctx, ws))
 
-	mgr := NewManager(d, t.TempDir())
+	mgr := newWorkspaceTestManager(t, d, t.TempDir())
 	var removed bool
 	mgr.afterHeadRepoSnapshotRead = func() {
 		if removed {
@@ -1291,90 +1295,112 @@ func TestSetupRecoveryRejectsManagedCloneWhoseOriginChanged(t *testing.T) {
 }
 
 func TestSetupReusesIdentityManagedCloneAfterRepositoryRename(t *testing.T) {
-	require := require.New(t)
-	database := openTestDB(t)
-	worktreeRoot := t.TempDir()
-	_, remote, platformHost := setupHTTPWorktreeBaseForWorkspaceGitTest(
-		t, "feature/seven",
-	)
-	renamedRemote := filepath.Join(filepath.Dir(remote), "renamed.git")
-	require.NoError(os.Symlink(remote, renamedRemote))
-	oldRemoteURL := "http://" + platformHost + "/acme/widget.git"
-	newRemoteURL := "http://" + platformHost + "/acme/renamed.git"
-	repoID := seedRepo(t, database, platformHost, "acme", "widget")
-	require.NoError(database.UpdateRepoProviderObservation(
-		t.Context(), repoID, db.RepoProviderMetadata{
-			CloneURL: oldRemoteURL, DefaultBranch: "main",
-		}, nil, nil,
-	))
+	for _, pinned := range []bool{false, true} {
+		t.Run(strconv.FormatBool(pinned), func(t *testing.T) {
+			require := require.New(t)
+			database := openTestDB(t)
+			worktreeRoot := t.TempDir()
+			_, remote, platformHost := setupHTTPWorktreeBaseForWorkspaceGitTest(
+				t, "feature/seven",
+			)
+			renamedRemote := filepath.Join(filepath.Dir(remote), "renamed.git")
+			require.NoError(os.Symlink(remote, renamedRemote))
+			oldRemoteURL := "http://" + platformHost + "/acme/widget.git"
+			newRemoteURL := "http://" + platformHost + "/acme/renamed.git"
+			repoID := seedRepo(t, database, platformHost, "acme", "widget")
+			require.NoError(database.UpdateRepoProviderObservation(
+				t.Context(), repoID, db.RepoProviderMetadata{
+					CloneURL: oldRemoteURL, DefaultBranch: "main",
+				}, nil, nil,
+			))
 
-	spec := launchSpecForTest()
-	spec.Repository.PlatformHost = platformHost
-	spec.Repository.Key = platform.RepositoryIDKey(testRepoID("acme", "widget"))
-	spec.Repository.CloneURL = oldRemoteURL
-	manager := NewManager(database, worktreeRoot)
-	manager.SetTmuxCommand([]string{"/usr/bin/true"})
-	manager.SetNow(func() time.Time { return spec.IssuedAt })
-	workspace, err := manager.CreateFromLaunchSpec(t.Context(), spec)
-	require.NoError(err)
+			spec := launchSpecForTest()
+			spec.Repository.PlatformHost = platformHost
+			spec.Repository.Key = platform.RepositoryIDKey(testRepoID("acme", "widget"))
+			spec.Repository.CloneURL = oldRemoteURL
+			manager := newWorkspaceTestManager(t, database, worktreeRoot)
+			manager.SetTmuxCommand([]string{"/usr/bin/true"})
+			manager.SetNow(func() time.Time { return spec.IssuedAt })
+			var workspace *Workspace
+			var err error
+			pinnedRevision := strings.TrimSpace(string(runWorkspaceTestGit(t, remote, "rev-parse", "refs/heads/feature/seven")))
+			if pinned {
+				workspace, err = manager.CreateAdHoc(t.Context(), "github", platformHost, "acme", "widget", CreateAdHocOptions{BranchName: "review/captured", SourceRevision: pinnedRevision})
+			} else {
+				workspace, err = manager.CreateFromLaunchSpec(t.Context(), spec)
+			}
+			require.NoError(err)
 
-	clones := gitclone.New(t.TempDir(), nil)
-	cloneCtx := gitclone.WithRepositoryIdentity(
-		t.Context(), platform.RepositoryIdentity{Key: spec.Repository.Key},
-	)
-	require.NoError(clones.EnsureClone(
-		cloneCtx, "github", platformHost, "acme", "widget", oldRemoteURL,
-	))
-	oldClone, err := clones.ClonePathForContext(
-		cloneCtx, "github", platformHost, "acme", "widget",
-	)
-	require.NoError(err)
-	runWorkspaceTestGit(
-		t, oldClone, "worktree", "add", "-b", syntheticPRWorktreeBranch(spec.ItemNumber),
-		workspace.WorktreePath, "refs/remotes/origin/"+spec.GitHeadRef,
-	)
-	manager.SetClones(clones)
+			clones := gitclone.New(t.TempDir(), nil)
+			cloneCtx := gitclone.WithRepositoryIdentity(
+				t.Context(), platform.RepositoryIdentity{Key: spec.Repository.Key},
+			)
+			require.NoError(clones.EnsureClone(
+				cloneCtx, "github", platformHost, "acme", "widget", oldRemoteURL,
+			))
+			oldClone, err := clones.ClonePathForContext(
+				cloneCtx, "github", platformHost, "acme", "widget",
+			)
+			require.NoError(err)
+			checkoutBranch := syntheticPRWorktreeBranch(spec.ItemNumber)
+			if pinned {
+				checkoutBranch = workspace.GitHeadRef
+			}
+			runWorkspaceTestGit(
+				t, oldClone, "worktree", "add", "-b", checkoutBranch,
+				workspace.WorktreePath, "refs/remotes/origin/"+spec.GitHeadRef,
+			)
+			manager.SetClones(clones)
 
-	_, err = database.ObserveRepository(
-		t.Context(), db.RepoIdentity{
-			Platform: "github", PlatformHost: platformHost,
-			Key:   spec.Repository.Key,
-			Owner: "acme", Name: "renamed",
-		},
-	)
-	require.NoError(err)
-	require.NoError(database.UpdateRepoProviderObservation(
-		t.Context(), repoID, db.RepoProviderMetadata{
-			CloneURL: newRemoteURL, DefaultBranch: "main",
-		}, nil, nil,
-	))
-	renamedSpec := spec
-	renamedSpec.Repository.Name = "renamed"
-	renamedSpec.Repository.CloneURL = newRemoteURL
-	renamedSpec.IssuedAt = spec.IssuedAt.Add(time.Minute)
-	renamedSpec.SourceVisibleUntil = renamedSpec.IssuedAt.Add(
-		WorkspaceLaunchSpecVisibilityLease,
-	)
-	manager.SetLaunchSpecResolver(&staticLaunchSpecResolver{spec: renamedSpec})
-	manager.SetNow(func() time.Time { return renamedSpec.IssuedAt })
+			_, err = database.ObserveRepository(
+				t.Context(), db.RepoIdentity{
+					Platform: "github", PlatformHost: platformHost,
+					Key:   spec.Repository.Key,
+					Owner: "acme", Name: "renamed",
+				},
+			)
+			require.NoError(err)
+			require.NoError(database.UpdateRepoProviderObservation(
+				t.Context(), repoID, db.RepoProviderMetadata{
+					CloneURL: newRemoteURL, DefaultBranch: "main",
+				}, nil, nil,
+			))
+			renamedSpec := spec
+			renamedSpec.Repository.Name = "renamed"
+			renamedSpec.Repository.CloneURL = newRemoteURL
+			renamedSpec.IssuedAt = spec.IssuedAt.Add(time.Minute)
+			renamedSpec.SourceVisibleUntil = renamedSpec.IssuedAt.Add(
+				WorkspaceLaunchSpecVisibilityLease,
+			)
+			manager.SetLaunchSpecResolver(&staticLaunchSpecResolver{spec: renamedSpec})
+			manager.SetNow(func() time.Time { return renamedSpec.IssuedAt })
 
-	err = manager.Setup(t.Context(), workspace)
+			err = manager.Setup(t.Context(), workspace)
 
-	require.NoError(err)
-	require.NoError(manager.Setup(t.Context(), workspace),
-		"a retargeted historical clone must remain reusable")
-	persisted, err := database.GetWorkspace(t.Context(), workspace.ID)
-	require.NoError(err)
-	require.NotNil(persisted)
-	require.Equal("ready", persisted.Status)
-	commonDir, err := worktreeCommonGitDir(t.Context(), workspace.WorktreePath)
-	require.NoError(err)
-	canonicalOldClone, err := canonicalFilesystemPath(oldClone)
-	require.NoError(err)
-	require.Equal(canonicalOldClone, commonDir)
-	originURLs, err := gitConfigValues(t.Context(), oldClone, "remote.origin.url")
-	require.NoError(err)
-	require.Equal([]string{newRemoteURL}, originURLs)
+			require.NoError(err)
+			require.NoError(manager.Setup(t.Context(), workspace),
+				"a retargeted historical clone must remain reusable")
+			persisted, err := database.GetWorkspace(t.Context(), workspace.ID)
+			require.NoError(err)
+			require.NotNil(persisted)
+			require.Equal("ready", persisted.Status)
+			commonDir, err := worktreeCommonGitDir(t.Context(), workspace.WorktreePath)
+			require.NoError(err)
+			canonicalOldClone, err := canonicalFilesystemPath(oldClone)
+			require.NoError(err)
+			require.Equal(canonicalOldClone, commonDir)
+			originURLs, err := gitConfigValues(t.Context(), oldClone, "remote.origin.url")
+			require.NoError(err)
+			require.Equal([]string{newRemoteURL}, originURLs)
+			if pinned {
+				launch, err := database.GetWorkspaceLaunchSpec(t.Context(), workspace.ID)
+				require.NoError(err)
+				require.Equal(pinnedRevision, launch.SourceRevision)
+				require.Equal("review/captured", persisted.GitHeadRef)
+				require.Equal(pinnedRevision, strings.TrimSpace(string(runWorkspaceTestGit(t, workspace.WorktreePath, "rev-parse", "HEAD"))))
+			}
+		})
+	}
 }
 
 func TestManagedClonePathsIncludeEveryCloneInIdentityNamespace(t *testing.T) {
@@ -1402,7 +1428,7 @@ func TestManagedClonePathsIncludeEveryCloneInIdentityNamespace(t *testing.T) {
 	)
 	routeKeyed := initBare(t.Context(), "acme", "widget")
 
-	manager := NewManager(database, t.TempDir())
+	manager := newWorkspaceTestManager(t, database, t.TempDir())
 	manager.SetClones(clones)
 	paths, err := manager.workspaceManagedClonePaths(t.Context(), &Workspace{
 		RepoID: entry.Repository.ID, Platform: "github", PlatformHost: "github.com",
@@ -1828,16 +1854,21 @@ func TestSetupCreatesPRWorktreeFromForkStyleWorktreeBase(t *testing.T) {
 	assert.Equal("upstream", remote)
 }
 
-func TestSetupWithOptionsConfirmsRoborevBeforeTerminal(t *testing.T) {
+func TestSetupWithOptionsKeepsWorkspaceUsableAfterRoborevFailure(t *testing.T) {
 	tests := []struct {
-		name     string
-		response string
-		wantErr  string
+		name           string
+		response       string
+		wantErr        string
+		initFail       bool
+		deactivateRepo bool
 	}{
 		{name: "registered repo without review jobs", response: "registered"},
 		{name: "malformed inventory", response: "malformed", wantErr: "invalid daemon response"},
 		{name: "missing total count", response: "missing total count", wantErr: "invalid daemon response"},
 		{name: "absent registration", response: "absent", wantErr: "workspace is absent"},
+		{name: "daemon unavailable", response: "unavailable", wantErr: "daemon returned status 503"},
+		{name: "initialization failure", initFail: true, wantErr: "initialization failed"},
+		{name: "repository removed during registration", response: "absent", deactivateRepo: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1876,7 +1907,7 @@ func TestSetupWithOptionsConfirmsRoborevBeforeTerminal(t *testing.T) {
 				t, cloneDir, "worktree", "add", "-b", "sibling", siblingPath, "main",
 			)
 
-			mgr := NewManager(d, t.TempDir())
+			mgr := newWorkspaceTestManager(t, d, t.TempDir())
 			mgr.SetClones(clones)
 			tmuxScript, tmuxRecord := writeRecorderScript(t)
 			mgr.SetTmuxCommand([]string{tmuxScript})
@@ -1884,6 +1915,7 @@ func TestSetupWithOptionsConfirmsRoborevBeforeTerminal(t *testing.T) {
 			binDir := t.TempDir()
 			roborevInvocations := filepath.Join(t.TempDir(), "roborev-invocations")
 			t.Setenv("ROBOREV_INVOCATIONS", roborevInvocations)
+			t.Setenv("ROBOREV_INIT_FAIL", strconv.FormatBool(tt.initFail))
 			require.NoError(os.WriteFile(filepath.Join(binDir, "roborev"), []byte(`#!/bin/sh
 set -eu
 printf 'run\n' >> "$ROBOREV_INVOCATIONS"
@@ -1892,16 +1924,31 @@ mkdir -p "$hooks"
 printf '\n# roborev post-commit hook\n' >> "$hooks/post-commit"
 printf '#!/bin/sh\n# roborev post-rewrite hook\n' > "$hooks/post-rewrite"
 chmod +x "$hooks/post-commit" "$hooks/post-rewrite"
+if [ "$ROBOREV_INIT_FAIL" = true ]; then
+  echo 'initialization failed' >&2
+  exit 1
+fi
 `), 0o755))
 			t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
 			var ws *Workspace
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			key := strings.Repeat("ab", 32)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(http.MethodGet, r.Method)
+				assert.Equal("/api/repos", r.URL.Path)
+				assert.Equal("Bearer "+key, r.Header.Get("Authorization"))
+				if tt.deactivateRepo {
+					_, deactivateErr := d.DeactivateRepository(ctx, platform.RepositoryIdentity{
+						Provider: "github", PlatformHost: platformHost,
+						Key: platform.RepositoryIDKey(testRepoID("acme", "widget")),
+					})
+					assert.NoError(deactivateErr)
+				}
 				switch tt.response {
 				case "registered":
 					_ = json.NewEncoder(w).Encode(map[string]any{
 						"repos":       []map[string]string{{"root_path": ws.WorktreePath}},
-						"total_count": 0,
+						"total_count": 1,
 					})
 				case "malformed":
 					_, _ = w.Write([]byte("{"))
@@ -1914,10 +1961,12 @@ chmod +x "$hooks/post-commit" "$hooks/post-rewrite"
 						"repos":       []map[string]string{},
 						"total_count": 0,
 					})
+				case "unavailable":
+					http.Error(w, "daemon unavailable", http.StatusServiceUnavailable)
 				}
 			}))
 			t.Cleanup(server.Close)
-			mgr.SetRoborevEndpoint(server.URL)
+			mgr.SetRoborevEndpoint(server.URL, roborev.NewHTTPClient(server.URL, key))
 			var invalidations atomic.Int32
 			mgr.SetRoborevRepositoryInvalidator(func() { invalidations.Add(1) })
 
@@ -1933,10 +1982,33 @@ chmod +x "$hooks/post-commit" "$hooks/post-rewrite"
 			stored, getErr := d.GetWorkspace(ctx, ws.ID)
 			require.NoError(getErr)
 			require.NotNil(stored)
-			if tt.wantErr != "" {
-				require.ErrorContains(err, tt.wantErr)
+			if tt.deactivateRepo {
+				require.ErrorIs(err, db.ErrRepositoryIdentityChanged)
 				assert.Equal("error", stored.Status)
 				assert.NoFileExists(tmuxRecord)
+				return
+			}
+			require.NoError(err)
+			assert.Equal("ready", stored.Status)
+			assert.Nil(stored.ErrorMessage)
+			assert.FileExists(tmuxRecord)
+			require.NoError(mgr.PrepareAgentLaunchContext(ctx, PrepareAgentLaunchContextOptions{
+				WorkspaceID: ws.ID, TargetKey: "codex",
+			}))
+			assert.FileExists(filepath.Join(ws.WorktreePath, "AGENTS.override.md"))
+			events, eventErr := d.ListWorkspaceSetupEvents(ctx, ws.ID)
+			require.NoError(eventErr)
+			var hookEvent *db.WorkspaceSetupEvent
+			for i := range events {
+				assert.NotEqual("failure", events[i].Outcome)
+				if events[i].Stage == "repository_hooks" {
+					hookEvent = &events[i]
+				}
+			}
+			require.NotNil(hookEvent)
+			if tt.wantErr != "" {
+				assert.Equal("warning", hookEvent.Outcome)
+				assert.Contains(hookEvent.Message, tt.wantErr)
 				assert.Zero(invalidations.Load())
 				content, readErr := os.ReadFile(postCommitPath)
 				require.NoError(readErr)
@@ -1957,9 +2029,7 @@ chmod +x "$hooks/post-commit" "$hooks/post-rewrite"
 				return
 			}
 
-			require.NoError(err)
-			assert.Equal("ready", stored.Status)
-			assert.FileExists(tmuxRecord)
+			assert.Equal("success", hookEvent.Outcome)
 			assert.Equal(int32(1), invalidations.Load())
 			content, readErr := os.ReadFile(postCommitPath)
 			require.NoError(readErr)
@@ -1998,7 +2068,7 @@ func TestManagedRepositoryHookSetupSerializesRegistration(t *testing.T) {
 	)
 
 	d := openTestDB(t)
-	mgr := NewManager(d, t.TempDir())
+	mgr := newWorkspaceTestManager(t, d, t.TempDir())
 	mgr.SetClones(clones)
 	ws := &Workspace{
 		Platform:     "github",
@@ -2034,7 +2104,7 @@ chmod +x "$hooks/post-commit" "$hooks/post-rewrite"
 	}))
 	t.Cleanup(server.Close)
 	t.Cleanup(release)
-	mgr.SetRoborevEndpoint(server.URL)
+	mgr.SetRoborevEndpoint(server.URL, roborev.NewHTTPClient(server.URL, ""))
 
 	firstDone := make(chan error, 1)
 	go func() {
@@ -2046,7 +2116,7 @@ chmod +x "$hooks/post-commit" "$hooks/post-rewrite"
 		require.FailNow("first setup did not begin registration confirmation")
 	}
 
-	secondCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond) //nolint:kennlint // the deadline is the expected result; the first setup holds registration confirmation until release
+	secondCtx, cancel := context.WithTimeout(ctx, 250*time.Millisecond) //nolint:kennlint // deadlinetest: the deadline is the expected result; the first setup holds registration confirmation until release
 	defer cancel()
 	err = mgr.setupManagedRepositoryHooks(secondCtx, cloneDir, ws)
 	require.ErrorIs(err, context.DeadlineExceeded)
@@ -2094,7 +2164,7 @@ func TestSetupReusesExistingWorkspaceWorktree(t *testing.T) {
 	assert.Equal(existingBranch, headBranch)
 	argvs := readRecorderArgv(t, tmuxRecord)
 	require.NotEmpty(argvs)
-	assert.Contains(argvs, []string{"has-session", "-t", ws.TmuxSession})
+	assert.Contains(argvs, []string{"has-session", "-t", "=" + ws.TmuxSession})
 	runWorkspaceTestGit(t, ws.WorktreePath, "commit", "--allow-empty", "-m", "saved progress")
 	before, _, err := gitRefSHA(t.Context(), ws.WorktreePath, "HEAD")
 	require.NoError(err)
@@ -3494,7 +3564,7 @@ func TestAddAndRefreshPRWorktreeFastForwardLocalBaseBranch(t *testing.T) {
 	runWorkspaceTestGit(t, remote, "update-ref", "refs/heads/main", secondBaseSHA)
 	runWorkspaceTestGit(t, remote, "update-server-info")
 
-	_, err = mgr.refreshExistingWorkspaceWorktree(
+	_, err = refreshTestWorktree(mgr,
 		t.Context(), localRepo, originRemoteName, ws, launchSpec, false,
 	)
 	require.NoError(err)
@@ -3551,7 +3621,7 @@ func TestAddAndRefreshPRWorktreeRecoverForcePushedBaseBranch(t *testing.T) {
 	runWorkspaceTestGit(t, remote, "update-server-info")
 	localFile := filepath.Join(ws.WorktreePath, "local.txt")
 	require.NoError(os.WriteFile(localFile, []byte("uncommitted work\n"), 0o600))
-	_, err = mgr.refreshExistingWorkspaceWorktree(t.Context(), cloneDir, originRemoteName, ws, launchSpec, true)
+	_, err = refreshTestWorktree(mgr, t.Context(), cloneDir, originRemoteName, ws, launchSpec, true)
 	require.NoError(err)
 	assert.Equal(originalSHA, strings.TrimSpace(string(runWorkspaceTestGit(t, cloneDir, "rev-parse", "main"))))
 	assert.Equal(localSHA, strings.TrimSpace(string(runWorkspaceTestGit(
@@ -3561,92 +3631,6 @@ func TestAddAndRefreshPRWorktreeRecoverForcePushedBaseBranch(t *testing.T) {
 	contents, err := os.ReadFile(localFile)
 	require.NoError(err)
 	assert.Equal("uncommitted work\n", string(contents))
-}
-
-func TestSyncLocalBaseBranchSkipsCheckedOutAndDivergedBranches(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-
-	const branch = "main"
-	localRepo := setupLocalWorktreeBaseForWorkspaceGitTest(t, "feature/base-sync")
-	originalSHA := strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "rev-parse", "refs/heads/main",
-	)))
-	firstRemoteSHA := strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "commit-tree", originalSHA+"^{tree}",
-		"-p", originalSHA, "-m", "first remote base",
-	)))
-	runWorkspaceTestGit(
-		t, localRepo, "update-ref", "refs/remotes/origin/main", firstRemoteSHA,
-	)
-	runWorkspaceTestGit(t, localRepo, "checkout", "--detach")
-
-	require.NoError(syncLocalBaseBranch(
-		t.Context(), localRepo, "origin", "ws-base-sync-safety", branch, false,
-	))
-	assert.Equal(firstRemoteSHA, strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "rev-parse", "refs/heads/main",
-	))))
-
-	secondRemoteSHA := strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "commit-tree", firstRemoteSHA+"^{tree}",
-		"-p", firstRemoteSHA, "-m", "second remote base",
-	)))
-	runWorkspaceTestGit(
-		t, localRepo, "update-ref", "refs/remotes/origin/main", secondRemoteSHA,
-	)
-	runWorkspaceTestGit(t, localRepo, "checkout", branch)
-	require.NoError(syncLocalBaseBranch(
-		t.Context(), localRepo, "origin", "ws-base-sync-safety", branch, true,
-	))
-	assert.Equal(firstRemoteSHA, strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "rev-parse", "refs/heads/main",
-	))))
-
-	runWorkspaceTestGit(t, localRepo, "checkout", "--detach")
-	divergentSHA := strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "commit-tree", firstRemoteSHA+"^{tree}",
-		"-p", firstRemoteSHA, "-m", "divergent local base",
-	)))
-	thirdRemoteSHA := strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "commit-tree", secondRemoteSHA+"^{tree}",
-		"-p", secondRemoteSHA, "-m", "third remote base",
-	)))
-	runWorkspaceTestGit(
-		t, localRepo, "update-ref", "refs/heads/main", divergentSHA,
-	)
-	runWorkspaceTestGit(
-		t, localRepo, "update-ref", "refs/remotes/origin/main", thirdRemoteSHA,
-	)
-	require.NoError(syncLocalBaseBranch(
-		t.Context(), localRepo, "origin", "ws-base-sync-safety", branch, false,
-	))
-	assert.Equal(divergentSHA, strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "rev-parse", "refs/heads/main",
-	))))
-}
-
-func TestSyncLocalBaseBranchSkipsOccupiedRefNamespace(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-
-	localRepo := setupLocalWorktreeBaseForWorkspaceGitTest(t, "feature/base-sync")
-	mainSHA := strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "rev-parse", "refs/heads/main",
-	)))
-	runWorkspaceTestGit(t, localRepo, "checkout", "--detach")
-	runWorkspaceTestGit(t, localRepo, "branch", "-D", "main")
-	runWorkspaceTestGit(t, localRepo, "branch", "main/topic", mainSHA)
-
-	require.NoError(syncLocalBaseBranch(
-		t.Context(), localRepo, "origin", "ws-base-sync-namespace", "main", true,
-	))
-	_, mainExists, err := gitRefSHA(t.Context(), localRepo, "refs/heads/main")
-	require.NoError(err)
-	assert.False(mainExists)
-	assert.Equal(mainSHA, strings.TrimSpace(string(runWorkspaceTestGit(
-		t, localRepo, "rev-parse", "refs/heads/main/topic",
-	))))
 }
 
 func TestFetchWorkspaceBaseConstrainsNegotiationTips(t *testing.T) {
@@ -3803,7 +3787,7 @@ func TestCleanupFindsManagedCloneAfterRepositoryRename(t *testing.T) {
 		GitHeadRef: "feature/thing", WorkspaceBranch: branch,
 		WorktreePath: worktreePath,
 	}
-	require.NoError(writeWorkspaceOwnershipMarker(t.Context(), oldClone, ws))
+	require.NoError(writeTestWorkspaceIdentity(t, t.Context(), oldClone, ws))
 
 	require.NoError(mgr.cleanupWorkspaceArtifactsForDelete(t.Context(), ws))
 	require.NoDirExists(worktreePath)
@@ -3848,7 +3832,7 @@ func TestCleanupFindsMissingIdentityManagedWorktreeAfterRepositoryRename(t *test
 		GitHeadRef: "feature/thing", WorkspaceBranch: branch,
 		WorktreePath: worktreePath,
 	}
-	require.NoError(writeWorkspaceOwnershipMarker(t.Context(), oldClone, ws))
+	require.NoError(writeTestWorkspaceIdentity(t, t.Context(), oldClone, ws))
 	require.NoError(os.RemoveAll(worktreePath))
 
 	identity.Name = "renamed"
@@ -4086,49 +4070,7 @@ func TestQuarantineOrphanedWorkspacePathPreservesBareRepository(t *testing.T) {
 	recoveryPaths, err := filepath.Glob(worktreePath + ".orphaned-*")
 	require.NoError(err)
 	require.Len(recoveryPaths, 1)
-	bare, err := gitIsBareRepository(t.Context(), recoveryPaths[0])
-	require.NoError(err)
-	assert.True(bare)
-}
-
-func TestRemoveStaleWorktreeRegistrationMetadataResolvesRelativeGitdir(
-	t *testing.T,
-) {
-	assert := assert.New(t)
-	require := require.New(t)
-
-	cloneDir := setupBareCloneForWorkspaceGitTest(t)
-	runWorkspaceTestGit(t, cloneDir, "config", "worktree.useRelativePaths", "true")
-	worktreeRoot, err := filepath.EvalSymlinks(t.TempDir())
-	require.NoError(err)
-	worktreePath := filepath.Join(worktreeRoot, "workspace")
-	runWorkspaceTestGit(
-		t, cloneDir, "worktree", "add", worktreePath, "-b", "topic/relative", "HEAD",
-	)
-	metadataRoot := strings.TrimSpace(string(runWorkspaceTestGit(
-		t, cloneDir,
-		"rev-parse", "--path-format=absolute", "--git-path", "worktrees",
-	)))
-	entries, err := os.ReadDir(metadataRoot)
-	require.NoError(err)
-	require.Len(entries, 1)
-	metadataDir := filepath.Join(metadataRoot, entries[0].Name())
-	gitFile, err := os.ReadFile(filepath.Join(metadataDir, "gitdir"))
-	require.NoError(err)
-	if filepath.IsAbs(strings.TrimSpace(string(gitFile))) {
-		t.Skip("installed Git does not support relative worktree metadata")
-	}
-	assert.False(filepath.IsAbs(strings.TrimSpace(string(gitFile))))
-	require.NoError(os.RemoveAll(worktreePath))
-
-	require.NoError(removeStaleWorktreeRegistrationMetadata(
-		t.Context(), cloneDir, worktreePath,
-	))
-	_, err = os.Lstat(metadataDir)
-	require.ErrorIs(err, os.ErrNotExist)
-	tracked, err := gitDirTracksWorktreePath(t.Context(), cloneDir, worktreePath)
-	require.NoError(err)
-	assert.False(tracked)
+	assert.Equal("true", strings.TrimSpace(string(runWorkspaceTestGit(t, recoveryPaths[0], "rev-parse", "--is-bare-repository"))))
 }
 
 func TestCleanupQuarantinesPlainWorkspaceNestedInRepository(t *testing.T) {
@@ -4382,7 +4324,7 @@ func TestFailSetupRespectsParentDeadline(t *testing.T) {
 	require.NoError(err)
 	t.Cleanup(func() { _ = tx.Rollback() })
 
-	parent, cancel := context.WithTimeout( //nolint:kennlint // the deadline is the expected result; the held write transaction blocks persistence until it fires
+	parent, cancel := context.WithTimeout( //nolint:kennlint // deadlinetest: the deadline is the expected result; the held write transaction blocks persistence until it fires
 		t.Context(), 100*time.Millisecond,
 	)
 	defer cancel()
@@ -4413,7 +4355,7 @@ func TestAddPreferredWorktreeRejectsUnsafeBranchName(t *testing.T) {
 		WorktreePath: filepath.Join(t.TempDir(), "worktree"),
 	}
 
-	_, err := mgr.addPreferredWorktree(
+	_, err := addTestPreferredWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws,
 	)
 	require.Error(err)
@@ -4469,7 +4411,7 @@ func TestAddWorktreeUsesFallbackWhenLocalBasePreferredBranchCheckedOut(t *testin
 		WorktreePath: filepath.Join(t.TempDir(), "worktree"),
 	}
 
-	gotBranch, err := mgr.addWorktreeLocked(
+	gotBranch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: localRepo, remote: originRemoteName, localBase: true}, ws, workspaceGitFetchOptions{},
 	)
 
@@ -4504,7 +4446,7 @@ func TestAddWorktreeTracksSelectedLocalBaseRemote(t *testing.T) {
 				WorktreePath: filepath.Join(t.TempDir(), "worktree"),
 			}
 
-			branch, err := mgr.addWorktreeLocked(t.Context(), workspaceGitDir{
+			branch, err := addTestWorktree(mgr, t.Context(), workspaceGitDir{
 				path: localRepo, remote: "upstream", localBase: true,
 			}, ws, workspaceGitFetchOptions{})
 			require.NoError(err)
@@ -4565,7 +4507,7 @@ func TestAddWorktreeFallbackBranchTracksPRHeadBranch(t *testing.T) {
 	}
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	branch, err := mgr.addWorktreeLocked(
+	branch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{},
 	)
 
@@ -4586,6 +4528,127 @@ func TestAddWorktreeFallbackBranchTracksPRHeadBranch(t *testing.T) {
 	require.True(ok, "divergence probe must resolve @{upstream}")
 	assert.Equal(0, div.Ahead)
 	assert.Equal(0, div.Behind)
+}
+
+// A failed probe for the PR head's tracking ref is not proof that the ref is
+// absent. The attempt must not report a workspace whose upstream was silently
+// skipped: it rolls back its checkout and branch, and the next name succeeds.
+func TestAddWorktreeFallbackRollsBackWhenTrackingProbeFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX Git wrapper")
+	}
+	require := require.New(t)
+	cloneDir := setupBareCloneForWorkspaceGitTest(t)
+	runWorkspaceTestGit(t, cloneDir, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+	const prNumber = 47
+	const headBranch = "feature/probe-failure"
+	headSHA := configureSameRepoPRRefs(t, cloneDir, headBranch, prNumber)
+	treeOut, err := gitOutput(t.Context(), cloneDir, "rev-parse", "main^{tree}")
+	require.NoError(err)
+	divergentSHA, err := gitOutput(t.Context(), cloneDir, "commit-tree", strings.TrimSpace(treeOut), "-p", headSHA, "-m", "divergent local branch")
+	require.NoError(err)
+	runWorkspaceTestGit(t, cloneDir, "update-ref", "refs/heads/"+headBranch, strings.TrimSpace(divergentSHA))
+	ws := &Workspace{
+		ID:              "ws-fallback-probe-failure",
+		Platform:        "github",
+		PlatformHost:    "github.com",
+		RepoOwner:       "acme",
+		RepoName:        "widget",
+		ItemType:        db.WorkspaceItemTypePullRequest,
+		ItemNumber:      prNumber,
+		GitHeadRef:      headBranch,
+		WorkspaceBranch: workspaceBranchUnknown,
+		WorktreePath:    filepath.Join(t.TempDir(), "worktree"),
+		Status:          "creating",
+	}
+	realGit, err := exec.LookPath("git")
+	require.NoError(err)
+	fixture := t.TempDir()
+	// Fail one probe of the tracking ref, only after the fallback checkout exists.
+	script := `#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    refs/remotes/origin/feature/probe-failure|refs/remotes/origin/feature/probe-failure^{commit})
+      if [ -d "$KENN_FORGE_TEST_CHECKOUT" ] && [ ! -e "$KENN_FORGE_TEST_FAILED" ]; then
+        : > "$KENN_FORGE_TEST_FAILED"
+        echo "fatal: transient ref probe failure" >&2
+        exit 128
+      fi
+      ;;
+  esac
+done
+exec "$KENN_FORGE_TEST_REAL_GIT" "$@"
+`
+	require.NoError(os.WriteFile(filepath.Join(fixture, "git"), []byte(script), 0o700))
+	t.Setenv("KENN_FORGE_TEST_REAL_GIT", realGit)
+	t.Setenv("KENN_FORGE_TEST_CHECKOUT", ws.WorktreePath)
+	t.Setenv("KENN_FORGE_TEST_FAILED", filepath.Join(fixture, "failed"))
+	t.Setenv("PATH", fixture+string(os.PathListSeparator)+os.Getenv("PATH"))
+	mgr := newTestManager(t, openTestDB(t), t.TempDir())
+
+	branch, err := addTestWorktree(mgr, t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{})
+
+	require.NoError(err)
+	require.FileExists(filepath.Join(fixture, "failed"), "the tracking probe must run after fallback creation")
+	require.Equal(syntheticPRWorktreeBranch(prNumber)+"-2", branch)
+	merge, err := gitConfigValue(t.Context(), ws.WorktreePath, "branch."+branch+".merge")
+	require.NoError(err, "the successful attempt must still track the PR head")
+	require.Equal("refs/heads/"+headBranch, merge)
+	_, exists, err := gitRefSHA(t.Context(), cloneDir, "refs/heads/"+syntheticPRWorktreeBranch(prNumber))
+	require.NoError(err)
+	require.False(exists, "the fresh fallback branch must be rolled back")
+}
+
+// Main moved past any fallback failure that was not an ownership-marker
+// error: a stale ref lock or a failed upstream write must not end setup while
+// a numbered name or a detached checkout could still succeed.
+func TestAddWorktreeFallbackContinuesPastNonCollisionFailures(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX Git wrapper")
+	}
+	for _, failure := range []string{"stale ref lock", "upstream write"} {
+		t.Run(failure, func(t *testing.T) {
+			require := require.New(t)
+			cloneDir := setupBareCloneForWorkspaceGitTest(t)
+			runWorkspaceTestGit(t, cloneDir, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*")
+			const prNumber = 48
+			const headBranch = "feature/fallback-continues"
+			headSHA := configureSameRepoPRRefs(t, cloneDir, headBranch, prNumber)
+			runWorkspaceTestGit(t, cloneDir, "update-ref", "refs/heads/"+headBranch, divergentCommitForWorkspaceGitTest(t, cloneDir, headSHA))
+			synthetic := syntheticPRWorktreeBranch(prNumber)
+			switch failure {
+			case "stale ref lock":
+				lock := filepath.Join(cloneDir, "refs", "heads", synthetic+".lock")
+				require.NoError(os.MkdirAll(filepath.Dir(lock), 0o755))
+				require.NoError(os.WriteFile(lock, nil, 0o644))
+			case "upstream write":
+				realGit, err := exec.LookPath("git")
+				require.NoError(err)
+				fixture := t.TempDir()
+				script := "#!/bin/sh\nfor arg in \"$@\"; do\n  if [ \"$arg\" = \"branch." + synthetic + ".merge\" ]; then echo 'fatal: injected upstream failure' >&2; exit 1; fi\ndone\nexec \"" + realGit + "\" \"$@\"\n"
+				require.NoError(os.WriteFile(filepath.Join(fixture, "git"), []byte(script), 0o700))
+				t.Setenv("PATH", fixture+string(os.PathListSeparator)+os.Getenv("PATH"))
+			}
+			ws := &Workspace{
+				ID: "ws-fallback-continues", Platform: "github", PlatformHost: "github.com",
+				RepoOwner: "acme", RepoName: "widget", ItemType: db.WorkspaceItemTypePullRequest,
+				ItemNumber: prNumber, GitHeadRef: headBranch, WorkspaceBranch: workspaceBranchUnknown,
+				WorktreePath: filepath.Join(t.TempDir(), "worktree"), Status: "creating",
+			}
+			mgr := newTestManager(t, openTestDB(t), t.TempDir())
+
+			branch, err := addTestWorktree(mgr, t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{})
+
+			require.NoError(err)
+			require.Equal(synthetic+"-2", branch)
+			require.Equal(branch, strings.TrimSpace(string(runWorkspaceTestGit(t, ws.WorktreePath, "branch", "--show-current"))))
+			if failure == "upstream write" {
+				_, exists, err := gitRefSHA(t.Context(), cloneDir, "refs/heads/"+synthetic)
+				require.NoError(err)
+				require.False(exists, "the failed attempt's branch must be rolled back")
+			}
+		})
+	}
 }
 
 func TestAddWorktreeLockedRecordsOwnershipBeforeReturning(t *testing.T) {
@@ -4610,46 +4673,76 @@ func TestAddWorktreeLockedRecordsOwnershipBeforeReturning(t *testing.T) {
 	}
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	_, err := mgr.addWorktreeLocked(
+	_, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{},
 	)
 	require.NoError(err)
-	owned, err := workspaceRegistrationMatches(
+	owned, err := mgr.workspaceRegistrationMatches(
 		t.Context(), cloneDir, ws.WorktreePath, ws.ID,
 	)
 	require.NoError(err)
 	require.True(owned, "the registration must be marked before addWorktreeLocked returns")
 }
 
-func TestOwnedWorktreeAddRollsBackWhenOwnershipMarkerFails(t *testing.T) {
-	assert := assert.New(t)
+func TestAddWorktreePreservesCheckoutWhenOwnershipMarkerFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("fixture uses a POSIX Git wrapper")
+	}
 	require := require.New(t)
 	cloneDir := setupBareCloneForWorkspaceGitTest(t)
-	branch := syntheticPRWorktreeBranch(46)
+	const headBranch = "feature/marker-failure"
+	head := configureSameRepoPRRefs(t, cloneDir, headBranch, 46)
 	ws := &Workspace{
-		ItemType:     db.WorkspaceItemTypePullRequest,
-		ItemNumber:   46,
-		WorktreePath: filepath.Join(t.TempDir(), "worktree"),
+		ID:              "ws-marker-failure",
+		Platform:        "github",
+		PlatformHost:    "github.com",
+		RepoOwner:       "acme",
+		RepoName:        "widget",
+		ItemType:        db.WorkspaceItemTypePullRequest,
+		ItemNumber:      46,
+		GitHeadRef:      headBranch,
+		WorkspaceBranch: workspaceBranchUnknown,
+		WorktreePath:    filepath.Join(t.TempDir(), "worktree"),
 	}
-	mgr := newTestManager(t, openTestDB(t), t.TempDir())
+	manager := newTestManager(t, openTestDB(t), t.TempDir())
+	realGit, err := exec.LookPath("git")
+	require.NoError(err)
+	fixture := t.TempDir()
+	attempts := filepath.Join(fixture, "attempts")
+	// Run real Git, then obstruct the required marker in the new registration.
+	// A fallback would fetch the PR head before attempting another checkout.
+	script := `#!/bin/sh
+case " $* " in
+  *" worktree add "*)
+    printf 'add\n' >> "$KENN_FORGE_TEST_ATTEMPTS"
+    "$KENN_FORGE_TEST_REAL_GIT" "$@" || exit $?
+    registration=$("$KENN_FORGE_TEST_REAL_GIT" -C "$KENN_FORGE_TEST_CHECKOUT" rev-parse --absolute-git-dir) || exit $?
+    mkdir "$registration/kenn-forge-workspace-id"
+    exit $?
+    ;;
+  *" fetch "*) printf 'fetch\n' >> "$KENN_FORGE_TEST_ATTEMPTS" ;;
+esac
+exec "$KENN_FORGE_TEST_REAL_GIT" "$@"
+`
+	require.NoError(os.WriteFile(filepath.Join(fixture, "git"), []byte(script), 0o700))
+	t.Setenv("KENN_FORGE_TEST_REAL_GIT", realGit)
+	t.Setenv("KENN_FORGE_TEST_CHECKOUT", ws.WorktreePath)
+	t.Setenv("KENN_FORGE_TEST_ATTEMPTS", attempts)
+	t.Setenv("PATH", fixture+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	_, err := mgr.runOwnedGitWorktreeAddCreatingBranch(
-		t.Context(), cloneDir, ws, branch, "main",
-	)
-	require.Error(err)
+	_, _, err = manager.addWorktree(t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{})
+
 	require.ErrorIs(err, errWorkspaceOwnershipMarker)
-	_, statErr := os.Lstat(ws.WorktreePath)
-	require.ErrorIs(statErr, os.ErrNotExist)
-	tracked, trackErr := gitDirTracksWorktreePath(
-		t.Context(), cloneDir, ws.WorktreePath,
-	)
-	require.NoError(trackErr)
-	assert.False(tracked)
-	_, exists, refErr := gitRefSHA(
-		t.Context(), cloneDir, "refs/heads/"+branch,
-	)
-	require.NoError(refErr)
-	assert.False(exists)
+	require.ErrorIs(err, worktree.ErrIdentityUnavailable)
+	require.FileExists(filepath.Join(ws.WorktreePath, "base.txt"))
+	require.Equal(headBranch, strings.TrimSpace(string(runWorkspaceTestGit(t, ws.WorktreePath, "branch", "--show-current"))))
+	require.Equal(head, strings.TrimSpace(string(runWorkspaceTestGit(t, cloneDir, "rev-parse", "refs/heads/"+headBranch))))
+	registration := strings.TrimSpace(string(runWorkspaceTestGit(t, ws.WorktreePath, "rev-parse", "--absolute-git-dir")))
+	require.DirExists(filepath.Join(registration, workspaceOwnershipMarkerFile))
+	require.Empty(strings.TrimSpace(string(runWorkspaceTestGit(t, cloneDir, "branch", "--list", "kenn-forge/pr-46*"))))
+	commands, err := os.ReadFile(attempts)
+	require.NoError(err)
+	require.Equal("add\n", string(commands), "marker failure must stop fallback creation")
 }
 
 // divergentCommitForWorkspaceGitTest creates a commit that is not the PR head so
@@ -4711,7 +4804,7 @@ func TestAddWorktreeUniquifiesFallbackBranchWhenSyntheticNameTaken(t *testing.T)
 	}
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	branch, err := mgr.addWorktreeLocked(
+	branch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{},
 	)
 
@@ -4788,7 +4881,7 @@ func TestAddWorktreeFallsBackToDetachedWorktreeWhenBranchNamesExhausted(
 	}
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	branch, err := mgr.addWorktreeLocked(
+	branch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{},
 	)
 
@@ -4835,7 +4928,7 @@ func TestAddWorktreeUnknownHeadRepoDoesNotTrackMatchingOriginBranch(t *testing.T
 	)
 	require.NoError(err)
 
-	_, err = mgr.addWorktreeLocked(
+	_, err = addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{
 			launchSpec: pullLaunchSpecForWorkspace(ws, "unknown", ""),
 		},
@@ -4975,7 +5068,7 @@ func TestLocalBaseExistingPRBranchIsNotDeletedOnCleanup(t *testing.T) {
 		Status:          "ready",
 	}
 
-	managedBranch, err := mgr.addWorktreeLocked(
+	managedBranch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: localRepo, remote: originRemoteName, localBase: true}, ws, workspaceGitFetchOptions{},
 	)
 	require.NoError(err)
@@ -5014,7 +5107,7 @@ func TestLocalBaseExistingPRBranchPreservesUpstream(t *testing.T) {
 		Status:          "ready",
 	}
 
-	managedBranch, err := mgr.addWorktreeLocked(
+	managedBranch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: localRepo, remote: originRemoteName, localBase: true}, ws, workspaceGitFetchOptions{},
 	)
 
@@ -5112,7 +5205,7 @@ func TestAddPreferredWorktreeHeadRepoRouting(t *testing.T) {
 			)
 			require.NoError(err)
 
-			branch, err := mgr.addPreferredWorktree(t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws)
+			branch, err := addTestPreferredWorktree(mgr, t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws)
 			require.NoError(err)
 			assert.Equal(tt.headBranch, branch)
 
@@ -5181,7 +5274,7 @@ func TestAddWorktreeGitLabForkMRFetchesHeadBeforePreferredBranch(t *testing.T) {
 	}
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	branch, err := mgr.addWorktreeLocked(
+	branch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{
 			launchSpec: pullLaunchSpecForWorkspace(ws, "fork", forkRemote),
 		},
@@ -5229,7 +5322,7 @@ func TestAddWorktreeMergedSameRepoPRUsesPullRefWhenHeadBranchDeleted(
 	}
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	branch, err := mgr.addWorktreeLocked(
+	branch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{
 			launchSpec: pullLaunchSpecForWorkspace(ws, "same_repo", ""),
 		},
@@ -5283,7 +5376,7 @@ func TestAddWorktreeGitLabMRUsesMergeRequestRefWhenHeadBranchDeleted(
 	}
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	branch, err := mgr.addWorktreeLocked(
+	branch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{
 			launchSpec: pullLaunchSpecForWorkspace(ws, "same_repo", ""),
 		},
@@ -5331,7 +5424,7 @@ func TestAddWorktreeGitLabMRFetchesSpecificMergeRequestRef(t *testing.T) {
 	}
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	branch, err := mgr.addWorktreeLocked(
+	branch, err := addTestWorktree(mgr,
 		t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws, workspaceGitFetchOptions{
 			launchSpec: pullLaunchSpecForWorkspace(ws, "same_repo", ""),
 		},
@@ -5365,7 +5458,7 @@ func TestRollbackWorktreeDeletesBranchWhenContextCanceled(t *testing.T) {
 		t, cloneDir,
 		"worktree", "add", ws.WorktreePath, "-b", branch, "main",
 	)
-	require.NoError(writeWorkspaceOwnershipMarker(t.Context(), cloneDir, ws))
+	require.NoError(writeTestWorkspaceIdentity(t, t.Context(), cloneDir, ws))
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
 	ctx, cancel := context.WithCancel(t.Context())
@@ -5396,7 +5489,7 @@ func TestRollbackWorktreePreservesReplacementWithoutOwnershipMarker(t *testing.T
 		t, cloneDir,
 		"worktree", "add", ws.WorktreePath, "-b", branch, "main",
 	)
-	require.NoError(writeWorkspaceOwnershipMarker(t.Context(), cloneDir, ws))
+	require.NoError(writeTestWorkspaceIdentity(t, t.Context(), cloneDir, ws))
 	runWorkspaceTestGit(
 		t, cloneDir, "worktree", "remove", "--force", ws.WorktreePath,
 	)
@@ -5752,7 +5845,7 @@ func TestShellFromPasswdLine(t *testing.T) {
 	}{
 		{
 			"normal zsh",
-			"wesm:x:501:20:Wes McKinney:/Users/wesm:/bin/zsh",
+			"user-a:x:501:20:Example User:/fixture/user-a:/bin/zsh",
 			"/bin/zsh",
 		},
 		{
@@ -5889,17 +5982,21 @@ func TestManagerEnsureTmuxHasSessionPrefix(t *testing.T) {
 	require.NoError(t, mgr.EnsureTmux(t.Context(), "sess-A", t.TempDir()))
 
 	argvs := readRecorderArgv(t, record)
-	require.Len(t, argvs, 2)
+	require.Len(t, argvs, 3)
 	assert.Equal(
-		[]string{"wrap", "has-session", "-t", "sess-A"},
+		[]string{"wrap", "has-session", "-t", "=sess-A"},
 		argvs[0],
+	)
+	assert.Equal(
+		[]string{"wrap", "list-sessions", "-F", tmuxSessionListFormat},
+		argvs[1],
 	)
 	assert.Equal(
 		[]string{
 			"wrap", "set-option", "-q", "-p", "-t", "sess-A",
 			"allow-passthrough", "on",
 		},
-		argvs[1],
+		argvs[2],
 	)
 }
 
@@ -5917,7 +6014,7 @@ func TestManagerApplyTmuxMouseUpdatesDedicatedServer(t *testing.T) {
 	require.NoError(os.WriteFile(tmuxPath, []byte(body), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	mgr := NewManager(openTestDB(t), t.TempDir())
+	mgr := newWorkspaceTestManager(t, openTestDB(t), t.TempDir())
 	mgr.SetTmuxMouse(true)
 	require.NoError(mgr.ApplyTmuxMouse(t.Context()))
 
@@ -5941,7 +6038,7 @@ func TestManagerApplyTmuxGraphicsDisablesDedicatedServer(t *testing.T) {
 	require.NoError(os.WriteFile(tmuxPath, []byte(body), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	mgr := NewManager(openTestDB(t), t.TempDir())
+	mgr := newWorkspaceTestManager(t, openTestDB(t), t.TempDir())
 	mgr.SetTmuxGraphics(false)
 	require.NoError(mgr.ApplyTmuxGraphics(t.Context()))
 
@@ -5961,7 +6058,7 @@ func TestManagerApplyTmuxGraphicsEnablesEveryOwnedCustomPane(t *testing.T) {
 	dir := t.TempDir()
 	record := filepath.Join(dir, "record")
 	tmuxPath := filepath.Join(dir, "tmux")
-	mgr := NewManager(openTestDB(t), t.TempDir())
+	mgr := newWorkspaceTestManager(t, openTestDB(t), t.TempDir())
 	mgr.SetTmuxCommand([]string{tmuxPath})
 	mgr.SetTmuxGraphics(true)
 	body := fmt.Sprintf("#!/bin/sh\n"+
@@ -5995,7 +6092,7 @@ func TestManagerApplyTmuxGraphicsAttemptsEveryPaneAfterFailure(t *testing.T) {
 	require.NoError(os.WriteFile(tmuxPath, []byte(body), 0o755))
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	mgr := NewManager(openTestDB(t), t.TempDir())
+	mgr := newWorkspaceTestManager(t, openTestDB(t), t.TempDir())
 	mgr.SetTmuxGraphics(true)
 	require.Error(mgr.ApplyTmuxGraphics(t.Context()))
 
@@ -6008,7 +6105,7 @@ func TestManagerApplyTmuxGraphicsAttemptsEveryPaneAfterFailure(t *testing.T) {
 func TestManagerApplyTmuxGraphicsDoesNotMutateCustomServer(t *testing.T) {
 	require := require.New(t)
 	script, record := writeRecorderScript(t)
-	mgr := NewManager(openTestDB(t), t.TempDir())
+	mgr := newWorkspaceTestManager(t, openTestDB(t), t.TempDir())
 	mgr.SetTmuxCommand([]string{script})
 	mgr.SetTmuxGraphics(false)
 
@@ -6019,12 +6116,11 @@ func TestManagerApplyTmuxGraphicsDoesNotMutateCustomServer(t *testing.T) {
 func TestManagerApplyTmuxMouseDoesNotMutateCustomServer(t *testing.T) {
 	require := require.New(t)
 	script, record := writeRecorderScript(t)
-	mgr := NewManager(openTestDB(t), t.TempDir())
+	mgr := newWorkspaceTestManager(t, openTestDB(t), t.TempDir())
 	mgr.SetTmuxCommand([]string{script})
 	mgr.SetTmuxMouse(true)
 
 	require.NoError(mgr.ApplyTmuxMouse(t.Context()))
-	require.NoError(mgr.ApplyTmuxClipboard(t.Context()))
 	require.NoFileExists(record)
 }
 
@@ -6049,6 +6145,25 @@ func TestManagerEnsureTerminalUsesPtyOwnerWhenConfigured(t *testing.T) {
 	}}, owner.Calls)
 	_, err := os.Stat(record)
 	assert.True(os.IsNotExist(err))
+}
+
+func TestManagerStopPtyOwnerTerminalRejectsCorruptOwnerState(t *testing.T) {
+	require := require.New(t)
+	client := &ptyowner.Client{Root: t.TempDir()}
+	mgr := newTestManager(t, nil, t.TempDir())
+	mgr.SetPtyOwnerClient(client)
+	ws := &db.Workspace{
+		TmuxSession:     "sess-owner",
+		TerminalBackend: TerminalBackendPtyOwner,
+	}
+	paths, err := ptyowner.NewSessionPaths(client.Root, ws.TmuxSession)
+	require.NoError(err)
+	require.NoError(client.Stop(t.Context(), ws.TmuxSession))
+	require.NoError(mgr.StopPtyOwnerTerminal(t.Context(), ws))
+	require.NoError(os.MkdirAll(paths.Dir, 0o700))
+	require.NoError(os.WriteFile(paths.StatePath, []byte("{broken"), 0o600))
+
+	assert.Error(t, mgr.StopPtyOwnerTerminal(t.Context(), ws))
 }
 
 func TestManagerTerminalPaneSnapshotIncludesPtyOwnerTitle(t *testing.T) {
@@ -6217,6 +6332,34 @@ func TestManagerDeleteAllowsMissingTmuxSession(t *testing.T) {
 		[]string{"wrap", "kill-session", "-t", ws.TmuxSession},
 		argvs[0],
 	)
+}
+
+// The daemon's $SHELL is fixed when it starts. A system profile switch can
+// remove that shell while the daemon keeps running, and a base terminal
+// launched with it exits at once, so the missing-tmux prune errors the
+// workspace.
+func TestManagerEnsureTmuxSurvivesRemovedDaemonShell(t *testing.T) {
+	if privateTmuxOwner == nil {
+		t.Skip("private tmux servers are unavailable")
+	}
+	tmuxPath, err := exec.LookPath("tmux")
+	if err != nil {
+		t.Skipf("tmux unavailable: %v", err)
+	}
+	t.Setenv("SHELL", filepath.Join(t.TempDir(), "removed", "fish"))
+	d := openTestDB(t)
+	mgr := newTestManager(t, d, t.TempDir())
+	mgr.SetTmuxCommand(privateTmuxOwner.Command(t, tmuxPath))
+	ctx := t.Context()
+
+	require.NoError(t, mgr.EnsureTmux(ctx, "forge-0123456789abcdef", t.TempDir()))
+
+	// Never can run one last check after the test's context is canceled.
+	checkCtx := context.WithoutCancel(ctx)
+	require.Never(t, func() bool {
+		exists, err := mgr.tmuxSessionExists(checkCtx, "forge-0123456789abcdef")
+		return err != nil || !exists
+	}, 2*time.Second, 50*time.Millisecond)
 }
 
 func TestManagerDeleteWithEmptyTmuxServer(t *testing.T) {
@@ -6687,7 +6830,7 @@ func TestManagerPruneMissingTmuxSessionsRemovesStaleRecords(
 		time.Time{},
 	)
 
-	pruned, pruneErr := mgr.PruneMissingTmuxSessions(ctx, nil)
+	pruned, pruneErr := mgr.PruneMissingTmuxSessions(ctx, TmuxPruneHooks{})
 	require.NoError(pruneErr)
 	assert.True(pruned)
 
@@ -6773,7 +6916,7 @@ func TestManagerTmuxSessionListSurvivesTmux36Sanitization(t *testing.T) {
 		Status:       "ready",
 	}))
 
-	pruned, pruneErr := mgr.PruneMissingTmuxSessions(ctx, nil)
+	pruned, pruneErr := mgr.PruneMissingTmuxSessions(ctx, TmuxPruneHooks{})
 	require.NoError(pruneErr)
 	assert.False(pruned, "no-op prune must report no change so callers stay silent")
 	live, err := d.GetWorkspace(ctx, "0000000000000001")
@@ -7177,7 +7320,7 @@ func TestManagerForgetRuntimeSessionAfterExitKeepsLiveTmuxSession(
 	assert.Empty(stored)
 
 	argvs := readRecorderArgv(t, record)
-	assert.Contains(argvs, []string{"has-session", "-t", tmuxSession})
+	assert.Contains(argvs, []string{"has-session", "-t", "=" + tmuxSession})
 }
 
 func TestManagerRequestRetrySkipsGitCleanupWhenCloneMissing(t *testing.T) {
@@ -7443,9 +7586,9 @@ func TestManagerEnsureTmuxCreatesSessionOnMiss(t *testing.T) {
 	require.NoError(mgr.EnsureTmux(t.Context(), "sess-B", "/tmp/cwd"))
 
 	argvs := readRecorderArgv(t, record)
-	require.Len(argvs, 5)
+	require.Len(argvs, 6)
 	assert.Equal(
-		[]string{"has-session", "-t", "sess-B"},
+		[]string{"has-session", "-t", "=sess-B"},
 		argvs[0],
 	)
 	// new-session argv: "new-session -d -s sess-B -c /tmp/cwd <handoff>"
@@ -7467,15 +7610,19 @@ func TestManagerEnsureTmuxCreatesSessionOnMiss(t *testing.T) {
 		argvs[2],
 	)
 	assert.Equal(
+		[]string{"list-sessions", "-F", tmuxSessionListFormat},
+		argvs[3],
+	)
+	assert.Equal(
 		[]string{
 			"set-option", "-q", "-p", "-t", "sess-B",
 			"allow-passthrough", "on",
 		},
-		argvs[3],
+		argvs[4],
 	)
 	assert.Equal(
 		[]string{"set-option", "-q", "-t", "sess-B", "status", "off"},
-		argvs[4],
+		argvs[5],
 	)
 }
 
@@ -7507,9 +7654,9 @@ func TestManagerEnsureTmuxCreatesSessionOnMacOSMissingServer(t *testing.T) {
 	require.NoError(mgr.EnsureTmux(t.Context(), "sess-macos", "/tmp/cwd"))
 
 	argvs := readRecorderArgv(t, record)
-	require.Len(argvs, 4)
+	require.Len(argvs, 5)
 	assert.Equal(
-		[]string{"has-session", "-t", "sess-macos"},
+		[]string{"has-session", "-t", "=sess-macos"},
 		argvs[0],
 	)
 	assert.Equal("new-session", argvs[1][0])
@@ -7522,33 +7669,16 @@ func TestManagerEnsureTmuxCreatesSessionOnMacOSMissingServer(t *testing.T) {
 		argvs[2],
 	)
 	assert.Equal(
+		[]string{"list-sessions", "-F", tmuxSessionListFormat},
+		argvs[3],
+	)
+	assert.Equal(
 		[]string{
 			"set-option", "-q", "-p", "-t", "sess-macos",
 			"allow-passthrough", "on",
 		},
-		argvs[3],
+		argvs[4],
 	)
-}
-
-// TestReadRecorderArgvPreservesEmptyArgs pins down the parser's
-// empty-arg handling. The NUL-delimited record format was chosen to
-// round-trip argv with empty-string elements unambiguously; the
-// parser must keep interior and trailing empties rather than
-// collapsing them.
-func TestReadRecorderArgvPreservesEmptyArgs(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	path := filepath.Join(t.TempDir(), "record")
-
-	// First record: 3 args with an interior empty ("a", "", "b").
-	// Second record: 2 args with a trailing empty ("x", "").
-	body := "3\x00a\x00\x00b\x00" + "2\x00x\x00\x00"
-	require.NoError(os.WriteFile(path, []byte(body), 0o644))
-
-	argvs := readRecorderArgv(t, path)
-	require.Len(argvs, 2)
-	assert.Equal([]string{"a", "", "b"}, argvs[0])
-	assert.Equal([]string{"x", ""}, argvs[1])
 }
 
 // TestManagerEnsureTmuxPropagatesBinaryError verifies that a wrapper
@@ -7735,199 +7865,6 @@ func TestWorkspaceBranchCandidatesUsesBareFallbackOnlyForLegacyWorkspace(t *test
 	assert.Equal([]string{"kenn-forge/issue-10"}, got)
 }
 
-func TestIsGitWorktreeAbsentClassifiesCorruptGitfile(t *testing.T) {
-	// A "git worktree add" interrupted mid-write (e.g. the daemon
-	// canceling background setup at shutdown) leaves a worktree whose
-	// .git gitfile is empty or partial. Cleanup must treat such a
-	// dead worktree as absent rather than failing, so the workspace
-	// stays deletable. These are the verbatim phrases git emits,
-	// wrapped the way runGit wraps subprocess failures.
-	assert := assert.New(t)
-	cases := []struct {
-		name string
-		err  error
-		want bool
-	}{
-		{
-			"rev-parse on corrupt gitfile",
-			fmt.Errorf(
-				"%w: %s", errors.New("exit status 128"),
-				"fatal: invalid gitfile format: /tmp/wt/.git",
-			),
-			true,
-		},
-		{
-			"worktree remove on corrupt gitfile",
-			fmt.Errorf(
-				"%w: %s", errors.New("exit status 128"),
-				"fatal: validation failed, cannot remove working "+
-					"tree: '/tmp/wt/.git' is not a .git file, error code 5",
-			),
-			true,
-		},
-		{
-			"missing worktree directory",
-			errors.New("fatal: '/tmp/wt' is not a working tree"),
-			true,
-		},
-		{
-			"missing linked-worktree metadata",
-			fmt.Errorf(
-				"%w: %s", errors.New("exit status 128"),
-				"fatal: failed to read worktrees/pr-1/commondir: Success",
-			),
-			true,
-		},
-		{"nil error", nil, false},
-		{
-			"unrelated git failure",
-			fmt.Errorf(
-				"%w: %s", errors.New("exit status 128"),
-				"fatal: could not read Username for 'https://github.com'",
-			),
-			false,
-		},
-	}
-	for _, tc := range cases {
-		assert.Equalf(
-			tc.want, isGitWorktreeAbsent(tc.err), "case %s", tc.name,
-		)
-	}
-}
-
-func TestFileLockManagerAcquireRelease(t *testing.T) {
-	require := require.New(t)
-	mgr := NewFileLockManager()
-	ctx := t.Context()
-	repo := t.TempDir()
-
-	first, err := mgr.Acquire(ctx, repo)
-	require.NoError(err)
-	require.NoError(first.Unlock())
-
-	second, err := mgr.Acquire(ctx, repo)
-	require.NoError(err)
-	require.NoError(second.Unlock())
-}
-
-func TestFileLockManagerSerializesGoroutines(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		require := require.New(t)
-		mgr := NewFileLockManager()
-		ctx := t.Context()
-		repo := t.TempDir()
-
-		const goroutines = 6
-		var inCritical atomic.Int32
-		var maxObserved atomic.Int32
-		var overlap atomic.Int32
-
-		var wg sync.WaitGroup
-		for range goroutines {
-			wg.Go(func() {
-				lock, err := mgr.Acquire(ctx, repo)
-				if err != nil {
-					return
-				}
-				defer func() { _ = lock.Unlock() }()
-				current := inCritical.Add(1)
-				defer inCritical.Add(-1)
-				if current > 1 {
-					overlap.Add(1)
-				}
-				for {
-					prev := maxObserved.Load()
-					if current <= prev || maxObserved.CompareAndSwap(prev, current) {
-						break
-					}
-				}
-				time.Sleep(15 * time.Millisecond)
-			})
-		}
-		wg.Wait()
-
-		require.Equal(int32(1), maxObserved.Load(),
-			"only one goroutine should hold the lock at a time")
-		require.Equal(int32(0), overlap.Load(),
-			"no goroutine should observe another holder in its critical section")
-		require.Equal(int32(0), inCritical.Load())
-	})
-}
-
-func TestFileLockManagerCtxCancelWhileWaiting(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		require := require.New(t)
-		mgr := NewFileLockManager()
-		repo := t.TempDir()
-
-		held, err := mgr.Acquire(t.Context(), repo)
-		require.NoError(err)
-		defer func() { _ = held.Unlock() }()
-
-		ctx, cancel := context.WithCancel(t.Context())
-		gotErr := make(chan error, 1)
-		started := make(chan struct{})
-		go func() {
-			close(started)
-			_, err := mgr.Acquire(ctx, repo)
-			gotErr <- err
-		}()
-		<-started
-		synctest.Wait()
-		cancel()
-
-		select {
-		case err := <-gotErr:
-			require.ErrorIs(err, context.Canceled)
-		case <-time.After(2 * time.Second):
-			require.FailNow("Acquire did not return after ctx cancel")
-		}
-	})
-}
-
-func TestFileLockManagerDoubleUnlock(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	mgr := NewFileLockManager()
-	lock, err := mgr.Acquire(t.Context(), t.TempDir())
-	require.NoError(err)
-	require.NoError(lock.Unlock())
-	assert.Error(lock.Unlock())
-}
-
-func TestManagerWithRepoLockReleaseOnSuccess(t *testing.T) {
-	require := require.New(t)
-	mgr := newTestManager(t, openTestDB(t), t.TempDir())
-	repo := t.TempDir()
-
-	calls := 0
-	require.NoError(mgr.withRepoLock(t.Context(), repo, func() error {
-		calls++
-		return nil
-	}))
-	require.Equal(1, calls)
-
-	again, err := mgr.locks.Acquire(t.Context(), repo)
-	require.NoError(err)
-	require.NoError(again.Unlock())
-}
-
-func TestManagerWithRepoLockReleaseOnError(t *testing.T) {
-	require := require.New(t)
-	mgr := newTestManager(t, openTestDB(t), t.TempDir())
-	repo := t.TempDir()
-
-	sentinel := errors.New("inner failed")
-	err := mgr.withRepoLock(t.Context(), repo, func() error {
-		return sentinel
-	})
-	require.ErrorIs(err, sentinel)
-
-	again, err := mgr.locks.Acquire(t.Context(), repo)
-	require.NoError(err)
-	require.NoError(again.Unlock())
-}
-
 func TestManagerAddWorktreeAcquiresRepoLock(t *testing.T) {
 	require := require.New(t)
 	cloneDir := setupBareCloneForWorkspaceGitTest(t)
@@ -7935,8 +7872,8 @@ func TestManagerAddWorktreeAcquiresRepoLock(t *testing.T) {
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
 	// Hold the per-repo lock from outside addWorktree; it must wait.
-	held, err := mgr.locks.Acquire(t.Context(), cloneDir)
-	require.NoError(err)
+	held := flock.New(filepath.Join(cloneDir, ".kenn-forge-worktree.lock"))
+	require.NoError(held.Lock())
 
 	ws := &Workspace{
 		ID:           "ws-add-worktree-lock",
@@ -7956,7 +7893,7 @@ func TestManagerAddWorktreeAcquiresRepoLock(t *testing.T) {
 	select {
 	case <-done:
 		require.FailNow("addWorktree completed while the per-repo lock was held")
-	case <-time.After(80 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the held per-repo lock blocks addWorktree until unlock
+	case <-time.After(80 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the held per-repo lock blocks addWorktree until unlock
 	}
 
 	require.NoError(held.Unlock())
@@ -7986,8 +7923,8 @@ func TestManagerAddWorktreeRechecksOccupiedPathAfterWaitingForLock(t *testing.T)
 		WorktreePath: filepath.Join(t.TempDir(), "wt"),
 	}
 
-	held, err := mgr.locks.Acquire(t.Context(), cloneDir)
-	require.NoError(err)
+	held := flock.New(filepath.Join(cloneDir, ".kenn-forge-worktree.lock"))
+	require.NoError(held.Lock())
 	done := make(chan error, 1)
 	go func() {
 		_, _, err := mgr.addWorktree(
@@ -7999,7 +7936,7 @@ func TestManagerAddWorktreeRechecksOccupiedPathAfterWaitingForLock(t *testing.T)
 	select {
 	case <-done:
 		require.FailNow("addWorktree completed while the per-repo lock was held")
-	case <-time.After(80 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the held per-repo lock blocks addWorktree until unlock
+	case <-time.After(80 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the held per-repo lock blocks addWorktree until unlock
 	}
 	require.NoError(os.MkdirAll(ws.WorktreePath, 0o755))
 	require.NoError(os.WriteFile(
@@ -8050,7 +7987,7 @@ func TestAddPreferredWorktreeRemovesBranchCreatedByFailedAdd(t *testing.T) {
 	))
 	mgr := newTestManager(t, openTestDB(t), t.TempDir())
 
-	_, err := mgr.addPreferredWorktree(t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws)
+	_, err := addTestPreferredWorktree(mgr, t.Context(), workspaceGitDir{path: cloneDir, remote: originRemoteName}, ws)
 
 	require.Error(err)
 	contents, err := os.ReadFile(filepath.Join(ws.WorktreePath, "keep.txt"))
@@ -8091,9 +8028,8 @@ exec "$KENN_FORGE_TEST_REAL_GIT" "$@"
 	t.Setenv("KENN_FORGE_TEST_BRANCH_SHA", divergentSHA)
 	t.Setenv("PATH", fakeDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	err = runGitWorktreeAddCreatingBranch(
-		t.Context(), cloneDir, filepath.Join(t.TempDir(), "worktree"), branch, "main",
-	)
+	mgr := newTestManager(t, openTestDB(t), t.TempDir())
+	_, err = createTestWorkspace(mgr, t.Context(), cloneDir, &Workspace{ID: "workspace-a", WorktreePath: filepath.Join(t.TempDir(), "worktree")}, managed.CreateWorktreeOptions{Branch: branch, BaseRef: "main", Mode: managed.CheckoutNewBranch})
 	require.Error(err)
 	branchSHA, exists, err := gitRefSHA(
 		t.Context(), cloneDir, "refs/heads/"+branch,
@@ -8139,15 +8075,15 @@ func TestManagerCleanupForDeleteAcquiresRepoLock(t *testing.T) {
 		WorktreePath: worktreePath,
 	}
 
-	held, err := mgr.locks.Acquire(t.Context(), cloneDir)
-	require.NoError(err)
+	held := flock.New(filepath.Join(cloneDir, ".kenn-forge-worktree.lock"))
+	require.NoError(held.Lock())
 	done := make(chan error, 1)
 	go func() { done <- mgr.cleanupWorkspaceArtifactsForDelete(t.Context(), ws) }()
 
 	select {
 	case <-done:
 		require.FailNow("cleanupWorkspaceArtifactsForDelete proceeded under held lock")
-	case <-time.After(80 * time.Millisecond): //nolint:kennlint // shows the event does not happen; the held per-repo lock blocks cleanup until unlock
+	case <-time.After(80 * time.Millisecond): //nolint:kennlint // deadlinetest: shows the event does not happen; the held per-repo lock blocks cleanup until unlock
 	}
 	require.NoError(held.Unlock())
 	select {

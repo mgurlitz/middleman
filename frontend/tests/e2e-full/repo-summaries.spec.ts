@@ -105,6 +105,29 @@ test.describe("repository summaries", () => {
     await expect(page.getByRole("button", { name: /acme\s*\/\s*archived/ })).toHaveCount(0);
   });
 
+  test("the repository selector shows the open PR count from the repository card", async ({ page }) => {
+    const server = await startIsolatedE2EServer();
+    try {
+      await page.goto(`${server.info.base_url}/repos`);
+      const widgetsCard = page
+        .locator(".repo-card")
+        .filter({ has: page.getByRole("button", { name: /acme\s*\/\s*widgets/ }) })
+        .first();
+      const openPRs = widgetsCard.getByRole("button", { name: /\d+\s+Open PRs/ });
+      await expect(openPRs).toBeVisible();
+      const count = Number(/\d+/.exec((await openPRs.textContent()) ?? "")?.[0]);
+      expect(count).toBeGreaterThan(0);
+
+      await page.goto(`${server.info.base_url}/pulls`);
+      await page.getByRole("button", { name: /Select repository/ }).click();
+      await expect(page.getByRole("option", { name: /acme\/widgets/ })).toHaveAccessibleDescription(
+        `${count} open ${count === 1 ? "pull request" : "pull requests"}`,
+      );
+    } finally {
+      await server.stop();
+    }
+  });
+
   test("shows repo stats and can create an issue", async ({ page }) => {
     await page.goto("/repos");
 
@@ -253,6 +276,23 @@ test.describe("repository summaries", () => {
   test("keeps an issue draft retryable after the first request is interrupted", async ({ page }) => {
     const server = await startIsolatedE2EServer();
     try {
+      let removedWebURL = false;
+      await page.route("**/api/v1/repos/summary", async (route) => {
+        const response = await route.fetch();
+        const summaries = await response.json();
+        for (const summary of summaries) {
+          if (summary.repo?.provider === "github" && summary.repo?.repo_path === "acme/widgets") {
+            delete summary.web_url;
+            removedWebURL = true;
+          }
+        }
+        await route.fulfill({ response, json: summaries });
+      });
+      let webURLReads = 0;
+      await page.route("**/api/v1/**/web-url**", (route) => {
+        webURLReads++;
+        return route.abort("connectionfailed");
+      });
       let interruptNextCreate = true;
       await page.route("**/api/v1/issues/github/acme/widgets", async (route) => {
         if (interruptNextCreate && route.request().method() === "POST") {
@@ -277,19 +317,70 @@ test.describe("repository summaries", () => {
       await title.fill("Retry interrupted issue creation");
       await create.click();
 
-      await expect(page.locator(".kit-flash-stack").getByRole("status")).not.toHaveText("");
-      await expect(page.locator(".kit-flash-stack").getByRole("status")).toContainText(
-        "The request outcome is unknown; check the issue list before retrying.",
+      await expect(dialog).toContainText(
+        "Forge couldn't confirm whether it created the issue. Check the issue list before trying again.",
       );
-      await expect(dialog).toBeVisible();
+      await expect(page.locator(".kit-flash-stack").getByRole("status")).toHaveCount(0);
       await expect(title).toHaveValue("Retry interrupted issue creation");
       await expect(create).toBeDisabled();
-
+      const issueList = dialog.getByRole("link", { name: "Open issue list" });
+      await expect(issueList).toBeVisible();
+      await expect(issueList).toHaveAttribute("href", "https://github.com/acme/widgets/issues");
+      expect(removedWebURL).toBe(true);
+      expect(webURLReads).toBe(0);
       await dialog.getByRole("checkbox", { name: "I checked the provider's issue list and want to retry." }).click();
       await expect(create).toBeEnabled();
       await create.click();
       await expect(page).toHaveURL(/\/issues\/github\/acme\/widgets\/\d+$/);
       await expect(page.locator(".issue-detail")).toContainText("Retry interrupted issue creation");
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("shows security vulnerability counters, filters, severity sort, and alert details", async ({ page }) => {
+    const server = await startIsolatedE2EServer();
+    try {
+      await page.goto(`${server.info.base_url}/repos`);
+
+      const openVulnsBtn = page.getByRole("button", { name: /Open vulnerabilities/ });
+      await expect(openVulnsBtn).toBeVisible();
+      await expect(openVulnsBtn).toContainText("5");
+
+      // Sort by security severity: acme/widgets (critical) precedes acme/tools (high)
+      await page.locator(".repo-page__sort-dropdown").getByRole("button", { name: "Name" }).click();
+      await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Security severity" }).click();
+
+      const cards = page.locator(".repo-card");
+      await expect(cards.nth(0)).toContainText("acme");
+      await expect(cards.nth(0)).toContainText("widgets");
+      await expect(cards.nth(0)).toContainText("4 vulnerabilities");
+      await expect(cards.nth(1)).toContainText("tools");
+      await expect(cards.nth(1)).toContainText("1 vulnerability");
+
+      // Clicking the summary counter filters down to repositories with open vulnerabilities
+      await openVulnsBtn.click();
+      await expect(cards).toHaveCount(2);
+
+      // Narrow further with Critical severity in the Security filter dropdown
+      await page
+        .locator(".repo-page__security-dropdown")
+        .getByRole("button", { name: /Security/ })
+        .click();
+      await page.locator(".kit-filter-dropdown__panel").getByRole("button", { name: "Critical" }).click();
+      await expect(cards).toHaveCount(1);
+      await expect(cards.first()).toContainText("widgets");
+
+      // Open the Security Alerts modal and inspect the critical CVE alert
+      await cards
+        .first()
+        .getByRole("button", { name: /4 vulnerabilities/ })
+        .click();
+      const dialog = page.getByRole("dialog", { name: /Security alerts for acme\/widgets/ });
+      await expect(dialog).toBeVisible();
+      await expect(dialog).toContainText("CVE-2026-1042");
+      await expect(dialog).toContainText("golang.org/x/net");
+      await expect(dialog).toContainText("0.34.0");
     } finally {
       await server.stop();
     }

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"go.kenn.io/forge/internal/config"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/federation"
 	"go.kenn.io/forge/internal/federationauth"
@@ -23,22 +24,101 @@ import (
 	"go.kenn.io/forge/internal/testutil"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 	serverfake "go.kenn.io/forge/internal/testutil/serverfake"
-	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 	"go.kenn.io/forge/platform"
 )
 
-func TestDaemonPingPublishesMCPURL(t *testing.T) {
+func TestExecutionWorkerMCPOperationsReportUnavailable(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
-	srv := wiredServer(&Server{
-		options:   ServerOptions{MCPURL: "http://127.0.0.1:8092/mcp"},
-		buildInfo: BuildInfo{Version: "test"},
+	cfg := &config.Config{}
+	cfg.DataDir = t.TempDir()
+	cfg.ExecutionWorker = config.ExecutionWorker{
+		Enabled: true, UID: 1001, GitHubUserID: 1234, BrokerSocket: "/run/example/broker.sock",
+	}
+	worker := New(dbtest.Open(t), nil, nil, "/", cfg, ServerOptions{
+		ExecutionWorker: true, FederationSpokeID: "0123456789abcdef0123456789abcdef",
+		DisableWorkspaceBackgroundMonitors: true,
 	})
+	t.Cleanup(func() { serverfake.GracefulShutdown(t, worker) })
+	backend := worker.MCPBackend()
+	item := mcpserver.ItemIdentity{
+		Type: "pr", Provider: "github", PlatformHost: "github.com",
+		RepoKey: platform.RepositoryIDKey(1001), Owner: "acme", Name: "widget", Number: 42,
+	}
 
-	output, err := srv.daemonPing(t.Context(), &struct{}{})
-
-	require.NoError(t, err)
-	assert.Equal(t, "http://127.0.0.1:8092/mcp", output.Body.MCPURL)
+	issue := item
+	issue.Type = "issue"
+	operations := map[string]func() error{
+		"list repositories": func() error {
+			_, err := backend.ListRepositories(t.Context())
+			return err
+		},
+		"list pulls": func() error {
+			_, err := backend.ListPulls(t.Context(), mcpserver.ItemListQuery{})
+			return err
+		},
+		"list issues": func() error {
+			_, err := backend.ListIssues(t.Context(), mcpserver.ItemListQuery{})
+			return err
+		},
+		"get pull": func() error {
+			_, err := backend.GetPull(t.Context(), item)
+			return err
+		},
+		"get issue": func() error {
+			_, err := backend.GetIssue(t.Context(), issue)
+			return err
+		},
+		"get pull diff with patches": func() error {
+			_, err := backend.GetPullDiff(t.Context(), item, true)
+			return err
+		},
+		"get pull diff without patches": func() error {
+			_, err := backend.GetPullDiff(t.Context(), item, false)
+			return err
+		},
+		"get pull stack": func() error {
+			_, err := backend.GetPullStack(t.Context(), item)
+			return err
+		},
+		"put worklist": func() error {
+			_, err := backend.PutWorklist(t.Context(), mcpserver.WorklistPut{
+				Title: "Merge today", Items: []mcpserver.WorklistPutItem{{Item: item}},
+			})
+			return err
+		},
+		"get worklist": func() error {
+			_, err := backend.GetWorklist(t.Context(), 1)
+			return err
+		},
+		"list worklists": func() error {
+			_, err := backend.ListWorklists(t.Context(), false)
+			return err
+		},
+		"dismiss worklist": func() error {
+			_, err := backend.DismissWorklist(t.Context(), 1)
+			return err
+		},
+		"clear worklist marks": func() error {
+			_, err := backend.ClearWorklistMarks(t.Context(), 1)
+			return err
+		},
+		"import worklist": func() error {
+			_, err := backend.ImportWorklist(t.Context(), "v1.AAAA")
+			return err
+		},
+	}
+	for name, operation := range operations {
+		t.Run(name, func(t *testing.T) {
+			var err error
+			require.NotPanics(t, func() { err = operation() })
+			var backendErr *mcpserver.Error
+			require.ErrorAs(t, err, &backendErr)
+			assert.Equal(t, string(httpapi.CodeServiceUnavailable), backendErr.Code)
+			assert.Equal(t, "unavailable", backendErr.Kind)
+		})
+	}
 }
 
 func TestMCPBackendTranslatesInactivePasteModeToRetryableError(t *testing.T) {
@@ -72,7 +152,7 @@ func TestMCPBackendTranslatesInactivePasteModeToRetryableError(t *testing.T) {
 	session, err := runtime.Launch(ctx, workspaceID, worktree, "codex")
 	require.NoError(err)
 	srv := wiredServer(&Server{workspaceAPI: workspaceapi.New(workspaceapi.Deps{
-		DB: database, Workspaces: workspace.NewManager(database, t.TempDir()),
+		DB: database, Workspaces: workspacetest.NewManager(t, database, t.TempDir()),
 		Runtime: runtime,
 	})})
 
@@ -149,7 +229,7 @@ func TestMCPWorkspaceReusePreservesRepositoryIdentity(t *testing.T) {
 			require.NoError(database.PutWorkspaceLaunchSpec(t.Context(), "ws-existing", spec))
 			launchResolver := &recordingMCPLaunchResolver{Server: srv}
 			srv.workspaceAPI = workspaceapi.New(workspaceapi.Deps{
-				DB: database, Resolver: resolver, Workspaces: workspace.NewManager(database, t.TempDir()),
+				DB: database, Resolver: resolver, Workspaces: workspacetest.NewManager(t, database, t.TempDir()),
 				LaunchSpecResolver: launchResolver, EnrichmentDisabled: true,
 			})
 			t.Cleanup(func() {
@@ -189,7 +269,7 @@ func TestMCPAdHocWorkspaceRejectsRouteReplacementBeforeReuse(t *testing.T) {
 	resolver := httpapi.NewRepositoryResolver(httpapi.RepositoryResolverDeps{DB: database})
 	srv := &Server{db: database, repoResolver: resolver}
 	srv.workspaceAPI = workspaceapi.New(workspaceapi.Deps{
-		DB: database, Resolver: resolver, Workspaces: workspace.NewManager(database, t.TempDir()),
+		DB: database, Resolver: resolver, Workspaces: workspacetest.NewManager(t, database, t.TempDir()),
 		EnrichmentDisabled: true,
 		ResolveRepository: func(requestCtx context.Context, route providerplane.RepositoryRoute, repoKey platform.RepositoryKey) (*db.Repo, error) {
 			// Provider sync can reassign the route after MCP validates it.
@@ -332,29 +412,4 @@ func TestMCPBackendRejectsIDWhoseRouteWasReusedByAnotherRepository(t *testing.T)
 	require.ErrorAs(err, &backendErr)
 	assert.Equal("not_found", backendErr.Kind)
 	assert.Equal(string(httpapi.CodeRepoNotFound), backendErr.Code)
-}
-
-func TestSpokePreparationBlocksMCPWorkflowMutation(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	require := require.New(t)
-	srv, database, _ := setupTestServer(t)
-	serverfake.SeedPR(t, database, "acme", "widget", 7)
-	repo, err := database.GetRepoByIdentity(
-		t.Context(), serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"),
-	)
-	require.NoError(err)
-	require.NotNil(repo)
-	_, err = srv.providerWriteGate.BeginQuiesce(t.Context(), db.SpokePreparationBinding{
-		EnrollmentID: "enrollment-1", HubNodeID: "hub-1",
-		LocalNodeID: "spoke-1", ProtocolVersion: 3,
-	})
-	require.NoError(err)
-
-	_, err = srv.MCPBackend().SetWorkflowState(t.Context(), mcpserver.ItemIdentity{
-		Type: "pr", Provider: "github", PlatformHost: "github.com",
-		RepoKey: repo.Key, Owner: "acme", Name: "widget", Number: 7,
-	}, mcpserver.WorkflowUpdate{Status: "reviewing", ExpectedStatus: "new"})
-	var backendErr *mcpserver.Error
-	require.ErrorAs(err, &backendErr)
-	assert.Equal(t, string(httpapi.CodeSpokePreparationInProgress), backendErr.Code)
 }

@@ -113,6 +113,7 @@ func Run(t *testing.T, adapter Adapter) {
 
 		_, err := client.GetRepository(t.Context(), repoRef(adapter, "owner", "repo"))
 		require.NoError(t, err)
+		tracker.Flush()
 		row, err := database.GetPlatformRateLimit(string(adapter.Kind), adapter.Host, "host", "rest")
 		require.NoError(t, err)
 		require.NotNil(t, row)
@@ -212,9 +213,14 @@ func Run(t *testing.T, adapter Adapter) {
 	})
 
 	t.Run("foreground timeout", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			time.Sleep(200 * time.Millisecond) //nolint:kennlint // waits for subprocess/HTTP fixture
-			w.WriteHeader(http.StatusOK)
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The fallback releases a broken adapter with a valid response so the timeout assertion fails.
+			select {
+			case <-r.Context().Done():
+			case <-time.After(time.Second):
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write(repositoryJSON())
 		}))
 		defer server.Close()
 		client := adapter.NewClient(t, server.URL, adapter.Token, ClientOptions{
@@ -413,7 +419,7 @@ func Run(t *testing.T, adapter Adapter) {
 		prBody := "body"
 		_, err = client.EditMergeRequestContent(t.Context(), ref, 7, &prTitle, &prBody)
 		require.NoError(t, err)
-		_, err = client.MergeMergeRequest(t.Context(), ref, 7, "title", "message", "squash", "")
+		_, err = client.MergeMergeRequest(t.Context(), ref, 7, "title", "message", "squash", "", false)
 		require.NoError(t, err)
 
 		assert.Equal(t, []string{
@@ -497,14 +503,14 @@ func Run(t *testing.T, adapter Adapter) {
 		client := adapter.NewClient(t, server.URL, adapter.Token, ClientOptions{})
 		ref := repoRef(adapter, "owner", "repo")
 
-		_, err := client.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "merge", "reviewed-head")
+		_, err := client.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "merge", "reviewed-head", false)
 		require.Error(t, err)
 		var platformErr *platform.Error
 		require.ErrorAs(t, err, &platformErr)
 		assert.Equal(t, platform.ErrCodeStaleState, platformErr.Code)
 
 		message = "merge conflict detected"
-		_, err = client.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "merge", "reviewed-head")
+		_, err = client.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "merge", "reviewed-head", false)
 		require.Error(t, err)
 		require.NotErrorIs(t, err, platform.ErrStaleState)
 		var httpErr *gitealike.HTTPError
@@ -540,11 +546,11 @@ func Run(t *testing.T, adapter Adapter) {
 		wg.Add(2)
 		go func() {
 			defer wg.Done()
-			_, errStale = client.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "merge", "reviewed-head")
+			_, errStale = client.MergeMergeRequest(t.Context(), ref, 7, "t", "m", "merge", "reviewed-head", false)
 		}()
 		go func() {
 			defer wg.Done()
-			_, errGeneric = client.MergeMergeRequest(t.Context(), ref, 8, "t", "m", "merge", "reviewed-head")
+			_, errGeneric = client.MergeMergeRequest(t.Context(), ref, 8, "t", "m", "merge", "reviewed-head", false)
 		}()
 		wg.Wait()
 

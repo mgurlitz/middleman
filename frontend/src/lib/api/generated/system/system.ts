@@ -135,7 +135,7 @@ export const getListUserRepositoriesUrl = (params?: ListUserRepositoriesParams) 
 };
 
 /**
- * @summary List the authenticated platform CLI user's repositories
+ * @summary List repositories using gh, or the active host token for an explicit GitHub provider
  */
 export const listUserRepositories = async (
   params?: ListUserRepositoriesParams,
@@ -161,14 +161,55 @@ export const captureTelemetryEvent = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<TelemetryEventResponse>(getCaptureTelemetryEventUrl(), {
     ...options,
     method: "POST",
     headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
     body: JSON.stringify(telemetryEventInputBody),
+  });
+};
+
+export const getExportBrowserTracesUrl = () => {
+  return `/telemetry/traces`;
+};
+
+/**
+ * @summary Forward browser OpenTelemetry spans to the daemon's trace collector
+ */
+export const exportBrowserTraces = async (
+  exportBrowserTracesBody: Blob,
+  options?: Parameters<typeof orvalFetch>[1],
+): Promise<void> => {
+  const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return orvalFetch<void>(getExportBrowserTracesUrl(), {
+    ...options,
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...getHeaders(options?.headers) },
+    body: exportBrowserTracesBody,
   });
 };
 
@@ -187,8 +228,16 @@ export const storeTerminalPasteImage = async (
   const getHeaders = (h?: NonNullable<RequestInit["headers"]>): Record<string, string | readonly string[]> => {
     if (!h) return {};
     if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Array.isArray(h)) return Object.fromEntries(h);
-    return h;
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
   };
   return orvalFetch<TerminalPasteImageOutputBody>(getStoreTerminalPasteImageUrl(), {
     ...options,
@@ -203,7 +252,7 @@ export const getGetToolingStatusUrl = () => {
 };
 
 /**
- * @summary Report git/gh/glab CLI availability and auth
+ * @summary Report git/gh/glab availability, CLI auth, and active GitHub token readiness
  */
 export const getToolingStatus = async (options?: Parameters<typeof orvalFetch>[1]): Promise<ToolingStatusBody> => {
   return orvalFetch<ToolingStatusBody>(getGetToolingStatusUrl(), {

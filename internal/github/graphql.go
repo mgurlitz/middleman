@@ -2,18 +2,21 @@ package github
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/shurcooL/githubv4"
 	"go.kenn.io/forge/internal/tokenauth"
+	"go.kenn.io/forge/internal/tracing"
 	"go.kenn.io/forge/platform"
 	platformgithub "go.kenn.io/forge/platform/github"
 )
@@ -53,6 +56,23 @@ type gqlIssueQuery struct {
 	} `graphql:"repository(owner: $owner, name: $name)"`
 }
 
+type gqlNodesQuery[T any] struct {
+	Nodes []*T `graphql:"nodes(ids: $ids)"`
+}
+
+type gqlPRNode[T any] struct {
+	PullRequest T `graphql:"... on PullRequest"`
+}
+
+type gqlIssueNode struct {
+	Issue struct {
+		platformgithub.GraphQLIssue
+		Repository struct {
+			DatabaseID int64 `graphql:"databaseId"`
+		}
+	} `graphql:"... on Issue"`
+}
+
 type gqlPRCommentPageQuery struct {
 	Repository struct {
 		PullRequest *struct {
@@ -67,7 +87,8 @@ type gqlPRCommentPageQuery struct {
 type gqlPRCommentVisibilityPageQuery struct {
 	Repository struct {
 		PullRequest *struct {
-			Comments struct {
+			ReviewDecision string
+			Comments       struct {
 				Nodes    []platformgithub.GraphQLCommentVisibilityNode
 				PageInfo platformgithub.GraphQLPageInfo
 			} `graphql:"comments(first: 100, after: $cursor)"`
@@ -90,10 +111,7 @@ type gqlIssueCommentPageQuery struct {
 
 func adaptIssue(gql *platformgithub.GraphQLIssue) *gh.Issue {
 	state := platformgithub.StateToREST(gql.State)
-	authorLogin := gql.Author.Login
-	if gql.Author.Typename == "Bot" && !strings.HasSuffix(authorLogin, "[bot]") {
-		authorLogin += "[bot]"
-	}
+	authorLogin := platformgithub.BotLogin(gql.Author.Login, gql.Author.Typename)
 	issue := &gh.Issue{
 		ID:                new(gql.DatabaseId),
 		Number:            new(gql.Number),
@@ -128,7 +146,7 @@ func adaptComment(gql *platformgithub.GraphQLComment) *gh.IssueComment {
 		ID:                new(platformgithub.FirstPositiveInt64(int64(gql.FullDatabaseId), gql.DatabaseId)),
 		Body:              new(gql.Body),
 		HTMLURL:           new(gql.URL),
-		User:              &gh.User{Login: new(gql.Author.Login)},
+		User:              &gh.User{Login: new(gql.Author.Login), Type: new(gql.Author.Typename)},
 		AuthorAssociation: gql.AuthorAssociation, //nolint:staticcheck // Removed from Events payloads only; this data comes from GraphQL.
 		CreatedAt:         &created,
 		UpdatedAt:         &updated,
@@ -141,7 +159,7 @@ func adaptReview(gql *platformgithub.GraphQLReview) *gh.PullRequestReview {
 		ID:                new(gql.DatabaseId),
 		Body:              new(gql.Body),
 		State:             new(gql.State),
-		User:              &gh.User{Login: new(gql.Author.Login)},
+		User:              &gh.User{Login: new(gql.Author.Login), Type: new(gql.Author.Typename)},
 		AuthorAssociation: gql.AuthorAssociation, //nolint:staticcheck // Removed from Events payloads only; this data comes from REST detail or GraphQL.
 		SubmittedAt:       &submitted,
 	}
@@ -163,10 +181,10 @@ func adaptCommit(gql *platformgithub.GraphQLCommitNode) *gh.RepositoryCommit {
 		},
 	}
 	if gql.Commit.Author.User != nil {
-		c.Author = &gh.User{Login: new(gql.Commit.Author.User.Login)}
+		c.Author = &gh.User{Login: new(gql.Commit.Author.User.Login), Type: new("User")}
 	}
 	if gql.Commit.Committer.User != nil {
-		c.Committer = &gh.User{Login: new(gql.Commit.Committer.User.Login)}
+		c.Committer = &gh.User{Login: new(gql.Commit.Committer.User.Login), Type: new("User")}
 	}
 	return c
 }
@@ -197,8 +215,11 @@ func adaptCheckRun(gql *platformgithub.GraphQLCheckRunFields) *gh.CheckRun {
 		DetailsURL:  new(gql.DetailsURL),
 		StartedAt:   ghTimestampPtr(gql.StartedAt),
 		CompletedAt: ghTimestampPtr(gql.CompletedAt),
-		CheckSuite:  &gh.CheckSuite{CreatedAt: ghTimestampPtr(gql.CheckSuite.CreatedAt)},
-		App:         &gh.App{Name: new(gql.CheckSuite.App.Name)},
+		CheckSuite: &gh.CheckSuite{
+			ID:        new(gql.CheckSuite.DatabaseId),
+			CreatedAt: ghTimestampPtr(gql.CheckSuite.CreatedAt),
+		},
+		App: &gh.App{Name: new(gql.CheckSuite.App.Name)},
 	}
 }
 
@@ -312,7 +333,8 @@ func platformReviewThreadsFromGQL(threads []platformgithub.GraphQLReviewThread) 
 				SubjectType:       comment.SubjectType,
 				Body:              comment.Body,
 				AuthorLogin:       comment.Author.Login,
-				AuthorAssociation: comment.AuthorAssociation, //nolint:staticcheck // Removed from Events payloads only; this data comes from REST detail or GraphQL.
+				AuthorAccountType: comment.Author.Typename,
+				AuthorAssociation: comment.AuthorAssociation, // Removed from Events payloads only; this data comes from REST detail or GraphQL.
 				Path:              comment.Path,
 				Line:              comment.Line,
 				OriginalLine:      comment.OriginalLine,
@@ -419,7 +441,11 @@ func parseRateLimitHeaders(resp *http.Response) Rate {
 
 // GraphQLFetcher fetches PR data via GitHub's GraphQL API (v4).
 type GraphQLFetcher struct {
-	client        *githubv4.Client
+	client *githubv4.Client
+	// httpClient and endpoint post queries whose shape varies per call,
+	// such as aliased batches, which githubv4's struct queries cannot express.
+	httpClient    *http.Client
+	endpoint      string
 	rateTracker   *RateTracker
 	quotaRegistry *QuotaRegistry
 	readIdentity  IdentityKey
@@ -429,13 +455,27 @@ type GraphQLFetcher struct {
 	// every query, so re-sending it would abandon bulk fetch each cycle. A
 	// process restart is the reset point once the host gains the preview.
 	nativeStacksRejected atomic.Bool
+	// mergeQueueRejected latches when this host's schema has no merge queue,
+	// so later passes skip the read instead of failing it every cycle.
+	mergeQueueRejected atomic.Bool
+	// mergeBypassRejected latches when this host's schema has no
+	// viewerCanMergeAsAdmin field.
+	mergeBypassRejected atomic.Bool
 }
 
 type GraphQLFetcherOption func(*graphQLFetcherOptions)
 
 type graphQLFetcherOptions struct {
-	quotaRegistry *QuotaRegistry
-	readIdentity  IdentityKey
+	quotaRegistry    *QuotaRegistry
+	readIdentity     IdentityKey
+	endpointOverride string
+}
+
+// WithGraphQLEndpointForTesting points the fetcher at a test server.
+func WithGraphQLEndpointForTesting(endpoint string) GraphQLFetcherOption {
+	return func(options *graphQLFetcherOptions) {
+		options.endpointOverride = endpoint
+	}
 }
 
 // WithGraphQLQuotaAccounting records the fetcher's GraphQL quota against the
@@ -486,6 +526,10 @@ func NewGraphQLFetcher(
 	for _, option := range options {
 		option(&resolvedOptions)
 	}
+	endpoint := graphQLEndpointForHost(platformHost)
+	if resolvedOptions.endpointOverride != "" {
+		endpoint = resolvedOptions.endpointOverride
+	}
 	// The budget transport sits beneath AuthTransport so every wire
 	// attempt authRT makes on a request — including its own internal
 	// 401-invalidate-retry — is counted as a separate spend, matching the
@@ -494,7 +538,7 @@ func NewGraphQLFetcher(
 	// since AuthTransport's retry never becomes visible to a wrapper
 	// above it.
 	readBase := WrapSyncBudgetTransport(
-		http.DefaultTransport, budget,
+		tracing.HTTPTransport(nil), budget,
 	)
 	if resolvedOptions.quotaRegistry != nil &&
 		resolvedOptions.readIdentity.Principal != "" {
@@ -508,7 +552,7 @@ func NewGraphQLFetcher(
 		Base:                readBase,
 		SetHeader:           platform.BearerAuthHeader,
 		RetryOnUnauthorized: true,
-		AllowedOrigin:       graphQLEndpointForHost(platformHost),
+		AllowedOrigin:       endpoint,
 		TokenContext:        githubCredentialContext,
 	}
 	var base http.RoundTripper = authRT
@@ -521,15 +565,16 @@ func NewGraphQLFetcher(
 	httpClient := &http.Client{Transport: wrapPublicGitHubAPIGuard(base)}
 
 	var gqlClient *githubv4.Client
-	if platformHost == "" || platformHost == "github.com" {
+	if resolvedOptions.endpointOverride == "" && (platformHost == "" || platformHost == "github.com") {
 		gqlClient = githubv4.NewClient(httpClient)
 	} else {
-		endpoint := graphQLEndpointForHost(platformHost)
 		gqlClient = githubv4.NewEnterpriseClient(endpoint, httpClient)
 	}
 
 	return &GraphQLFetcher{
 		client:        gqlClient,
+		httpClient:    httpClient,
+		endpoint:      endpoint,
 		rateTracker:   rateTracker,
 		quotaRegistry: resolvedOptions.quotaRegistry,
 		readIdentity:  resolvedOptions.readIdentity,
@@ -569,7 +614,7 @@ func (g *GraphQLFetcher) RepositoryDatabaseID(
 	}); err != nil {
 		// githubv4 reports GraphQL errors as an unexported type, so the
 		// message is the only signal that the node no longer exists.
-		if strings.Contains(err.Error(), "Could not resolve to a node") { //nolint:kennlint // no typed error to match
+		if strings.Contains(err.Error(), "Could not resolve to a node") { //nolint:kennlint // errtext: no typed error to match
 			return 0, false, nil
 		}
 		return 0, false, fmt.Errorf("resolve repository node %s: %w", nodeID, err)
@@ -590,9 +635,17 @@ func (g *GraphQLFetcher) ShouldBackoff() (bool, time.Duration) {
 func (g *GraphQLFetcher) FetchRepoPRs(
 	ctx context.Context, owner, name string, includeNativeStacks bool,
 ) (*RepoBulkResult, error) {
+	return g.fetchRepoPRs(ctx, owner, name, nil, includeNativeStacks, true)
+}
+
+func (g *GraphQLFetcher) FetchRepoPRsByID(ctx context.Context, owner, name string, nodeIDs []string, includeNativeStacks bool) (*RepoBulkResult, error) {
+	return g.fetchRepoPRs(ctx, owner, name, nodeIDs, includeNativeStacks, false)
+}
+
+func (g *GraphQLFetcher) fetchRepoPRs(ctx context.Context, owner, name string, nodeIDs []string, includeNativeStacks, full bool) (*RepoBulkResult, error) {
 	includeNativeStacks = includeNativeStacks && !g.nativeStacksRejected.Load()
 	result, err := g.fetchRepoPRsWithPageSize(
-		ctx, owner, name, topLevelPageSize, includeNativeStacks,
+		ctx, owner, name, topLevelPageSize, includeNativeStacks, nodeIDs, full,
 	)
 	if err != nil && includeNativeStacks && isNativeStackSchemaRejection(err) {
 		// Retrying the same shape cannot help: the host's schema has no
@@ -605,8 +658,11 @@ func (g *GraphQLFetcher) FetchRepoPRs(
 		g.nativeStacksRejected.Store(true)
 		includeNativeStacks = false
 		result, err = g.fetchRepoPRsWithPageSize(
-			ctx, owner, name, topLevelPageSize, false,
+			ctx, owner, name, topLevelPageSize, false, nodeIDs, full,
 		)
+	}
+	if errors.Is(err, platform.ErrSyncBudgetExhausted) {
+		return nil, err
 	}
 	if err != nil {
 		slog.Warn("GraphQL query failed, retrying with smaller page",
@@ -614,7 +670,7 @@ func (g *GraphQLFetcher) FetchRepoPRs(
 			"err", err, "retryPageSize", retryPageSize,
 		)
 		result, err = g.fetchRepoPRsWithPageSize(
-			ctx, owner, name, retryPageSize, includeNativeStacks,
+			ctx, owner, name, retryPageSize, includeNativeStacks, nodeIDs, full,
 		)
 	}
 	return result, err
@@ -645,7 +701,7 @@ func isNativeStackSchemaRejection(err error) bool {
 }
 
 func (g *GraphQLFetcher) fetchRepoPRsWithPageSize(
-	ctx context.Context, owner, name string, pageSize int, includeNativeStacks bool,
+	ctx context.Context, owner, name string, pageSize int, includeNativeStacks bool, nodeIDs []string, full bool,
 ) (*RepoBulkResult, error) {
 	ctx = tokenauth.WithGitHubOwner(ctx, owner)
 	progress := newMergeRequestListFetchProgressLogger(RepoRef{
@@ -656,7 +712,7 @@ func (g *GraphQLFetcher) fetchRepoPRsWithPageSize(
 	result := &RepoBulkResult{NativeStacksQueried: includeNativeStacks}
 	if includeNativeStacks {
 		gqlPRs, err := fetchGraphQLPullRequestPages[platformgithub.GraphQLPRWithNativeStacks](
-			ctx, g.client, owner, name, pageSize, progress,
+			ctx, g.client, owner, name, pageSize, progress, nodeIDs, full,
 		)
 		if err != nil {
 			return nil, err
@@ -671,7 +727,7 @@ func (g *GraphQLFetcher) fetchRepoPRsWithPageSize(
 		}
 	} else {
 		gqlPRs, err := fetchGraphQLPullRequestPages[platformgithub.GraphQLPR](
-			ctx, g.client, owner, name, pageSize, progress,
+			ctx, g.client, owner, name, pageSize, progress, nodeIDs, full,
 		)
 		if err != nil {
 			return nil, err
@@ -689,13 +745,53 @@ func (g *GraphQLFetcher) fetchRepoPRsWithPageSize(
 	return result, nil
 }
 
+func fetchGraphQLNodes[T any](ctx context.Context, client *githubv4.Client, nodeIDs []string, pageSize int) ([]T, error) {
+	var nodes []T
+	for ids := range slices.Chunk(nodeIDs, pageSize) {
+		var q gqlNodesQuery[T]
+		if err := client.Query(ctx, &q, map[string]any{"ids": ids}); err != nil {
+			return nil, err
+		}
+		for _, node := range q.Nodes {
+			if node != nil {
+				var state string
+				switch node := any(node).(type) {
+				case *gqlPRNode[platformgithub.GraphQLPR]:
+					state = node.PullRequest.State
+				case *gqlPRNode[platformgithub.GraphQLPRWithNativeStacks]:
+					state = node.PullRequest.State
+				case *gqlIssueNode:
+					state = node.Issue.State
+				}
+				if state != "OPEN" {
+					continue
+				}
+				nodes = append(nodes, *node)
+			}
+		}
+	}
+	return nodes, nil
+}
+
 func fetchGraphQLPullRequestPages[T any](
 	ctx context.Context,
 	client *githubv4.Client,
 	owner, name string,
 	pageSize int,
 	progress *listFetchProgressLogger,
+	selectedIDs []string, full bool,
 ) ([]T, error) {
+	if !full {
+		nodes, err := fetchGraphQLNodes[gqlPRNode[T]](ctx, client, selectedIDs, pageSize)
+		if err != nil {
+			return nil, err
+		}
+		prs := make([]T, 0, len(nodes))
+		for _, node := range nodes {
+			prs = append(prs, node.PullRequest)
+		}
+		return prs, nil
+	}
 	return fetchAllPagesWithProgress(ctx, func(
 		ctx context.Context, cursor *string,
 	) ([]T, platformgithub.GraphQLPageInfo, error) {
@@ -718,23 +814,34 @@ func fetchGraphQLPullRequestPages[T any](
 func (g *GraphQLFetcher) FetchRepoIssues(
 	ctx context.Context, owner, name string,
 ) (*RepoBulkResult, error) {
+	return g.fetchRepoIssues(ctx, owner, name, platform.RepositoryKey{}, nil, true)
+}
+
+func (g *GraphQLFetcher) FetchRepoIssuesByID(ctx context.Context, owner, name string, repoKey platform.RepositoryKey, nodeIDs []string) (*RepoBulkResult, error) {
+	return g.fetchRepoIssues(ctx, owner, name, repoKey, nodeIDs, false)
+}
+
+func (g *GraphQLFetcher) fetchRepoIssues(ctx context.Context, owner, name string, repoKey platform.RepositoryKey, nodeIDs []string, full bool) (*RepoBulkResult, error) {
 	result, err := g.fetchRepoIssuesWithPageSize(
-		ctx, owner, name, topLevelPageSize,
+		ctx, owner, name, repoKey, topLevelPageSize, nodeIDs, full,
 	)
+	if errors.Is(err, platform.ErrSyncBudgetExhausted) {
+		return nil, err
+	}
 	if err != nil {
 		slog.Warn("GraphQL issue query failed, retrying with smaller page",
 			"owner", owner, "name", name,
 			"err", err, "retryPageSize", retryPageSize,
 		)
 		result, err = g.fetchRepoIssuesWithPageSize(
-			ctx, owner, name, retryPageSize,
+			ctx, owner, name, repoKey, retryPageSize, nodeIDs, full,
 		)
 	}
 	return result, err
 }
 
 func (g *GraphQLFetcher) fetchRepoIssuesWithPageSize(
-	ctx context.Context, owner, name string, pageSize int,
+	ctx context.Context, owner, name string, repoKey platform.RepositoryKey, pageSize int, nodeIDs []string, full bool,
 ) (*RepoBulkResult, error) {
 	ctx = tokenauth.WithGitHubOwner(ctx, owner)
 	progress := newIssueListFetchProgressLogger(RepoRef{
@@ -742,23 +849,36 @@ func (g *GraphQLFetcher) fetchRepoIssuesWithPageSize(
 		Name:         name,
 		PlatformHost: g.host,
 	}, "graphql")
-	gqlIssues, err := fetchAllPagesWithProgress(ctx, func(
-		ctx context.Context, cursor *string,
-	) ([]platformgithub.GraphQLIssue, platformgithub.GraphQLPageInfo, error) {
-		var q gqlIssueQuery
-		vars := map[string]any{
-			"owner":    githubv4.String(owner),
-			"name":     githubv4.String(name),
-			"pageSize": githubv4.Int(pageSize),
-			"cursor":   cursorVar(cursor),
+	var gqlIssues []platformgithub.GraphQLIssue
+	var err error
+	if !full {
+		nodes, fetchErr := fetchGraphQLNodes[gqlIssueNode](ctx, g.client, nodeIDs, pageSize)
+		err = fetchErr
+		for _, node := range nodes {
+			if platform.RepositoryIDKey(node.Issue.Repository.DatabaseID) != repoKey {
+				continue
+			}
+			gqlIssues = append(gqlIssues, node.Issue.GraphQLIssue)
 		}
-		if err := g.client.Query(ctx, &q, vars); err != nil {
-			return nil, platformgithub.GraphQLPageInfo{}, err
-		}
-		progress.setTotal(q.Repository.Issues.TotalCount)
-		return q.Repository.Issues.Nodes,
-			q.Repository.Issues.PageInfo, nil
-	}, progress.recordPage)
+	} else {
+		gqlIssues, err = fetchAllPagesWithProgress(ctx, func(
+			ctx context.Context, cursor *string,
+		) ([]platformgithub.GraphQLIssue, platformgithub.GraphQLPageInfo, error) {
+			var q gqlIssueQuery
+			vars := map[string]any{
+				"owner":    githubv4.String(owner),
+				"name":     githubv4.String(name),
+				"pageSize": githubv4.Int(pageSize),
+				"cursor":   cursorVar(cursor),
+			}
+			if err := g.client.Query(ctx, &q, vars); err != nil {
+				return nil, platformgithub.GraphQLPageInfo{}, err
+			}
+			progress.setTotal(q.Repository.Issues.TotalCount)
+			return q.Repository.Issues.Nodes,
+				q.Repository.Issues.PageInfo, nil
+		}, progress.recordPage)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -820,12 +940,14 @@ func (g *GraphQLFetcher) completePRComments(
 
 // FetchPullRequestCommentVisibility returns the current moderation state for
 // every comment on a pull request, including closed pull requests and pages
-// beyond the first 100 comments.
+// beyond the first 100 comments. The same query also returns GitHub's review
+// decision for the pull request, so a single-PR refresh can read it without
+// another request.
 func (g *GraphQLFetcher) FetchPullRequestCommentVisibility(
 	ctx context.Context,
 	owner, name string,
 	number int,
-) (map[int64]platformgithub.CommentVisibility, error) {
+) (map[int64]platformgithub.CommentVisibility, string, error) {
 	ctx = tokenauth.WithGitHubOwner(ctx, owner)
 	return g.fetchPRCommentVisibility(ctx, owner, name, number, nil)
 }
@@ -835,7 +957,8 @@ func (g *GraphQLFetcher) fetchPRCommentVisibility(
 	owner, name string,
 	number int,
 	startAfter *string,
-) (map[int64]platformgithub.CommentVisibility, error) {
+) (map[int64]platformgithub.CommentVisibility, string, error) {
+	var reviewDecision string
 	comments, err := fetchAllPages(ctx, func(
 		ctx context.Context, cursor *string,
 	) ([]platformgithub.GraphQLCommentVisibilityNode, platformgithub.GraphQLPageInfo, error) {
@@ -850,15 +973,16 @@ func (g *GraphQLFetcher) fetchPRCommentVisibility(
 		if q.Repository.PullRequest == nil {
 			return nil, platformgithub.GraphQLPageInfo{}, fmt.Errorf("fetch comments for pull request #%d: missing pull request", number)
 		}
+		reviewDecision = q.Repository.PullRequest.ReviewDecision
 		return q.Repository.PullRequest.Comments.Nodes,
 			q.Repository.PullRequest.Comments.PageInfo, nil
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	visibility := make(map[int64]platformgithub.CommentVisibility, len(comments))
 	mergeCommentVisibility(visibility, comments)
-	return visibility, nil
+	return visibility, reviewDecision, nil
 }
 
 func (g *GraphQLFetcher) completeIssueCommentVisibility(
@@ -1056,6 +1180,7 @@ func adaptPullRequestTimelineEvent(gql *platformgithub.GraphQLPullRequestTimelin
 		event.CreatedAt = src.CreatedAt
 		if src.Actor != nil {
 			event.Actor = src.Actor.Login
+			event.ActorAccountType = src.Actor.Typename
 		}
 		if src.BeforeCommit != nil {
 			event.BeforeSHA = src.BeforeCommit.OID
@@ -1072,6 +1197,7 @@ func adaptPullRequestTimelineEvent(gql *platformgithub.GraphQLPullRequestTimelin
 		event.CreatedAt = src.CreatedAt
 		if src.Actor != nil {
 			event.Actor = src.Actor.Login
+			event.ActorAccountType = src.Actor.Typename
 		}
 		if src.DeletedCommentAuthor != nil {
 			event.DeletedCommentAuthor = src.DeletedCommentAuthor.Login
@@ -1086,6 +1212,7 @@ func adaptPullRequestTimelineEvent(gql *platformgithub.GraphQLPullRequestTimelin
 		event.CurrentTitle = src.CurrentTitle
 		if src.Actor != nil {
 			event.Actor = src.Actor.Login
+			event.ActorAccountType = src.Actor.Typename
 		}
 	case "BaseRefChangedEvent":
 		src := gql.BaseRefChangedEvent
@@ -1095,11 +1222,14 @@ func adaptPullRequestTimelineEvent(gql *platformgithub.GraphQLPullRequestTimelin
 		event.CurrentRefName = src.CurrentRefName
 		if src.Actor != nil {
 			event.Actor = src.Actor.Login
+			event.ActorAccountType = src.Actor.Typename
 		}
 	case "AssignedEvent":
 		copyAssignmentEvent(&event, "assigned", gql.AssignedEvent)
 	case "UnassignedEvent":
 		copyAssignmentEvent(&event, "unassigned", gql.UnassignedEvent)
+	case "AddedToMergeQueueEvent":
+		copyLifecycleEvent(&event, "added_to_merge_queue", gql.AddedToMergeQueueEvent)
 	case "MergedEvent":
 		copyLifecycleEvent(&event, "merged", gql.MergedEvent)
 	case "ClosedEvent":
@@ -1118,6 +1248,7 @@ func copyAssignmentEvent(event *platformgithub.PullRequestTimelineEvent, eventTy
 	event.CreatedAt = src.CreatedAt
 	if src.Actor != nil {
 		event.Actor = src.Actor.Login
+		event.ActorAccountType = src.Actor.Typename
 	}
 }
 
@@ -1126,6 +1257,10 @@ func copyLifecycleEvent(event *platformgithub.PullRequestTimelineEvent, eventTyp
 	event.CreatedAt = src.CreatedAt
 	if src.Actor != nil {
 		event.Actor = src.Actor.Login
+		if eventType == "closed" {
+			event.Actor = platformgithub.BotLogin(event.Actor, src.Actor.Typename)
+		}
+		event.ActorAccountType = src.Actor.Typename
 	}
 }
 
@@ -1136,6 +1271,7 @@ func copyCrossReferencedEvent(event *platformgithub.PullRequestTimelineEvent, sr
 	event.WillCloseTarget = src.WillCloseTarget
 	if src.Actor != nil {
 		event.Actor = src.Actor.Login
+		event.ActorAccountType = src.Actor.Typename
 	}
 	event.SourceType = src.Source.Typename
 	switch src.Source.Typename {
@@ -1152,4 +1288,5 @@ func copyReferencedSubject(event *platformgithub.PullRequestTimelineEvent, sourc
 	event.SourceURL = source.URL
 	event.SourceOwner = source.Repository.Owner.Login
 	event.SourceRepo = source.Repository.Name
+	event.SourceRepoID = source.Repository.DatabaseId
 }

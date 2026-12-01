@@ -1,4 +1,5 @@
 <script lang="ts">
+  import RepoPrivateIcon from "./shared/RepoPrivateIcon.svelte";
   import QuerySearchInput from "./shared/QuerySearchInput.svelte";
   import {
     EmptyState,
@@ -7,29 +8,32 @@
     type TypeaheadOption,
   } from "@kenn-io/kit-ui";
   import { Effect } from "effect";
-  import { onMount, onDestroy } from "svelte";
-  import type { ActivityItem, ActivitySubject, WorkspaceActivitySubject } from "../api/types.js";
+  import { onMount, onDestroy, tick } from "svelte";
+  import { pushModalFrame } from "../stores/keyboard/modal-stack.svelte.js";
+  import type { ActivityItem } from "../api/types.js";
   import type { AppExecution } from "../app/runtime.js";
   import { getAppRuntime } from "../app/runtime-context.js";
-  import {
-    buildActivityFilterTypes,
-    DEFAULT_EVENT_TYPES,
-    isActivityItemTypeEnabled,
-    type ActivityItemType,
-    type TimeRange,
-    type ViewMode,
-  } from "../stores/activity.svelte.js";
   import { getStores, getNavigate } from "../context.js";
   import ActivityThreaded from "./ActivityThreaded.svelte";
-  import ActivityFilters from "./ActivityFilters.svelte";
-  import { ScrollBox } from "@kenn-io/kit-ui";
+  import ListEndItem from "./sidebar/ListEndItem.svelte";
+  import {
+    activityFilterMenu,
+    activityItemVisible,
+    activityLabelIndex,
+    activitySubjectVisible,
+  } from "./activityFilters.js";
+  import AuthorFilterMenu from "./shared/AuthorFilterMenu.svelte";
+  import LabelFilterMenu from "./shared/LabelFilterMenu.svelte";
+  import { getGlobalRepo } from "../stores/filter.svelte.js";
+  import { rememberedLabelChoices } from "../utils/label-filter.js";
+  import { FilterDropdown, ScrollBox, showListTop } from "@kenn-io/kit-ui";
   import {
     isDefaultBranchActivity,
     isDefaultBranchCommitActivity,
     isDefaultBranchForcePushActivity,
     isCollapsedActivityRow,
-    isClosedOrMergedActivity,
     collapseActivityRuns,
+    activityAuthor,
     notificationReasonLabel,
     shortSha,
   } from "./activityRows.js";
@@ -39,20 +43,53 @@
   } from "../utils/time.js";
   import {
     createRepoLabelFormatter,
+    repoColorKey,
     type RepoLabelIdentity,
   } from "../utils/repo-label.js";
-  import { hashColor } from "@kenn-io/kit-ui";
   import { Chip, type ChipTone } from "@kenn-io/kit-ui";
   import ItemKindChip from "./shared/ItemKindChip.svelte";
   import ItemStateChip from "./shared/ItemStateChip.svelte";
   import WorkspaceIndicator from "./shared/WorkspaceIndicator.svelte";
   import AgentStatusIndicator from "./shared/AgentStatusIndicator.svelte";
-  import ArrowUpRightIcon from "@lucide/svelte/icons/arrow-up-right";
+  import ItemTableCells from "./shared/ItemTableCells.svelte";
+  import ItemTableHeaders, { itemTableColumns } from "./shared/ItemTableHeaders.svelte";
   import CheckIcon from "@lucide/svelte/icons/check";
   import ChevronsDownUpIcon from "@lucide/svelte/icons/chevrons-down-up";
   import ChevronsUpDownIcon from "@lucide/svelte/icons/chevrons-up-down";
 
-  const { activity, settings, sync, grouping } = getStores();
+  const { activity, settings, sync, grouping, issues } = getStores();
+  let flatViewport = $state<HTMLDivElement>();
+  let threadedViewport = $state<HTMLDivElement>();
+  let mountedCount = $state(0);
+  let totalEntryCount = $state(0);
+  let pendingPosition = $state<ReturnType<typeof activity.getScrollPosition>>();
+  $effect(() => {
+    const viewport = activity.getViewMode() === "threaded" ? threadedViewport : flatViewport;
+    if (!viewport) return;
+    const remember = () => {
+      if (!pendingPosition) activity.setScrollPosition(viewport.scrollTop, mountedCount);
+    };
+    viewport.addEventListener("scroll", remember);
+    return () => viewport.removeEventListener("scroll", remember);
+  });
+  $effect(() => {
+    const saved = pendingPosition;
+    if (saved && saved.scope !== activity.getActivityScopeKey()) {
+      pendingPosition = undefined;
+      return;
+    }
+    const viewport = activity.getViewMode() === "threaded" ? threadedViewport : flatViewport;
+    if (!saved || !viewport || activity.isActivityLoading() || (activity.getViewMode() === "threaded" && mountedCount < Math.min(saved.mounted, totalEntryCount))) return;
+    pendingPosition = undefined;
+    void tick().then(() => {
+      viewport.scrollTop = saved.top;
+    });
+  });
+  $effect(() => {
+    void activity.getActivityScopeKey();
+    const viewport = activity.getViewMode() === "threaded" ? threadedViewport : flatViewport;
+    if (viewport) showListTop(viewport);
+  });
   const runtime = getAppRuntime();
   const navigate = getNavigate();
 
@@ -94,54 +131,19 @@
   let searchInput = $state("");
   let debounceExecution: AppExecution<void, never> | null = null;
 
-  const EVENT_TYPES = DEFAULT_EVENT_TYPES;
-  type EventType = (typeof EVENT_TYPES)[number];
-
-  const EVENT_LABELS: Record<EventType, string> = {
-    comment: "Comments",
-    review: "Reviews",
-    commit: "Commits",
-    force_push: "Force pushes",
-    iteration: "Iterations",
-    merged: "Merges",
-  };
-
-  const EVENT_COLORS: Record<EventType, string> = {
-    comment: "var(--accent-amber)",
-    review: "var(--accent-green)",
-    commit: "var(--accent-teal)",
-    force_push: "var(--accent-red)",
-    iteration: "var(--accent-amber)",
-    merged: "var(--accent-purple)",
-  };
-
-  const BOT_SUFFIXES = ["[bot]", "-bot", "bot"];
-
-  function isBot(author: string): boolean {
-    const lower = author.toLowerCase();
-    return BOT_SUFFIXES.some((s) => lower.endsWith(s));
-  }
-
-  const popoverFilterCount = $derived(
-    (activity.getActivityAuthor() ? 1 : 0)
-    + (EVENT_TYPES.length - activity.getEnabledEvents().size)
-    + (activity.getShowNotifications() ? 0 : 1)
-    + (activity.getHideClosedMerged() ? 1 : 0)
-    + (activity.getHideBots() ? 1 : 0)
-    + (activity.getHideDefaultBranchActivity() ? 1 : 0)
-    + (grouping.getHideOrgName() ? 1 : 0)
-    + (activity.getInvolvesMe() ? 1 : 0)
-    + (activity.getUnassigned() ? 1 : 0),
+  const filterMenu = $derived(
+    activityFilterMenu({ activity, grouping, issues, labelMenu: labelFilterMenu, authorMenu: authorFilterMenu }),
   );
 
   let unsubSync: (() => void) | undefined;
 
   onMount(() => {
     activity.initializeFromMount();
+    pendingPosition = activity.getScrollPosition();
     searchInput = activity.getActivitySearch() ?? "";
     activity.setActivityPageLimit(undefined);
     activity.ensureActivityLoaded();
-    unsubSync = sync.subscribeSyncComplete(() => {
+    unsubSync = sync.subscribeSyncCompleteWithoutLiveUpdates(() => {
       runtime.runCommand(activity.reconcileActivityEffect(), {
         operation: "reconcile activity after sync",
         safeContext: {},
@@ -155,62 +157,7 @@
     debounceExecution?.interrupt();
   });
 
-  function applyFilters(): void {
-    activity.setActivityFilterTypes(buildActivityFilterTypes(
-      activity.getEnabledItemTypes(),
-      activity.getEnabledEvents(),
-      activity.getHideDefaultBranchActivity(),
-      activity.getShowNotifications(),
-    ));
-    activity.syncToURL();
-    activity.loadActivity();
-  }
 
-  function toggleItemType(itemType: ActivityItemType): void {
-    const next = new Set(activity.getEnabledItemTypes());
-    if (next.has(itemType)) next.delete(itemType);
-    else next.add(itemType);
-    activity.setEnabledItemTypes(next);
-    applyFilters();
-  }
-
-  function toggleEvent(evt: EventType): void {
-    const current = activity.getEnabledEvents();
-    const next = new Set(current);
-    // Deselecting the last event type is valid: it hides every filterable
-    // event row while PR timeline commits and the separate Notifications
-    // toggle remain independent. buildActivityFilterTypes encodes the empty
-    // set explicitly so the state round-trips through the URL rather than
-    // collapsing back to "show everything".
-    if (next.has(evt)) next.delete(evt);
-    else next.add(evt);
-    activity.setEnabledEvents(next);
-    applyFilters();
-  }
-
-  function handleTimeRangeChange(range: TimeRange): void {
-    activity.setTimeRange(range);
-    activity.syncToURL();
-    activity.loadActivity();
-  }
-
-  function handleViewModeChange(mode: ViewMode): void {
-    activity.setViewMode(mode);
-    activity.syncToURL();
-    activity.loadActivity();
-  }
-
-  function handleRollUpCommitsChange(value: boolean): void {
-    activity.setRollUpCommits(value);
-    activity.syncToURL();
-  }
-
-  const TIME_RANGES: { value: TimeRange; label: string }[] = [
-    { value: "24h", label: "24h" },
-    { value: "7d", label: "7d" },
-    { value: "30d", label: "30d" },
-    { value: "90d", label: "90d" },
-  ];
 
   function handleSearchInput(val: string): void {
     searchInput = val;
@@ -233,6 +180,16 @@
       },
     );
   }
+
+  // Global shortcuts stay off while the filter panel is open, as in any
+  // other popover that takes focus.
+  const filterFrameId = $props.id();
+  let popFilterFrame: (() => void) | undefined;
+  function setFiltersOpen(open: boolean): void {
+    popFilterFrame?.();
+    popFilterFrame = open ? pushModalFrame(filterFrameId, []) : undefined;
+  }
+  onDestroy(() => popFilterFrame?.());
 
   const authorOptions = $derived.by<TypeaheadOption[]>(() =>
     activity.getActivityAuthors().map((author) => ({
@@ -273,10 +230,6 @@
     return item.branch_name || "default branch";
   }
 
-  function activityAuthor(item: ActivityItem): string {
-    return item.author_name || item.author;
-  }
-
   function branchActivityTitle(item: ActivityItem): string {
     if (isDefaultBranchForcePushActivity(item)) {
       const before = shortSha(item.before_sha);
@@ -297,53 +250,21 @@
     return item.activity_url || item.item_url;
   }
 
-  function handleLinkClick(e: Event, url: string): void {
-    e.stopPropagation();
-    if (url) window.open(url, "_blank", "noopener");
-  }
+  const displayItems = $derived(activity.getActivityItems().filter((item) => activityItemVisible(activity, item)));
 
-  const displayItems = $derived.by(() => {
-    let result = activity.getActivityItems().filter((item) =>
-      isActivityItemTypeEnabled(item.item_type, activity.getEnabledItemTypes())
-    );
-    if (activity.getHideClosedMerged()) {
-      result = result.filter((it) => !isClosedOrMergedActivity(it));
-    }
-    if (activity.getHideBots()) {
-      result = result.filter((it) => !isBot(it.author));
-    }
-    if (activity.getHideDefaultBranchActivity()) {
-      result = result.filter((it) => !isDefaultBranchActivity(it));
-    }
-    return result;
-  });
+  const labelIndex = $derived(activityLabelIndex(activity));
 
-  const visibleWorkspaceActivity = $derived.by(() => {
-    if (!activity.getUseWorkspaceActivityForRecency()) return [];
-    let result: WorkspaceActivitySubject[] = activity.getWorkspaceActivity().filter((subject) =>
-      isActivityItemTypeEnabled(subject.item_type, activity.getEnabledItemTypes())
-    );
-    if (activity.getHideClosedMerged()) {
-      result = result.filter((subject) => subject.item_state !== "closed" && subject.item_state !== "merged");
-    }
-    if (activity.getHideBots()) {
-      result = result.filter((subject) => !isBot(subject.item_author ?? ""));
-    }
-    return result;
-  });
+  const visibleWorkspaceActivity = $derived(
+    activity.getUseWorkspaceActivityForRecency()
+      ? activity
+          .getWorkspaceActivity()
+          .filter((subject) => activitySubjectVisible(activity, subject))
+      : [],
+  );
 
-  const visibleItemActivity = $derived.by(() => {
-    let result: ActivitySubject[] = activity.getItemActivity().filter((subject) =>
-      isActivityItemTypeEnabled(subject.item_type, activity.getEnabledItemTypes())
-    );
-    if (activity.getHideClosedMerged()) {
-      result = result.filter((subject) => subject.item_state !== "closed" && subject.item_state !== "merged");
-    }
-    if (activity.getHideBots()) {
-      result = result.filter((subject) => !isBot(subject.item_author ?? ""));
-    }
-    return result;
-  });
+  const visibleItemActivity = $derived(
+    activity.getItemActivity().filter((subject) => activitySubjectVisible(activity, subject)),
+  );
 
   const flatRows = $derived.by(() => collapseActivityRuns(displayItems, {
     rollUpCommits: activity.getRollUpCommits(),
@@ -371,111 +292,16 @@
     return repoLabelFormatter.format(activityRepoIdentity(item));
   }
 
-  function resetFilters(): void {
-    activity.setActivityAuthor(undefined);
-    activity.setEnabledEvents(new Set(EVENT_TYPES));
-    activity.setShowNotifications(true);
-    activity.setHideClosedMerged(false);
-    activity.setHideBots(false);
-    activity.setHideDefaultBranchActivity(false);
-    grouping.setHideOrgName(false);
-    activity.setInvolvesMe(false);
-    activity.setUnassigned(false);
-    applyFilters();
-  }
+  // One entry per pull request or issue, so a label's count is items, not events.
+  const activityLabelChoices = rememberedLabelChoices(
+    () => labelIndex.subjects,
+    activity.getLabelFilters,
+    () => JSON.stringify([activity.getTimeRange(), activity.getActivityState(), activity.getActivitySearch(), getGlobalRepo()]),
+  );
+  const labelChoices = $derived(activityLabelChoices());
 
-  const activityFilterSections = $derived.by(() => [
-    {
-      title: "Event types",
-      items: [
-        ...EVENT_TYPES.map((evt) => ({
-          id: evt,
-          label: EVENT_LABELS[evt],
-          active: activity.getEnabledEvents().has(evt),
-          color: EVENT_COLORS[evt],
-          onSelect: () => toggleEvent(evt),
-        })),
-        {
-          id: "notification",
-          label: "Notifications",
-          active: activity.getShowNotifications(),
-          color: "var(--accent-blue)",
-          onSelect: () => {
-            activity.setShowNotifications(!activity.getShowNotifications());
-            applyFilters();
-          },
-        },
-      ],
-    },
-    {
-      title: "Visibility",
-      items: [
-        {
-          id: "involves-me",
-          label: "Involves me",
-          active: activity.getInvolvesMe(),
-          color: "var(--accent-blue)",
-          onSelect: () => {
-            activity.setInvolvesMe(!activity.getInvolvesMe());
-            activity.loadActivity();
-          },
-        },
-        {
-          id: "unassigned",
-          label: "Unassigned",
-          active: activity.getUnassigned(),
-          color: "var(--accent-blue)",
-          onSelect: () => {
-            activity.setUnassigned(!activity.getUnassigned());
-            activity.loadActivity();
-          },
-        },
-        {
-          id: "hide-default-branch",
-          label: "Hide default-branch activity",
-          active: activity.getHideDefaultBranchActivity(),
-          color: "var(--accent-teal)",
-          onSelect: () => {
-            activity.setHideDefaultBranchActivity(
-              !activity.getHideDefaultBranchActivity(),
-            );
-            applyFilters();
-          },
-        },
-        {
-          id: "hide-closed-merged",
-          label: "Hide closed/merged",
-          active: activity.getHideClosedMerged(),
-          color: "var(--accent-red)",
-          onSelect: () => {
-            activity.setHideClosedMerged(
-              !activity.getHideClosedMerged(),
-            );
-            activity.loadActivity();
-          },
-        },
-        {
-          id: "hide-bots",
-          label: "Hide bots",
-          active: activity.getHideBots(),
-          color: "var(--accent-purple)",
-          onSelect: () => {
-            activity.setHideBots(!activity.getHideBots());
-            activity.loadActivity();
-          },
-        },
-        {
-          id: "hide-org-name",
-          label: "Hide org name",
-          active: grouping.getHideOrgName(),
-          color: "var(--accent-blue)",
-          onSelect: () => {
-            grouping.setHideOrgName(!grouping.getHideOrgName());
-          },
-        },
-      ],
-    },
-  ]);
+  // Compact mode has no author chip, so the trigger names the author instead.
+  const compactAuthor = $derived(compact ? activity.getActivityAuthor() : undefined);
 
   const currentViewDetail = $derived.by(() => {
     const mode = activity.getViewMode() === "flat" ? "Flat" : "Threaded";
@@ -487,76 +313,6 @@
   const collapseAllLabel = $derived(
     collapseThreads ? "Expand all" : "Collapse all",
   );
-
-  const filterSections = $derived.by(() => [
-    {
-      title: "View",
-      selectionMode: "single" as const,
-      items: [
-        {
-          id: "view-flat",
-          label: "Flat",
-          active: activity.getViewMode() === "flat",
-          closeOnSelect: true,
-          onSelect: () => handleViewModeChange("flat"),
-        },
-        {
-          id: "view-threaded",
-          label: "Threaded",
-          active: activity.getViewMode() === "threaded",
-          closeOnSelect: true,
-          onSelect: () => handleViewModeChange("threaded"),
-        },
-      ],
-    },
-    {
-      title: "Time range",
-      selectionMode: "single" as const,
-      items: TIME_RANGES.map((range) => ({
-        id: `range-${range.value}`,
-        label: range.label,
-        active: activity.getTimeRange() === range.value,
-        closeOnSelect: true,
-        onSelect: () => handleTimeRangeChange(range.value),
-      })),
-    },
-    {
-      title: "Commits",
-      items: [
-        {
-          id: "roll-up-commits",
-          label: "Roll up commits",
-          active: activity.getRollUpCommits(),
-          onSelect: () => handleRollUpCommitsChange(!activity.getRollUpCommits()),
-        },
-      ],
-    },
-    ...(activity.getViewMode() === "threaded"
-      ? [
-          {
-            title: "Grouping",
-            selectionMode: "single" as const,
-            items: [
-              {
-                id: "group-by-repo",
-                label: "By repo",
-                active: grouping.getGroupByRepo(),
-                closeOnSelect: true,
-                onSelect: () => grouping.setGroupByRepo(true),
-              },
-              {
-                id: "group-all",
-                label: "All",
-                active: !grouping.getGroupByRepo(),
-                closeOnSelect: true,
-                onSelect: () => grouping.setGroupByRepo(false),
-              },
-            ],
-          },
-        ]
-      : []),
-    ...activityFilterSections,
-  ]);
 
   function eventClass(type: string): string {
     switch (type) {
@@ -661,6 +417,24 @@
 
 </script>
 
+{#snippet authorFilterMenu()}
+  <AuthorFilterMenu
+    options={authorOptions}
+    value={activity.getActivityAuthor() ?? ""}
+    loading={activity.isActivityAuthorsLoading()}
+    error={activity.getActivityAuthorsError() ?? ""}
+    onselect={handleAuthorSelect}
+  />
+{/snippet}
+
+{#snippet labelFilterMenu()}
+  <LabelFilterMenu
+    choices={labelChoices}
+    oncycle={(name) => activity.cycleLabelFilter(name)}
+    emptyText="No labels on loaded activity"
+  />
+{/snippet}
+
 <div
   class="activity-feed"
   class:activity-feed--compact={compact}
@@ -670,30 +444,22 @@
 >
   <div class="controls-bar">
     <div class="filter-group" aria-label="Item types">
-      <Toggle
-        checked={activity.getEnabledItemTypes().has("pr")}
-        label="PRs"
-        onchange={() => toggleItemType("pr")}
-      />
-      <Toggle
-        checked={activity.getEnabledItemTypes().has("issue")}
-        label="Issues"
-        onchange={() => toggleItemType("issue")}
-      />
+      {#each filterMenu.itemTypes as item (item.id)}
+        <Toggle checked={item.active} label={item.label} onchange={item.onSelect} />
+      {/each}
     </div>
 
     <div class="filters-wrap">
-      <ActivityFilters
-        author={activity.getActivityAuthor() ?? ""}
-        {authorOptions}
-        authorLoading={activity.isActivityAuthorsLoading()}
-        authorError={activity.getActivityAuthorsError() ?? ""}
-        detail={currentViewDetail}
-        {compact}
-        badgeCount={popoverFilterCount}
-        sections={filterSections}
-        onAuthorSelect={handleAuthorSelect}
-        onReset={resetFilters}
+      <FilterDropdown
+        label={compactAuthor ? `Filters · ${compactAuthor}` : "Filters"}
+        title="View and filter activity"
+        detail={compactAuthor ? "" : currentViewDetail}
+        badgeCount={filterMenu.filterCount}
+        sections={filterMenu.desktopSections}
+        resetLabel="Reset filters"
+        onReset={filterMenu.reset}
+        minWidth="240px"
+        onOpenChange={setFiltersOpen}
       />
     </div>
 
@@ -775,6 +541,9 @@
       </ScrollBox>
     {:else}
       <ActivityThreaded
+        bind:viewport={threadedViewport}
+        bind:mountedCount
+        bind:totalEntryCount
         items={displayItems}
         itemActivity={visibleItemActivity}
         workspaceActivity={visibleWorkspaceActivity}
@@ -783,10 +552,14 @@
         {compact}
         {selectedItem}
         {selectedBranchCommit}
-      />
+      >
+        {#if activity.canLoadOlderItems()}
+          <ListEndItem rows={activity.getOlderItems()} more={activity.canLoadOlderItems()} idle={!activity.isActivityLoading()} label="older items" onmore={activity.loadOlderItems} />
+        {/if}
+      </ActivityThreaded>
     {/if}
   {:else}
-    <ScrollBox label="Activity feed">
+    <ScrollBox label="Activity feed" bind:viewport={flatViewport}>
     <div class="table-container">
       {#if compact}
         <div class="activity-compact-list">
@@ -825,7 +598,7 @@
                   {/if}
                 </span>
                 <span class="compact-meta">
-                  <span>{repoLabel(row.representative)}</span>
+                  <span>{repoLabel(row.representative)}<RepoPrivateIcon isPrivate={row.representative.repo.private} /></span>
                   <Chip
                     size="xs"
                     uppercase={false}
@@ -867,7 +640,7 @@
                     {isDefaultBranchActivity(row) ? branchActivityTitle(row) : row.item_title}
                   </span>
                   <span class="compact-meta">
-                    <span>{repoLabel(row)}</span>
+                    <span>{repoLabel(row)}<RepoPrivateIcon isPrivate={row.repo.private} /></span>
                     {#if isDefaultBranchActivity(row) && branchActivityDetail(row)}
                       <span class="sha">{branchActivityDetail(row)}</span>
                     {/if}
@@ -896,37 +669,36 @@
           {/each}
         </div>
       {:else}
-        <div class="activity-table" aria-label="Activity events">
-          <div class="activity-column-headers">
-            <span class="cell cell--caret-spacer" aria-hidden="true"></span>
-            <span class="cell cell--type">Type</span>
-            <span class="cell cell--repo col-repo">Repo</span>
-            <span class="cell cell--author col-author">Author</span>
-            <span class="cell cell--title">Item</span>
-            <span class="cell cell--time col-when">When</span>
-            <span class="cell cell--link" aria-hidden="true"></span>
-          </div>
+        <div
+          class="activity-table"
+          style:grid-template-columns={itemTableColumns({ leading: ["18px", "fit-content(140px)"] })}
+          aria-label="Activity events"
+        >
+          <ItemTableHeaders
+            class="activity-column-headers"
+            leading={[{ label: "", class: "cell--caret-spacer" }, { label: "Type", class: "cell--type" }]}
+          />
           {#each flatRows as row (row.id)}
             {@const rep = isCollapsedActivityRow(row) ? row.representative : row}
-            {@const repoStyle =
-              `color: ${hashColor(`${rep.repo_owner}/${rep.repo_name}`)}; `
-              + `background: color-mix(in srgb, `
-              + `${hashColor(`${rep.repo_owner}/${rep.repo_name}`)} 15%, transparent);`}
+            {@const repo = {
+              label: repoLabel(rep),
+              colorKey: repoColorKey(activityRepoIdentity(rep)),
+              isPrivate: rep.repo.private,
+            }}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
               class="activity-row"
               class:collapsed-row={isCollapsedActivityRow(row)}
-              onclick={() =>
-                handleRowClick(isCollapsedActivityRow(row) ? row.representative : row)}
+              onclick={() => handleRowClick(rep)}
             >
               <span class="cell cell--caret-spacer"></span>
               {#if isCollapsedActivityRow(row)}
                 <span class="cell cell--type">
-                  {#if isDefaultBranchActivity(row.representative)}
+                  {#if isDefaultBranchActivity(rep)}
                     <Chip size="sm" tone="muted" uppercase={false} class="branch-chip">Branch</Chip>
                   {:else}
-                    <ItemKindChip kind={row.representative.item_type} />
+                    <ItemKindChip kind={rep.item_type} />
                   {/if}
                   <Chip
                     size="sm"
@@ -934,49 +706,31 @@
                     tone="workspace" class="evt-label evt-commit"
                   >{row.count} commits</Chip>
                 </span>
-                <span class="cell cell--repo col-repo">
-                  <Chip
-                    size="sm"
-                    uppercase={false}
-                    class="repo-chip repo-tag"
-                    style={repoStyle}
-                  >
-                    <span class="repo-chip__label"
-                      >{repoLabel(row.representative)}</span>
-                  </Chip>
-                </span>
-                <span class="cell cell--author col-author">{row.author}</span>
-                <span class="cell cell--title">
-                  {#if isDefaultBranchActivity(row.representative)}
-                    <span class="item-ref">{branchName(row.representative)}</span>
-                    <span class="item-title">{row.count} commits</span>
-                  {:else}
-                    <span class="item-ref">#{row.representative.item_number}</span>
-                    {#if row.representative.workspace}
-                      <WorkspaceIndicator
-                        status={row.representative.workspace.status}
-                        size={12}
-                      />
-                    {/if}
-                    <span class="item-title">{row.representative.item_title}</span>
-                    <AgentStatusIndicator state={row.representative.workspace?.agent_state} />
-                  {/if}
-                </span>
-                <span class="cell cell--time col-when"
-                  >{relativeTime(row.earliest)} – {relativeTime(row.latest)}</span>
-                <span class="cell cell--link">
-                  {#if activityLink(row.representative)}
-                    <button
-                      class="link-btn"
-                      type="button"
-                      aria-label="Open activity in provider"
-                      title="Open activity"
-                      onclick={(e) => handleLinkClick(e, activityLink(row.representative))}
-                    >
-                      <ArrowUpRightIcon size="14" strokeWidth="2" aria-hidden="true" />
-                    </button>
-                  {/if}
-                </span>
+                {#if isDefaultBranchActivity(rep)}
+                  <ItemTableCells
+                    {repo}
+                    author={row.author}
+                    reference={branchName(rep)}
+                    title={`${row.count} commits`}
+                    time={`${relativeTime(row.earliest)} – ${relativeTime(row.latest)}`}
+                    linkUrl={activityLink(rep)}
+                    linkLabel="Open activity in provider"
+                    linkTitle="Open activity"
+                  />
+                {:else}
+                  <ItemTableCells
+                    {repo}
+                    author={row.author}
+                    reference={`#${rep.item_number}`}
+                    workspaceStatus={rep.workspace ? rep.workspace.status : undefined}
+                    title={rep.item_title}
+                    agentState={rep.workspace?.agent_state}
+                    time={`${relativeTime(row.earliest)} – ${relativeTime(row.latest)}`}
+                    linkUrl={activityLink(rep)}
+                    linkLabel="Open activity in provider"
+                    linkTitle="Open activity"
+                  />
+                {/if}
               {:else}
                 <span class="cell cell--type">
                   {#if isDefaultBranchActivity(row)}
@@ -991,62 +745,49 @@
                     class={eventChipClass(row.activity_type)}
                   >{eventLabel(row)}</Chip>
                 </span>
-                <span class="cell cell--repo col-repo">
-                  <Chip
-                    size="sm"
-                    uppercase={false}
-                    class="repo-chip repo-tag"
-                    style={repoStyle}
+                {#if isDefaultBranchActivity(row)}
+                  <ItemTableCells
+                    {repo}
+                    author={activityAuthor(row)}
+                    reference={branchName(row)}
+                    beforeTitle={branchActivityDetail(row) ? branchSha : undefined}
+                    title={branchActivityTitle(row)}
+                    time={relativeTime(row.created_at)}
+                    linkUrl={activityLink(row)}
+                    linkLabel="Open activity in provider"
+                    linkTitle="Open activity"
+                    actions={isUnreadNotification(row) ? markSeen : undefined}
+                  />
+                {:else}
+                  <ItemTableCells
+                    {repo}
+                    author={activityAuthor(row)}
+                    state={hasStateChip(row) ? row.item_state : undefined}
+                    reference={`#${row.item_number}`}
+                    workspaceStatus={row.workspace ? row.workspace.status : undefined}
+                    title={row.item_title}
+                    agentState={row.workspace?.agent_state}
+                    time={relativeTime(row.created_at)}
+                    linkUrl={activityLink(row)}
+                    linkLabel="Open activity in provider"
+                    linkTitle="Open activity"
+                    actions={isUnreadNotification(row) ? markSeen : undefined}
+                  />
+                {/if}
+                {#snippet branchSha()}
+                  <span class="sha">{branchActivityDetail(rep)}</span>
+                {/snippet}
+                {#snippet markSeen()}
+                  <button
+                    class="link-btn mark-seen-btn"
+                    type="button"
+                    aria-label="Mark notification seen"
+                    title="Mark seen"
+                    onclick={(e) => handleMarkSeen(e, rep)}
                   >
-                    <span class="repo-chip__label"
-                      >{repoLabel(row)}</span>
-                  </Chip>
-                </span>
-                <span class="cell cell--author col-author">{activityAuthor(row)}</span>
-                <span class="cell cell--title">
-                  {#if isDefaultBranchActivity(row)}
-                    <span class="item-ref">{branchName(row)}</span>
-                    {#if branchActivityDetail(row)}
-                      <span class="sha">{branchActivityDetail(row)}</span>
-                    {/if}
-                    <span class="item-title">{branchActivityTitle(row)}</span>
-                  {:else}
-                    {#if hasStateChip(row)}
-                      <ItemStateChip state={row.item_state} />
-                    {/if}
-                    <span class="item-ref">#{row.item_number}</span>
-                    {#if row.workspace}
-                      <WorkspaceIndicator status={row.workspace.status} size={12} />
-                    {/if}
-                    <span class="item-title">{row.item_title}</span>
-                    <AgentStatusIndicator state={row.workspace?.agent_state} />
-                  {/if}
-                </span>
-                <span class="cell cell--time col-when">{relativeTime(row.created_at)}</span>
-                <span class="cell cell--link">
-                  {#if isUnreadNotification(row)}
-                    <button
-                      class="link-btn mark-seen-btn"
-                      type="button"
-                      aria-label="Mark notification seen"
-                      title="Mark seen"
-                      onclick={(e) => handleMarkSeen(e, row)}
-                    >
-                      <CheckIcon size="14" strokeWidth="2" aria-hidden="true" />
-                    </button>
-                  {/if}
-                  {#if activityLink(row)}
-                    <button
-                      class="link-btn"
-                      type="button"
-                      aria-label="Open activity in provider"
-                      title="Open activity"
-                      onclick={(e) => handleLinkClick(e, activityLink(row))}
-                    >
-                      <ArrowUpRightIcon size="14" strokeWidth="2" aria-hidden="true" />
-                    </button>
-                  {/if}
-                </span>
+                    <CheckIcon size="14" strokeWidth="2" aria-hidden="true" />
+                  </button>
+                {/snippet}
               {/if}
             </div>
           {/each}
@@ -1054,22 +795,27 @@
       {/if}
 
       {#if flatRows.length === 0 && !activity.isActivityLoading()}
-        <EmptyState title="No activity found" />
+        <EmptyState title={activity.canLoadMoreActivity() ? "No matches in loaded activity" : "No activity found"}>
+          {#if activity.canLoadMoreActivity()}
+            <ListEndItem rows={activity.getMoreActivity()} more={activity.canLoadMoreActivity()} idle={!activity.isActivityLoading()} label="events" onmore={activity.loadMoreActivity} />
+          {/if}
+        </EmptyState>
+      {:else if activity.canLoadMoreActivity()}
+        <ListEndItem rows={activity.getMoreActivity()} more={activity.canLoadMoreActivity()} idle={!activity.isActivityLoading()} label="events" onmore={activity.loadMoreActivity} />
       {/if}
     </div>
     </ScrollBox>
   {/if}
 
-  {#if activity.isActivityCapped()}
+  {#if activity.isActivityCapped() && !activity.canLoadMoreActivity()}
     <div class="capped-notice event-capped-notice">
       Showing most recent 5,000 events. Narrow the time range or use filters to see more.
     </div>
   {/if}
 
-  {#if activity.isItemActivityCapped()}
+  {#if activity.getViewMode() === "threaded" && activity.isItemActivityCapped()}
     <div class="capped-notice item-activity-capped-notice">
-      Showing the 5,000 most recently active pull requests and issues. Item totals may be incomplete; narrow the time
-      range or item filters to see fewer results.
+      Showing the most recently active pull requests and issues. Item totals cover loaded items only.
     </div>
   {/if}
 
@@ -1169,6 +915,11 @@
     display: none;
   }
 
+  /* The trigger truncates its label inside the space the bar gives it. */
+  .filters-wrap :global(.kit-filter-dropdown__btn) {
+    max-width: 100%;
+  }
+
   .activity-feed--compact .filters-wrap {
     order: 3;
     min-width: 0;
@@ -1246,6 +997,8 @@
 
   .activity-compact-row.selected {
     background: color-mix(in srgb, var(--accent-blue) 10%, transparent);
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
     box-shadow: inset 3px 0 0 var(--accent-blue);
   }
 
@@ -1295,41 +1048,15 @@
   /* The flat view shares the threaded view's grid layout so toggling between
    * modes doesn't shift the columns. The first column is an 18px spacer that
    * lines up with the threaded view's chevron caret so the type chip starts
-   * at the same x-coordinate in both layouts. Widths come from the same CSS
-   * custom properties so the column caps stay in lockstep. */
+   * at the same x-coordinate in both layouts. The tracks come from
+   * itemTableColumns. */
   .activity-table {
     display: grid;
-    grid-template-columns:
-      18px
-      fit-content(140px)
-      fit-content(var(--threaded-col-repo-max, 220px))
-      fit-content(var(--threaded-col-author-max, 140px))
-      minmax(0, 1fr)
-      auto
-      24px;
     column-gap: 6px;
   }
 
   .cell--caret-spacer {
     width: 18px;
-  }
-
-  .activity-column-headers {
-    display: grid;
-    grid-template-columns: subgrid;
-    grid-column: 1 / -1;
-    align-items: center;
-    padding: 6px 0 4px;
-    font-size: var(--font-size-2xs);
-    font-weight: 500;
-    text-transform: var(--label-transform, uppercase);
-    letter-spacing: var(--letter-spacing-label, 0.5px);
-    color: var(--text-muted);
-    border-bottom: 1px solid var(--border-default);
-    position: sticky;
-    top: 0;
-    background: var(--bg-primary);
-    z-index: 1;
   }
 
   .activity-row {
@@ -1362,66 +1089,6 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    overflow: visible;
-  }
-
-  .cell--repo {
-    display: inline-flex;
-    align-items: center;
-    min-width: 0;
-    font-size: var(--font-size-sm);
-  }
-
-  .cell--repo :global(.repo-chip) {
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .cell--repo :global(.repo-chip .repo-chip__label) {
-    display: block;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
-
-  .cell--author {
-    font-size: var(--font-size-xs);
-    color: var(--text-secondary);
-  }
-
-  .cell--title {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .item-ref {
-    font-size: var(--font-size-sm);
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .item-title {
-    font-size: var(--font-size-sm);
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-
-  .cell--time {
-    font-size: var(--font-size-xs);
-    color: var(--text-muted);
-    text-align: right;
-  }
-
-  .cell--link {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
     overflow: visible;
   }
 

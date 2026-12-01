@@ -11,9 +11,17 @@ import (
 	"strings"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"go.kenn.io/forge/platform"
 )
+
+func pullAuthorAccountType(value string) *string {
+	account := accountType(value)
+	if account == platform.AccountTypeUnknown {
+		return nil
+	}
+	return new(string(account))
+}
 
 func NormalizePullRequest(repo platform.RepoRef, ghPR *gh.PullRequest) (platform.MergeRequest, error) {
 	if ghPR == nil {
@@ -27,6 +35,7 @@ func NormalizePullRequest(repo platform.RepoRef, ghPR *gh.PullRequest) (platform
 		URL:                ghPR.GetHTMLURL(),
 		Title:              ghPR.GetTitle(),
 		Author:             loginOrEmpty(ghPR.GetUser()),
+		AuthorAccountType:  pullAuthorAccountType(ghPR.GetUser().GetType()),
 		AuthorAssociation:  ghPR.AuthorAssociation, //nolint:staticcheck // Removed from Events payloads only; this data comes from REST detail or GraphQL.
 		AuthorDisplayName:  nameOrEmpty(ghPR.GetUser()),
 		State:              ghPR.GetState(),
@@ -41,6 +50,7 @@ func NormalizePullRequest(repo platform.RepoRef, ghPR *gh.PullRequest) (platform
 		MergeCommitSHA:     ghPR.GetMergeCommitSHA(),
 		CommentCount:       ghPR.GetComments(),
 		MergeableState:     ghPR.GetMergeableState(),
+		AutoMergeEnabled:   ghPR.AutoMerge != nil,
 	}
 	if ghPR.GetMerged() {
 		mr.State = "merged"
@@ -169,6 +179,7 @@ func NormalizeReviewEvent(
 		Summary:            r.GetState(),
 		DirectURL:          r.GetHTMLURL(),
 	}
+	event.MetadataJSON = WithActorAccountType(event.MetadataJSON, r.GetUser().GetType())
 	if r.SubmittedAt != nil {
 		event.CreatedAt = r.SubmittedAt.Time
 	}
@@ -192,6 +203,7 @@ func NormalizeReviewCommentEvent(
 		Body:               c.GetBody(),
 		DirectURL:          c.GetHTMLURL(),
 	}
+	event.MetadataJSON = WithActorAccountType(event.MetadataJSON, c.GetUser().GetType())
 	if c.CreatedAt != nil {
 		event.CreatedAt = c.CreatedAt.Time
 	}
@@ -231,10 +243,15 @@ func NormalizeCommitEvent(
 		committerSignature = commit.GetCommitter()
 	}
 	author := commitIdentity(c.GetAuthor(), authorSignature)
-	committer := commitIdentity(c.GetCommitter(), committerSignature)
-	actor := committer
-	if actor == "" {
+	actor := commitIdentity(c.GetCommitter(), committerSignature)
+	actorType := ""
+	if loginOrEmpty(c.GetCommitter()) != "" {
+		actorType = c.GetCommitter().GetType()
+	} else if actor == "" {
 		actor = author
+		if loginOrEmpty(c.GetAuthor()) != "" {
+			actorType = c.GetAuthor().GetType()
+		}
 	}
 
 	event := platform.MergeRequestEvent{
@@ -245,10 +262,11 @@ func NormalizeCommitEvent(
 		Author:             actor,
 		Summary:            sha,
 	}
-	if author != "" && author != actor {
+	if author != "" {
 		metadata, _ := json.Marshal(commitEventMetadata{CommitAuthor: author})
 		event.MetadataJSON = string(metadata)
 	}
+	event.MetadataJSON = WithActorAccountType(event.MetadataJSON, actorType)
 	if commit != nil {
 		event.Body = commit.GetMessage()
 		if committerSignature != nil && committerSignature.Date != nil {
@@ -311,6 +329,7 @@ func NormalizeTimelineEvent(
 			Ref:       event.Ref,
 			CreatedAt: event.CreatedAt,
 		})
+		normalized.MetadataJSON = WithActorAccountType(normalized.MetadataJSON, event.ActorAccountType)
 		if event.NodeID != "" {
 			normalized.DedupeKey = timelineDedupeKey(event)
 		}
@@ -320,6 +339,7 @@ func NormalizeTimelineEvent(
 			SourceType:        event.SourceType,
 			SourceOwner:       event.SourceOwner,
 			SourceRepo:        event.SourceRepo,
+			SourceRepoID:      event.SourceRepoID,
 			SourceNumber:      event.SourceNumber,
 			SourceTitle:       event.SourceTitle,
 			SourceURL:         event.SourceURL,
@@ -376,17 +396,18 @@ func NormalizeTimelineEvent(
 			EventType:          event.EventType,
 			Author:             event.Actor,
 			Summary:            assignmentSummary(event.EventType, event.Actor, event.Assignee),
-			MetadataJSON:       string(metadata),
+			MetadataJSON:       WithActorAccountType(string(metadata), event.ActorAccountType),
 			CreatedAt:          event.CreatedAt,
 			DedupeKey:          timelineDedupeKey(event),
 		}
-	case "merged", "closed", "reopened":
+	case "added_to_merge_queue", "merged", "closed", "reopened":
 		return &platform.MergeRequestEvent{
 			Repo:               repo,
 			MergeRequestNumber: mrNumber,
 			EventType:          event.EventType,
 			Author:             event.Actor,
 			Summary:            lifecycleSummary(event.EventType),
+			MetadataJSON:       WithActorAccountType("", event.ActorAccountType),
 			CreatedAt:          event.CreatedAt,
 			DedupeKey:          timelineDedupeKey(event),
 		}
@@ -397,6 +418,8 @@ func NormalizeTimelineEvent(
 
 func lifecycleSummary(eventType string) string {
 	switch eventType {
+	case "added_to_merge_queue":
+		return "added this to the merge queue"
 	case "merged":
 		return "merged this"
 	case "closed":
@@ -433,6 +456,7 @@ func NormalizeIssueTimelineEvent(
 			SourceType:        event.SourceType,
 			SourceOwner:       event.SourceOwner,
 			SourceRepo:        event.SourceRepo,
+			SourceRepoID:      event.SourceRepoID,
 			SourceNumber:      event.SourceNumber,
 			SourceTitle:       event.SourceTitle,
 			SourceURL:         event.SourceURL,
@@ -527,6 +551,7 @@ type crossReferenceMetadata struct {
 	SourceType        string `json:"source_type"`
 	SourceOwner       string `json:"source_owner"`
 	SourceRepo        string `json:"source_repo"`
+	SourceRepoID      int64  `json:"source_repo_id,omitempty"`
 	SourceNumber      int    `json:"source_number"`
 	SourceTitle       string `json:"source_title"`
 	SourceURL         string `json:"source_url"`
@@ -574,6 +599,7 @@ func assignmentSummary(eventType, actor, assignee string) string {
 type ciCheckCandidate struct {
 	check platform.CICheck
 	key   string
+	suite int64
 	at    time.Time
 	id    int64
 	order int
@@ -601,6 +627,7 @@ func normalizeCIChecks(
 				),
 			},
 			key:   checkRunDedupeKey(r),
+			suite: r.GetCheckSuite().GetID(),
 			at:    checkRunRecency(r),
 			id:    r.GetID(),
 			order: len(candidates),
@@ -696,6 +723,7 @@ func normalizeIssueCommentBase(repo platform.RepoRef, c *gh.IssueComment) platfo
 		Body:               c.GetBody(),
 		DirectURL:          c.GetHTMLURL(),
 	}
+	event.MetadataJSON = WithActorAccountType(event.MetadataJSON, c.GetUser().GetType())
 	if c.CreatedAt != nil {
 		event.CreatedAt = c.CreatedAt.Time
 	}
@@ -765,10 +793,16 @@ func deriveCIStatusFromChecks(checks []platform.CICheck) string {
 	return "success"
 }
 
-// ciCheckCandidateIsNewer prefers the higher provider ID because GitHub assigns
-// check run and commit status IDs in creation order. Timestamps order
+// ciCheckCandidateIsNewer prefers the run from the newer check suite, then the
+// higher provider ID, because GitHub assigns check suite, check run, and commit
+// status IDs in creation order. A rerun of an older workflow run gets a newer
+// check run ID than a newer workflow run's cancelled run, yet GitHub still
+// counts the cancelled run, so the suite decides first. Timestamps order
 // candidates only when an ID is missing, as for GraphQL status contexts.
 func ciCheckCandidateIsNewer(existing, candidate ciCheckCandidate) bool {
+	if existing.suite != 0 && candidate.suite != 0 && existing.suite != candidate.suite {
+		return candidate.suite > existing.suite
+	}
 	if existing.id != 0 && candidate.id != 0 && existing.id != candidate.id {
 		return candidate.id > existing.id
 	}

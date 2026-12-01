@@ -12,7 +12,6 @@ import (
 	"github.com/cenkalti/backoff/v7"
 
 	"go.kenn.io/forge/internal/activityrelay"
-	"go.kenn.io/forge/internal/archive"
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/platform"
 	platformgithub "go.kenn.io/forge/platform/github"
@@ -92,9 +91,18 @@ func (s *Syncer) RunRelay(ctx context.Context, options RelayOptions) {
 	defer workers.Wait()
 	s.updateRelayStatus(func(status *RelayStatus) { status.Connected = false })
 	var sequence int64
+	// An outage logs one warning and, once a subscription is accepted again,
+	// one reconnect notice. Only a stream that stays up ends the outage, so a
+	// relay that accepts and drops at once cannot fill the log.
+	warned, announced := false, false
 	for ctx.Err() == nil {
 		stream, err := activityrelay.Open(ctx, options.Client, options.URL)
-		if err == nil {
+		accepted := err == nil
+		if accepted {
+			if warned && !announced {
+				slog.Info("relay subscription reconnected")
+				announced = true
+			}
 			opened := time.Now()
 			s.updateRelayStatus(func(status *RelayStatus) { status.Connected = true })
 			err = stream.Read(func(hint activityrelay.Hint) {
@@ -110,6 +118,7 @@ func (s *Syncer) RunRelay(ctx context.Context, options RelayOptions) {
 			// that accepts and immediately drops cannot cause a reconnect storm.
 			if time.Since(opened) >= relayStableAfter {
 				policy.Reset()
+				warned, announced = false, false
 			}
 		}
 		incompatible := errors.Is(err, activityrelay.ErrIncompatible)
@@ -124,6 +133,17 @@ func (s *Syncer) RunRelay(ctx context.Context, options RelayOptions) {
 		}
 		if ctx.Err() != nil {
 			return
+		}
+		if !warned {
+			warned = true
+			switch {
+			case incompatible:
+				// The incompatibility warning covers this outage.
+			case accepted:
+				slog.Warn("relay subscription dropped; reconnecting, normal syncing continues", "err", err)
+			default:
+				slog.Warn("cannot reach relay; retrying, normal syncing continues", "err", err)
+			}
 		}
 		delay := policy.NextBackOff()
 		if delay == backoff.Stop {
@@ -255,24 +275,23 @@ func (s *Syncer) refreshRelayHint(ctx context.Context, hint activityrelay.Hint) 
 		if mr == nil || mr.State != db.MergeRequestStateOpen || mr.PlatformHeadSHA == "" {
 			return nil
 		}
-		if budget := s.budgets[bucket]; budget != nil && !budget.CanSpend(2*wireAttemptsPerRequest) {
+		if budget := s.hosts().budgets[bucket]; budget != nil && !budget.CanSpend(ciRefreshCalls*wireAttemptsPerRequest) {
 			return nil
 		}
-		defer s.beginProviderWork(ctx, bucket, archive.PriorityActiveDetail)()
 		warnings, err := s.RefreshMRCIStatusForRepository(ctx, repo, repoID, hint.Number, mr.PlatformHeadSHA)
 		if err != nil || len(warnings) != 0 {
 			return errors.Join(err, errors.New("relay CI refresh incomplete"))
 		}
 	}
-	cost := PRDetailWorstCase * wireAttemptsPerRequest
+	cost := detailWorstCaseAttemptCost(platform.KindGitHub, QueueItemPR)
 	if target == activityrelay.Issue {
-		cost = IssueDetailWorstCase * wireAttemptsPerRequest
+		cost = detailWorstCaseAttemptCost(platform.KindGitHub, QueueItemIssue)
 	}
 	switch target {
 	case activityrelay.WorkflowRuns:
 		// Notify open Actions views; only a visible view reads workflow runs.
 	case activityrelay.PullRequest, activityrelay.Issue:
-		if budget := s.budgets[bucket]; budget != nil && !budget.CanSpend(cost) {
+		if budget := s.hosts().budgets[bucket]; budget != nil && !budget.CanSpend(cost) {
 			return nil
 		}
 		feature := platform.RepositoryFeatureMergeRequests
@@ -285,7 +304,7 @@ func (s *Syncer) refreshRelayHint(ctx context.Context, hint activityrelay.Hint) 
 		}
 		providerAttempted := false
 		if target == activityrelay.PullRequest {
-			err = s.syncMRForRepoResolved(ctx, repo, hint.Number, false, &providerAttempted, nil, nil, nil, &repoID)
+			err = s.syncMRForRepoResolved(ctx, repo, hint.Number, mrDetailFull, &providerAttempted, nil, nil, nil, &repoID, nil)
 			if _, onlyDiffFailed := err.(*DiffSyncError); onlyDiffFailed { //nolint:errorlint // joined hard failures must surface
 				err = nil
 			}
@@ -302,12 +321,12 @@ func (s *Syncer) refreshRelayHint(ctx context.Context, hint activityrelay.Hint) 
 			return nil
 		}
 	case activityrelay.Repository:
-		if budget := s.budgets[bucket]; budget != nil && !budget.CanSpend(cost) {
+		if budget := s.hosts().budgets[bucket]; budget != nil && !budget.CanSpend(cost) {
 			return nil
 		}
 		err = s.syncRepo(ctx, repo)
 	case activityrelay.RepositoryRefs:
-		if budget := s.budgets[bucket]; budget != nil && !budget.CanSpend(cost) {
+		if budget := s.hosts().budgets[bucket]; budget != nil && !budget.CanSpend(cost) {
 			return nil
 		}
 		err = s.refreshRelayRefs(ctx, repo)
@@ -322,11 +341,6 @@ func (s *Syncer) refreshRelayHint(ctx context.Context, hint activityrelay.Hint) 
 }
 
 func (s *Syncer) refreshRelayRefs(ctx context.Context, repo RepoRef) error {
-	bucket, err := s.bucketKeyForRepo(repo, false)
-	if err != nil {
-		return err
-	}
-	defer s.beginProviderWork(ctx, bucket, archive.PriorityNormalIndex)()
 	repo, repoID, err := s.reconcileRepoForDirectSync(ctx, repo)
 	if err != nil {
 		return err

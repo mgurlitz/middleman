@@ -1,8 +1,36 @@
 import type { Snippet } from "svelte";
 import type { Attachment } from "svelte/attachments";
 import { canonicalProvider, resolvedPlatformHost } from "./api/provider-routes.js";
+import type { LaunchTarget } from "./api/types.js";
 
-export type WorkspaceRefLite = { id: string; status: string };
+/**
+ * A workspace linked to an item. hostKey names the fleet member or devbox that
+ * runs it, and hostLabel its display name; both are unset for this Forge's own
+ * workspaces.
+ */
+export type WorkspaceRefLite = {
+  id: string;
+  status: string;
+  hostKey?: string | undefined;
+  hostLabel?: string | undefined;
+};
+
+/**
+ * A readable name for the machine a host key names, for when the fleet
+ * snapshot has not named it yet.
+ */
+export function hostKeyLabel(hostKey: string): string {
+  if (hostKey.startsWith("devbox:")) return `${hostKey.slice("devbox:".length)} (devbox)`;
+  // A fleet member's key is an internal node ID, not a name.
+  return "another machine";
+}
+
+/** The Workspaces-tab route for a linked workspace. */
+export function workspaceRoute(ref: Pick<WorkspaceRefLite, "id" | "hostKey">): string {
+  return ref.hostKey
+    ? `/terminal/fleet/${encodeURIComponent(ref.hostKey)}/${encodeURIComponent(ref.id)}`
+    : `/terminal/${ref.id}`;
+}
 
 export type WorkspaceItemIdentity = {
   provider: string;
@@ -32,7 +60,7 @@ export function canonicalItemType(itemType: string): string {
   return ITEM_TYPE_ALIASES[itemType] ?? itemType;
 }
 
-export type InlineWorkspaceSurface = "activity" | "prs" | "issues";
+export type InlineWorkspaceSurface = "activity" | "prs" | "issues" | "worklists";
 
 export type InlineDockMode = "split" | "collapsed" | "expanded";
 
@@ -94,9 +122,20 @@ export interface InlineWorkspaceController {
    * every focused pane; the host keeps only the ones that name a workspace.
    */
   notePaneFocused(tabKey: string): void;
+  /** Show the workspace pane, so a session started from the detail header is on screen. */
+  revealWorkspace(): void;
+  /** Show the workspace pane and launch a session of `targetKey` in it. */
+  launchSession(targetKey: string): void;
+  /** True while a session launch is starting; the workspace view drops a second one. */
+  sessionLaunching(): boolean;
+  /**
+   * The agents the hosted workspace's machine offers, or null until this surface's
+   * view has loaded them. A workspace on another machine launches its own agents.
+   */
+  launchTargets(): LaunchTarget[] | null;
   /** Expand the dock and move focus into the terminal host. */
   focusTerminal(): void;
-  /** Navigate to /terminal/{id} (the secondary "Open in Workspaces" action). */
+  /** Navigate to the workspace's terminal route (the secondary "Open in Workspaces" action). */
   openInWorkspaces(ref: WorkspaceRefLite): void;
   /** Fires when a claimed identity's workspace was deleted out from under this surface. */
   onIdentityInvalidated(cb: (identity: WorkspaceItemIdentity) => void): () => void;

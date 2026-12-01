@@ -1,11 +1,14 @@
 <script lang="ts">
+  import RepoPrivateIcon from "./shared/RepoPrivateIcon.svelte";
   import { EmptyState } from "@kenn-io/kit-ui";
   import { ScrollBox } from "@kenn-io/kit-ui";
   import { onDestroy, untrack } from "svelte";
+  import type { Snippet } from "svelte";
   import type { ActivityItem, ActivitySubject, WorkspaceActivitySubject } from "../api/types.js";
   import { getStores } from "../context.js";
   import {
     collapseActivityRuns,
+    activityAuthor,
     isCollapsedActivityRow,
     activityItemKey,
     activityRepoKey,
@@ -23,24 +26,25 @@
   import { latestActivityAt } from "../utils/effective-activity.js";
   import {
     createRepoLabelFormatter,
+    repoColorKey,
     type RepoLabelIdentity,
   } from "../utils/repo-label.js";
-  import { Chip } from "@kenn-io/kit-ui";
   import ItemKindChip from "./shared/ItemKindChip.svelte";
-  import ItemStateChip from "./shared/ItemStateChip.svelte";
-  import WorkspaceIndicator from "./shared/WorkspaceIndicator.svelte";
-  import AgentStatusIndicator from "./shared/AgentStatusIndicator.svelte";
+  import ItemTableCells from "./shared/ItemTableCells.svelte";
+  import ItemTableHeaders, { itemTableColumns } from "./shared/ItemTableHeaders.svelte";
   import { createProgressiveMountController } from "../utils/progressive-mount.js";
 
   const { grouping, activity } = getStores();
-  import { hashColor } from "@kenn-io/kit-ui";
-  import ArrowUpRightIcon from "@lucide/svelte/icons/arrow-up-right";
   import CheckIcon from "@lucide/svelte/icons/check";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ChevronRightIcon from "@lucide/svelte/icons/chevron-right";
   import { repositoryKeyFromWire, type RepositoryKey } from "../api/repository-key.js";
 
   interface Props {
+    viewport?: HTMLDivElement | undefined;
+    mountedCount?: number;
+    totalEntryCount?: number;
+    children?: Snippet;
     items: ActivityItem[];
     itemActivity?: ActivitySubject[];
     workspaceActivity?: WorkspaceActivitySubject[];
@@ -71,6 +75,10 @@
   };
 
   let {
+    viewport = $bindable(),
+    mountedCount = $bindable(0),
+    totalEntryCount = $bindable(0),
+    children,
     items,
     itemActivity = [],
     workspaceActivity = [],
@@ -116,6 +124,7 @@
     row: ActivityRow;
     provider: string;
     repositoryKey?: RepositoryKey | undefined;
+    repoPrivate: boolean | undefined;
     repoOwner: string;
     repoName: string;
     repoPath: string;
@@ -378,11 +387,12 @@
 
   const progressiveMountBatchSize = 25;
   const mountController = createProgressiveMountController({ batchSize: progressiveMountBatchSize });
-  let mountedEntryCount = $state(0);
   let lastMountProjectionKey = "";
-  const totalEntryCount = $derived(grouped.reduce((count, group) => count + group.items.length, 0));
+  $effect(() => {
+    totalEntryCount = grouped.reduce((count, group) => count + group.items.length, 0);
+  });
   const visibleGrouped = $derived.by(() => {
-    let remaining = mountedEntryCount;
+    let remaining = mountedCount;
     const visible: RepoGroup[] = [];
     for (const group of grouped) {
       if (remaining <= 0) break;
@@ -402,12 +412,12 @@
     untrack(() => {
       lastMountProjectionKey = projectionKey;
       mountController.cancel();
-      mountedEntryCount = Math.min(
-        Math.max(mountedEntryCount, progressiveMountBatchSize),
+      mountedCount = Math.min(
+        Math.max(mountedCount, progressiveMountBatchSize),
         totalEntryCount,
       );
-      mountController.start(mountedEntryCount, totalEntryCount, (count) => {
-        mountedEntryCount = count;
+      mountController.start(mountedCount, totalEntryCount, (count) => {
+        mountedCount = count;
       });
     });
   });
@@ -424,6 +434,7 @@
       row,
       provider: item.repo.provider,
       repositoryKey: repositoryKeyFromWire(item.repo),
+      repoPrivate: item.repo.private,
       repoOwner: item.repo.owner,
       repoName: item.repo.name,
       repoPath: item.repo.repo_path,
@@ -666,15 +677,9 @@
         || selected.platformHost === item.platform_host);
   }
 
-  function eventAuthor(event: ActivityItem): string {
-    return event.author_name || event.author;
-  }
-
-  // The item row attributes the thread to the PR/issue author (carried on
-  // every row as item_author), not the latest actor. Falls back to the
-  // event actor only when item_author is absent (older cached rows).
+  // Attribute the thread to its PR/issue author once that identity is known.
   function itemAuthor(event: ActivityItem): string {
-    return event.item_author || eventAuthor(event);
+    return event.item_author ?? "";
   }
 
   function activityRepoIdentity(item: ActivityItem): RepoLabelIdentity {
@@ -710,6 +715,10 @@
     };
   }
 
+  function entryRepoPrivate(entry: ThreadedEntry): boolean | undefined {
+    return entry.kind === "item" ? entry.group.repo.private : entry.repoPrivate;
+  }
+
   function entryRepoIdentity(entry: ThreadedEntry): RepoLabelIdentity {
     return {
       provider: entry.kind === "item" ? entry.group.provider : entry.provider,
@@ -732,7 +741,7 @@
   function branchRowAuthor(row: ActivityRow): string {
     return isCollapsedActivityRow(row)
       ? row.author
-      : eventAuthor(row);
+      : activityAuthor(row);
   }
 
   function eventSummary(event: ActivityItem): string {
@@ -781,36 +790,31 @@
     return item.activity_url || item.item_url;
   }
 
-  function handleLinkClick(e: Event, url: string): void {
-    e.stopPropagation();
-    if (url) window.open(url, "_blank", "noopener");
-  }
 </script>
 
-<ScrollBox label="Threaded activity">
+<ScrollBox label="Threaded activity" bind:viewport>
 <div
   class="threaded-view"
   class:threaded-view--compact={compact}
   class:threaded-view--grouped={grouping.getGroupByRepo()}
+  style:grid-template-columns={itemTableColumns({
+    leading: ["var(--threaded-col-caret)", "fit-content(120px)"],
+    repo: !grouping.getGroupByRepo(),
+  })}
   aria-label="Activity items"
 >
-  <div class="activity-column-headers">
-    <span class="cell cell--caret" aria-hidden="true"></span>
-    <span class="cell cell--type">Type</span>
-    {#if !grouping.getGroupByRepo()}
-      <span class="cell cell--repo">Repo</span>
-    {/if}
-    <span class="cell cell--author">Author</span>
-    <span class="cell cell--title">Item</span>
-    <span class="cell cell--time">When</span>
-    <span class="cell cell--link" aria-hidden="true"></span>
-  </div>
+  <ItemTableHeaders
+    class="activity-column-headers"
+    leading={[{ label: "", class: "cell--caret" }, { label: "Type", class: "cell--type" }]}
+    repo={!grouping.getGroupByRepo()}
+  />
 
   {#each visibleGrouped as repoGroup (repoGroup.key)}
     <div class="repo-section">
       {#if grouping.getGroupByRepo()}
+        {@const firstEntry = repoGroup.items[0]}
         <div class="repo-header">
-          <span class="repo-name">{repoGroup.repo}</span>
+          <span class="repo-name">{repoGroup.repo}<RepoPrivateIcon isPrivate={firstEntry ? entryRepoPrivate(firstEntry) : undefined} /></span>
           <span class="repo-stats">{repoGroup.itemCount} items, {repoGroup.eventCount} events</span>
         </div>
       {/if}
@@ -830,37 +834,20 @@
             <span class="branch-event-type cell cell--type {eventClass(item.activity_type)}">
               {isDefaultBranchCommitActivity(item) ? "Commit" : eventLabel(item.activity_type)}
             </span>
-            {#if !grouping.getGroupByRepo()}
-              <span class="cell cell--repo">
-                <Chip
-                  size="sm"
-                  uppercase={false}
-                  class="repo-chip repo-tag"
-                  style="color: {hashColor(`${entry.repoOwner}/${entry.repoName}`)}; background: color-mix(in srgb, {hashColor(`${entry.repoOwner}/${entry.repoName}`)} 15%, transparent);"
-                >
-                  <span class="repo-chip__label">{repoLabel(entryRepoIdentity(entry))}</span>
-                </Chip>
-              </span>
-            {/if}
-            <span class="cell cell--author">{branchRowAuthor(row)}</span>
-            <span class="cell cell--title">
-              <span class="item-ref">{branchName(item)}</span>
-              <span class="item-title">{branchRowTitle(row)}</span>
-            </span>
-            <span class="cell cell--time">{relativeTime(entry.latestTime)}</span>
-            <span class="cell cell--link">
-              {#if rowLinkUrl(item)}
-                <button
-                  class="link-btn"
-                  type="button"
-                  aria-label="Open activity in provider"
-                  title="Open activity"
-                  onclick={(e) => handleLinkClick(e, rowLinkUrl(item))}
-                >
-                  <ArrowUpRightIcon size="14" strokeWidth="2" aria-hidden="true" />
-                </button>
-              {/if}
-            </span>
+            <ItemTableCells
+              repo={grouping.getGroupByRepo() ? undefined : {
+                label: repoLabel(entryRepoIdentity(entry)),
+                colorKey: repoColorKey(entryRepoIdentity(entry)),
+                isPrivate: entryRepoPrivate(entry),
+              }}
+              author={branchRowAuthor(row)}
+              reference={branchName(item)}
+              title={branchRowTitle(row)}
+              time={relativeTime(entry.latestTime)}
+              linkUrl={rowLinkUrl(item)}
+              linkLabel="Open activity in provider"
+              linkTitle="Open activity"
+            />
           </div>
         {:else}
           {@const itemGroup = entry.group}
@@ -899,49 +886,24 @@
               kind={itemGroup.itemType === "pr" ? "pr" : "issue"}
             />
           </span>
-          {#if !grouping.getGroupByRepo()}
-            <span class="cell cell--repo">
-              <Chip
-                size="sm"
-                uppercase={false}
-                class="repo-chip repo-tag"
-                style="color: {hashColor(`${itemGroup.repoOwner}/${itemGroup.repoName}`)}; background: color-mix(in srgb, {hashColor(`${itemGroup.repoOwner}/${itemGroup.repoName}`)} 15%, transparent);"
-              >
-                <span class="repo-chip__label">{repoLabel(entryRepoIdentity(entry))}</span>
-              </Chip>
-            </span>
-          {/if}
-          <span class="cell cell--author">{itemGroup.itemAuthor}</span>
-          <span class="cell cell--title">
-            {#if itemGroup.itemState === "merged"}
-              <ItemStateChip state="merged" />
-            {:else if itemGroup.itemState === "closed"}
-              <ItemStateChip state="closed" />
-            {/if}
-            <span class="item-ref">#{itemGroup.itemNumber}</span>
-            {#if itemGroup.workspace}
-              <WorkspaceIndicator status={itemGroup.workspace.status} size={12} />
-            {/if}
-            <span class="item-title">{itemGroup.itemTitle}</span>
-            <AgentStatusIndicator state={itemGroup.workspace?.agent_state} />
-          </span>
-          <span
-            class="cell cell--time"
-            title={itemGroup.workspaceActivityAt === itemGroup.latestTime ? "Recent workspace activity" : undefined}
-          >{relativeTime(itemGroup.latestTime)}</span>
-          <span class="cell cell--link">
-            {#if itemGroup.itemUrl}
-              <button
-                class="link-btn"
-                type="button"
-                aria-label="Open item in provider"
-                title="Open item"
-                onclick={(e) => handleLinkClick(e, itemGroup.itemUrl)}
-              >
-                <ArrowUpRightIcon size="14" strokeWidth="2" aria-hidden="true" />
-              </button>
-            {/if}
-          </span>
+          <ItemTableCells
+            repo={grouping.getGroupByRepo() ? undefined : {
+              label: repoLabel(entryRepoIdentity(entry)),
+              colorKey: repoColorKey(entryRepoIdentity(entry)),
+              isPrivate: entryRepoPrivate(entry),
+            }}
+            author={itemGroup.itemAuthor}
+            state={itemGroup.itemState === "merged" || itemGroup.itemState === "closed" ? itemGroup.itemState : undefined}
+            reference={`#${itemGroup.itemNumber}`}
+            workspaceStatus={itemGroup.workspace ? itemGroup.workspace.status : undefined}
+            title={itemGroup.itemTitle}
+            agentState={itemGroup.workspace?.agent_state}
+            time={relativeTime(itemGroup.latestTime)}
+            timeTitle={itemGroup.workspaceActivityAt === itemGroup.latestTime ? "Recent workspace activity" : undefined}
+            linkUrl={itemGroup.itemUrl}
+            linkLabel="Open item in provider"
+            linkTitle="Open item"
+          />
         </div>
 
         {#if itemGroup.events.length > 0 && activity.isThreadItemExpanded(key)}
@@ -960,7 +922,7 @@
                 {#if eventSummary(row)}
                   <span class="event-summary">{eventSummary(row)}</span>
                 {/if}
-                <span class="event-author">{eventAuthor(row)}</span>
+                <span class="event-author">{activityAuthor(row)}</span>
                 <span class="event-time">{relativeTime(row.created_at)}</span>
                 {#if isUnreadNotification(row)}
                   <button
@@ -986,6 +948,7 @@
     <EmptyState title="No activity found" />
   {/if}
 </div>
+{#if mountedCount >= totalEntryCount}{@render children?.()}{/if}
 </ScrollBox>
 
 <style>
@@ -993,24 +956,12 @@
    * rows, and event rows alike — shares the same column widths. Each
    * .repo-section is a subgrid that spans 1 / -1 (see its rule below),
    * so its rows inherit the view's tracks while the section's box
-   * still bounds its sticky repo header. fit-content keeps each
-   * non-fixed column sized to its widest cell content, capped to a
-   * sensible maximum; the cap means hiding the org name automatically
-   * shrinks the repo column because cell content is shorter. */
+   * still bounds its sticky repo header. The tracks come from
+   * itemTableColumns, the grid the pull request table shares. */
   .threaded-view {
     padding: 0 16px;
-    --threaded-col-repo-max: 220px;
-    --threaded-col-author-max: 140px;
     --threaded-col-caret: 18px;
     display: grid;
-    grid-template-columns:
-      var(--threaded-col-caret)
-      fit-content(120px)
-      fit-content(var(--threaded-col-repo-max))
-      fit-content(var(--threaded-col-author-max))
-      minmax(0, 1fr)
-      auto
-      24px;
     column-gap: 6px;
     align-content: start;
   }
@@ -1021,20 +972,10 @@
     grid-column: 1 / -1;
   }
 
-  .threaded-view--grouped {
-    grid-template-columns:
-      var(--threaded-col-caret)
-      fit-content(120px)
-      fit-content(var(--threaded-col-author-max))
-      minmax(0, 1fr)
-      auto
-      24px;
-  }
-
   .threaded-view--compact {
     --threaded-col-caret: 30px;
-    --threaded-col-repo-max: 140px;
-    --threaded-col-author-max: 96px;
+    --item-table-repo-max: 140px;
+    --item-table-author-max: 96px;
   }
 
   /* Sections are subgrids of the view so all sections share one column
@@ -1084,30 +1025,14 @@
     transition: background 0.1s;
   }
 
-  .activity-column-headers {
-    display: grid;
-    grid-template-columns: subgrid;
-    grid-column: 1 / -1;
-    align-items: center;
-    padding: 6px 0 4px;
-    font-size: var(--font-size-2xs);
-    font-weight: 500;
-    text-transform: var(--label-transform, uppercase);
-    letter-spacing: var(--letter-spacing-label, 0.5px);
-    color: var(--text-muted);
-    border-bottom: 1px solid var(--border-default);
-    position: sticky;
-    top: 0;
-    background: var(--bg-primary);
-    z-index: 2;
-  }
-
   .item-row:hover {
     background: var(--bg-surface-hover);
   }
 
   .item-row.selected {
     background: color-mix(in srgb, var(--accent-blue) 10%, transparent);
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
     box-shadow: inset 3px 0 0 var(--accent-blue);
   }
 
@@ -1157,75 +1082,6 @@
     overflow: visible;
   }
 
-  .cell--repo {
-    display: inline-flex;
-    align-items: center;
-    min-width: 0;
-  }
-
-  .cell--author {
-    font-size: var(--font-size-xs);
-    color: var(--text-secondary);
-  }
-
-  .cell--title {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-
-  .item-ref {
-    font-size: var(--font-size-sm);
-    color: var(--text-muted);
-    flex-shrink: 0;
-  }
-
-  .item-title {
-    font-size: var(--font-size-sm);
-    color: var(--text-primary);
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    min-width: 0;
-  }
-
-  .cell--time {
-    font-size: var(--font-size-xs);
-    color: var(--text-muted);
-    text-align: right;
-  }
-
-  .cell--link {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    overflow: visible;
-  }
-
-  .link-btn {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    color: var(--text-muted);
-    background: none;
-    border: 0;
-    padding: 2px;
-    border-radius: var(--radius-sm);
-    cursor: pointer;
-    transition: color 0.1s, background 0.1s;
-  }
-
-  .link-btn:hover {
-    color: var(--accent-blue);
-    background: var(--bg-surface-hover);
-  }
-
-  .link-btn:focus-visible {
-    outline: 2px solid var(--accent-blue);
-    outline-offset: 1px;
-  }
-
   .event-row {
     grid-column: 1 / -1;
     display: flex;
@@ -1234,6 +1090,8 @@
     padding: 3px 0 3px 48px;
     cursor: pointer;
     border-bottom: 1px solid var(--border-muted);
+    border-start-start-radius: 0;
+    border-end-start-radius: 0;
     border-left: 2px solid var(--border-muted);
     margin-left: 24px;
     transition: background 0.1s;
@@ -1311,19 +1169,6 @@
     color: var(--accent-blue);
   }
 
-
-  .cell--repo :global(.repo-chip) {
-    min-width: 0;
-    max-width: 100%;
-  }
-
-  .cell--repo :global(.repo-chip .repo-chip__label) {
-    display: block;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
 
   .threaded-view--compact {
     padding: 0;

@@ -25,7 +25,7 @@ import (
 	"testing/fstest"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -244,11 +244,11 @@ func (p *ApiTestGitLabProvider) ListReleases(
 }
 
 func (p *ApiTestGitLabProvider) ListRepositories(
-	context.Context,
-	string,
-	platform.RepositoryListOptions,
+	ctx context.Context,
+	_ string,
+	_ platform.RepositoryListOptions,
 ) ([]platform.Repository, error) {
-	repo, err := p.GetRepository(context.Background(), p.Ref)
+	repo, err := p.GetRepository(ctx, p.Ref)
 	if err != nil {
 		return nil, err
 	}
@@ -750,7 +750,8 @@ func BlockServerRuntimeHelper() {
 
 func CleanupContext(t *testing.T) (context.Context, context.CancelFunc) {
 	t.Helper()
-	return context.WithTimeout(context.Background(), 15*time.Second)
+	// Callers shut down from t.Cleanup, after t.Context() is canceled.
+	return context.WithTimeout(context.WithoutCancel(t.Context()), 15*time.Second)
 }
 
 func CleanupServerTestTmux(owner *testtmux.Owner) error {
@@ -762,7 +763,7 @@ func CleanupServerTestTmux(owner *testtmux.Owner) error {
 
 func CreateRuntimeTestProject(t *testing.T, database *db.DB, localPath string) *db.Project {
 	t.Helper()
-	project, err := database.CreateProject(context.Background(), db.CreateProjectInput{
+	project, err := database.CreateProject(t.Context(), db.CreateProjectInput{
 		DisplayName: "runtime-project",
 		LocalPath:   localPath,
 	})
@@ -874,7 +875,7 @@ func HttpDo(t *testing.T, ts *httptest.Server, method, path string, body []byte)
 	if body != nil {
 		bodyReader = bytes.NewReader(body)
 	}
-	req, err := http.NewRequestWithContext(context.Background(), method, ts.URL+path, bodyReader)
+	req, err := http.NewRequestWithContext(t.Context(), method, ts.URL+path, bodyReader)
 	require.NoError(t, err)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -1205,6 +1206,16 @@ func (m *MockGH) GetMarkdownImage(
 	return platform.MarkdownImage{}, nil
 }
 
+func (m *MockGH) OpenMarkdownMedia(
+	ctx context.Context,
+	owner, repo, sourceURL, byteRange string,
+) (platform.MarkdownMedia, error) {
+	if m.OpenMarkdownMediaFn != nil {
+		return m.OpenMarkdownMediaFn(ctx, owner, repo, sourceURL, byteRange)
+	}
+	return platform.MarkdownMedia{}, &platform.Error{Code: platform.ErrCodeNotFound, Provider: platform.KindGitHub}
+}
+
 func (m *MockGH) GetPullRequest(ctx context.Context, owner, repo string, number int) (*gh.PullRequest, error) {
 	if m.GetPullRequestFn != nil {
 		return m.GetPullRequestFn(ctx, owner, repo, number)
@@ -1475,6 +1486,14 @@ func (m *MockGH) ListWorkflowRunsForHeadSHA(
 	return nil, nil
 }
 
+func (m *MockGH) ListAllWorkflowRunsForHeadSHA(context.Context, string, string, string) ([]*gh.WorkflowRun, error) {
+	return nil, nil
+}
+
+func (m *MockGH) GetRequiredChecks(context.Context, string, string, string) (platformgithub.RequiredChecks, error) {
+	return platformgithub.RequiredChecks{}, nil
+}
+
 func (m *MockGH) MarkNotificationThreadRead(ctx context.Context, threadID string) error {
 	if m.MarkNotificationReadFn != nil {
 		return m.MarkNotificationReadFn(ctx, threadID)
@@ -1492,9 +1511,16 @@ func (m *MockGH) MarkPullRequestReadyForReview(
 	return &gh.PullRequest{Number: &number, Draft: &draft}, nil
 }
 
+func (m *MockGH) MergePullRequestSync(
+	ctx context.Context, owner, repo string, number int,
+	commitTitle, commitMessage, method, expectedHeadSHA string,
+) (*gh.PullRequestMergeResult, error) {
+	return m.MergePullRequest(ctx, owner, repo, number, commitTitle, commitMessage, method, expectedHeadSHA, false)
+}
+
 func (m *MockGH) MergePullRequest(
 	ctx context.Context, owner, repo string, number int,
-	commitTitle, commitMessage, method, _ string,
+	commitTitle, commitMessage, method, _ string, _ bool,
 ) (*gh.PullRequestMergeResult, error) {
 	if m.MergePullRequestFn != nil {
 		return m.MergePullRequestFn(ctx, owner, repo, number, commitTitle, commitMessage, method)
@@ -1517,6 +1543,7 @@ type MockGH struct {
 	GetUserFn                  func(context.Context, string) (*gh.User, error)
 	AuthenticatedViewerLoginFn func(context.Context) (string, error)
 	AuthenticatedViewerCalls   int
+	UpdatePullRequestBranchFn  func(context.Context, string, string, int, string) error
 	MarkReadyForReviewFn       func(context.Context, string, string, int) (*gh.PullRequest, error)
 	ConvertToDraftFn           func(context.Context, string, string, int) (*gh.PullRequest, error)
 	DismissReviewFn            func(context.Context, string, string, int, int64, string) (*gh.PullRequestReview, error)
@@ -1553,6 +1580,7 @@ type MockGH struct {
 	ListNotificationsFn        func(context.Context, ghclient.NotificationListOptions) ([]ghclient.NotificationThread, bool, error)
 	MarkNotificationReadFn     func(context.Context, string) error
 	GetMarkdownImageFn         func(context.Context, string, string, string) (platform.MarkdownImage, error)
+	OpenMarkdownMediaFn        func(context.Context, string, string, string, string) (platform.MarkdownMedia, error)
 	GetRepositoryByIDFn        func(context.Context, string, int64) (*gh.Repository, error)
 	servedRoutesMu             sync.Mutex
 	servedRoutes               map[int64]mockGHRoute
@@ -1802,7 +1830,7 @@ func SeedIssueOnHost(
 	state, title string,
 ) int64 {
 	t.Helper()
-	ctx := context.Background()
+	ctx := t.Context()
 
 	repoID, err := reposeed.Seed(ctx, database, VerifiedGitHubRepoIdentity(host, owner, name))
 	require.NoError(t, err)
@@ -1858,7 +1886,6 @@ func SeedPR(t *testing.T, database *db.DB, owner, name string, number int, opts 
 	if len(pr.Labels) > 0 {
 		require.NoError(t, database.ReplaceMergeRequestLabels(ctx, repoID, prID, pr.Labels))
 	}
-	require.NoError(t, database.EnsureKanbanState(ctx, prID))
 
 	return prID
 }
@@ -1899,7 +1926,6 @@ func SeedPRForRepo(
 
 	prID, err := database.UpsertMergeRequest(ctx, pr)
 	require.NoError(t, err)
-	require.NoError(t, database.EnsureKanbanState(ctx, prID))
 
 	return prID
 }
@@ -1987,6 +2013,8 @@ func SeedStackedPR(
 	owner, name string, number int,
 	head, base string, state db.MergeRequestState, ci, review string,
 ) int64 {
+	t.Helper()
+
 	return SeedStackedPRState(t, database, owner, name, number, head, base, state, ci, review, false, "")
 }
 
@@ -1996,6 +2024,8 @@ func SeedStackedPRDraft(
 	head, base string, state db.MergeRequestState, ci, review string,
 	isDraft bool,
 ) int64 {
+	t.Helper()
+
 	return SeedStackedPRState(t, database, owner, name, number, head, base, state, ci, review, isDraft, "")
 }
 
@@ -2036,7 +2066,6 @@ func SeedStackedPRState(
 	}
 	prID, err := database.UpsertMergeRequest(ctx, pr)
 	require.NoError(t, err)
-	require.NoError(t, database.EnsureKanbanState(ctx, prID))
 	return prID
 }
 
@@ -2242,4 +2271,27 @@ var V1JSON = json.JoinOptions(
 	json.FormatNilMapAsNull(true),
 	jsontext.AllowDuplicateNames(true),
 	jsontext.AllowInvalidUTF8(true),
+)
+
+func (m *MockGH) UpdatePullRequestBranch(ctx context.Context, owner, repo string, number int, head string) error {
+	if m.UpdatePullRequestBranchFn != nil {
+		return m.UpdatePullRequestBranchFn(ctx, owner, repo, number, head)
+	}
+	return platform.UnsupportedCapability(platform.KindGitHub, "github.com", "update_branch")
+}
+
+var (
+	_ platform.CIReader                       = (*ApiTestGitLabProvider)(nil)
+	_ platform.DiffReviewDraftMutator         = (*ApiTestGitLabProvider)(nil)
+	_ platform.DiffReviewThreadResolver       = (*ApiTestGitLabProvider)(nil)
+	_ platform.IssueReader                    = (*ApiTestGitLabProvider)(nil)
+	_ platform.MergeRequestReader             = (*ApiTestGitLabProvider)(nil)
+	_ platform.MergeRequestReviewThreadReader = (*ApiTestGitLabProvider)(nil)
+	_ platform.OperationRateLimitReporter     = (*ApiTestGitLabProvider)(nil)
+	_ platform.ReleaseReader                  = (*ApiTestGitLabProvider)(nil)
+	_ platform.RepositoryReader               = (*ApiTestGitLabProvider)(nil)
+	_ platform.ReviewSuggestionApplier        = (*ApiTestGitLabProvider)(nil)
+	_ platform.TagReader                      = (*ApiTestGitLabProvider)(nil)
+	_ platform.IssueMutator                   = (*IssueMutatorGitLabProvider)(nil)
+	_ platform.MergeRequestContentMutator     = (*IssueMutatorGitLabProvider)(nil)
 )

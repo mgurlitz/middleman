@@ -88,7 +88,7 @@ const repositoryCatalogSelect = `
 	       r.bitbucket_repository_uuid,
 	       r.owner, r.name, r.repo_path,
 	       r.owner_key, r.name_key, r.repo_path_key,
-	       r.web_url, r.clone_url, r.default_branch,
+	       r.web_url, r.clone_url, r.default_branch, r.is_private,
 	       r.last_sync_started_at, r.last_sync_completed_at,
 	       r.last_sync_error, r.allow_squash_merge, r.allow_merge_commit,
 	       r.allow_rebase_merge, r.viewer_can_merge,
@@ -278,8 +278,7 @@ func (d *DB) ObserveRepository(
 			if err := tx.QueryRowContext(ctx, `
 				SELECT EXISTS (
 					SELECT 1 FROM forge_repos
-					WHERE platform = 'github' AND platform_host = ?
-					  AND github_node_id <> ''
+					WHERE `+pendingGitHubRepositorySQL+` AND platform_host = ?
 				)`, observed.PlatformHost,
 			).Scan(&pending); err != nil {
 				return fmt.Errorf("check pending github conversion: %w", err)
@@ -421,8 +420,8 @@ func activeRouteOccupantsTx(
 // UpdateRepoProviderObservation persists provider metadata and merge
 // settings for a repository. Snapshots may omit URLs or the default branch
 // (minimal payloads, list responses); stored values survive an omitted field.
-// Merge settings and viewer permission are written only when the provider
-// reported them.
+// Privacy, merge settings, and viewer permission are written only when the
+// provider reported them.
 func (d *DB) UpdateRepoProviderObservation(
 	ctx context.Context,
 	repoID int64,
@@ -438,6 +437,10 @@ func (d *DB) UpdateRepoProviderObservation(
 		metadata.WebURL, metadata.WebURL,
 		metadata.CloneURL, metadata.CloneURL,
 		metadata.DefaultBranch, metadata.DefaultBranch,
+	}
+	if metadata.Private != nil {
+		query += `, is_private = ?`
+		args = append(args, *metadata.Private)
 	}
 	if mergeSettings != nil {
 		query += `, allow_squash_merge = ?, allow_merge_commit = ?, allow_rebase_merge = ?`
@@ -488,6 +491,10 @@ var ErrGitHubRepositoryConversionPending = errors.New(
 	"github repository identity conversion is pending for this host",
 )
 
+// pendingGitHubRepositorySQL matches forge_repos rows still waiting for GitHub
+// identity conversion.
+const pendingGitHubRepositorySQL = "platform = 'github' AND github_node_id <> ''"
+
 // PendingGitHubRepository is a GitHub repository stored before repository
 // identity became the integer ID. Only its node ID and last route are known.
 type PendingGitHubRepository struct {
@@ -506,7 +513,7 @@ func (d *DB) ListPendingGitHubRepositories(
 	rows, err := d.roQueryContext(ctx, `
 		SELECT id, platform_host, owner, name, github_node_id
 		FROM forge_repos
-		WHERE platform = 'github' AND github_node_id <> ''
+		WHERE `+pendingGitHubRepositorySQL+`
 		ORDER BY id`)
 	if err != nil {
 		return nil, fmt.Errorf("list pending github repositories: %w", err)
@@ -612,16 +619,22 @@ var repositoryOwnedColumns = []struct{ table, column string }{
 	{"forge_branch_force_pushes", "repo_id"},
 	{"forge_branch_tips", "repo_id"},
 	{"forge_hidden_repos", "repo_id"},
+	{"forge_issue_events", "repo_id"},
 	{"forge_issue_pr_references", "source_repo_id"},
 	{"forge_issues", "repo_id"},
-	{"forge_item_workflow_state", "repo_id"},
 	{"forge_labels", "repo_id"},
+	{"forge_merge_queue_states", "repo_id"},
 	{"forge_merge_requests", "repo_id"},
+	{"forge_merge_workspace_cleanups", "repo_id"},
+	{"forge_mr_events", "repo_id"},
 	{"forge_notification_items", "repo_id"},
 	{"forge_projects", "repo_id"},
 	{"forge_repo_overviews", "repo_id"},
+	{"forge_repo_security_alerts", "repo_id"},
+	{"forge_repo_security_scans", "repo_id"},
 	{"forge_stacks", "repo_id"},
 	{"forge_starred_items", "repo_id"},
+	{"forge_worklist_items", "repo_id"},
 	{"forge_workspaces", "repo_id"},
 	{"forge_workspace_targets", "repo_id"},
 	{"github_native_stacks", "repo_id"},
@@ -782,6 +795,7 @@ func scanRepositoryCatalogEntry(
 		&r.WebURL,
 		&r.CloneURL,
 		&r.DefaultBranch,
+		&r.Private,
 		&r.LastSyncStartedAt,
 		&r.LastSyncCompletedAt,
 		&r.LastSyncError,

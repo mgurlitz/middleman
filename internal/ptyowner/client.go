@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
@@ -146,8 +148,9 @@ func (c *Client) Ensure(ctx context.Context, session, cwd string) error {
 		return err
 	}
 	if c.InProcess {
+		// Stands in for the detached owner process, so it outlives ctx.
 		go func() {
-			_ = RunOwner(context.Background(), Options{
+			err := RunOwner(context.Background(), Options{
 				Root:         c.Root,
 				Session:      session,
 				Cwd:          cwd,
@@ -155,6 +158,9 @@ func (c *Client) Ensure(ctx context.Context, session, cwd string) error {
 				StripEnvVars: c.currentStripEnvVars(),
 				ExtraEnv:     c.ExtraEnv,
 			})
+			if err != nil {
+				slog.Warn("in-process pty owner exited with an error", "session", session, "err", err)
+			}
 		}()
 		return c.waitReady(ctx, session, nil, nil, nil)
 	}
@@ -164,7 +170,7 @@ func (c *Client) Ensure(ctx context.Context, session, cwd string) error {
 		return err
 	}
 	cmd.Env = c.ownerHelperEnvironment(os.Environ())
-	detachCommand(cmd)
+	procutil.DetachCommand(cmd)
 	stdout := newBoundedOutputBuffer(ownerOutputLimit)
 	stderr := newBoundedOutputBuffer(ownerOutputLimit)
 	cmd.Stdout = &stdout
@@ -245,6 +251,11 @@ func (c *Client) ownerCommand(
 		"-cwd", cwd,
 		"-command-json", commandJSON,
 	)
+	// The helper's own filter would strip configured credentials again; it
+	// keeps these names, whose values reach it in its environment.
+	if len(c.ExtraEnv) > 0 {
+		args = append(args, "-keep-env", strings.Join(slices.Sorted(maps.Keys(c.ExtraEnv)), ","))
+	}
 	return exe, args
 }
 
@@ -307,8 +318,9 @@ func (b *boundedOutputBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.data = append(b.data, p...)
-	if len(b.data) > b.limit {
-		b.data = append([]byte(nil), b.data[len(b.data)-b.limit:]...)
+	if len(b.data) > 2*b.limit {
+		n := copy(b.data, b.data[len(b.data)-b.limit:])
+		b.data = b.data[:n]
 	}
 	return len(p), nil
 }
@@ -319,7 +331,13 @@ func (b *boundedOutputBuffer) String() string {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return string(b.data)
+	return string(b.data[max(0, len(b.data)-b.limit):])
+}
+
+func (b *boundedOutputBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]byte(nil), b.data[max(0, len(b.data)-b.limit):]...)
 }
 
 func (c *Client) HasState(session string) bool {
@@ -352,6 +370,12 @@ func (c *Client) Ping(ctx context.Context, session string) error {
 		return errors.New(resp.Error)
 	}
 	return nil
+}
+
+// Gone reports whether no owner runs for session, as after a reboot or crash.
+func (c *Client) Gone(ctx context.Context, session string) bool {
+	err := c.Ping(ctx, session)
+	return err != nil && isAbsentOwner(err)
 }
 
 func (c *Client) Snapshot(ctx context.Context, session string) (Status, error) {
@@ -543,35 +567,9 @@ func ownerHelperEnvironment(env []string) []string {
 }
 
 func (c *Client) ownerHelperEnvironment(env []string) []string {
-	return mergeEnvironment(
+	return procutil.MergeEnvironment(
 		sessionEnvironment(env, c.currentStripEnvVars()), c.ExtraEnv,
 	)
-}
-
-func mergeEnvironment(env []string, extra map[string]string) []string {
-	if len(extra) == 0 {
-		return env
-	}
-	filtered := env[:0]
-	for _, value := range env {
-		key, _, found := strings.Cut(value, "=")
-		if found {
-			if _, replaced := extra[key]; replaced {
-				continue
-			}
-		}
-		filtered = append(filtered, value)
-	}
-	env = filtered
-	keys := make([]string, 0, len(extra))
-	for key := range extra {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
-		env = append(env, key+"="+extra[key])
-	}
-	return env
 }
 
 func applyRPCDeadline(ctx context.Context, conn net.Conn) func() {

@@ -14,6 +14,17 @@ import (
 	"go.kenn.io/forge/platform"
 )
 
+func gitLabProjectPrivate(visibility gitlab.VisibilityValue) *bool {
+	switch visibility {
+	case gitlab.PrivateVisibility:
+		return new(true)
+	case gitlab.InternalVisibility, gitlab.PublicVisibility:
+		return new(false)
+	default:
+		return nil
+	}
+}
+
 func NormalizeProject(host string, p *gitlab.Project) (platform.Repository, error) {
 	if p == nil {
 		return platform.Repository{}, nil
@@ -48,7 +59,7 @@ func NormalizeProject(host string, p *gitlab.Project) (platform.Repository, erro
 	return platform.Repository{
 		Ref:         ref,
 		Description: p.Description,
-		Private:     p.Visibility == gitlab.PrivateVisibility,
+		Private:     gitLabProjectPrivate(p.Visibility),
 		Archived:    p.Archived,
 		Features: platform.RepositoryFeatures{
 			IssuesEnabled:        gitLabFeatureEnabled(p.IssuesAccessLevel),
@@ -303,43 +314,6 @@ func normalizeIssueState(state string) string {
 	}
 }
 
-func NormalizeMergeRequestNotes(
-	repo platform.RepoRef,
-	mrNumber int,
-	parentURL string,
-	notes []*gitlab.Note,
-) []platform.MergeRequestEvent {
-	events := make([]platform.MergeRequestEvent, 0, len(notes))
-	for _, note := range notes {
-		if note == nil {
-			continue
-		}
-		if note.System {
-			event, ok := normalizeMergeRequestSystemNote(repo, mrNumber, note)
-			if ok {
-				events = append(events, event)
-			}
-			continue
-		}
-		if note.Position != nil {
-			continue
-		}
-		events = append(events, platform.MergeRequestEvent{
-			Repo:               repo,
-			PlatformID:         note.ID,
-			PlatformExternalID: strconv.FormatInt(note.ID, 10),
-			MergeRequestNumber: mrNumber,
-			EventType:          "issue_comment",
-			Author:             note.Author.Username,
-			Body:               note.Body,
-			CreatedAt:          timeValue(note.CreatedAt),
-			DirectURL:          noteDirectURL(parentURL, note.ID),
-			DedupeKey:          noteDedupeKey(repo, "mr", mrNumber, "note", strconv.FormatInt(note.ID, 10)),
-		})
-	}
-	return events
-}
-
 func NormalizeMergeRequestDiscussions(
 	repo platform.RepoRef,
 	mrNumber int,
@@ -402,40 +376,6 @@ func serializeNotePosition(pos *gitlab.NotePosition) string {
 		return ""
 	}
 	return string(data)
-}
-
-func NormalizeIssueNotes(
-	repo platform.RepoRef,
-	issueNumber int,
-	parentURL string,
-	notes []*gitlab.Note,
-) []platform.IssueEvent {
-	events := make([]platform.IssueEvent, 0, len(notes))
-	for _, note := range notes {
-		if note == nil {
-			continue
-		}
-		if note.System {
-			event, ok := normalizeIssueSystemNote(repo, issueNumber, note)
-			if ok {
-				events = append(events, event)
-			}
-			continue
-		}
-		events = append(events, platform.IssueEvent{
-			Repo:               repo,
-			PlatformID:         note.ID,
-			PlatformExternalID: strconv.FormatInt(note.ID, 10),
-			IssueNumber:        issueNumber,
-			EventType:          "issue_comment",
-			Author:             note.Author.Username,
-			Body:               note.Body,
-			CreatedAt:          timeValue(note.CreatedAt),
-			DirectURL:          noteDirectURL(parentURL, note.ID),
-			DedupeKey:          noteDedupeKey(repo, "issue", issueNumber, "note", strconv.FormatInt(note.ID, 10)),
-		})
-	}
-	return events
 }
 
 func NormalizeIssueDiscussions(

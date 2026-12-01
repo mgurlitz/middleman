@@ -22,24 +22,32 @@ linters:
     - errchkjson
     - nilerr
     - nilnesserr
+    - bodyclose
     - noctx
     - durationcheck
     - exhaustive
+    - gocritic
     - makezero
     - reassign
     - copyloopvar
     # Modern and idiomatic Go
     - modernize
     - intrange
+    - usestdlibvars
+    - perfsprint
+    - unconvert
     - wastedassign
     - predeclared
     - errname
     - iface
     - recvcheck
+    - mirror
     - exptostd
     # Tests
     - testifylint
     - usetesting
+    - thelper
+    - tparallel
     - testableexamples
     # Policy
     - forbidigo
@@ -49,6 +57,9 @@ linters:
     - gocheckcompilerdirectives
     # kit analyzers (requires a custom golangci-lint build, see docs)
     - kennlint
+    - kennnolint
+    # A context rewrapped in a loop or closure lengthens on every pass.
+    - fatcontext
   settings:
     errcheck:
       check-type-assertions: false
@@ -62,7 +73,7 @@ linters:
       default-signifies-exhaustive: true
     usetesting:
       os-temp-dir: false
-      context-background: false
+      context-background: true
       context-todo: true
       os-mkdir-temp: false
     gocritic:
@@ -82,7 +93,7 @@ linters:
     nolintlint:
       require-explanation: true
       require-specific: true
-      allow-unused: true
+      allow-unused: false
     importas:
       no-unaliased: true
       alias:
@@ -129,7 +140,13 @@ linters:
           msg: Direct go-github client construction belongs in internal/github or provider startup; use provider capabilities instead.
         - pattern: '^githubv4\.New(Client|EnterpriseClient)$'
           msg: Direct GitHub GraphQL client construction belongs in internal/github or provider startup; use provider capabilities instead.
+        - pattern: '^http\.DefaultTransport$'
+          msg: Wrap outgoing HTTP transports with tracing.HTTPTransport, or tracing.PeerHTTPTransport for Forge peers, so each call gets a client span.
     custom:
+      kennnolint:
+        type: module
+        description: Require a kit analyzer and reason in suppressions.
+        original-url: go.kenn.io/kit/lint/nolintdirective
       kennlint:
         type: module
         description: kit analyzers for test discipline, error identity, and route registration.
@@ -139,9 +156,7 @@ linters:
             include-tests: false
           # Schema CHECK constraints are an intentional SQLite invariant
           # (context/db-migrations.md). Historical migrations are immutable.
-          # sleeptest stays off until the polling-wait conversion in
-          # kenn-io/forge#1103 deletes it from this list.
-          disable: [sqlcheck, sleeptest]
+          disable: [sqlcheck]
     govet:
       disable:
         - shadow
@@ -193,6 +208,11 @@ linters:
           - forbidigo
         path: kenn-forge\.go
         text: Direct go-github client construction belongs in internal/github or provider startup.
+      # Public provider libraries take the caller's transport; tests own theirs.
+      - linters:
+          - forbidigo
+        path: ^(internal/tracing/|platform/)|_test\.go$
+        text: Wrap outgoing HTTP transports with tracing.HTTPTransport
       - linters:
           - forbidigo
         path: internal/server/([a-z]+servertest/)?api_test\.go
@@ -202,7 +222,7 @@ linters:
       # the SPA/health outer mux (tools/nohttpmux/main.go::allowedRegistration).
       - linters:
           - kennlint
-        path: ^(cmd/kenn-forge-github-app/|internal/githubapp/githubapptest/|internal/profiler/profiler\.go$|internal/server/server\.go$)
+        path: ^(internal/cli/githubappcli/|internal/githubapp/githubapptest/|internal/profiler/profiler\.go$|internal/server/server\.go$)
         text: nohttpmux
       - linters:
           - noctx
@@ -218,9 +238,12 @@ issues:
   max-issues-per-linter: 0
   max-same-issues: 0
 formatters:
+  # No goimports: gofumpt already enforces its std-first import grouping, and
+  # missing or unused imports fail type checking. golangci-lint's goimports
+  # rereads the whole module cache index for every file, and with it enabled
+  # unchanged re-runs re-analyzed everything; it was most of a lint run.
   enable:
     - gofmt
-    - goimports
     - gofumpt
   exclusions:
     generated: lax

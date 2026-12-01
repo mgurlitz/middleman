@@ -25,6 +25,7 @@ import (
 	"github.com/gofrs/flock"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/procutil"
+	"go.kenn.io/kit/atomicfile"
 )
 
 const (
@@ -347,7 +348,9 @@ func runWrappedTmux(metadata wrapperMetadata, args []string) int {
 		activePath = filepath.Join(metadata.AdmissionDir, fmt.Sprintf(
 			"starting.%d.%s", os.Getpid(), tokenForStart(start),
 		))
-		if err := os.WriteFile(activePath, []byte(start), 0o600); err != nil {
+		// Cancellation can kill this wrapper during the write. Publish only
+		// complete identities so cleanup can still drain admitted startups.
+		if err := atomicfile.WriteFile(activePath, []byte(start), atomicfile.WithPerm(0o600)); err != nil {
 			_ = lock.Unlock()
 			fmt.Fprintf(os.Stderr, "record private tmux startup: %v\n", err)
 			return 1
@@ -412,23 +415,34 @@ func (o *Owner) Cleanup() error {
 				cleanupErrors = append(cleanupErrors, err)
 			}
 		}
-		processErr := killRunProcesses(o.runDir)
-		runRemoved := false
-		if processErr != nil {
-			cleanupErrors = append(cleanupErrors, processErr)
-		} else if err := os.RemoveAll(o.runDir); err != nil {
-			cleanupErrors = append(cleanupErrors, err)
-		} else {
-			runRemoved = true
-		}
-		if runRemoved {
-			if err := os.RemoveAll(o.admissionDir); err != nil {
-				cleanupErrors = append(cleanupErrors, err)
+		// Retire the run under the root lock before deleting its contents. An
+		// interrupted deletion then leaves only an admission directory to reap,
+		// rather than a published run whose owner marker has already gone.
+		lockErr := withRootLock(o.root, func() error {
+			if err := killRunProcesses(o.runDir); err != nil {
+				return err
 			}
+			if err := retireRun(o.runDir, o.admissionDir); err != nil {
+				return err
+			}
+			return os.RemoveAll(o.admissionDir)
+		})
+		if lockErr != nil {
+			cleanupErrors = append(cleanupErrors, lockErr)
 		}
 		o.cleanupErr = errors.Join(cleanupErrors...)
 	})
 	return o.cleanupErr
+}
+
+func retireRun(runDir, admissionDir string) error {
+	if err := os.Rename(runDir, filepath.Join(admissionDir, "run")); err != nil { //nolint:forbidigo // directory move
+		// A previous cleanup may already have removed the run.
+		if _, statErr := os.Lstat(runDir); !errors.Is(statErr, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func closeAdmission(ctx context.Context, admissionDir string) (err error) {
@@ -703,6 +717,13 @@ func reapStaleWithLookup(
 				continue
 			}
 			runDir := filepath.Join(root, entry.Name())
+			// Owner cleanup can finish after ReadDir captured this entry.
+			if _, err := os.Lstat(runDir); err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					cleanupErrors = append(cleanupErrors, err)
+				}
+				continue
+			}
 			if err := validateRunMarker(runDir, identity); err != nil {
 				cleanupErrors = append(cleanupErrors, err)
 			} else {
@@ -740,7 +761,7 @@ func reapStaleWithLookup(
 			cleanupErrors = append(cleanupErrors, err)
 			continue
 		}
-		if err := os.RemoveAll(runDir); err != nil {
+		if err := retireRun(runDir, filepath.Join(root, admissionPrefix+entry.Name())); err != nil {
 			cleanupErrors = append(cleanupErrors, err)
 			continue
 		}

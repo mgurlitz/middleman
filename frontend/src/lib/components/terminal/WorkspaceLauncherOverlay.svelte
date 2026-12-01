@@ -1,10 +1,10 @@
 <script lang="ts">
-  import { IconButton } from "@kenn-io/kit-ui";
+  import { IconButton, overlayScrollbars } from "@kenn-io/kit-ui";
   import XIcon from "@lucide/svelte/icons/x";
   import { untrack } from "svelte";
   import { pushModalFrame } from "../../stores/keyboard/modal-stack.svelte.js";
   import type { LaunchTarget, QuickAction, RuntimeSession } from "../../api/types.js";
-  import WorkspaceLauncher from "./WorkspaceLauncher.svelte";
+  import WorkspaceLauncher, { type AcpResumeList } from "./WorkspaceLauncher.svelte";
 
   // Contained by the terminal frame. The rest of Forge remains interactive.
   interface Props {
@@ -15,10 +15,14 @@
     launchingKey?: string | null;
     readonly?: boolean;
     quickActions?: QuickAction[];
+    quickActionBusy?: boolean;
     onClose: () => void;
     onLaunch: (targetKey: string) => void;
     onQuickAction?: (action: QuickAction) => void;
     onOpenSession: (sessionKey: string) => void;
+    acpResume?: AcpResumeList | null;
+    onBrowseAcpSessions?: ((targetKey: string | null) => void) | undefined;
+    onResumeAcp?: ((targetKey: string, sessionId: string) => void) | undefined;
   }
 
   const {
@@ -29,10 +33,14 @@
     launchingKey = null,
     readonly = false,
     quickActions = [],
+    quickActionBusy = false,
     onClose,
     onLaunch,
     onQuickAction,
     onOpenSession,
+    acpResume = null,
+    onBrowseAcpSessions,
+    onResumeAcp,
   }: Props = $props();
 
   let panel = $state<HTMLElement>();
@@ -78,7 +86,7 @@
           <XIcon size={16} aria-hidden="true" />
         </IconButton>
       </header>
-      <div class="launcher-body">
+      <div class="launcher-body" {@attach overlayScrollbars({ axis: "y", host: panel })}>
         <WorkspaceLauncher
           {launchTargets}
           {sessions}
@@ -86,9 +94,13 @@
           {launchingKey}
           {readonly}
           {quickActions}
+          {quickActionBusy}
           onLaunch={onLaunch}
           {onQuickAction}
           onOpenSession={onOpenSession}
+          {acpResume}
+          {onBrowseAcpSessions}
+          {onResumeAcp}
         />
       </div>
     </div>

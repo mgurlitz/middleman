@@ -1,7 +1,7 @@
 <script lang="ts">
   import { getStores } from "../../context.js";
   import KbdBadge from "./KbdBadge.svelte";
-  import { TextInput } from "@kenn-io/kit-ui";
+  import { overlayScrollbars, TextInput } from "@kenn-io/kit-ui";
   import Modal from "../shared/Modal.svelte";
   import {
     closeCheatsheet,
@@ -34,6 +34,7 @@
           const ctx = buildContext(stores);
           if (ctx.page === "pulls") return "view-pulls";
           if (ctx.page === "issues") return "view-issues";
+          if (ctx.page === "worklists") return "view-worklists";
           return null;
         })()
       : null,
@@ -129,7 +130,7 @@
         autofocus
         oninput={(value) => (filter = value)}
       />
-      <div class="cheatsheet-body">
+      <div class="cheatsheet-body" {@attach overlayScrollbars({ axis: "y" })}>
         {#if onThisViewActions.length > 0}
         <section class="cheatsheet-section">
           <div class="cheatsheet-section-header">On this view</div>

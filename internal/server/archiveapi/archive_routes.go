@@ -76,6 +76,7 @@ type archiveStatusResponse struct {
 	Counts                 archiveProgressCountsResponse `json:"counts"`
 	Coverage               archiveCoverageResponse       `json:"coverage"`
 	BudgetWaitUntil        *time.Time                    `json:"budget_wait_until,omitempty"`
+	LastProgressAt         *time.Time                    `json:"last_progress_at,omitempty" doc:"Last committed inventory page or completed item lookup, including terminal lookups"`
 	InitialStartedAt       *time.Time                    `json:"initial_started_at,omitempty"`
 	InitialCompletedAt     *time.Time                    `json:"initial_completed_at,omitempty"`
 	MaintenanceWatermark   *time.Time                    `json:"maintenance_watermark,omitempty"`
@@ -199,7 +200,9 @@ func (s *Handlers) RegisterArchiveAPI(api huma.API) {
 // hydration headroom. Limit, remaining, reserve, and reset all describe the
 // binding pool — the resource with the least headroom, the constraint that
 // currently limits admission — so the numbers are mutually consistent.
-// Available is that pool's remaining above its own limit/5 reserve. Known is
+// Reserve is that pool's archive floor right now: it starts the quota window
+// at the pool's limit and falls to limit/5 at reset. Available is the pool's
+// remaining above that floor. Known is
 // false when the combined window is unavailable (a required pool missing,
 // expired, or never observed) — the state archive admission defers as
 // "provider quota unknown" — and the pacing numbers are zero.
@@ -438,6 +441,7 @@ func archiveStatusResponses(statuses []archive.Status) []archiveStatusResponse {
 				InlineComments: status.State.InlineCommentsCoverage,
 			},
 			BudgetWaitUntil:        status.Progress.BudgetWaitUntil,
+			LastProgressAt:         status.State.LastProgressAt,
 			InitialStartedAt:       status.State.InitialStartedAt,
 			InitialCompletedAt:     status.State.InitialCompletedAt,
 			MaintenanceWatermark:   status.State.MaintenanceWatermark,
@@ -542,10 +546,11 @@ func archiveReportCounts(counts report.Counts) archiveReportCountsResponse {
 }
 
 type archiveSnapshotInput struct {
-	IssueScope   string   `query:"issue_scope" enum:"open" doc:"Optional: open includes all cached open issues regardless of age, plus issues linked to open pull requests. Omit for the creation window."`
-	Repositories []string `query:"repo,explode" doc:"Optional configured repository subset. Repeat repo=provider|platform_host/repo_path to split large exports. Limits: 10,000 items/reviews/references and 32 MiB projected text or response; no items are dropped."`
-	Start        string   `query:"start" required:"true" doc:"Inclusive UTC RFC3339 issue-creation boundary; not applied when issue_scope=open."`
-	End          string   `query:"end" required:"true" doc:"Exclusive UTC RFC3339 issue-creation boundary; not applied when issue_scope=open. Open pull requests have no age limit."`
+	PullRequestScope string   `query:"pull_request_scope" enum:"recently_closed" doc:"Include open pull requests and those closed or merged within 30 days before observed_at, with references in either direction, including references outside the window."`
+	IssueScope       string   `query:"issue_scope" enum:"open" doc:"Optional: open includes all cached open issues regardless of age, plus issues linked to open pull requests. Omit for the creation window."`
+	Repositories     []string `query:"repo,explode" doc:"Optional configured repository subset. Repeat repo=provider|platform_host/repo_path to split large exports. Limits: 10,000 items/reviews/references and 32 MiB projected text or response; no items are dropped."`
+	Start            string   `query:"start" required:"true" doc:"Inclusive UTC RFC3339 issue-creation boundary; not applied when issue_scope=open."`
+	End              string   `query:"end" required:"true" doc:"Exclusive UTC RFC3339 issue-creation boundary; not applied when issue_scope=open. Open pull requests have no age limit."`
 }
 
 type archiveSnapshotOutput = httpapi.BodyOutput[snapshot.ArchiveSnapshot]
@@ -569,7 +574,7 @@ func (s *Handlers) getArchiveSnapshot(ctx context.Context, input *archiveSnapsho
 	if err != nil {
 		return nil, err
 	}
-	result, err := s.Archive.Snapshot(ctx, archive.SnapshotOptions{Start: start, End: end, Repositories: refs, IssueScope: input.IssueScope})
+	result, err := s.Archive.Snapshot(ctx, archive.SnapshotOptions{Start: start, End: end, Repositories: refs, IssueScope: input.IssueScope, PullRequestScope: input.PullRequestScope})
 	if errors.Is(err, archive.ErrSnapshotScope) {
 		return nil, httpapi.Validation("query.repo", err.Error())
 	}

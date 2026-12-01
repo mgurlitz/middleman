@@ -9,7 +9,17 @@
 // coverage (00-workspace-sidebar.spec.ts) only asserts that the empty-state
 // example's buttons are disabled, which proves nothing about launching.
 
-import { existsSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import {
@@ -21,8 +31,13 @@ import {
   type Locator,
   type Page,
 } from "@playwright/test";
-import { startIsolatedWorkspaceE2EServer, type IsolatedE2EServer } from "./support/e2eServer";
+import {
+  startIsolatedWorkspaceE2EServer,
+  startIsolatedWorkspaceE2EServerWithOptions,
+  type IsolatedE2EServer,
+} from "./support/e2eServer";
 import { runPaletteCommand } from "./support/paletteCommands";
+import { trackTerminalReadiness, waitForTerminalInputReady } from "./support/terminalReadiness";
 
 type WorkspaceStatusResponse = {
   id: string;
@@ -72,6 +87,7 @@ async function createIssueWorkspace(api: APIRequestContext, issueNumber: number)
 // attached, and a marker file cannot.
 async function typeMarkerCommand(page: Page, container: Locator, worktreePath: string, marker: string): Promise<void> {
   const markerPath = path.join(worktreePath, marker);
+  await waitForTerminalInputReady(container);
   await container.click({ position: { x: 10, y: 10 } });
   await page.keyboard.type(`touch '${markerPath}'`);
   await page.keyboard.press("Enter");
@@ -84,6 +100,7 @@ test.describe("embedded workspace launcher", () => {
   // The pane layout persists, so an arrangement left by another spec would decide
   // whether the workspace pane is even on screen here.
   test.beforeEach(async ({ page }) => {
+    trackTerminalReadiness(page);
     await page.addInitScript(() => {
       for (const surface of ["prs", "issues", "activity"]) {
         localStorage.removeItem(`kenn-forge-pane-layout-v1:${surface}`);
@@ -99,8 +116,27 @@ test.describe("embedded workspace launcher", () => {
 
     let isolatedServer: IsolatedE2EServer | null = null;
     let api: APIRequestContext | null = null;
+    const root = mkdtempSync(path.join(os.tmpdir(), "forge-launcher-bin-"));
+    const binDir = path.join(root, "bin");
+    mkdirSync(binDir);
+    const claudePath = path.join(binDir, "claude");
+    const originalPath = process.env.PATH;
     try {
-      isolatedServer = await startIsolatedWorkspaceE2EServer();
+      const shadows = (originalPath ?? "")
+        .split(path.delimiter)
+        .filter(Boolean)
+        .map((dir, index) => {
+          if (!existsSync(path.join(dir, "claude"))) return dir;
+          const shadow = path.join(root, `shadow-${index}`);
+          mkdirSync(shadow);
+          for (const entry of readdirSync(dir)) {
+            if (entry !== "claude") symlinkSync(path.resolve(dir, entry), path.join(shadow, entry));
+          }
+          return shadow;
+        });
+      process.env.PATH = [binDir, ...shadows].join(path.delimiter);
+      isolatedServer = await startIsolatedWorkspaceE2EServerWithOptions({ freshProcess: true });
+      process.env.PATH = originalPath;
       api = await playwrightRequest.newContext({ baseURL: isolatedServer.info.base_url });
       const workspace = await createIssueWorkspace(api, 10);
 
@@ -111,6 +147,22 @@ test.describe("embedded workspace launcher", () => {
       // pane has no Home tab to fall back to.
       const launcher = page.getByRole("dialog", { name: "Launch a session" });
       await expect(launcher).toBeVisible();
+      const claude = launcher.getByRole("button", { name: "Claude", exact: true });
+      await expect(claude).toBeDisabled();
+      await expect(claude).toHaveAttribute("title", "claude not found on PATH");
+      await page.evaluate(() => {
+        Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      writeFileSync(claudePath, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      await page.evaluate(() => {
+        Reflect.deleteProperty(document, "visibilityState");
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      await expect(claude).toBeEnabled({ timeout: 3_000 });
+      unlinkSync(claudePath);
+      await expect(claude).toBeDisabled({ timeout: 10_000 });
+      await expect(claude).toHaveAttribute("title", "claude not found on PATH");
       const bounds = await launcher.evaluate((panel) => {
         const stage = panel.closest(".workspace-stage")!;
         const parent = stage.getBoundingClientRect();
@@ -174,13 +226,16 @@ test.describe("embedded workspace launcher", () => {
           return body.target_keys;
         })
         .toEqual(["plain_shell", "plain_shell", "plain_shell"]);
+      await expect(page.getByRole("tab", { name: "Shell 3", exact: true })).toHaveAttribute("aria-selected", "true");
       const activeContainer = page.locator(
         ".detail-pane-workspace-slot .tabbed-panel-tab-panel.active .terminal-container",
       );
       await typeMarkerCommand(page, activeContainer, workspace.worktree_path, "launcher-marker-after-header-launch");
     } finally {
+      process.env.PATH = originalPath;
       await api?.dispose();
       await isolatedServer?.stop();
+      rmSync(root, { recursive: true, force: true });
     }
   });
 
@@ -207,20 +262,16 @@ test.describe("embedded workspace launcher", () => {
         const workspace = await createIssueWorkspace(api, 10);
 
         await page.goto(`${isolatedServer.info.base_url}/terminal/${workspace.id}`);
-        // xterm can take focus before its socket attaches; typing then drops input.
-        const terminalReady = page
-          .waitForEvent("websocket", (socket) => new URL(socket.url()).pathname.endsWith("/terminal"))
-          .then((socket) =>
-            socket.waitForEvent(
-              "framereceived",
-              ({ payload }) => typeof payload === "string" && JSON.parse(payload).type === "replay_ready",
-            ),
-          );
         await page.getByRole("region", { name: "Session launcher" }).getByRole("button", { name: "Shell" }).click();
-        await terminalReady;
 
-        const terminal = page.locator(".workspace-tab-slot .terminal-container");
+        const terminal = page.locator(
+          '.workspace-tab-slot [data-pane-key^="session:"] .terminal-container, .workspace-tab-slot [data-pane-key="terminal"] .terminal-container',
+        );
         await expect(terminal).toBeVisible();
+        // Launch focus can be queued until the renderer finishes loading fonts.
+        // Let it finish before blurring so it cannot race the tap precondition.
+        await waitForTerminalInputReady(terminal);
+        await expect(terminal.locator(".xterm-helper-textarea")).toBeFocused();
         await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
         await expect
           .poll(() => page.evaluate(() => document.activeElement?.classList.contains("xterm-helper-textarea")))
@@ -308,6 +359,8 @@ test.describe("embedded workspace launcher", () => {
       await launcher.getByRole("button", { name: "Shell" }).click();
       await expect(launcher).toBeHidden();
       await expect(page.locator(".detail-pane-workspace-slot .terminal-container")).toBeVisible();
+      // The panel returns focus to whatever opened it as it closes. The new terminal keeps it.
+      await expect(page.locator(".detail-pane-workspace-slot .xterm-helper-textarea")).toBeFocused();
     } finally {
       await api?.dispose();
       await isolatedServer?.stop();

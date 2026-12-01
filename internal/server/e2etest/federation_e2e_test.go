@@ -188,18 +188,7 @@ func newFederatedForgesFixture(t *testing.T) *federatedForgesFixture {
 	hub.Switch.Set(hub.Server)
 
 	for _, spoke := range []*federatedDaemonFixture{nodeA, nodeB} {
-		nodeConfig := &config.Config{
-			BasePath: "/",
-			Tmux:     config.Tmux{Command: []string{"kenn-forge-no-such-tmux"}},
-			Fleet: config.Fleet{
-				Enabled: true, Role: config.FleetRoleSpoke, PeerTimeout: "5s",
-				Hub: &config.FleetHub{
-					NodeID: hub.NodeID, Name: hub.Name,
-					BaseURL: hub.HTTP.URL,
-				},
-			},
-		}
-		spoke.Server = newFederatedDaemonServer(t, spoke, nodeConfig, client, true)
+		spoke.Server = newFederatedDaemonServer(t, spoke, federatedSpokeConfig(hub), client, true)
 		spoke.Switch.Set(spoke.Server)
 	}
 
@@ -207,6 +196,20 @@ func newFederatedForgesFixture(t *testing.T) *federatedForgesFixture {
 		Hub: hub, NodeA: nodeA, NodeB: nodeB,
 		Provider: provider, HTTPClient: client,
 		nodeAToken: nodeAToken, nodeBToken: nodeBToken,
+	}
+}
+
+func federatedSpokeConfig(hub *federatedDaemonFixture) *config.Config {
+	return &config.Config{
+		BasePath: "/",
+		Tmux:     config.Tmux{Command: []string{"kenn-forge-no-such-tmux"}},
+		Fleet: config.Fleet{
+			Enabled: true, Role: config.FleetRoleSpoke, PeerTimeout: "5s",
+			Hub: &config.FleetHub{
+				NodeID: hub.NodeID, Name: hub.Name,
+				BaseURL: hub.HTTP.URL,
+			},
+		},
 	}
 }
 
@@ -456,7 +459,7 @@ func workspaceByID(rows []fleet.WorkspaceSummary, id string) *fleet.WorkspaceSum
 
 // TestFederatedForgesE2E exercises the contracts that only emerge when three
 // real daemons communicate: shared provider ownership, observer-local
-// workspace overlays, one-hop fleet projection, outage behavior, event
+// workspace overlays, fleet projection, outage behavior, event
 // re-stamping, protocol enforcement, and synchronous credential revocation.
 func TestFederatedForgesE2E(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
@@ -496,7 +499,9 @@ func TestFederatedForgesE2E(t *testing.T) {
 	require.NotNil(nodeAWorkspace)
 	assert.Empty(nodeAWorkspace.FleetHostKey,
 		"the connected spoke projects its own workspace as local")
-	assert.Nil(workspaceByID(nodeAView.Workspaces, "ws-spoke-b"))
+	siblingWorkspace := workspaceByID(nodeAView.Workspaces, "ws-spoke-b")
+	require.NotNil(siblingWorkspace, "a spoke lists the fleet's workspaces")
+	assert.Equal(federatedNodeBID, siblingWorkspace.FleetHostKey)
 
 	nodeBView := fixture.snapshot(t, fixture.NodeB)
 	assert.Equal(federation.ProtocolVersion, nodeBView.ProtocolVersion)
@@ -504,7 +509,7 @@ func TestFederatedForgesE2E(t *testing.T) {
 	nodeBWorkspace := workspaceByID(nodeBView.Workspaces, "ws-spoke-b")
 	require.NotNil(nodeBWorkspace)
 	assert.Empty(nodeBWorkspace.FleetHostKey)
-	assert.Nil(workspaceByID(nodeBView.Workspaces, "ws-spoke-a"))
+	require.NotNil(workspaceByID(nodeBView.Workspaces, "ws-spoke-a"))
 
 	proxied := fixture.request(
 		t, fixture.Hub, http.MethodGet,
@@ -524,34 +529,6 @@ func TestFederatedForgesE2E(t *testing.T) {
 		require.NoError(err)
 		assert.Equal([]int{2, 1}, []int{pulls[0].Number, pulls[1].Number})
 	}
-	item := mcpserver.ItemIdentity{
-		Type: "pr", Provider: "github", PlatformHost: "github.com",
-		RepoKey: verifiedRepoIdentity(db.GitHubRepoIdentity(
-			"github.com", "acme", "widget",
-		)).Key,
-		Owner: "acme", Name: "widget", Number: 1,
-	}
-	mutation, err := fixture.NodeA.Server.MCPBackend().SetWorkflowState(
-		t.Context(), item, mcpserver.WorkflowUpdate{
-			Status: "reviewing", ExpectedStatus: "new", Source: "mcp", Actor: "spoke-a",
-		},
-	)
-	require.NoError(err)
-	assert.Equal("reviewing", mutation.State.Status)
-	workflow, err := fixture.NodeB.Server.MCPBackend().ListWorkflowStates(
-		t.Context(), mcpserver.WorkflowQuery{
-			Repository: mcpRepositoryIdentity(item), ItemTypes: []string{"pr"},
-		},
-	)
-	require.NoError(err)
-	require.Len(workflow.Items, 2)
-	var workflowStatuses []string
-	for _, row := range workflow.Items {
-		if row.Identity.Number == 1 {
-			workflowStatuses = append(workflowStatuses, row.Workflow.Status)
-		}
-	}
-	assert.Equal([]string{"reviewing"}, workflowStatuses)
 
 	require.Eventually(func() bool {
 		records, _ := fixture.NodeA.Server.Hub().RingSnapshotSince(0)
@@ -617,14 +594,8 @@ func TestFederatedForgesE2E(t *testing.T) {
 	assert.Equal(http.StatusUnauthorized, revokedResponse.StatusCode)
 }
 
-func mcpRepositoryIdentity(item mcpserver.ItemIdentity) mcpserver.RepositoryIdentity {
-	return mcpserver.RepositoryIdentity{
-		Provider: item.Provider, PlatformHost: item.PlatformHost,
-		Key: item.RepoKey, Owner: item.Owner, Name: item.Name,
-	}
-}
-
-func TestFederatedActivityWorkspaceIndicators(t *testing.T) { //nolint:paralleltest // hub Activity read waits only the production 1s activityPeerWait for member fetches
+func TestFederatedActivityWorkspaceIndicators(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
 	fixture := newFederatedForgesFixture(t)
 	for _, tc := range []struct {
 		daemon *federatedDaemonFixture
@@ -634,26 +605,63 @@ func TestFederatedActivityWorkspaceIndicators(t *testing.T) { //nolint:parallelt
 		{fixture.NodeA, map[int]string{1: "ws-spoke-a", 2: ""}},
 	} {
 		t.Run(tc.daemon.Name, func(t *testing.T) {
-			response := fixture.request(t, tc.daemon, http.MethodGet, "/api/v1/activity?projection=collapsed", nil)
-			defer response.Body.Close()
-			require.Equal(t, http.StatusOK, response.StatusCode)
-			var body struct {
-				Subjects []struct {
-					Number    int `json:"item_number"`
-					Workspace *struct {
-						ID string `json:"id"`
-					} `json:"workspace"`
-				} `json:"item_activity"`
-			}
-			require.NoError(t, json.NewDecoder(response.Body).Decode(&body))
-			got := map[int]string{}
-			for _, subject := range body.Subjects {
-				got[subject.Number] = ""
-				if subject.Workspace != nil {
-					got[subject.Number] = subject.Workspace.ID
+			request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, tc.daemon.HTTP.URL+"/api/v1/activity?projection=collapsed", nil)
+			require.NoError(t, err)
+			request.Header.Set("Authorization", "Bearer "+tc.daemon.LocalToken)
+			// A cold hub read can return before the background member fetch finishes.
+			require.EventuallyWithT(t, func(collect *assert.CollectT) {
+				response, err := fixture.HTTPClient.Do(request)
+				require.NoError(collect, err)
+				defer response.Body.Close()
+				require.Equal(collect, http.StatusOK, response.StatusCode)
+				var body struct {
+					Subjects []struct {
+						Number    int `json:"item_number"`
+						Workspace *struct {
+							ID string `json:"id"`
+						} `json:"workspace"`
+					} `json:"item_activity"`
 				}
-			}
-			assert.Equal(t, tc.want, got)
+				require.NoError(collect, json.NewDecoder(response.Body).Decode(&body))
+				got := map[int]string{}
+				for _, subject := range body.Subjects {
+					got[subject.Number] = ""
+					if subject.Workspace != nil {
+						got[subject.Number] = subject.Workspace.ID
+					}
+				}
+				assert.Equal(collect, tc.want, got)
+			}, 10*time.Second, 100*time.Millisecond)
 		})
 	}
+}
+
+// TestHubReachesSpokeThroughTunnelWhenDirectAccessFails models a spoke that
+// can reach its hub while the hub cannot reach the spoke's origin.
+func TestHubReachesSpokeThroughTunnelWhenDirectAccessFails(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	fixture := newFederatedForgesFixture(t)
+	fixture.NodeA.Switch.offline.Store(true)
+	fixture.NodeA.HTTP.CloseClientConnections()
+
+	direct := fixture.request(t, fixture.NodeA, http.MethodGet, "/api/v1/workspaces", nil)
+	require.NoError(t, direct.Body.Close())
+	require.Equal(t, http.StatusServiceUnavailable, direct.StatusCode,
+		"spoke A's origin is unreachable")
+
+	require.Eventually(t, func() bool {
+		view := fixture.snapshot(t, fixture.Hub)
+		return workspaceByID(view.Workspaces, "ws-spoke-a") != nil
+	}, 5*time.Second, 20*time.Millisecond, "the hub sees spoke A's workspace through its tunnel")
+
+	proxied := fixture.request(
+		t, fixture.Hub, http.MethodGet,
+		"/api/v1/fleet/hosts/"+federatedNodeAID+"/workspaces", nil,
+	)
+	body, err := io.ReadAll(proxied.Body)
+	require.NoError(t, proxied.Body.Close())
+	require.NoError(t, err)
+	assert.Equal(http.StatusOK, proxied.StatusCode, string(body))
+	assert.Contains(string(body), "ws-spoke-a")
 }

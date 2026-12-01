@@ -20,6 +20,13 @@ func (s *Server) registerAPI(api huma.API) {
 		Summary:     "Get server version",
 		Tags:        []string{"System"},
 	}, s.getVersion)
+	huma.Register(api, huma.Operation{
+		OperationID: "probe-acp-options",
+		Method:      http.MethodPost,
+		Path:        "/settings/agents/acp-options",
+		Summary:     "List the session options an ACP agent offers on this host",
+		Tags:        []string{"Settings"},
+	}, s.probeACPOptions)
 	if s.options.ExecutionWorker {
 		s.registerWorkerAPI(api)
 		s.workspaceAPI.RegisterExecution(api)
@@ -81,6 +88,7 @@ func (s *Server) registerAPI(api huma.API) {
 	s.issueAPI.Register(api)
 	s.providerapi.RegisterProviderRepoAPI(api)
 	s.workflowAPI.Register(api)
+	s.worklistAPI.Register(api)
 	s.repoBrowserAPI.Register(api)
 	s.fleetAPI.Register(api)
 	s.registerSpokePreparationAPI(api)
@@ -110,6 +118,10 @@ func (s *Server) registerAPI(api huma.API) {
 		Tags:          []string{"Settings"},
 	}, s.activityapi.UnsetStarred)
 
+	huma.Get(api, "/repos/untracked-opens", s.repoapi.ListUntrackedOpens,
+		httpapi.DocumentOperation("list-untracked-repo-opens", "List untracked repository opens", "Repositories"))
+	huma.Post(api, "/repos/untracked-opens", s.repoapi.RecordUntrackedOpen,
+		httpapi.DocumentOperation("record-untracked-repo-open", "Record an untracked repository open", "Repositories"))
 	huma.Get(api, "/repos", s.activityapi.ListRepos,
 		httpapi.DocumentOperation("list-repos", "List repositories", "Repositories"))
 	huma.Register(api, huma.Operation{
@@ -141,6 +153,16 @@ func (s *Server) registerAPI(api huma.API) {
 		Tags:          []string{"Sync"},
 	}, s.activityapi.TriggerSync)
 	huma.Register(api, huma.Operation{
+		OperationID:   "refresh-visible-pulls",
+		Method:        http.MethodPost,
+		Path:          "/pulls/refresh-visible",
+		DefaultStatus: http.StatusAccepted,
+		Summary:       "Refresh visible pull requests",
+		Description: "Probes the pull requests a client shows, the opened pull request and its stack, " +
+			"and worktree-linked pull requests in batched reads, then syncs only the stale ones in the background.",
+		Tags: []string{"Pull Requests"},
+	}, s.activityapi.RefreshVisiblePulls)
+	huma.Register(api, huma.Operation{
 		OperationID: "stream-events",
 		Method:      http.MethodGet,
 		Path:        "/events",
@@ -167,6 +189,7 @@ func (s *Server) registerAPI(api huma.API) {
 		Summary:       "Capture telemetry event",
 		Tags:          []string{"System"},
 	}, s.telemetryapi.CaptureTelemetryEvent)
+	s.telemetryapi.RegisterBrowserTraces(api)
 	huma.Register(api, huma.Operation{
 		OperationID: "get-roborev-status",
 		Method:      http.MethodGet,
@@ -203,14 +226,14 @@ func (s *Server) registerAPI(api huma.API) {
 		OperationID: "list-user-repositories",
 		Method:      http.MethodGet,
 		Path:        "/platform/user-repositories",
-		Summary:     "List the authenticated platform CLI user's repositories",
+		Summary:     "List repositories using gh, or the active host token for an explicit GitHub provider",
 		Tags:        []string{"System"},
 	}, s.repoapi.ListUserRepositories)
 	huma.Register(api, huma.Operation{
 		OperationID: "get-tooling-status",
 		Method:      http.MethodGet,
 		Path:        "/tooling-status",
-		Summary:     "Report git/gh/glab CLI availability and auth",
+		Summary:     "Report git/gh/glab availability, CLI auth, and active GitHub token readiness",
 		Tags:        []string{"System"},
 	}, s.repoapi.GetToolingStatus)
 	huma.Register(api, huma.Operation{

@@ -1,7 +1,10 @@
 package db
 
 import (
+	"context"
+	"database/sql"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -9,6 +12,86 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/platform"
 )
+
+type archiveClaimPlanQueryer struct {
+	rowQueryer
+	t  *testing.T
+	ro *sql.DB
+}
+
+func (q archiveClaimPlanQueryer) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	plan := strings.Join(explainQueryPlan(q.t, q.ro, query, args...), "\n")
+	assert.Contains(q.t, plan, "SEARCH p USING INDEX idx_archive_dataset_progress_claim_order (repo_id=? AND item_type=?)")
+	assert.NotContains(q.t, plan, "TEMP B-TREE FOR ORDER BY")
+	return q.rowQueryer.QueryContext(ctx, query, args...)
+}
+
+func TestClaimArchiveItemQueryPlan(t *testing.T) {
+	t.Parallel()
+	for _, state := range []string{"pending", "newest_pending", "complete"} {
+		t.Run(state, func(t *testing.T) {
+			t.Parallel()
+			d := openTestDB(t)
+			ctx := t.Context()
+			repoID := insertTestRepo(t, d, "acme", "archive")
+			now := archiveTestTime()
+			require.NoError(t, d.EnsureDiscoveryArchives(ctx, []int64{repoID}, now))
+			require.NoError(t, d.StartFullArchives(ctx, []int64{repoID}, now))
+			for number := 1; number <= 1000; number++ {
+				insertArchiveItemForTest(t, d, repoID, ArchiveItemTypeIssue, number, now.Add(time.Duration(number)*time.Second))
+				status := ArchiveDatasetProgressPending
+				if state == "complete" || state == "newest_pending" && number <= 900 {
+					status = ArchiveDatasetProgressComplete
+				}
+				insertArchiveProgressForTest(t, d, repoID, ArchiveItemTypeIssue, number, ArchiveDatasetLookup, status)
+			}
+			for _, stats := range []string{"without_stats", "with_stats"} {
+				if stats == "with_stats" {
+					require.NoError(t, d.Optimize(ctx))
+				}
+				t.Run(stats, func(t *testing.T) {
+					q := archiveClaimPlanQueryer{rowQueryer: d.roStmts, t: t, ro: d.ReadDB()}
+					_, err := claimArchiveItemsForRepo(t.Context(), q, repoID, now, nil, 4)
+					require.NoError(t, err)
+				})
+			}
+		})
+	}
+}
+
+func TestArchiveClaimItemFollowsUpdatedCreatedAt(t *testing.T) {
+	t.Parallel()
+	d := openTestDB(t)
+	ctx := t.Context()
+	now := archiveTestTime()
+	repoID := insertTestRepo(t, d, "acme", "archive")
+	require.NoError(t, d.EnsureDiscoveryArchives(ctx, []int64{repoID}, now))
+	require.NoError(t, d.StartFullArchives(ctx, []int64{repoID}, now))
+	first := archiveInventoryItemForTest(1, now)
+	first.ProviderCreatedAt = now.Add(-time.Hour)
+	second := archiveInventoryItemForTest(2, now)
+	second.ProviderCreatedAt = now
+	page := ArchiveInventoryCommit{
+		RepoID: repoID, ItemType: ArchiveItemTypeIssue, ScanGeneration: 1,
+		NextCursor: "p2", Items: []ArchiveInventoryItem{first, second}, Now: now,
+	}
+	require.NoError(t, d.CommitArchiveInventoryPage(ctx, page))
+	opts := ClaimArchiveItemOpts{RepoIDs: []int64{repoID}, Now: now}
+	work, err := d.ClaimArchiveItem(ctx, opts)
+	require.NoError(t, err)
+	require.NotNil(t, work)
+	assert.Equal(t, 1, work.ItemNumber)
+	second.ProviderCreatedAt = now.Add(-2 * time.Hour)
+	second.ProviderUpdatedAt = now.Add(time.Minute)
+	page.InputCursor, page.NextCursor, page.Exhausted = "p2", "", true
+	page.Items = []ArchiveInventoryItem{second}
+	page.Now = now.Add(time.Minute)
+	require.NoError(t, d.CommitArchiveInventoryPage(ctx, page))
+	work, err = d.ClaimArchiveItem(ctx, opts)
+	require.NoError(t, err)
+	require.NotNil(t, work)
+	assert.Equal(t, 2, work.ItemNumber)
+}
 
 func archiveTestTime() time.Time {
 	return time.Date(2026, time.July, 13, 12, 0, 0, 0, time.UTC)
@@ -39,12 +122,13 @@ func insertArchiveProgressForTest(
 	t.Helper()
 	_, err := d.WriteDB().ExecContext(t.Context(), `
 		INSERT INTO forge_archive_dataset_progress (
-			repo_id, item_type, item_number, dataset, status, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?)
+			repo_id, item_type, item_number, dataset, status, updated_at, item_created_at
+		)
+		SELECT repo_id, item_type, item_number, ?, ?, ?, provider_created_at
+		FROM forge_archive_items WHERE repo_id = ? AND item_type = ? AND item_number = ?
 		ON CONFLICT(repo_id, item_type, item_number, dataset) DO UPDATE SET
-			status = excluded.status, updated_at = excluded.updated_at`,
-		repoID, itemType, number, dataset, status,
-		formatDatasetProgressTime(archiveTestTime()))
+			status = excluded.status, updated_at = excluded.updated_at, item_created_at = excluded.item_created_at`,
+		dataset, status, formatDatasetProgressTime(archiveTestTime()), repoID, itemType, number)
 	require.NoError(t, err)
 }
 
@@ -60,6 +144,58 @@ func archiveProgressStatusForTest(
 	progress, err := d.GetDatasetProgress(t.Context(), repoID, itemType, number, dataset)
 	require.NoError(t, err)
 	return progress.Status
+}
+
+func TestReconcileDiscoveryArchivesDefersRemovalPausingDuringGitHubConversion(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	ctx := t.Context()
+	database := openTestDB(t)
+	now := archiveTestTime()
+	repoID := insertPendingGitHubRepository(t, database, "R_pending", "acme", "pending")
+	siblingID := insertPendingGitHubRepository(t, database, "R_sibling", "acme", "sibling")
+	removed, err := database.ObserveRepository(ctx, RepoIdentity{
+		Platform: "gitlab", PlatformHost: "gitlab.test", Key: platform.RepositoryIDKey(1003),
+		Owner: "acme", Name: "removed", RepoPath: "acme/removed",
+	})
+	require.NoError(err)
+	require.NotNil(removed)
+	removedID := removed.Repository.ID
+	otherHostID := insertTestRepoWithHost(t, database, "acme", "removed", "other.github.test")
+	require.NoError(database.EnsureDiscoveryArchives(
+		ctx, []int64{repoID, siblingID, removedID, otherHostID}, now,
+	))
+
+	require.NoError(database.CompleteGitHubRepositoryConversion(ctx, repoID, 1001))
+
+	require.NoError(database.ReconcileDiscoveryArchives(ctx, nil, now))
+	states, err := database.ListArchiveRepoStates(ctx, []int64{repoID, siblingID})
+	require.NoError(err)
+	require.Len(states, 2)
+	for _, state := range states {
+		assert.Equal(ArchiveOperatorStateActive, state.OperatorState, "repo %d", state.RepoID)
+		assert.Nil(state.LastErrorCode, "repo %d", state.RepoID)
+	}
+	removedStates, err := database.ListArchiveRepoStates(ctx, []int64{removedID, otherHostID})
+	require.NoError(err)
+	require.Len(removedStates, 2)
+	for _, state := range removedStates {
+		assert.Equal(ArchiveOperatorStatePaused, state.OperatorState, "repo %d", state.RepoID)
+		require.NotNil(state.LastErrorCode)
+		assert.Equal(string(ArchiveErrorCodeConfigurationRemoved), *state.LastErrorCode)
+	}
+
+	require.NoError(database.CompleteGitHubRepositoryConversion(ctx, siblingID, 1002))
+	require.NoError(database.ReconcileDiscoveryArchives(ctx, nil, now))
+	states, err = database.ListArchiveRepoStates(ctx, []int64{repoID, siblingID})
+	require.NoError(err)
+	require.Len(states, 2)
+	for _, state := range states {
+		assert.Equal(ArchiveOperatorStatePaused, state.OperatorState, "repo %d", state.RepoID)
+		require.NotNil(state.LastErrorCode)
+		assert.Equal(string(ArchiveErrorCodeConfigurationRemoved), *state.LastErrorCode)
+	}
 }
 
 func TestArchiveDiscoveryLifecyclePreservesExistingState(t *testing.T) {
@@ -520,6 +656,48 @@ func TestArchiveStartAndPauseAreAtomicAndIdempotent(t *testing.T) {
 	assert.Equal(ArchiveOperatorStatePaused, states[1].OperatorState)
 	assert.Equal(now, *states[0].InitialStartedAt)
 	assert.Equal(now, *states[1].InitialStartedAt)
+}
+
+func TestClaimArchiveItemsReturnsOldestDueAcrossRepositories(t *testing.T) {
+	t.Parallel()
+
+	require := require.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+	now := archiveTestTime()
+	firstRepoID := insertTestRepoWithHost(t, d, "acme", "widget", "github.com")
+	secondRepoID := insertTestRepoWithHost(t, d, "acme", "widget", "github.example.com")
+	require.NoError(d.EnsureDiscoveryArchives(ctx, []int64{firstRepoID, secondRepoID}, now))
+	require.NoError(d.StartFullArchives(ctx, []int64{firstRepoID, secondRepoID}, now))
+
+	type item struct {
+		repoID   int64
+		itemType ArchiveItemType
+		number   int
+	}
+	created := now.Add(-4 * time.Hour)
+	byAge := []item{
+		{firstRepoID, ArchiveItemTypeIssue, 1},
+		{secondRepoID, ArchiveItemTypeIssue, 1},
+		{firstRepoID, ArchiveItemTypeIssue, 2},
+		{secondRepoID, ArchiveItemTypeMergeRequest, 2},
+		{firstRepoID, ArchiveItemTypeMergeRequest, 3},
+		{firstRepoID, ArchiveItemTypeIssue, 4},
+	}
+	for age, due := range byAge {
+		insertArchiveItemForTest(t, d, due.repoID, due.itemType, due.number, created.Add(time.Duration(age)*time.Minute))
+		insertArchiveProgressForTest(t, d, due.repoID, due.itemType, due.number, ArchiveDatasetLookup, ArchiveDatasetProgressPending)
+	}
+
+	claimed, err := d.ClaimArchiveItems(ctx, ClaimArchiveItemOpts{
+		RepoIDs: []int64{secondRepoID, firstRepoID}, Now: now,
+	}, 4)
+	require.NoError(err)
+	var got []item
+	for _, work := range claimed {
+		got = append(got, item{work.RepoID, work.ItemType, work.ItemNumber})
+	}
+	require.Equal(byAge[:4], got)
 }
 
 func TestArchiveClaimItemUsesEligibleDueWorkAndStableOrder(t *testing.T) {
@@ -1362,6 +1540,7 @@ func TestArchiveDeriveProgressStatusAndOrderedPhases(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			assert := assert.New(t)
 			state := base
 			if tt.mutateState != nil {
@@ -1373,6 +1552,32 @@ func TestArchiveDeriveProgressStatusAndOrderedPhases(t *testing.T) {
 			assert.Equal(tt.wantBudgetWaitTil, got.BudgetWaitUntil)
 			assert.Equal(tt.counts, got.Counts)
 			assert.Equal(state.RepoID, got.RepoID)
+		})
+	}
+}
+
+func TestArchiveProgressRecordsFinishedItem(t *testing.T) {
+	t.Parallel()
+	for _, outcome := range []ArchiveLookupOutcome{ArchiveLookupPresent, ArchiveLookupRemoved} {
+		t.Run(string(outcome), func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			d := openTestDB(t)
+			ctx := t.Context()
+			now := archiveTestTime()
+			repoID := insertTestRepo(t, d, "acme", "item")
+			require.NoError(d.EnsureDiscoveryArchives(ctx, []int64{repoID}, now))
+			require.NoError(d.StartFullArchives(ctx, []int64{repoID}, now))
+			_, err := d.UpsertMergeRequest(ctx, &MergeRequest{RepoID: repoID, Number: 1, PlatformID: 7, State: MergeRequestStateOpen, CreatedAt: now, UpdatedAt: now, LastActivityAt: now})
+			require.NoError(err)
+			insertArchiveItemForTest(t, d, repoID, ArchiveItemTypeMergeRequest, 1, now)
+			insertArchiveProgressForTest(t, d, repoID, ArchiveItemTypeMergeRequest, 1, ArchiveDatasetLookup, ArchiveDatasetProgressPending)
+			commit := ArchiveItemSyncCommit{RepoID: repoID, ItemType: ArchiveItemTypeMergeRequest, ItemNumber: 1, ScanGeneration: 1, Outcome: outcome, Now: now}
+			require.NoError(d.CommitArchiveItemSync(ctx, commit))
+			states, err := d.ListArchiveRepoStates(ctx, []int64{repoID})
+			require.NoError(err)
+			require.NotNil(states[0].LastProgressAt)
+			require.Equal(now, *states[0].LastProgressAt)
 		})
 	}
 }
@@ -1702,6 +1907,49 @@ func TestLiveMergeRequestPresenceRejectsUnprovenRediscovery(t *testing.T) {
 			assert.Equal(ArchiveDatasetProgressTerminal, progress.Status)
 			require.NotNil(progress.LastErrorCode)
 			assert.Equal("not_found", *progress.LastErrorCode)
+		})
+	}
+}
+
+func TestArchiveRepositoryWaitKeepsBlock(t *testing.T) {
+	t.Parallel()
+	now := archiveTestTime()
+	retryAt := now.Add(time.Minute)
+	for _, tc := range []struct {
+		name          string
+		first, second ArchiveErrorCode
+		want          ArchiveErrorCode
+	}{
+		{name: "budget wait after authentication failure", first: ArchiveErrorCodeAuthentication, second: ArchiveErrorCodeBudgetExhausted, want: ArchiveErrorCodeAuthentication},
+		{name: "budget wait after repository block", first: ArchiveErrorCodeRepoBlocked, second: ArchiveErrorCodeBudgetExhausted, want: ArchiveErrorCodeRepoBlocked},
+		{name: "transient wait after repository block", first: ArchiveErrorCodeRepoBlocked, second: ArchiveErrorCodeTransient, want: ArchiveErrorCodeRepoBlocked},
+		{name: "repository block after budget wait", first: ArchiveErrorCodeBudgetExhausted, second: ArchiveErrorCodeRepoBlocked, want: ArchiveErrorCodeRepoBlocked},
+		{name: "authentication failure after repository block", first: ArchiveErrorCodeRepoBlocked, second: ArchiveErrorCodeAuthentication, want: ArchiveErrorCodeAuthentication},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := openTestDB(t)
+			ctx := t.Context()
+			repoID := insertTestRepo(t, d, "acme", "archive")
+			require.NoError(t, d.EnsureDiscoveryArchives(ctx, []int64{repoID}, now))
+			record := func(code ArchiveErrorCode) {
+				var retry *time.Time
+				if code == ArchiveErrorCodeBudgetExhausted || code == ArchiveErrorCodeTransient {
+					retry = &retryAt
+				}
+				require.NoError(t, d.RecordArchiveRepositoryFailure(ctx, repoID, code, string(code)+" detail", retry, now))
+			}
+			record(tc.first)
+			record(tc.second)
+
+			states, err := d.ListArchiveRepoStates(ctx, []int64{repoID})
+			require.NoError(t, err)
+			require.Len(t, states, 1)
+			require.NotNil(t, states[0].LastErrorCode)
+			assert.Equal(t, string(tc.want), *states[0].LastErrorCode)
+			require.NotNil(t, states[0].LastErrorDetail)
+			assert.Equal(t, string(tc.want)+" detail", *states[0].LastErrorDetail)
+			assert.Nil(t, states[0].NextRetryAt)
 		})
 	}
 }

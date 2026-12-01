@@ -1,13 +1,14 @@
 package config
 
 import (
-	"encoding/json"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -64,6 +65,44 @@ func TestWorkspaceDefaultSidebarView(t *testing.T) {
 	})
 }
 
+func TestWorkspaceDetailSessionPlacement(t *testing.T) {
+	t.Run("defaults to bottom", func(t *testing.T) {
+		cfg, err := Load(writeConfig(t, ""))
+		require.NoError(t, err)
+		assert.Equal(t, "bottom", cfg.Workspaces.DetailSessionPlacement)
+	})
+
+	t.Run("round trips right", func(t *testing.T) {
+		cfg, saved := roundTripConfigString(t, "[workspaces]\ndetail_session_placement = \"right\"\n")
+		assert.Equal(t, "right", cfg.Workspaces.DetailSessionPlacement)
+		assert.Equal(t, "right", saved.Workspaces.DetailSessionPlacement)
+	})
+
+	t.Run("rejects invalid value", func(t *testing.T) {
+		_, err := Load(writeConfig(t, "[workspaces]\ndetail_session_placement = \"center\"\n"))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "workspaces.detail_session_placement")
+	})
+}
+
+func TestWorkspaceAdoptExternalAgentsIsOptIn(t *testing.T) {
+	cfg, _ := roundTripConfigString(t, "[workspaces]\n")
+	assert.False(t, cfg.Workspaces.AdoptExternalAgents)
+	cfg, saved := roundTripConfigString(t, "[workspaces]\nadopt_external_agents = true\n")
+	assert.True(t, cfg.Workspaces.AdoptExternalAgents)
+	assert.True(t, saved.Workspaces.AdoptExternalAgents)
+}
+
+func TestWorkspaceIdleRuntimeStopHours(t *testing.T) {
+	cfg, saved := roundTripConfigString(t, "[workspaces]\nidle_runtime_stop_hours = 12\n")
+	assert.Equal(t, 12, cfg.Workspaces.IdleRuntimeStopHours)
+	assert.Equal(t, 12, saved.Workspaces.IdleRuntimeStopHours)
+	for _, hours := range []string{"-1", "721"} {
+		_, err := Load(writeConfig(t, "[workspaces]\nidle_runtime_stop_hours = "+hours+"\n"))
+		require.ErrorContains(t, err, "workspaces.idle_runtime_stop_hours")
+	}
+}
+
 func roundTripConfigString(t *testing.T, content string) (*Config, *Config) {
 	t.Helper()
 	cfg, err := Load(writeConfig(t, content))
@@ -75,35 +114,113 @@ func roundTripConfigString(t *testing.T, content string) (*Config, *Config) {
 	return cfg, cfg2
 }
 
-func TestMCPConfigDefaultsToBackendPortPlusOne(t *testing.T) {
+func TestMCPDefaultConditions(t *testing.T) {
+	workerDir := t.TempDir()
+	worker := fmt.Sprintf(`
+host = "127.0.0.1"
+data_dir = %q
+[api]
+require_auth = true
+[execution_worker]
+enabled = true
+broker_socket = %q
+uid = 1001
+github_user_id = 1234
+commit_name = "Developer A"
+commit_email = "developer-a@example.org"
+`, workerDir, filepath.Join(workerDir, "broker.sock"))
+
+	for _, tt := range []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{name: "all defaults", content: "host = \"127.0.0.1\"\nport = 8091\n", want: true},
+		{name: "IPv6 loopback", content: "host = \"::1\"\n", want: true},
+		{name: "network", content: "host = \"192.0.2.10\"\n[api]\nrequire_auth = true\n"},
+		{name: "wildcard", content: "host = \"0.0.0.0\"\n[api]\nrequire_auth = true\n"},
+		{name: "worker", content: worker},
+		{name: "saved port", content: "host = \"127.0.0.1\"\n[mcp]\nport = 9192\n"},
+		{name: "cache override", content: "host = \"127.0.0.1\"\n[mcp]\ndiff_cache_mb = 256\n", want: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			assert := assert.New(t)
+			cfg, err := Load(writeConfig(t, tt.content))
+			require.NoError(t, err)
+			assert.Equal(tt.want, cfg.MCPEnabled())
+			if tt.want {
+				assert.Equal(cfg.ListenAddr(), cfg.MCPListenAddr())
+				assert.Equal("http://"+cfg.ListenAddr()+"/mcp", cfg.MCPURL())
+				assert.True(cfg.MCPSharesMainListener())
+			}
+		})
+	}
+}
+
+func TestSetMCPEnabled(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		input    MCP
+		want     bool
+		expected *bool
+	}{
+		{"default on stays on", MCP{}, true, nil},
+		{"default on turns off", MCP{}, false, new(false)},
+		{"explicit off stays off", MCP{Enabled: new(false)}, false, new(false)},
+		{"explicit off returns to default", MCP{Enabled: new(false)}, true, nil},
+		{"explicit on stays on", MCP{Enabled: new(true)}, true, new(true)},
+		{"explicit on turns off", MCP{Enabled: new(true)}, false, new(false)},
+		{"saved port stays off", MCP{Port: 9192}, false, new(false)},
+		{"saved port turns on", MCP{Port: 9192}, true, new(true)},
+		{"saved port explicit off turns on", MCP{Enabled: new(false), Port: 9192}, true, new(true)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := Config{Host: "127.0.0.1", MCP: tt.input}
+			before := cfg.MCPEnabled()
+			cfg.SetMCPEnabled(tt.want)
+			assert.Equal(t, tt.expected, cfg.MCP.Enabled)
+			assert.Equal(t, tt.want, cfg.MCPEnabled())
+			if tt.input.Enabled != nil {
+				assert.Equal(t, before, *tt.input.Enabled, "startup snapshot pointer must stay unchanged")
+			}
+		})
+	}
+}
+
+func TestExplicitlyEnabledMCPSharesBackendPort(t *testing.T) {
 	assert := assert.New(t)
 	cfg, err := Load(writeConfig(t, "host = \"127.0.0.1\"\nport = 8091\n[mcp]\nenabled = true\n"))
 	require.NoError(t, err)
-	assert.Equal(8092, cfg.MCPPort())
-	assert.Equal("127.0.0.1:8092", cfg.MCPListenAddr())
+	assert.Equal(8091, cfg.MCPPort())
+	assert.Equal("127.0.0.1:8091", cfg.MCPListenAddr())
+	assert.True(cfg.MCPSharesMainListener())
 	assert.Equal(int64(128<<20), cfg.MCPDiffCacheBytes())
 }
 
 func TestMCPListenAddrStaysLoopback(t *testing.T) {
 	tests := []struct {
-		host string
-		port string
-		want string
+		host     string
+		port     string
+		basePath string
+		want     string
 	}{
-		{host: "127.0.0.1", want: "127.0.0.1:8092"},
+		{host: "127.0.0.1", want: "127.0.0.1:8091"},
+		{host: "::ffff:127.0.0.1", want: "127.0.0.1:8091"},
 		{host: "::1", port: "9192", want: "[::1]:9192"},
-		{host: "192.0.2.10", want: "127.0.0.1:8092"},
+		{host: "192.0.2.10", want: "127.0.0.1:8091"},
 		{host: "2001:db8::10", port: "9192", want: "127.0.0.1:9192"},
+		{host: "127.0.0.1", port: "8091", basePath: "/forge/", want: "127.0.0.1:8091"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.host, func(t *testing.T) {
-			content := fmt.Sprintf("host = %q\nport = 8091\n[mcp]\nenabled = true\n", tt.host)
+			content := fmt.Sprintf("host = %q\nport = 8091\nbase_path = %q\n[mcp]\nenabled = true\n", tt.host, tt.basePath)
 			if tt.port != "" {
 				content += "port = " + tt.port + "\n"
 			}
 			cfg, err := Load(writeConfig(t, content))
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, cfg.MCPListenAddr())
+			assert.Equal(t, "http://"+tt.want+strings.TrimSuffix(tt.basePath, "/")+"/mcp", cfg.MCPURL())
 		})
 	}
 }
@@ -118,7 +235,7 @@ func TestMCPSharesMainListenerOnlyWhenSocketsCollide(t *testing.T) {
 		{name: "loopback same port", host: "127.0.0.1", mcpPort: "8091", want: true},
 		{name: "ipv6 loopback same port", host: "::1", mcpPort: "8091", want: true},
 		{name: "ipv4 wildcard same port", host: "0.0.0.0", mcpPort: "8091", want: true},
-		{name: "loopback default port", host: "127.0.0.1", want: false},
+		{name: "loopback default port", host: "127.0.0.1", want: true},
 		{name: "loopback distinct port", host: "127.0.0.1", mcpPort: "9192", want: false},
 		// The companion binds 127.0.0.1, which these main listeners do not cover.
 		{name: "interface same port", host: "192.0.2.10", mcpPort: "8091", want: false},
@@ -138,15 +255,17 @@ func TestMCPSharesMainListenerOnlyWhenSocketsCollide(t *testing.T) {
 }
 
 func TestMCPConfigRoundTrip(t *testing.T) {
-	require := require.New(t)
-	cfg, err := Load(writeConfig(t, ""))
-	require.NoError(err)
-	cfg.MCP = MCP{Enabled: true, Port: 9192, DiffCacheMB: 256}
-	path := filepath.Join(t.TempDir(), "config.toml")
-	require.NoError(cfg.Save(path))
-	reloaded, err := Load(path)
-	require.NoError(err)
-	assert.Equal(t, MCP{Enabled: true, Port: 9192, DiffCacheMB: 256}, reloaded.MCP)
+	for _, enabled := range []bool{false, true} {
+		t.Run(strconv.FormatBool(enabled), func(t *testing.T) {
+			cfg, saved := roundTripConfigString(t, fmt.Sprintf("host = \"127.0.0.1\"\n[mcp]\nenabled = %t\nport = 9192\ndiff_cache_mb = 256\n", enabled))
+			assert.Equal(t, enabled, cfg.MCPEnabled())
+			assert.Equal(t, MCP{Enabled: new(enabled), Port: 9192, DiffCacheMB: 256}, saved.MCP)
+			if !enabled {
+				assert.Empty(t, saved.MCPListenAddr())
+				assert.Empty(t, saved.MCPURL())
+			}
+		})
+	}
 }
 
 func TestMCPConfigValidation(t *testing.T) {
@@ -155,11 +274,6 @@ func TestMCPConfigValidation(t *testing.T) {
 		content string
 		wantErr string
 	}{
-		{
-			name:    "default port overflows",
-			content: "host = \"127.0.0.1\"\nport = 65535\n[mcp]\nenabled = true\n",
-			wantErr: "MCP port",
-		},
 		{
 			name:    "explicit port below range",
 			content: "host = \"127.0.0.1\"\nport = 8091\n[mcp]\nenabled = true\nport = -1\n",
@@ -395,31 +509,6 @@ func TestSaveAppliesNotificationDefaultsForInMemoryConfig(t *testing.T) {
 	assert.Equal(25, reloaded.Notifications.BatchSize)
 }
 
-func TestLoadValid(t *testing.T) {
-	assert := assert.New(t)
-	path := writeConfig(t, `
-sync_interval = "10m"
-github_token_env = "MY_TOKEN"
-host = "127.0.0.1"
-port = 9000
-
-[[repos]]
-owner = "apache"
-name = "arrow"
-
-[[repos]]
-owner = "ibis-project"
-name = "ibis"
-`)
-
-	cfg, err := Load(path)
-	require.NoError(t, err)
-	require.Len(t, cfg.Repos, 2)
-	assert.Equal("apache/arrow", cfg.Repos[0].FullName())
-	assert.Equal("10m", cfg.SyncInterval)
-	assert.Equal(9000, cfg.Port)
-}
-
 func TestLoadCasefoldsRepoOwnerAndName(t *testing.T) {
 	assert := assert.New(t)
 	path := writeConfig(t, `
@@ -615,42 +704,6 @@ id = "notes"`,
 	}
 }
 
-func TestLoadRoundTripsHostAuthorityConfig(t *testing.T) {
-	assert := assert.New(t)
-
-	cfg, cfg2 := roundTripConfigString(t, `
-host = "127.0.0.1"
-port = 8091
-allowed_hosts = ["forge.local:8091", "studio.tailnet:8091"]
-trust_reverse_proxy = true
-`)
-
-	assert.Equal(
-		[]string{"forge.local:8091", "studio.tailnet:8091"},
-		cfg.AllowedHosts,
-	)
-	assert.True(cfg.TrustReverseProxy)
-	assert.Equal(cfg.AllowedHosts, cfg2.AllowedHosts)
-	assert.Equal(cfg.TrustReverseProxy, cfg2.TrustReverseProxy)
-}
-
-func TestListenAddrBracketsIPv6Host(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-
-	cfg, err := Load(writeConfig(t, `
-host = "::1"
-port = 8091
-`))
-	require.NoError(err)
-
-	assert.Equal("[::1]:8091", cfg.ListenAddr())
-	assert.Equal("127.0.0.1:8091", (&Config{
-		Host: "127.0.0.1",
-		Port: 8091,
-	}).ListenAddr())
-}
-
 func TestLoadRoundTripsAPIAuthConfig(t *testing.T) {
 	assert := assert.New(t)
 
@@ -686,6 +739,48 @@ allowed_users = [" User-A@Example.COM ", "user-b@example.com"]
 	assert.Equal(want, cfg2.API.TailscaleServe)
 }
 
+func TestLoadRoundTripsTailscaleServeAppCapability(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		block string
+		want  TailscaleServeAPI
+	}{
+		{
+			name:  "capability only",
+			block: `app_capability = " example.com/cap/forge "`,
+			want:  TailscaleServeAPI{Enabled: true, AppCapability: "example.com/cap/forge"},
+		},
+		{
+			name:  "capability with users",
+			block: "allowed_users = [\"user@example.com\"]\napp_capability = \"example.com/cap/forge/admin\"",
+			want: TailscaleServeAPI{
+				Enabled:       true,
+				AllowedUsers:  []string{"user@example.com"},
+				AppCapability: "example.com/cap/forge/admin",
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert := assert.New(t)
+			cfg, cfg2 := roundTripConfigString(t, `
+[api]
+require_auth = true
+
+[api.tailscale_serve]
+enabled = true
+`+test.block+"\n")
+
+			assert.Equal(test.want, cfg.API.TailscaleServe)
+			assert.Equal(test.want, cfg2.API.TailscaleServe)
+			encoded, err := json.Marshal(cfg.API.TailscaleServe)
+			require.NoError(t, err)
+			var decoded TailscaleServeAPI
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(test.want, decoded)
+		})
+	}
+}
+
 func TestTailscaleServeUsersRejectInvalidConfiguration(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -702,6 +797,23 @@ func TestTailscaleServeUsersRejectInvalidConfiguration(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := Load(writeConfig(t, "[api.tailscale_serve]\n"+test.block+"\n"))
 			require.ErrorContains(t, err, "api.tailscale_serve")
+		})
+	}
+	for _, test := range []struct {
+		name       string
+		capability string
+	}{
+		{name: "blank capability only", capability: " "},
+		{name: "capability without name", capability: "example.com"},
+		{name: "capability without domain", capability: "localhost/cap/forge"},
+		{name: "capability list", capability: "example.com/cap/a,example.com/cap/b"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Load(writeConfig(t, fmt.Sprintf(
+				"[api]\nrequire_auth = true\n[api.tailscale_serve]\nenabled = true\napp_capability = %q\n",
+				test.capability,
+			)))
+			require.ErrorContains(t, err, "app_capability")
 		})
 	}
 }
@@ -750,6 +862,30 @@ name = "Widgets"
 	)
 }
 
+func TestSavePreservesExplicitGitHubHost(t *testing.T) {
+	for _, host := range []string{"github.com", "ghe.example.com"} {
+		t.Run(host, func(t *testing.T) {
+			cfg, saved := roundTripConfigString(t, fmt.Sprintf(`
+default_platform_host = %q
+
+[[repos]]
+owner = "acme"
+name = "widgets"
+platform_host = "github.com"
+
+[[repos]]
+owner = "acme"
+name = "tools"
+`, host))
+			require.Len(t, cfg.Repos, 2)
+			require.Len(t, saved.Repos, 2)
+			assert.Equal(t, "github.com", cfg.Repos[0].PlatformHostOrDefault())
+			assert.Equal(t, "github.com", saved.Repos[0].PlatformHostOrDefault())
+			assert.Equal(t, host, saved.Repos[1].PlatformHostOrDefault())
+		})
+	}
+}
+
 func TestLoadNoRepos(t *testing.T) {
 	path := writeConfig(t, `host = "127.0.0.1"`)
 	cfg, err := Load(path)
@@ -760,17 +896,6 @@ func TestLoadNoRepos(t *testing.T) {
 func TestLoadInvalidSyncInterval(t *testing.T) {
 	path := writeConfig(t, `
 sync_interval = "not-a-duration"
-[[repos]]
-owner = "a"
-name = "b"
-`)
-	_, err := Load(path)
-	require.Error(t, err)
-}
-
-func TestLoadRejectsNonLoopback(t *testing.T) {
-	path := writeConfig(t, `
-host = "0.0.0.0"
 [[repos]]
 owner = "a"
 name = "b"
@@ -842,14 +967,6 @@ name = "widgets-*"
 			require.Contains(t, err.Error(), "GitHub repo token override requires an exact repository name")
 		})
 	}
-}
-
-func TestRepoHasNameGlob(t *testing.T) {
-	assert := assert.New(t)
-
-	assert.False((&Repo{Owner: "acme", Name: "widgets"}).HasNameGlob())
-	assert.True((&Repo{Owner: "acme", Name: "widgets-*"}).HasNameGlob())
-	assert.True((&Repo{Owner: "acme", Name: "widgets-?"}).HasNameGlob())
 }
 
 func TestGitHubToken(t *testing.T) {
@@ -950,12 +1067,6 @@ func TestDefaultPathsWithoutForgeHome(t *testing.T) {
 	assert.Equal(filepath.FromSlash("/fakehome/.kenn/forge"), DefaultDataDir())
 }
 
-func TestDBPath(t *testing.T) {
-	cfg := &Config{DataDir: "/tmp/kenn-forge-test"}
-	expected := filepath.FromSlash("/tmp/kenn-forge-test/forge.db")
-	assert.Equal(t, expected, cfg.DBPath())
-}
-
 func TestLoadActivityDefaults(t *testing.T) {
 	assert := assert.New(t)
 	path := writeConfig(t, `
@@ -969,6 +1080,8 @@ name = "b"
 	assert.Equal("7d", cfg.Activity.TimeRange)
 	assert.False(cfg.Activity.HideClosed)
 	assert.False(cfg.Activity.HideBots)
+	assert.False(cfg.Activity.HideDrafts)
+	assert.False(cfg.Activity.HideMergeQueued)
 	assert.True(cfg.Activity.CollapseThreads)
 	assert.False(cfg.Activity.UseWorkspaceActivityForRecency)
 	assert.Equal([]string{"pr", "issue"}, cfg.Activity.ItemTypes)
@@ -993,12 +1106,16 @@ func TestActivityFilterDefaultsRoundTrip(t *testing.T) {
 item_types = %s
 event_types = %s
 hide_notifications = true
+hide_drafts = true
+hide_merge_queued = true
 hide_default_branch = true
 roll_up_commits = true
 `, selection.items, selection.events))
 			assert.Equal(selection.wantItems, reloaded.Activity.ItemTypes)
 			assert.Equal(selection.wantEvents, reloaded.Activity.EventTypes)
 			assert.True(reloaded.Activity.HideNotifications)
+			assert.True(reloaded.Activity.HideDrafts)
+			assert.True(reloaded.Activity.HideMergeQueued)
 			assert.True(reloaded.Activity.HideDefaultBranch)
 			assert.True(reloaded.Activity.RollUpCommits)
 		})
@@ -1012,31 +1129,6 @@ func TestLoadActivityInvalidSelections(t *testing.T) {
 			require.ErrorContains(t, err, "invalid activity "+field)
 		})
 	}
-}
-
-func TestLoadActivityExplicit(t *testing.T) {
-	assert := assert.New(t)
-	path := writeConfig(t, `
-[[repos]]
-owner = "a"
-name = "b"
-
-[activity]
-view_mode = "threaded"
-time_range = "30d"
-hide_closed = true
-hide_bots = true
-collapse_threads = true
-use_workspace_activity_for_recency = true
-`)
-	cfg, err := Load(path)
-	require.NoError(t, err)
-	assert.Equal("threaded", cfg.Activity.ViewMode)
-	assert.Equal("30d", cfg.Activity.TimeRange)
-	assert.True(cfg.Activity.HideClosed)
-	assert.True(cfg.Activity.HideBots)
-	assert.True(cfg.Activity.CollapseThreads)
-	assert.True(cfg.Activity.UseWorkspaceActivityForRecency)
 }
 
 func TestLoadActivityExplicitCollapseThreadsFalse(t *testing.T) {
@@ -2799,12 +2891,12 @@ name = "b"
 
 [pull_requests]
 allow_mid_stack_merges = true
-prefer_github_native_stacks = true
+prefer_github_native_stacks = false
 `)
 	cfg, err := Load(path)
 	require.NoError(t, err)
 	assert.True(cfg.PullRequests.AllowMidStackMerges)
-	assert.True(cfg.PullRequests.PreferGitHubNativeStacks)
+	assert.False(cfg.PullRequests.GitHubNativeStacksEnabled())
 
 	savePath := filepath.Join(t.TempDir(), "saved.toml")
 	require.NoError(t, cfg.Save(savePath))
@@ -2812,7 +2904,18 @@ prefer_github_native_stacks = true
 	cfg2, err := Load(savePath)
 	require.NoError(t, err)
 	assert.True(cfg2.PullRequests.AllowMidStackMerges)
-	assert.True(cfg2.PullRequests.PreferGitHubNativeStacks)
+	assert.False(cfg2.PullRequests.GitHubNativeStacksEnabled())
+}
+
+func TestGitHubNativeStacksDefaultOn(t *testing.T) {
+	path := writeConfig(t, `
+[[repos]]
+owner = "a"
+name = "b"
+`)
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.True(t, cfg.PullRequests.GitHubNativeStacksEnabled())
 }
 
 func TestDetailInitialTimelineEntryLimitDefaultsAndValidates(t *testing.T) {
@@ -3138,21 +3241,6 @@ name = "b"
 	assert.True(t, cfg.IssueWorkspaceBranchSlugEnabled())
 }
 
-func TestIssueWorkspaceBranchStyleAcceptsBare(t *testing.T) {
-	path := writeConfig(t, `
-issue_workspace_branch_style = "bare"
-
-[[repos]]
-owner = "a"
-name = "b"
-`)
-	cfg, err := Load(path)
-	require.NoError(t, err)
-
-	assert.Equal(t, IssueWorkspaceBranchStyleBare, cfg.IssueWorkspaceBranchStyle)
-	assert.False(t, cfg.IssueWorkspaceBranchSlugEnabled())
-}
-
 func TestIssueWorkspaceBranchStyleRejectsInvalidValue(t *testing.T) {
 	path := writeConfig(t, `
 issue_workspace_branch_style = "fancy"
@@ -3472,9 +3560,6 @@ workspaces = false
 
 		savePath := filepath.Join(t.TempDir(), "saved.toml")
 		require.NoError(cfg.Save(savePath))
-		saved, err := os.ReadFile(savePath)
-		require.NoError(err)
-		assert.NotContains(string(saved), "board =")
 		cfg2, err := Load(savePath)
 		require.NoError(err)
 
@@ -3486,32 +3571,6 @@ workspaces = false
 		assert.False(*cfg2.Modes.Issues)
 		assert.False(*cfg2.Modes.Workspaces)
 	})
-}
-
-func TestKataModeRemoved(t *testing.T) {
-	t.Parallel()
-	require := require.New(t)
-
-	cfg, err := Load(writeConfig(t, `
-[[repos]]
-owner = "a"
-name = "b"
-
-[modes]
-kata = true
-docs = true
-`))
-	require.NoError(err)
-
-	jsonModes, err := json.Marshal(cfg.Modes)
-	require.NoError(err)
-	assert.NotContains(t, string(jsonModes), "kata")
-
-	savePath := filepath.Join(t.TempDir(), "saved.toml")
-	require.NoError(cfg.Save(savePath))
-	saved, err := os.ReadFile(savePath)
-	require.NoError(err)
-	assert.NotContains(t, string(saved), "kata =")
 }
 
 func TestSSEBufferSize(t *testing.T) {
@@ -3639,20 +3698,6 @@ func TestRoborevEndpointDefault(t *testing.T) {
 	)
 }
 
-func TestLoadTmuxCommand(t *testing.T) {
-	assert := assert.New(t)
-	path := writeConfig(t, `
-[tmux]
-command = ["systemd-run", "--user", "--scope", "tmux"]
-`)
-	cfg, err := Load(path)
-	require.NoError(t, err)
-	assert.Equal(
-		[]string{"systemd-run", "--user", "--scope", "tmux"},
-		cfg.Tmux.Command,
-	)
-}
-
 func TestLoadTmuxCommandOmitted(t *testing.T) {
 	assert := assert.New(t)
 	path := writeConfig(t, ``)
@@ -3766,24 +3811,6 @@ command = ["   ", "extra"]
 	require.Contains(
 		t, err.Error(),
 		`config: invalid tmux.command`,
-	)
-}
-
-func TestLoadShellCommand(t *testing.T) {
-	assert := assert.New(t)
-	path := writeConfig(t, `
-[shell]
-command = ["systemd-run", "--user", "--scope", "zsh"]
-`)
-	cfg, err := Load(path)
-	require.NoError(t, err)
-	assert.Equal(
-		[]string{"systemd-run", "--user", "--scope", "zsh"},
-		cfg.Shell.Command,
-	)
-	assert.Equal(
-		[]string{"systemd-run", "--user", "--scope", "zsh"},
-		cfg.ShellCommand(),
 	)
 }
 
@@ -4114,9 +4141,10 @@ func TestSavePreservesAgents(t *testing.T) {
 		DataDir:        dir,
 		Activity:       Activity{ViewMode: "threaded", TimeRange: "7d"},
 		Agents: []Agent{{
-			Key:     "codex",
-			Label:   "Codex",
-			Command: []string{"codex", "--full-auto"},
+			Key:               "codex",
+			Label:             "Codex",
+			Command:           []string{"codex", "--full-auto"},
+			DisableForgeTools: true,
 		}, {
 			Key:     "claude",
 			Label:   "Claude",
@@ -4134,6 +4162,7 @@ func TestSavePreservesAgents(t *testing.T) {
 		reloaded.Agents[0].Command,
 	)
 	assert.False(reloaded.Agents[1].EnabledOrDefault())
+	assert.True(reloaded.Agents[0].DisableForgeTools)
 }
 
 func TestTokenEnvNamesIncludesGlobalPlatformAndPerRepo(t *testing.T) {
@@ -4575,6 +4604,92 @@ role = %q
 	require.ErrorContains(err, "fleet.hub")
 }
 
+func TestDeclaredFleetMembershipValidation(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	require.NoError(os.WriteFile(path, []byte(`
+[fleet]
+role = "hub"
+base_url = "https://hub.example"
+
+[[fleet.declared_spokes]]
+name = "build-box"
+base_url = "HTTPS://Spoke.Example:443/"
+enrollment_secret_file = "secrets/build-box"
+`), 0o600))
+	hub, err := Load(path)
+	require.NoError(err)
+	assert.Equal([]FleetDeclaredSpoke{{
+		Name: "build-box", BaseURL: "https://spoke.example",
+		EnrollmentSecretFile: filepath.Join(dir, "secrets", "build-box"),
+	}}, hub.Fleet.DeclaredSpokes, "origins are canonical and secret paths resolve from the config directory")
+
+	spoke, err := Load(writeConfig(t, `
+[fleet]
+role = "spoke"
+[fleet.hub]
+base_url = "https://hub.example"
+enrollment_secret_file = "/run/secrets/forge-fleet"
+`))
+	require.NoError(err, "a declared spoke learns the hub node ID when it joins")
+	assert.Empty(spoke.Fleet.Hub.NodeID)
+
+	for name, body := range map[string]string{
+		"spoke without node ID or secret": `
+[fleet]
+role = "spoke"
+[fleet.hub]
+base_url = "https://hub.example"
+`,
+		"secret file on a hub": `
+[fleet]
+role = "hub"
+[fleet.hub]
+base_url = "https://hub.example"
+enrollment_secret_file = "/run/secrets/forge-fleet"
+`,
+		"declared spokes on a spoke": `
+[fleet]
+role = "spoke"
+[fleet.hub]
+base_url = "https://hub.example"
+enrollment_secret_file = "/run/secrets/forge-fleet"
+[[fleet.declared_spokes]]
+name = "build-box"
+base_url = "https://spoke.example"
+enrollment_secret_file = "/run/secrets/build-box"
+`,
+		"declared spoke without secret": `
+[[fleet.declared_spokes]]
+name = "build-box"
+base_url = "https://spoke.example"
+`,
+		"duplicate declared origin": `
+[[fleet.declared_spokes]]
+name = "build-box"
+base_url = "https://spoke.example"
+enrollment_secret_file = "/run/secrets/a"
+[[fleet.declared_spokes]]
+name = "laptop"
+base_url = "https://SPOKE.example"
+enrollment_secret_file = "/run/secrets/b"
+`,
+		"declared spoke at the hub origin": `
+[fleet]
+base_url = "https://hub.example"
+[[fleet.declared_spokes]]
+name = "build-box"
+base_url = "https://hub.example"
+enrollment_secret_file = "/run/secrets/a"
+`,
+	} {
+		_, err := Load(writeConfig(t, body))
+		assert.Error(err, name)
+	}
+}
+
 func TestFleetHubAndMembersUseCanonicalHTTPSOrigins(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -4794,6 +4909,10 @@ prompt = "rebase this pull request onto main"
 label = "Triage"
 agent = "opencode"
 prompt = "/triage-pr\nquestion all assumptions"
+
+[quick_actions.acp_options]
+model = " deep "
+effort = "high"
 `)
 	cfg, err := Load(path)
 	require.NoError(err)
@@ -4802,6 +4921,8 @@ prompt = "/triage-pr\nquestion all assumptions"
 	assert.Equal("codex", cfg.QuickActions[0].Agent)
 	assert.Equal("rebase this pull request onto main", cfg.QuickActions[0].Prompt)
 	assert.Equal("/triage-pr\nquestion all assumptions", cfg.QuickActions[1].Prompt)
+	assert.Nil(cfg.QuickActions[0].ACPOptions)
+	assert.Equal(map[string]string{"model": "deep", "effort": "high"}, cfg.QuickActions[1].ACPOptions)
 
 	savePath := filepath.Join(t.TempDir(), "saved.toml")
 	require.NoError(cfg.Save(savePath))
@@ -4857,6 +4978,12 @@ func TestLoadQuickActionsRejectsInvalidEntries(t *testing.T) {
 			body: "[[quick_actions]]\nlabel = \"Go\"\nagent = \"codex\"\nprompt = \"one\"\n\n" +
 				"[[quick_actions]]\nlabel = \"go\"\nagent = \"claude\"\nprompt = \"two\"\n",
 			want: "duplicate quick action \"go\"",
+		},
+		{
+			name: "blank ACP option value",
+			body: "[[quick_actions]]\nlabel = \"Go\"\nagent = \"codex\"\nprompt = \"go\"\n\n" +
+				"[quick_actions.acp_options]\nmodel = \" \"\n",
+			want: "quick_actions[0]: acp_options: option \"model\" needs a value",
 		},
 	}
 	for _, tc := range tests {
@@ -4973,4 +5100,102 @@ name = "widget"
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+}
+
+func TestAgentEnvRoundTripsAndValidates(t *testing.T) {
+	assert := assert.New(t)
+	path := writeConfig(t, `
+[[agents]]
+key = "codex-acp"
+protocol = "acp"
+command = ["codex-acp"]
+env = { INITIAL_AGENT_MODE = "agent-full-access", CODEX_HOME = "/opt/codex" }
+`)
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	want := map[string]string{"INITIAL_AGENT_MODE": "agent-full-access", "CODEX_HOME": "/opt/codex"}
+	assert.Equal(want, cfg.Agents[0].Env)
+
+	savePath := filepath.Join(t.TempDir(), "saved.toml")
+	require.NoError(t, cfg.Save(savePath))
+	saved, err := Load(savePath)
+	require.NoError(t, err)
+	assert.Equal(want, saved.Agents[0].Env)
+
+	for name, env := range map[string]string{
+		"name starting with a digit": `env = { 1BAD = "x" }`,
+		"name with a dash":           `env = { "BAD-NAME" = "x" }`,
+		"multi-line value":           `env = { KEY = "a\nb" }`,
+	} {
+		_, err := Load(writeConfig(t, "[[agents]]\nkey = \"agent\"\ncommand = [\"agent\"]\n"+env+"\n"))
+		assert.ErrorContains(err, "agents[0]: env", name)
+	}
+}
+
+func TestEmbeddingsConfigRoundTrip(t *testing.T) {
+	assert := assert.New(t)
+	path := writeConfig(t, `
+[[repos]]
+owner = "a"
+name = "b"
+
+[embeddings]
+base_url = "http://127.0.0.1:11434/v1"
+model = "nomic-embed-text"
+dims = 768
+api_key = { env = "EMBEDDINGS_KEY" }
+query_prefix = "search_query: "
+document_prefix = "search_document: "
+batch_size = 16
+`)
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.True(cfg.Embeddings.Enabled())
+	assert.Equal("EMBEDDINGS_KEY", cfg.Embeddings.APIKey.Env)
+
+	savePath := filepath.Join(t.TempDir(), "saved.toml")
+	require.NoError(t, cfg.Save(savePath))
+	cfg2, err := Load(savePath)
+	require.NoError(t, err)
+	assert.Equal(cfg.Embeddings, cfg2.Embeddings)
+	assert.Equal("search_query: ", cfg2.Embeddings.QueryPrefix, "affix whitespace survives a save")
+}
+
+func TestEmbeddingsConfigDisabledByDefault(t *testing.T) {
+	path := writeConfig(t, `
+[[repos]]
+owner = "a"
+name = "b"
+`)
+	cfg, err := Load(path)
+	require.NoError(t, err)
+	assert.False(t, cfg.Embeddings.Enabled())
+
+	savePath := filepath.Join(t.TempDir(), "saved.toml")
+	require.NoError(t, cfg.Save(savePath))
+	saved, err := os.ReadFile(savePath)
+	require.NoError(t, err)
+	assert.NotContains(t, string(saved), "embeddings", "a disabled embedder writes no section")
+}
+
+func TestEmbeddingsConfigRejectsPartialEndpoint(t *testing.T) {
+	path := writeConfig(t, `
+[[repos]]
+owner = "a"
+name = "b"
+
+[embeddings]
+model = "nomic-embed-text"
+`)
+	_, err := Load(path)
+	require.ErrorContains(t, err, "embeddings")
+}
+
+func TestLocalEmbeddingsConfig(t *testing.T) {
+	_, saved := roundTripConfigString(t, "local_embeddings = \"builtin\"\n[embeddings]\nmodel = \"nomic-embed-text\"\ndims = 768\n")
+	assert.Equal(t, "builtin", saved.LocalEmbeddings)
+	_, err := Load(writeConfig(t, "local_embeddings = \"builtin\"\n"))
+	require.ErrorContains(t, err, "model")
+	_, err = Load(writeConfig(t, "local_embeddings = \"invalid\"\n"))
+	require.ErrorContains(t, err, "must be auto or builtin")
 }

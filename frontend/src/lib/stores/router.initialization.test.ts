@@ -20,9 +20,34 @@ describe("router initialization", () => {
     window.history.replaceState = originalReplaceState;
     delete window.__BASE_PATH__;
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     window.sessionStorage.clear();
     window.history.replaceState(null, "", "/");
     vi.resetModules();
+  });
+
+  it("opens Workspaces for the native tablet desktop launch URL", async () => {
+    window.__BASE_PATH__ = "/forge/";
+    // mobile/connection.test.ts pins launchURL to this tablet desktop route.
+    const router = await importRouterAt("/forge/workspaces?desktop=1");
+    expect(router.getRoute()).toEqual({ page: "workspaces" });
+  });
+
+  it("restores a native workspace URL when Android Back reports the HTML document's initial URL", async () => {
+    vi.stubGlobal("ReactNativeWebView", { postMessage: vi.fn() });
+    window.__BASE_PATH__ = "/forge/";
+    const router = await importRouterAt("/forge/workspaces?desktop=1");
+    router.navigate("/terminal/workspace-a", { origin: "workspaces" });
+    const workspaceState = history.state;
+    router.navigate("/");
+
+    // loadDataWithBaseURL preserves entry state but returns its original URL.
+    originalReplaceState.call(history, workspaceState, "", "/forge/workspaces?desktop=1");
+    window.dispatchEvent(new PopStateEvent("popstate", { state: workspaceState }));
+
+    expect(router.getRoute()).toEqual({ page: "terminal", workspaceId: "workspace-a" });
+    expect(window.location.pathname).toBe("/forge/terminal/workspace-a");
+    expect(history.state.origin).toBe("workspaces");
   });
 
   it("withBasePath prefixes hrefs when mounted under a base path", async () => {
@@ -73,6 +98,12 @@ describe("router initialization", () => {
     const reloadedRouter = await importRouterAt("/workspaces");
 
     expect(reloadedRouter.getLastActivityRoute()).toBe(activityRoute);
+  });
+
+  it.each(["0", "1"])("restores the queued merge choice %s after loading a partial Activity URL", async (choice) => {
+    window.sessionStorage.setItem("kenn-forge:last-activity-route", `/?hide_merge_queued=${choice}`);
+    await importRouterAt("/?view=flat");
+    expect(new URLSearchParams(window.location.search).get("hide_merge_queued")).toBe(choice);
   });
 
   it("restores stored Activity filters when a base-path URL only sets the view", async () => {

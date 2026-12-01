@@ -11,6 +11,10 @@ type SubjectActivity struct {
 	Subject    db.WorkspaceSubjectMetadata
 	Workspace  WorkspaceRef
 	ActivityAt *time.Time
+	// HeadRepoKind is a pull request workspace's own head repository
+	// classification (same_repo, fork, or unknown), or empty when no
+	// workspace for the pull request recorded one.
+	HeadRepoKind string
 }
 
 type WorkspaceSubjectSnapshot struct {
@@ -39,6 +43,7 @@ func (s *Handler) WorkspaceSubjectSnapshot(
 	keys := make([]db.WorkspaceSubjectKey, 0, len(summaries)*2)
 	resolved := make(map[db.WorkspaceSubjectKey]workspaceSubjectCandidate)
 	own := make(map[db.WorkspaceSubjectKey]db.WorkspaceSummary)
+	headRepoKinds := make(map[db.WorkspaceSubjectKey]string)
 	for i := range summaries {
 		summary := summaries[i]
 		if summary.RepoID == 0 {
@@ -49,6 +54,10 @@ func (s *Handler) WorkspaceSubjectSnapshot(
 			keys = append(keys, ownKey)
 			if current, ok := own[ownKey]; !ok || workspaceCandidatePreferred(summary, current, ownKey) {
 				own[ownKey] = summary
+			}
+			if kind := mrHeadRepoKind(summary.ItemType, summary.MRHeadRepo); kind != "" &&
+				headRepoKinds[ownKey] != mrHeadRepoKindFork && headRepoKinds[ownKey] != mrHeadRepoKindSameRepo {
+				headRepoKinds[ownKey] = kind
 			}
 		}
 		resolvedKey, ok := resolvedWorkspaceSubjectKey(summary)
@@ -87,7 +96,7 @@ func (s *Handler) WorkspaceSubjectSnapshot(
 		if _, ok := metadata[key]; !ok {
 			continue
 		}
-		snapshot.OwnReferences[key] = s.workspaceReference(&summary)
+		snapshot.OwnReferences[key] = s.workspaceReference(ctx, &summary)
 	}
 	for key, candidate := range resolved {
 		subject, ok := metadata[key]
@@ -95,9 +104,10 @@ func (s *Handler) WorkspaceSubjectSnapshot(
 			continue
 		}
 		snapshot.Subjects[key] = SubjectActivity{
-			Subject:    subject,
-			Workspace:  s.workspaceReference(&candidate.summary),
-			ActivityAt: candidate.activityAt,
+			Subject:      subject,
+			Workspace:    s.workspaceReference(ctx, &candidate.summary),
+			ActivityAt:   candidate.activityAt,
+			HeadRepoKind: headRepoKinds[key],
 		}
 	}
 	return snapshot, nil
@@ -160,8 +170,20 @@ func workspaceCandidatePreferred(
 }
 
 // workspaceReference uses the same live-session filtering as workspace responses.
-func (s *Handler) workspaceReference(summary *db.WorkspaceSummary) WorkspaceRef {
+func (s *Handler) workspaceReference(ctx context.Context, summary *db.WorkspaceSummary) WorkspaceRef {
 	var response workspaceResponse
-	s.applyAgentActivity(&response, summary)
+	s.applyAgentActivity(ctx, &response, summary)
 	return WorkspaceRef{ID: summary.ID, Status: summary.Status, AgentState: response.AgentState}
+}
+
+// PullRequestItems lists the pull requests with a workspace in the snapshot, the ones whose
+// list rows and Activity carry a workspace reference.
+func (s WorkspaceSubjectSnapshot) PullRequestItems() []db.RepoItemNumber {
+	items := []db.RepoItemNumber{}
+	for key := range s.Subjects {
+		if key.ItemType == db.WorkspaceItemTypePullRequest {
+			items = append(items, db.RepoItemNumber{RepoID: key.RepoID, Number: key.ItemNumber})
+		}
+	}
+	return items
 }

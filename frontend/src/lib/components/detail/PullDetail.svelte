@@ -3,21 +3,24 @@
 </script>
 
 <script lang="ts">
-  import { tablistKeyTarget } from "../shared/tablist-keyboard.js";
+  import RepoPrivateIcon from "../shared/RepoPrivateIcon.svelte";
+  import { getCommentNavigation } from "../../stores/router.svelte.js";
   import { Effect } from "effect";
   import { pollWhileVisible } from "../../effect/poll-while-visible.js";
-  import { onDestroy, tick, untrack, type ComponentProps } from "svelte";
+  import { onDestroy, tick, untrack } from "svelte";
   import type { Attachment } from "svelte/attachments";
   import type { ApiProblemError, TransientTransportError } from "../../api/effect-errors.js";
   import { executeGeneratedApiRequest } from "../../api/generated-api.js";
   import { apiErrorMessage } from "../../api/runtime.js";
+  import { RepositoryReads } from "../../api/repository-reads.js";
+  import type { RepoResponse } from "../../api/generated/models/repoResponse.js";
   import { retryIdempotentRead } from "../../api/retry-policy.js";
   import type { AppExecution } from "../../app/runtime.js";
   import { getAppRuntime } from "../../app/runtime-context.js";
+  import { reportWorkspaceOpenError } from "../../app/telemetry.js";
   import { nextAnimationFrame } from "../../browser/animation-frame.js";
   import { transientClipboardFeedback } from "../../browser/clipboard-feedback.js";
   import type {
-    KanbanStatus,
     Label,
     ProviderCapabilities,
     PullDetail,
@@ -27,21 +30,51 @@
   } from "../../api/types.js";
   import type { DetailSyncMode } from "../../stores/detail.svelte.js";
   import type { MutationCallbacks } from "../../stores/ordered-mutations.js";
-  import type { ConflictReason } from "../../api/problems.js";
+  import {
+    isProblem,
+    problemConflictContext,
+    problemConflictReason,
+    type ConflictReason,
+  } from "../../api/problems.js";
   import { showFlash } from "../../stores/flash.svelte.js";
-  import { runWorkspaceQuickAction } from "../../stores/workspace-quick-actions.js";
+  import {
+    runReturnedWorkspaceQuickAction,
+    runWorkspaceQuickAction,
+  } from "../../stores/workspace-quick-actions.js";
+  import { detailSessionLaunchLeaf } from "../../stores/paneLayout.svelte.js";
+  import type { WorkspaceRuntimeLaunchLeaf } from "../terminal/workspace-runtime-workflow.js";
   import {
     getStores,
     getNavigate,
   } from "../../context.js";
   import MarkdownHtml from "../shared/MarkdownHtml.svelte";
+  import { providerItemKey } from "../../stores/provider-key.js";
+  import ErrorShown from "../shared/ErrorShown.svelte";
   import WorkflowDispatchDialog from "../actions/WorkflowDispatchDialog.svelte";
   import type { WorkflowDispatchRequest } from "../actions/WorkflowDispatchForm.svelte";
   import { workflowDispatchPresentation } from "../actions/workflow-dispatch-presentation.js";
   import { buildPullRequestFilesRoute } from "../../routes.js";
   import { moveTaskListItem, toggleTaskListItem } from "../../utils/task-list.js";
   import type { ApplySuggestionRequest } from "../../utils/markdown-suggestions.js";
-  import { firstUnavailableGate, operationGate } from "./operation-gates.js";
+  import { displayedCapabilities, firstUnavailableGate, operationGate } from "./operation-gates.js";
+  import { bucketForCheck, parseCIChecks } from "../../utils/ci-buckets.js";
+  import {
+    ciChecksHavePending,
+    behindBlocksMerge,
+    ciStatusHasFailed,
+    mergeActionState,
+    mergeCI,
+    mergeQueueDialogAsksNothing,
+    nativeStackBelowCI,
+    mergeRules,
+    defaultMergeCommit,
+    providerBlocksMerge,
+    reviewBlocksMerge,
+    reviewIsRequired,
+    shouldDeferMergeForCI,
+    type MergeActionState,
+    type MergeDialogContent,
+  } from "./merge-policy.js";
   import { AdaptiveActionGrid, FitStages, copyToClipboard, formatRelativeTime } from "@kenn-io/kit-ui";
   import EventTimeline from "./EventTimeline.svelte";
   import CollapsibleDescription from "./CollapsibleDescription.svelte";
@@ -52,18 +85,26 @@
   import ApproveButton from "./ApproveButton.svelte";
   import ApproveWorkflowsButton from "./ApproveWorkflowsButton.svelte";
   import MergeModal from "./MergeModal.svelte";
+  import ConfirmDialog from "../shared/ConfirmDialog.svelte";
+  import PhoneModal, { pressedInPhoneModal } from "../shared/PhoneModal.svelte";
+  import { inPhoneShell } from "../mobile/mobile-nav-menu.js";
+  import { nativeStackMergeScope } from "./stack-merge.js";
   import ReadyForReviewButton from "./ReadyForReviewButton.svelte";
   import ReviewDecisionChip from "./ReviewDecisionChip.svelte";
+  import MergeQueueChip from "./MergeQueueChip.svelte";
+  import { mergeQueueEntryDescription, mergeQueueRemovalReason } from "./merge-queue.js";
   import {
     runOpenMerge,
     type PRDetailActionInput,
   } from "./keyboard-actions.js";
-    import { SelectDropdown } from "@kenn-io/kit-ui";
+  import AlertTriangleIcon from "@lucide/svelte/icons/alert-triangle";
   import CheckIcon from "@lucide/svelte/icons/check";
   import ChevronDownIcon from "@lucide/svelte/icons/chevron-down";
   import ClockIcon from "@lucide/svelte/icons/clock";
   import ExternalLinkIcon from "@lucide/svelte/icons/external-link";
+  import FilePenIcon from "@lucide/svelte/icons/file-pen";
   import GitMergeIcon from "@lucide/svelte/icons/git-merge";
+  import ListOrderedIcon from "@lucide/svelte/icons/list-ordered";
   import MonitorUpIcon from "@lucide/svelte/icons/monitor-up";
   import PackagePlusIcon from "@lucide/svelte/icons/package-plus";
   import RefreshCwIcon from "@lucide/svelte/icons/refresh-cw";
@@ -73,13 +114,18 @@
   import UsersIcon from "@lucide/svelte/icons/users";
   import WorkflowIcon from "@lucide/svelte/icons/workflow";
   import XIcon from "@lucide/svelte/icons/x";
-  import { Button, Chip } from "@kenn-io/kit-ui";
+  import { Button, Chip, Tabs } from "@kenn-io/kit-ui";
   import { Spinner } from "@kenn-io/kit-ui";
   import LabelRow from "../shared/LabelRow.svelte";
   import WorkspaceCreateSplitButton from "../workspace/WorkspaceCreateSplitButton.svelte";
-  import { createDefaultWorkspaceTarget } from "../../stores/workspace-target.svelte.js";
+  import { createDefaultWorkspaceTarget, type WorkspaceHostChoice } from "../../stores/workspace-target.svelte.js";
+  import { createItemWorkspace, type ItemWorkspaceRequest } from "../../api/item-workspace.js";
+  import { runLinkedRemoteItemQuickAction } from "../../stores/bulk-quick-action.js";
+  import { createFleetItemWorkspace, type FleetItemWorkspaceItem } from "../../stores/fleet-item-workspace.svelte.js";
+  import WorkspaceHostAlternatives from "../workspace/WorkspaceHostAlternatives.svelte";
   import { ScrollBox } from "@kenn-io/kit-ui";
   import LabelPicker from "./LabelPicker.svelte";
+  import PickerModal from "./PickerModal.svelte";
   import UserListEditor from "./UserListEditor.svelte";
   import { loadLabelCatalogWithRefresh } from "./labelCatalogRefresh.js";
   import {
@@ -97,10 +143,15 @@
     type ReviewThread,
   } from "../diff/review-thread-context.js";
   import CIStatus from "./CIStatus.svelte";
+  import PRReviewTimeline from "../roborev/PRReviewTimeline.svelte";
+  import PRReviewTimelineDrawer from "../roborev/PRReviewTimelineDrawer.svelte";
+  import { hasProviderReviews } from "../roborev/pr-review-timeline.js";
+  import { createPRRoborevTimeline } from "../../stores/roborev/pr-timeline.svelte.js";
   import StackStatus from "./StackStatus.svelte";
   import MergeWarningsChip, { type MergeWarningEntry } from "./MergeWarningsChip.svelte";
   import { providerDisplayLabel } from "../../api/provider-labels.js";
   import DiffSummaryChip from "./DiffSummaryChip.svelte";
+  import PRSizeSparkline from "../shared/PRSizeSparkline.svelte";
   import CopyItemNumber from "./CopyItemNumber.svelte";
   import { DiffSummaryFilesResult } from "./diff-summary.js";
   import {
@@ -120,7 +171,14 @@
     type PRTimelineFilterState,
   } from "./prTimelineFilter.js";
   import type { PullRequestRouteRef } from "../../routes.js";
-  import { identityEquals, type InlineWorkspaceController, type WorkspaceItemIdentity } from "../../workspace-inline.js";
+  import {
+    identityEquals,
+    hostKeyLabel,
+    workspaceRoute,
+    type InlineWorkspaceController,
+    type WorkspaceItemIdentity,
+    type WorkspaceRefLite,
+  } from "../../workspace-inline.js";
   import {
     beginWorkspaceCreate,
     endWorkspaceCreate,
@@ -140,8 +198,6 @@
     type RepositoryKey,
   } from "../../api/repository-key.js";
 
-  type ChipTrailing = ComponentProps<typeof Chip>["trailing"];
-
   const CLEAR_LABELS_PENDING = "__clear-label-selection__";
 
   const {
@@ -152,8 +208,15 @@
     settings,
     sync,
     workflowActions,
+    events,
   } = getStores();
   const runtime = getAppRuntime();
+  const roborevTimeline = createPRRoborevTimeline({
+    runtime,
+    baseStores: getStores(),
+    owner: "pull-detail-reviews",
+    onError: (message) => showFlash(message, { tone: "danger" }),
+  });
   const navigate = getNavigate();
   let manualRefreshPending = $state(false);
   let manualRefreshGeneration = 0;
@@ -211,12 +274,16 @@
     workflow_dispatch: false,
     read_labels: false,
     read_markdown_images: false,
+    read_markdown_media: false,
     read_authenticated_user: false,
     comment_mutation: true,
     state_mutation: true,
     merge_mutation: true,
+    merge_queue_mutation: false,
+    merge_credential_rules: false,
     review_mutation: true,
     workflow_approval: true,
+    update_branch: false,
     ready_for_review: true,
     draft_mutation: true,
     issue_mutation: true,
@@ -235,11 +302,11 @@
   };
 
   function currentCapabilities(): ProviderCapabilities {
-    return detailStore.getDetail()?.repo?.capabilities
-      ?? defaultProviderCapabilities;
+    return displayedCapabilities(detailStore.getDetail()?.repo, defaultProviderCapabilities);
   }
 
   interface Props {
+    visible?: boolean;
     owner: string;
     name: string;
     number: number;
@@ -259,12 +326,13 @@
     workflowApprovalSync?: boolean;
     onStackMemberNavigate?: (ref: PullRequestRouteRef) => boolean | void;
     onDetailTabChange?: ((tab: "conversation" | "files") => void) | undefined;
-    onOpenWorkspace?: ((workspaceId: string) => void) | undefined;
+    onOpenWorkspace?: ((workspaceId: string, hostKey?: string) => void) | undefined;
     onViewWorkspaces?: (() => void) | undefined;
     inlineWorkspace?: InlineWorkspaceController | null;
   }
 
   const {
+    visible = true,
     owner,
     name,
     number,
@@ -316,24 +384,14 @@
   );
 
   let activeTab = $state<"conversation" | "files">("conversation");
-  const detailTabKeys = ["conversation", "files"] as const;
-
-  // The tab strip is one tab stop: arrows move between the tabs and select
-  // them, so Tab from the active tab continues into the panel below.
-  function handleDetailTabKeydown(event: KeyboardEvent): void {
-    const target = tablistKeyTarget(event.key, detailTabKeys.indexOf(activeTab), detailTabKeys.length);
-    if (target === null) return;
-    event.preventDefault();
-    const next = detailTabKeys[target];
-    if (next === undefined || next === activeTab) return;
-    activeTab = next;
-    const strip = (event.currentTarget as HTMLElement).parentElement;
-    strip?.querySelectorAll<HTMLElement>("[role='tab']")[target]?.focus();
-  }
-  let expandedPanel = $state<"ci" | "stack" | "merge" | null>(null);
+  const detailTabs = [
+    { id: "conversation", label: "Conversation" },
+    { id: "files", label: "Files changed" },
+  ];
+  let expandedPanel = $state<"ci" | "stack" | "merge" | "queue" | "roborev" | null>(null);
   let pullDetailScroller: HTMLDivElement | undefined = $state();
   let pullDetailScrollRestoreExecution: AppExecution<void, never> | undefined;
-  let keepStackExpandedOnRouteChange = false;
+  let keepExpandedPanelOnRouteChange: "stack" | "queue" | null = null;
   let timelineFilter = $state<PRTimelineFilterState>(
     loadPRTimelineFilter(),
   );
@@ -346,61 +404,18 @@
   );
   const timelineFilterScope = $derived(JSON.stringify(timelineFilter));
 
-  function ciChecksHavePending(checksJSON: string): boolean {
-    if (!checksJSON) return false;
-    try {
-      const checks = JSON.parse(checksJSON) as Array<{ status?: string }>;
-      return checks.some((check) => check.status !== "completed");
-    } catch {
-      return false;
-    }
-  }
-
-  function ciStatusIsPending(status: string): boolean {
-    return ["pending", "in_progress", "queued"].includes(status.toLowerCase());
-  }
-
-  function ciStatusHasFailed(status: string): boolean {
-    return [
-      "failure",
-      "failed",
-      "error",
-      "cancelled",
-      "canceled",
-      "timed_out",
-    ].includes(status.toLowerCase());
-  }
-
-  function shouldDeferMergeForCI(status: string, checksJSON: string): boolean {
-    // The backend rejects a deferred merge once aggregate CI has failed, so a
-    // failed pipeline with a check still running must use the normal merge path
-    // rather than route to the deferred endpoint that would 409.
-    if (ciStatusHasFailed(status)) return false;
-    return ciStatusIsPending(status) || ciChecksHavePending(checksJSON);
-  }
-
-  function requiredStatusChecksHaveNotPassed(checksJSON: string): boolean {
-    if (!checksJSON) return false;
-    try {
-      const checks = JSON.parse(checksJSON) as Array<{
-        required?: boolean;
-        status?: string;
-        conclusion?: string;
-      }>;
-      return checks.some((check) =>
+  function requiredChecksNotPassed(checksJSON: string): string[] {
+    return parseCIChecks(checksJSON).checks
+      .filter((check) =>
         check.required === true &&
-        (
-          check.status !== "completed" ||
-          !["success", "neutral", "skipped"].includes(check.conclusion ?? "")
-        ),
-      );
-    } catch {
-      return false;
-    }
+        (bucketForCheck(check) === "failed" || check.origin === "required_rule"),
+      )
+      .map((check) => check.name);
   }
 
   function mergeWarningEntries(
     pr: Pick<PullRequest, "State" | "MergeableState" | "CIChecksJSON">,
+    merge: MergeActionState | undefined,
     warnings: readonly string[] | null | undefined,
     stale: boolean,
   ): MergeWarningEntry[] {
@@ -412,22 +427,28 @@
           text: "This branch has conflicts that must be resolved before merging.",
         });
       }
-      if (pr.MergeableState === "blocked") {
+      // Warn only when the merge credential is blocked now. Pending required
+      // checks also report blocked, and a queue target merges through the queue.
+      if (merge !== undefined && !merge.mergeAfterCI && merge.immediate !== "allowed") {
         entries.push({
           kind: "blocked",
-          text: "Branch protection rules may prevent this merge.",
+          text: merge.immediate === "needs_bypass"
+            ? "Branch protection or repository rules block this merge. You can bypass them."
+            : "Branch protection or repository rules block this merge.",
         });
       }
-      if (pr.MergeableState === "behind") {
+      // A branch that must catch up before merging gets its own notice.
+      if (pr.MergeableState === "behind" && !behindBlocksMerge(pr, mergeQueueTarget !== undefined)) {
         entries.push({
           kind: "behind",
-          text: "This branch is behind the base branch and may need to be updated.",
+          text: "This branch is behind the base branch.",
         });
       }
-      if (requiredStatusChecksHaveNotPassed(pr.CIChecksJSON)) {
+      const notPassed = requiredChecksNotPassed(pr.CIChecksJSON);
+      if (notPassed.length > 0) {
         entries.push({
           kind: "required-checks",
-          text: "Required status checks have not passed.",
+          text: `Required status checks have not passed: ${notPassed.join(", ")}.`,
         });
       }
     }
@@ -563,7 +584,7 @@
     activeTab = "files";
   }
 
-  // Mutating actions (close/reopen, kanban state, star, save title/body,
+  // Mutating actions (close/reopen, star, save title/body,
   // workspace creation, etc.) read the (owner, name, number) PROPS, but
   // the visible detail is whatever loadDetail last produced. During a
   // route change those drift apart for the brief window before the new
@@ -671,10 +692,23 @@
     const requestAutoSync = autoSync;
     const requestWorkflowApprovalSync = workflowApprovalSync;
     const requestIdentity = $state.snapshot(itemIdentity);
+    const loadedRepositoryKey = untrack(() => {
+      const loaded = detailStore.getDetail();
+      return loaded
+        && loaded.repo_owner === requestOwner
+        && loaded.repo_name === requestName
+        && (loaded.merge_request?.Number ?? -1) === requestNumber
+        ? repositoryKeyFromWire(loaded.repo)
+        : undefined;
+    });
+    const hydratedSameRepository =
+      lastDetailLoadRepositoryKey === undefined
+      && requestRepositoryKey !== undefined
+      && (loadedRepositoryKey === undefined || sameRepositoryKey(loadedRepositoryKey, requestRepositoryKey));
     const shouldLoad =
       lastDetailLoadIdentity === null
       || !identityEquals(lastDetailLoadIdentity, requestIdentity)
-      || !sameRepositoryKey(lastDetailLoadRepositoryKey, requestRepositoryKey)
+      || (!sameRepositoryKey(lastDetailLoadRepositoryKey, requestRepositoryKey) && !hydratedSameRepository)
       || lastDetailLoadAutoSync !== requestAutoSync
       || lastDetailLoadWorkflowApprovalSync !== requestWorkflowApprovalSync;
     if (shouldLoad) {
@@ -682,6 +716,8 @@
       lastDetailLoadRepositoryKey = requestRepositoryKey;
       lastDetailLoadAutoSync = requestAutoSync;
       lastDetailLoadWorkflowApprovalSync = requestWorkflowApprovalSync;
+    } else if (hydratedSameRepository) {
+      lastDetailLoadRepositoryKey = requestRepositoryKey;
     }
     untrack(() => {
       if (shouldLoad) {
@@ -724,7 +760,8 @@
     void pullDetailScroller;
     void activeTab;
     void detailStore.getDetail()?.detail_fetched_at;
-    if (activeTab !== "conversation") return;
+    pullDetailScrollRestoreExecution?.interrupt();
+    if (activeTab !== "conversation" || getCommentNavigation({ provider, platformHost, repoPath, number, itemType: "pull" })) return;
     restorePullDetailScroll();
   });
 
@@ -735,6 +772,7 @@
     branchCopyExecution?.interrupt();
     bodyCopyExecution?.interrupt();
     flushBodySave();
+    roborevTimeline.dispose();
     componentDestroyed = true;
   });
 
@@ -770,13 +808,16 @@
     // The generation bump above stops an in-flight create's finally from
     // resetting this; the new selection starts from a clean flag.
     wsCreating = false;
-    const keepStackExpanded = untrack(() => {
-      const keepExpanded = keepStackExpandedOnRouteChange &&
-        expandedPanel === "stack";
-      keepStackExpandedOnRouteChange = false;
-      return keepExpanded;
+    const preservedPanel = untrack(() => {
+      const keep = keepExpandedPanelOnRouteChange !== null &&
+        expandedPanel === keepExpandedPanelOnRouteChange
+        ? keepExpandedPanelOnRouteChange
+        : null;
+      keepExpandedPanelOnRouteChange = null;
+      return keep;
     });
     showMergeModal = false;
+    confirmDequeue = false;
     workflowDialogWorkflowId = null;
     closeActionMenu();
     conflictRefreshRequestID += 1;
@@ -785,9 +826,13 @@
     headConflictContext = null;
     conflictReviewedHead = null;
     conflictRefreshError = null;
-    expandedPanel = keepStackExpanded ? "stack" : null;
+    expandedPanel = preservedPanel;
+    untrack(() => roborevTimeline.reset());
     editingTitle = false;
     editingBody = false;
+    savingTitle = false;
+    savingBody = false;
+    stateSubmitting = null;
     titleDraft = "";
     bodyDraft = "";
     // Flush any pending checkbox/reorder save before clearing state.
@@ -797,6 +842,7 @@
     flushBodySave();
     clearDragState();
     closeLabelPicker();
+    labelCatalog = [];
   });
 
 
@@ -833,7 +879,7 @@
     copyBranch(text);
   }
 
-  let stateSubmitting = $state(false);
+  let stateSubmitting = $state<"open" | "closed" | "draft" | null>(null);
 
   // Title editing
   let editingTitle = $state(false);
@@ -874,13 +920,16 @@
       cancelEditTitle();
       return;
     }
+    const requestGeneration = mutationRouteGeneration;
     savingTitle = true;
     detailStore.updatePRContent(routeRef, number, { title: trimmed }, {
       onSuccess: () => {
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
         editingTitle = false;
         titleDraft = "";
       },
       onSettled: () => {
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
         savingTitle = false;
       },
     });
@@ -922,13 +971,16 @@
       cancelEditBody();
       return;
     }
+    const requestGeneration = mutationRouteGeneration;
     savingBody = true;
     detailStore.updatePRContent(routeRef, number, { body: bodyDraft }, {
       onSuccess: () => {
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
         editingBody = false;
         bodyDraft = "";
       },
       onSettled: () => {
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
         savingBody = false;
       },
     });
@@ -950,11 +1002,13 @@
     } else if (!caps.state_mutation) {
       return;
     }
-    stateSubmitting = true;
+    const requestGeneration = mutationRouteGeneration;
+    stateSubmitting = newState;
     detailStore.setPullState(routeRef, number, newState, {
       onSuccess: () => activity.loadActivity(),
       onSettled: () => {
-        stateSubmitting = false;
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
+        stateSubmitting = null;
       },
     });
   }
@@ -967,8 +1021,21 @@
     operations?: RepoOperations;
   };
 
+  function mergeSettingsFromRepo(settings: RepoResponse): RepoSettings {
+    return {
+      allowSquash: settings.AllowSquashMerge,
+      allowMerge: settings.AllowMergeCommit,
+      allowRebase: settings.AllowRebaseMerge,
+      viewerCanMerge: settings.ViewerCanMerge,
+      operations: settings.operations,
+    };
+  }
+
   let repoSettings = $state<RepoSettings | null>(null);
+  let repoSettingsValidated = $state(false);
+  let repoSettingsFailed = $state(false);
   let showMergeModal = $state(false);
+  let confirmDequeue = $state(false);
   let mergeModalSettings = $state<RepoSettings | null>(null);
 
   // Head-pinning conflict state (context/provider-architecture.md
@@ -1003,19 +1070,47 @@
     (detailStore.getDetail()?.repo?.capabilities?.mutation_head_binding ?? false)
       && detailHeadSha === "",
   );
-  // A background "merge after CI" worker is waiting on this PR. The merge
-  // action is replaced by a queued indicator until the worker reports
-  // completion (deferred_merge_completed refreshes the detail).
+  // The queued merge button cancels the provider auto-merge or Forge worker.
   const deferredMergePending = $derived(
     detailStore.getDetail()?.deferred_merge_pending ?? false,
   );
   const mergePending = $derived(!stalePR && detailStore.isPullMerging(mutationRef, number));
-  const midStackBlocker = $derived.by(() => {
-    const stack = detailStore.getDetail()?.stack;
-    if (!stack) return undefined;
-    return stack.members?.find(
-      (member) => member.position < stack.position && member.state !== "merged",
-    );
+  // GitHub merge queue state. The entry is present while the PR waits in
+  // the queue; the removal persists (server state) after the queue drops
+  // it without merging; the target means Merge enqueues instead of merging.
+  const mergeQueueEntry = $derived(detailStore.getDetail()?.merge_queue);
+  const mergeQueueRemoval = $derived(detailStore.getDetail()?.merge_queue_removal);
+  const mergeQueueTarget = $derived(detailStore.getDetail()?.merge_queue_target);
+  // The merge button and window states, from the rules as the credential
+  // that merges sees them.
+  const mergeState = $derived.by(() => {
+    const detail = detailStore.getDetail();
+    const pr = detail?.merge_request;
+    return detail === null || pr === undefined
+      ? undefined
+      : mergeActionState(
+          mergeCI(pr),
+          mergeRules(pr, detail.repo.capabilities.merge_credential_rules),
+          mergeQueueTarget !== undefined,
+        );
+  });
+  const immediateMergeBlocked = $derived((mergeState?.immediate ?? "allowed") !== "allowed");
+  const mergeBypassAllowed = $derived(mergeState?.immediate === "needs_bypass");
+  // "Merge after CI" replaces the merge label while an immediate merge is
+  // not simply allowed and no merge is queued yet.
+  const blockedMergeCanDefer = $derived(
+    immediateMergeBlocked && !deferredMergePending && (mergeState?.mergeAfterCI ?? false),
+  );
+  const mergeDisabledByProvider = $derived(
+    !deferredMergePending && mergeState?.disabledReason !== undefined,
+  );
+  // The server decides which member a merge would leave behind and applies
+  // the same rule when it merges, so the button and the merge route agree.
+  const midStackBlocker = $derived(detailStore.getDetail()?.stack?.mid_stack_blocker);
+  // A native stack merge lands every unmerged member up to this one.
+  const stackMergeCount = $derived.by(() => {
+    const count = nativeStackMergeScope(detailStore.getDetail()?.stack, number)?.landing.length ?? 0;
+    return count > 1 ? count : undefined;
   });
   const allowMidStackMerges = $derived(
     settings.getPullRequestSettings().allow_mid_stack_merges,
@@ -1023,6 +1118,40 @@
   const midStackMergeBlocked = $derived(
     midStackBlocker !== undefined && !allowMidStackMerges,
   );
+  // With native stack detection off, Forge sees a GitHub stack only through
+  // its branch names, so its top pull request cannot merge the whole stack.
+  const nativeStacksOffOnGitHub = $derived(
+    !settings.getPullRequestSettings().prefer_github_native_stacks &&
+      canonicalProvider(detailStore.getDetail()?.repo?.provider ?? provider) === "github",
+  );
+
+  // Why the merge button is disabled. It is shown under the actions as well
+  // as in the button's tooltip, because a disabled button's tooltip often
+  // never appears. A queue entry and a state conflict have their own notices.
+  function mergeBlockedReason(pr: Pick<PullRequest, "State" | "MergeableState">): string | undefined {
+    if (stalePR) return "Loading the latest state of this pull request";
+    if (!repoSettingsValidated) {
+      return repoSettingsFailed ? "Could not load merge settings" : "Checking merge settings";
+    }
+    // Cancelling a queued merge needs no immediate merge, so the merge
+    // operation's availability does not gate it; the cancel route checks.
+    if (deferredMergePending) return undefined;
+    const gate = operationGate(repoOperations?.merge_pr);
+    if (midStackMergeBlocked) {
+      const reason = `Merge #${midStackBlocker} first; mid-stack merges are disabled in settings`;
+      return nativeStacksOffOnGitHub
+        ? `${reason}. To merge a stack made with gh stack from its top, turn on "Prefer GitHub native stacks" in settings`
+        : reason;
+    }
+    if (hasMergeConflicts(pr)) return "Resolve merge conflicts before merging";
+    if (mergeDisabledByProvider) {
+      return "Blocked by branch protection or repository rules";
+    }
+    if (headPinMissing) {
+      return "The reviewed head commit has not been synced yet; merging is disabled until the next sync records it";
+    }
+    return gate.unavailable ? gate.reason : undefined;
+  }
 
   function handleStateConflict(
     reason: Exclude<ConflictReason, "conflict">,
@@ -1118,36 +1247,39 @@
     handleStateConflict(reason, context, failedHeadSha, failedRef, failedNumber, failedGeneration);
   }
 
+  const mergeSettingsIdentity = $derived(JSON.stringify([
+    canonicalProvider(provider),
+    resolvedPlatformHost(provider, platformHost),
+    owner,
+    name,
+    repoPath,
+    repositoryKey ? repositoryKeyString(repositoryKey) : null,
+  ]));
+
   $effect(() => {
-    const selectedRef = {
-      provider: routeRef.provider,
-      platformHost: routeRef.platformHost,
-      owner: routeRef.owner,
-      name: routeRef.name,
-      repoPath: routeRef.repoPath,
-    };
+    // Feed refreshes replace route objects without changing the repository.
+    void mergeSettingsIdentity;
+    const selectedRef = untrack(() => ({ ...routeRef }));
     repoSettings = null;
-    const program = executeGeneratedApiRequest("GET repository merge settings", (client, signal) =>
-      providerUsesHostRoute(selectedRef) ? client.RepositoriesService.getRepoOnHost({ ...providerHostRouteParams(selectedRef) }, { signal }) : client.RepositoriesService.getRepo({ ...providerRouteParams(selectedRef) }, { signal }),
-    ).pipe(
-      retryIdempotentRead,
-      Effect.flatMap((settings) =>
-        Effect.sync(() => {
-          repoSettings = {
-            allowSquash: settings.AllowSquashMerge,
-            allowMerge: settings.AllowMergeCommit,
-            allowRebase: settings.AllowRebaseMerge,
-            viewerCanMerge: settings.ViewerCanMerge,
-            operations: settings.operations,
-          };
-        }),
-      ),
-    );
+    repoSettingsValidated = false;
+    repoSettingsFailed = false;
+    const program = Effect.gen(function* () {
+      const reads = yield* RepositoryReads;
+      const cached = reads.detailSnapshot(selectedRef);
+      if (cached) repoSettings = mergeSettingsFromRepo(cached);
+      const settings = yield* executeGeneratedApiRequest("GET repository merge settings", (client, signal) =>
+        providerUsesHostRoute(selectedRef) ? client.RepositoriesService.getRepoOnHost({ ...providerHostRouteParams(selectedRef) }, { signal }) : client.RepositoriesService.getRepo({ ...providerRouteParams(selectedRef) }, { signal }),
+      ).pipe(retryIdempotentRead);
+      reads.rememberDetail(settings);
+      repoSettings = mergeSettingsFromRepo(settings);
+      repoSettingsValidated = true;
+    });
     const execution = runtime.runCommand(program, {
       operation: "load repository merge settings",
       safeContext: { provider: selectedRef.provider, owner: selectedRef.owner, name: selectedRef.name },
       onFailure: () => {
-        repoSettings = null;
+        repoSettingsValidated = false;
+        repoSettingsFailed = true;
       },
     });
     return execution.interrupt;
@@ -1163,7 +1295,7 @@
   // still be in flight or have failed). The settings response is the
   // fallback for older detail payloads without operations.
   const repoOperations = $derived(
-    detailStore.getDetail()?.repo?.operations ?? repoSettings?.operations,
+    detailStore.getDetail()?.repo?.operations ?? (repoSettingsValidated ? repoSettings?.operations : undefined),
   );
   const addCommentGate = $derived(operationGate(repoOperations?.add_comment));
   const editCommentGate = $derived(operationGate(repoOperations?.edit_comment));
@@ -1180,20 +1312,6 @@
   const replyThreadGate = $derived(operationGate(repoOperations?.reply_review_thread));
   const resolveThreadGate = $derived(operationGate(repoOperations?.resolve_review_thread));
   const applySuggestionGate = $derived(operationGate(repoOperations?.apply_review_suggestion));
-
-  const kanbanOptions: { value: KanbanStatus; label: string }[] = [
-    { value: "new", label: "New" },
-    { value: "reviewing", label: "Reviewing" },
-    { value: "waiting", label: "Waiting" },
-    { value: "awaiting_merge", label: "Awaiting Merge" },
-  ];
-
-  function onKanbanChange(value: string): void {
-    if (stalePR) return;
-    const option = kanbanOptions.find((candidate) => candidate.value === value);
-    if (option === undefined) return;
-    detailStore.updateKanbanState(routeRef, number, option.value);
-  }
 
   function mergeActionLabel(settings: RepoSettings): string {
     if (settings.allowSquash && !settings.allowMerge && !settings.allowRebase) {
@@ -1227,10 +1345,141 @@
     return "Merge";
   }
 
+  type MergeButtonPresentation = {
+    label: string;
+    shortLabel: string;
+    icon: "merge" | "deferred" | "queue";
+    hasMenu: boolean;
+    /** Pull requests that land together in a native stack merge. */
+    count?: number;
+  };
+
+  // Shared by the live merge button and its FitStages measurement copy so
+  // both always measure the same labels.
+  function mergeButtonPresentation(settings: RepoSettings): MergeButtonPresentation {
+    if (mergeQueueEntry) {
+      return { label: "In merge queue", shortLabel: "Queued", icon: "queue", hasMenu: false };
+    }
+    // The deferred merge is Forge's own wait for CI. GitHub has not queued
+    // anything yet, so its label must not read as a merge queue entry.
+    if (deferredMergePending) {
+      return {
+        label: mergeQueueTarget ? "Queueing after CI" : "Merging after CI",
+        shortLabel: "Waiting",
+        icon: "deferred",
+        hasMenu: false,
+      };
+    }
+    if (mergeQueueTarget) {
+      if (stackMergeCount) {
+        return { label: "Enqueue stack", shortLabel: "Enqueue", icon: "queue", hasMenu: false, count: stackMergeCount };
+      }
+      return { label: "Add to merge queue", shortLabel: "Queue", icon: "queue", hasMenu: false };
+    }
+    if (blockedMergeCanDefer) {
+      return {
+        label: "Merge after CI",
+        shortLabel: "After CI",
+        icon: "deferred",
+        hasMenu: mergeActionHasMenu(settings),
+      };
+    }
+    if (stackMergeCount) {
+      return {
+        label: "Merge stack",
+        shortLabel: "Merge",
+        icon: "merge",
+        hasMenu: mergeActionHasMenu(settings),
+        count: stackMergeCount,
+      };
+    }
+    return {
+      label: mergeActionLabel(settings),
+      shortLabel: mergeActionShortLabel(settings),
+      icon: "merge",
+      hasMenu: mergeActionHasMenu(settings),
+    };
+  }
+
+  function mergeButtonAriaLabel(button: MergeButtonPresentation, compact: boolean): string | undefined {
+    if (button.count) return `${button.label}: ${button.count} pull requests`;
+    return compact ? button.label : undefined;
+  }
+
   function hasMergeConflicts(
     pr: Pick<PullRequest, "State" | "MergeableState">,
   ): boolean {
     return pr.State === "open" && pr.MergeableState === "dirty";
+  }
+
+  // The merge dialog props that decide what it shows besides its buttons.
+  function mergeDialogContent(d: PullDetail): MergeDialogContent {
+    const p = d.merge_request;
+    return {
+      deferUntilChecksPass: shouldDeferMergeForCI(p.CIStatus, p.CIChecksJSON),
+      ciFailed: ciStatusHasFailed(p.CIStatus),
+      isDraft: p.IsDraft,
+      alreadyQueued: deferredMergePending,
+      immediateMergeBlocked,
+      canBypassRules: mergeBypassAllowed,
+      workspaceId: d.workspace?.id,
+      stackNote: midStackBlocker
+        ? `Stack position ${d.stack?.position ?? "?"} of ${d.stack?.size ?? "?"}.`
+        : undefined,
+      nativeStack: d.stack?.native ? d.stack : undefined,
+    };
+  }
+
+  // A merge queue merge opens the merge dialog only when the dialog would show
+  // something besides its buttons. Otherwise the button enqueues.
+  function enqueueWithoutDialog(): boolean {
+    const d = detailStore.getDetail();
+    if (!d?.merge_queue_target || !mergeQueueDialogAsksNothing(mergeDialogContent(d))) return false;
+    // A native stack merge lands the members below too, so their CI decides
+    // whether the dialog has to warn about a failure or offer to wait.
+    const below = nativeStackBelowCI(d.stack?.native ? d.stack : undefined, number);
+    if (below.failed.length > 0 || below.pending.length > 0) return false;
+    const p = d.merge_request;
+    const ref = mutationRef;
+    const requestNumber = number;
+    const requestGeneration = mutationRouteGeneration;
+    const headSha = detailHeadSha.trim();
+    const commit = defaultMergeCommit({
+      number: requestNumber,
+      title: p.Title,
+      body: p.Body,
+      author: p.Author,
+      authorDisplayName: p.AuthorDisplayName,
+    });
+    // Send what the merge dialog sends unedited: the server merges directly
+    // with this method if the queue was turned off since the last sync.
+    const method = repoSettings?.allowSquash ? "squash"
+      : repoSettings?.allowMerge ? "merge"
+      : repoSettings?.allowRebase ? "rebase"
+      : "squash";
+    detailStore.mergePull(ref, requestNumber, {
+      commit_title: commit.title,
+      commit_message: commit.message,
+      method,
+      ...(headSha !== "" && { expected_head_sha: headSha }),
+    }, false, {
+      onProblem: (problem) => {
+        if (!isProblem(problem)) return;
+        const reason = problemConflictReason(problem);
+        if (reason && reason !== "conflict") {
+          handleStateConflict(
+            reason,
+            problemConflictContext(problem),
+            headSha,
+            ref,
+            requestNumber,
+            requestGeneration,
+          );
+        }
+      },
+      onFailure: (message) => showFlash(`${ref.repoPath} #${requestNumber}: ${message}`, { tone: "danger" }),
+    });
+    return true;
   }
 
   function buildOpenMergeInput(
@@ -1253,18 +1502,20 @@
         approve: false,
         merge: capabilities.merge_mutation,
         markReady: false,
+        markDraft: false,
         approveWorkflows: false,
       },
       repoSettings,
       // Treat a blocked head as stale for gating: the merge modal must
       // not open while the reviewed head is unknown.
-      stale: stalePR || headActionsBlocked || midStackMergeBlocked || mergePending,
+      stale: stalePR || !repoSettingsValidated || headActionsBlocked || midStackMergeBlocked || mergePending,
       stores: { detail: detailStore },
       requireHeadPin: capabilities.mutation_head_binding,
       ...(detailHeadSha !== "" && { expectedHeadSha: detailHeadSha }),
       setMergeModalOpen: (open: boolean) => {
         if (open) {
           if (repoSettings === null) return;
+          if (enqueueWithoutDialog()) return;
           mergeModalSettings = { ...repoSettings };
         }
         showMergeModal = open;
@@ -1289,23 +1540,52 @@
   let pendingLabel = $state<string | null>(null);
   let labelPickerAnchor = $state<HTMLDivElement>();
   let labelPickerPopover = $state<HTMLDivElement>();
+  // Phone detail, and other views in the phone shell such as a workspace's
+  // linked PR, open forms and menus as phone modals.
+  const phoneShell = inPhoneShell();
+  const phoneModals = $derived(phonePresentation || phoneShell);
   let labelPickerLaunchedFromActionMenu = $state(false);
   let labelPickerAutofocusFilter = $state(false);
   let labelPickerStyle = $state("");
   let labelCatalogExecution: AppExecution<void, ApiProblemError | TransientTransportError> | null = null;
   let labelCatalogGeneration = 0;
 
+  // The detail lists only this Forge's workspaces; a workspace for this pull
+  // request on another machine comes from the fleet snapshot.
+  const fleetWorkspaceItem = $derived.by((): FleetItemWorkspaceItem | null => {
+    const detail = detailStore.getDetail();
+    if (!detail || detail.workspace || !detailMatchesIdentity(detail, itemIdentity)) return null;
+    return {
+      kind: "pull",
+      repo: {
+        provider: itemIdentity.provider,
+        platformHost: detail.platform_host,
+        repositoryKey: repositoryKeyFromWire(detail.repo),
+        owner: detail.repo_owner,
+        name: detail.repo_name,
+        repoPath: itemIdentity.repoPath,
+      },
+      number: detail.merge_request.Number,
+    };
+  });
+  const fleetWorkspace = createFleetItemWorkspace(
+    runtime,
+    () => fleetWorkspaceItem,
+    () => itemIdentity,
+    () => detailStore.getDetailEnvelopeTick(),
+  );
+  const envelopeWorkspace = $derived(detailStore.getDetail()?.workspace ?? null);
   const workspace = $derived(
     stalePR
       ? null
       : inlineWorkspace
-      ? inlineWorkspace.effectiveWorkspaceRef(itemIdentity, detailStore.getDetail()?.workspace ?? null)
+      ? inlineWorkspace.effectiveWorkspaceRef(itemIdentity, envelopeWorkspace)
       : // Without a controller there is no override store: the shared
         // resolver stands in — the confirmed created record wins over a
         // stale cached envelope, and an envelope still carrying a
         // session-deleted workspace ID is masked instead of re-offering
         // "Open Workspace" for a workspace that no longer exists.
-        resolveControllerlessWorkspaceRef(itemIdentity, detailStore.getDetail()?.workspace ?? null),
+        resolveControllerlessWorkspaceRef(itemIdentity, envelopeWorkspace),
   );
   const workspaceDeletionLifecycle = $derived(
     workspace?.status === "deleting" || workspace?.status === "deletion_failed",
@@ -1334,10 +1614,13 @@
   });
 
   let wsCreating = $state(false);
-  const workspaceTarget = createDefaultWorkspaceTarget(runtime,
+  const workspaceTarget = createDefaultWorkspaceTarget(runtime, events.subscribeWorkspaceEvents,
     () => settings.getWorkspaceSettings().default_execution_target ?? "",
     () => itemIdentity,
   );
+  // A create before the lookup ends would add a second workspace beside the
+  // one it may find, on whichever machine the create targets.
+  const fleetLookupPending = $derived(fleetWorkspace.pending(fleetWorkspaceItem));
   // The shared pending store outlives this component and its local flag:
   // route resets and remounts clear wsCreating while the POST is still in
   // flight, and a round-trip back to this PR must keep the button disabled
@@ -1359,8 +1642,6 @@
   let primaryActionStage = $state(0);
   let actionMenuWrapEl = $state<HTMLDivElement>();
   let workflowActionControlEl = $state<HTMLDivElement>();
-  let stateMenuOpen = $state(false);
-  let stateMenuWrapEl = $state<HTMLSpanElement>();
 
   function closeActionMenu(): void {
     actionMenuOpen = false;
@@ -1466,41 +1747,46 @@
     workflowDialogWorkflowId = null;
   }
 
-  function loadWorkflowCatalog(ref: WorkflowRepositoryRef | null): Attachment {
+  const workflowCatalogKey = $derived(
+    workflowCatalogDemandEnabled && workflowRef
+      ? [
+          workflowRef.provider,
+          workflowRef.platformHost ?? "",
+          workflowRef.owner,
+          workflowRef.name,
+          repositoryKeyString(workflowRef.repositoryKey),
+          workflowRef.repoPath ?? "",
+        ].join("\0")
+      : null,
+  );
+  $effect(() => {
+    const key = workflowCatalogKey;
+    if (!key) return;
+    const ref = untrack(() => workflowRef);
+    if (!ref) return;
+    untrack(() => workflowActions.loadCatalog(ref));
     return () => {
-      if (!ref) return;
-      untrack(() => workflowActions.loadCatalog(ref));
-      return () => {
-        workflowDialogWorkflowId = null;
-        closeActionMenu();
-      };
+      workflowDialogWorkflowId = null;
+      closeActionMenu();
     };
-  }
+  });
 
-  function closeStateMenu(): void {
-    stateMenuOpen = false;
-  }
-
-  function visiblePRState(pr: Pick<PullRequest, "State" | "IsDraft">): "merged" | "closed" | "draft" | "open" {
+  // An open pull request in the merge queue reads Queued, as the provider's
+  // header shows it, so the two headers agree for the same state.
+  function visiblePRState(
+    pr: Pick<PullRequest, "State" | "IsDraft">,
+    queued: boolean,
+  ): "merged" | "closed" | "draft" | "queued" | "open" {
     if (pr.State === "merged") return "merged";
     if (pr.State === "closed") return "closed";
     if (pr.IsDraft) return "draft";
+    if (queued) return "queued";
     return "open";
   }
 
-  function visiblePRStateLabel(pr: Pick<PullRequest, "State" | "IsDraft">): string {
-    const state = visiblePRState(pr);
+  function visiblePRStateLabel(pr: Pick<PullRequest, "State" | "IsDraft">, queued: boolean): string {
+    const state = visiblePRState(pr, queued);
     return state.charAt(0).toUpperCase() + state.slice(1);
-  }
-
-  function toggleStateMenu(): void {
-    if (stalePR) return;
-    stateMenuOpen = !stateMenuOpen;
-  }
-
-  function chooseState(newState: "open" | "closed" | "draft"): void {
-    closeStateMenu();
-    handleStateChange(newState);
   }
 
   function closeLabelPicker(): void {
@@ -1663,14 +1949,17 @@
   function toggleLabel(labelName: string): void {
     if (labelGate.unavailable) return;
     if (pendingLabel !== null) return;
+    const requestGeneration = mutationRouteGeneration;
     pendingLabel = labelName;
     labelPickerError = null;
     const nextLabels = nextCatalogLabels(labels, labelCatalog, labelName);
     detailStore.setPullLabels(owner, name, number, nextLabels, {
       onFailure: (message) => {
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
         labelPickerError = message;
       },
       onSettled: () => {
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
         pendingLabel = null;
       },
     });
@@ -1679,13 +1968,16 @@
   function clearLabels(): void {
     if (labelGate.unavailable) return;
     if (pendingLabel !== null || labels.length === 0) return;
+    const requestGeneration = mutationRouteGeneration;
     pendingLabel = CLEAR_LABELS_PENDING;
     labelPickerError = null;
     detailStore.setPullLabels(owner, name, number, [], {
       onFailure: (message) => {
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
         labelPickerError = message;
       },
       onSettled: () => {
+        if (componentDestroyed || requestGeneration !== mutationRouteGeneration) return;
         pendingLabel = null;
       },
     });
@@ -1737,9 +2029,6 @@
     if (actionMenuOpen && e.key === "Escape") {
       actionMenuOpen = false;
     }
-    if (stateMenuOpen && e.key === "Escape") {
-      stateMenuOpen = false;
-    }
   }
 
   function isLabelPickerControlTarget(target: Node): boolean {
@@ -1751,14 +2040,12 @@
   }
 
   function onDocumentMousedown(e: MouseEvent): void {
+    if (pressedInPhoneModal(e.target)) return;
     const target = e.target as Node;
     if (actionMenuOpen
       && !actionMenuWrapEl?.contains(target)
       && !workflowActionControlEl?.contains(target)) {
       closeActionMenu();
-    }
-    if (stateMenuOpen && !stateMenuWrapEl?.contains(target)) {
-      closeStateMenu();
     }
     if (labelPickerOpen) {
       if (
@@ -1784,10 +2071,71 @@
     });
   }
 
+  // A quick action from this header opens where the user's placement setting
+  // says, like an agent launched from it.
+  function quickActionLeaf(): WorkspaceRuntimeLaunchLeaf | undefined {
+    if (!inlineWorkspace) return undefined;
+    return detailSessionLaunchLeaf(inlineWorkspace.surface, settings.getWorkspaceSettings().detail_session_placement);
+  }
+
+  function workspaceRequest(identity: WorkspaceItemIdentity, detail: PullDetail): ItemWorkspaceRequest {
+    return {
+      kind: "pull",
+      repo: {
+        provider: identity.provider,
+        platformHost: detail.platform_host,
+        repositoryKey: repositoryKeyFromWire(detail.repo),
+        owner: detail.repo_owner,
+        name: detail.repo_name,
+        repoPath: identity.repoPath,
+      },
+      number: detail.merge_request.Number,
+    };
+  }
+
+  // Runs in the workspace this pull request already has, then shows it the way
+  // a create does: the inline pane, or the workspace route.
+  function runQuickActionInWorkspace(ref: WorkspaceRefLite, action: QuickAction): void {
+    const { id: workspaceId, hostKey } = ref;
+    closeActionMenu();
+    if (hostKey !== undefined) {
+      const detail = detailStore.getDetail();
+      if (!detail) return;
+      const clickedIdentity = $state.snapshot(itemIdentity);
+      // A view with no pane beside the item opens the workspace the action
+      // ran in once it is known: its machine may replace the linked one.
+      const openWorkspace = inlineWorkspace
+        ? undefined
+        : (workspace: WorkspaceRefLite) => {
+            if (componentDestroyed || !identityEquals(clickedIdentity, $state.snapshot(itemIdentity))) return;
+            if (onOpenWorkspace) onOpenWorkspace(workspace.id, workspace.hostKey);
+            else navigate(workspaceRoute(workspace));
+          };
+      runLinkedRemoteItemQuickAction(
+        runtime,
+        clickedIdentity,
+        workspaceRequest(clickedIdentity, detail),
+        { ...ref, hostKey },
+        "pull_request",
+        action,
+        quickActionLeaf(),
+        openWorkspace,
+      );
+      inlineWorkspace?.revealWorkspace();
+      return;
+    }
+    runWorkspaceQuickAction(runtime, workspaceId, "pull_request", action, hostKey, undefined, quickActionLeaf());
+    if (inlineWorkspace) inlineWorkspace.revealWorkspace();
+    else if (onOpenWorkspace) onOpenWorkspace(workspaceId, hostKey);
+    else navigate(workspaceRoute(ref));
+  }
+
   // A quick action never queues a frontend launch: the server launches the
   // agent and delivers the prompt once the workspace is ready.
-  function createWorkspace(launchTargetKey?: string, quickAction?: QuickAction): void {
-    if (stalePR || workspaceTarget.reason) return;
+  // hostChoice overrides the saved default, for a machine offered when that
+  // default cannot take the workspace.
+  function createWorkspace(launchTargetKey?: string, quickAction?: QuickAction, hostChoice?: WorkspaceHostChoice): void {
+    if (stalePR || (!hostChoice && workspaceTarget.reason)) return;
     const detail = detailStore.getDetail();
     if (!detail) return;
     const requestIdentity = $state.snapshot(itemIdentity);
@@ -1802,35 +2150,55 @@
       requestGen !== wsRequestGen ||
       !identityEquals(requestIdentity, $state.snapshot(itemIdentity));
     const responseIsStale = () => componentDestroyed || identityLeft();
-    const requestBody = {
-      provider: requestIdentity.provider,
-      platform_host: detail.platform_host,
-      ...repositoryKeyToWire(repositoryKeyFromWire(detail.repo)),
-      owner: detail.repo_owner,
-      name: detail.repo_name,
-      mr_number: detail.merge_request.Number,
-    };
+    const request = workspaceRequest(requestIdentity, detail);
 
     wsCreating = true;
     beginWorkspaceCreate(requestIdentity, launchTargetKey);
-    const devboxTarget = workspaceTarget.hostKey;
-    const program = executeGeneratedApiRequest("POST pull request workspace", (client, signal) =>
-      devboxTarget
-        ? client.DevboxesService.createDevboxWorkspace(
-            { connectionId: devboxTarget.slice(7) },
-            requestBody,
-            { signal },
-          )
-        : client.WorkspacesService.createWorkspace(requestBody, { signal }),
-    ).pipe(
+    const hostKey = hostChoice ? hostChoice.hostKey : workspaceTarget.hostKey;
+    const program = createItemWorkspace(hostKey, request).pipe(
       Effect.flatMap((data) =>
         Effect.sync(() => {
-          if (data?.id && devboxTarget) {
-            promoteWorkspaceCreateLaunch(requestIdentity, data.id, devboxTarget);
-            if (quickAction) runWorkspaceQuickAction(runtime, data.id, quickAction, devboxTarget);
-            if (!responseIsStale()) {
-              navigate(`/terminal/fleet/${encodeURIComponent(devboxTarget)}/${encodeURIComponent(data.id)}`);
+          if (data?.id && hostKey) {
+            // Another machine can return the item's workspace while it is being
+            // deleted. It never becomes ready and no deletion event for it
+            // reaches this Forge, so it is not linked.
+            if (data.status === "deleting" || data.status === "deletion_failed") {
+              if (quickAction) {
+                runReturnedWorkspaceQuickAction(runtime, { id: data.id, status: data.status }, "pull_request", quickAction, hostKey);
+              } else if (!responseIsStale()) {
+                const label = (hostChoice ? hostChoice.label : workspaceTarget.hostLabel) ?? hostKeyLabel(hostKey);
+                const message = data.status === "deletion_failed"
+                  ? `Workspace deletion on ${label} failed. Open Workspaces to retry.`
+                  : `This pull request's workspace on ${label} is being deleted. Try again once it is gone.`;
+                showFlash(message, { tone: "warning" });
+              }
+              return;
             }
+            promoteWorkspaceCreateLaunch(requestIdentity, data.id, hostKey, data.reused ? "existing" : "create");
+            // The pane beside the item hosts a workspace on any machine, so a
+            // remote one opens there like a local one.
+            const createdRef = {
+              id: data.id,
+              status: data.status ?? "provisioning",
+              hostKey,
+              hostLabel: hostChoice ? hostChoice.label : workspaceTarget.hostLabel,
+            };
+            recordWorkspaceCreated(requestIdentity, createdRef);
+            inlineWorkspace?.recordCreated(requestIdentity, createdRef);
+            if (quickAction) {
+              runReturnedWorkspaceQuickAction(
+                runtime,
+                { id: data.id, status: data.status },
+                "pull_request",
+                quickAction,
+                hostKey,
+                quickActionLeaf(),
+              );
+            }
+            if (responseIsStale()) return;
+            if (inlineWorkspace) return;
+            if (onOpenWorkspace) onOpenWorkspace(data.id, hostKey);
+            else navigate(workspaceRoute({ id: data.id, hostKey }));
             return;
           }
           if (data?.id) {
@@ -1844,7 +2212,9 @@
             promoteWorkspaceCreateLaunch(requestIdentity, createdRef.id, undefined);
             recordWorkspaceCreated(requestIdentity, createdRef);
             inlineWorkspace?.recordCreated(requestIdentity, createdRef);
-            if (quickAction) runWorkspaceQuickAction(runtime, createdRef.id, quickAction);
+            if (quickAction) {
+              runWorkspaceQuickAction(runtime, createdRef.id, "pull_request", quickAction, undefined, undefined, quickActionLeaf());
+            }
           }
           if (responseIsStale() || !data?.id) return;
           if (inlineWorkspace) {
@@ -1875,13 +2245,15 @@
         number: requestIdentity.number,
       },
       onFailure: (failure) => {
+        // The default may have gone offline since this page checked it.
+        if (!hostChoice && hostKey) workspaceTarget.recheck();
         if (responseIsStale()) return;
-        showFlash(
+        const message =
           failure._tag === "ApiProblemError"
             ? failure.problem.detail ?? failure.problem.title ?? "failed to create workspace"
-            : "Could not reach Kenn Forge",
-          { tone: "danger" },
-        );
+            : "Could not reach Kenn Forge";
+        showFlash(message, { tone: "danger" });
+        if (launchTargetKey || quickAction) reportWorkspaceOpenError(runtime);
       },
     });
   }
@@ -2181,6 +2553,10 @@
 <svelte:window onkeydown={onActionMenuKeydown} />
 <svelte:document onmousedown={onDocumentMousedown} />
 
+{#if !detailStore.isDetailLoading() && detailStore.getDetailError() !== null && (detailStore.getDetail() === null || detailMismatch)}
+  <ErrorShown kind="pr_viewed" scope={`${providerItemKey({ provider, platformHost: platformHost ?? "", owner, name, number })}:detail`} shown={visible} />
+{/if}
+
 {#if detailStore.isDetailLoading() && (detailStore.getDetail() === null || (detailMismatch && hideStaleWhileLoading))}
   <div class="state-center"><p class="state-msg">Loading…</p></div>
 {:else if detailStore.getDetailError() !== null && (detailStore.getDetail() === null || (detailMismatch && hideStaleWhileLoading))}
@@ -2191,8 +2567,12 @@
   {#if detail !== null}
     {@const pr = detail.merge_request}
     {@const detailRepositoryKey = repositoryKeyFromWire(detail.repo)}
-    {@const capabilities = detail.repo?.capabilities ?? defaultProviderCapabilities}
+    {@const capabilities = displayedCapabilities(detail.repo, defaultProviderCapabilities)}
+    {@const canUpdateBranch = pr.State === "open" && capabilities.update_branch && (repoOperations?.update_branch?.available || pr.MergeableState === "behind" || detailStore.pullBranchUpdate(mutationRef, number) !== undefined)}
+    {@const branchBehindBlocksMerge = behindBlocksMerge(pr, mergeQueueTarget !== undefined)}
+    {@const canUpdateBranchFromActions = canUpdateBranch && !branchBehindBlocksMerge}
     {@const canReadyAction = pr.State === "open" && pr.IsDraft && capabilities.ready_for_review}
+    {@const canDraftAction = pr.State === "open" && !pr.IsDraft && capabilities.draft_mutation}
     {@const canApproveAction = pr.State === "open" && capabilities.review_mutation}
     {@const canWorkflowsAction = pr.State === "open"
       && capabilities.workflow_approval
@@ -2211,7 +2591,7 @@
       detail.repo?.owner ?? owner,
       detail.repo?.name ?? name,
     )}
-    <div class="pull-detail-wrap" {@attach loadWorkflowCatalog(workflowCatalogDemandEnabled ? workflowRef : null)}>
+    <div class="pull-detail-wrap">
       {#if detailLoadError}
         <div class="detail-load-error" data-testid="detail-load-error">
           {detailMismatch ? "Couldn't load this pull request:" : "Couldn't refresh this pull request. Showing previously loaded content:"}
@@ -2219,37 +2599,25 @@
         </div>
       {/if}
       {#if !hideTabs}
-        <div class="detail-tabs" role="tablist" aria-label="Pull request detail">
-          <button
-            type="button"
-            class="detail-tab"
-            class:detail-tab--active={activeTab === "conversation"}
-            role="tab"
-            aria-selected={activeTab === "conversation"}
-            tabindex={activeTab === "conversation" ? 0 : -1}
-            onclick={() => { activeTab = "conversation"; }}
-            onkeydown={handleDetailTabKeydown}
+        <div class="detail-tabs">
+          <Tabs
+            tabs={detailTabs}
+            value={activeTab}
+            ariaLabel="Pull request detail"
+            onchange={(id) => { activeTab = id === "files" ? "files" : "conversation"; }}
           >
-            Conversation
-          </button>
-          <button
-            type="button"
-            class="detail-tab"
-            class:detail-tab--active={activeTab === "files"}
-            role="tab"
-            aria-selected={activeTab === "files"}
-            tabindex={activeTab === "files" ? 0 : -1}
-            onclick={() => { activeTab = "files"; }}
-            onkeydown={handleDetailTabKeydown}
-          >
-            Files changed
-            {#if pr.Additions > 0}
-              <span class="files-stat files-stat--add">+{pr.Additions}</span>
-            {/if}
-            {#if pr.Deletions > 0}
-              <span class="files-stat files-stat--del">-{pr.Deletions}</span>
-            {/if}
-          </button>
+            {#snippet tab(item)}
+              {item.label}
+              {#if item.id === "files"}
+                {#if pr.Additions > 0}
+                  <span class="files-stat files-stat--add">+{pr.Additions}</span>
+                {/if}
+                {#if pr.Deletions > 0}
+                  <span class="files-stat files-stat--del">-{pr.Deletions}</span>
+                {/if}
+              {/if}
+            {/snippet}
+          </Tabs>
         </div>
       {/if}
       {#if !hideTabs && activeTab === "files"}
@@ -2272,15 +2640,17 @@
           onscroll={handlePullDetailScroll}
         >
         <div class="pull-detail">
-          {#if detailStore.isDetailSyncing() && !manualRefreshPending}
-            <!-- Keep background progress out of the layout, including narrow desktop panels. -->
-            <div class="sync-indicator" role="status" aria-label="Syncing from GitHub"></div>
-          {/if}
           <div
             class="pull-detail-content"
             class:pull-detail-content--has-compact-actions={showActionSurface}
             class:pull-detail-content--actions-menu={!phonePresentation && hasPrimaryPRActions && primaryActionStage === 2}
           >
+            {#if detailStore.isDetailSyncing() && !manualRefreshPending}
+              <!-- Sits in the padding above the content's top-right corner so it never reflows the header. -->
+              <span class="sync-indicator" title="Syncing from GitHub">
+                <Spinner size={10} label="Syncing from GitHub" />
+              </span>
+            {/if}
             {#snippet labelActionButton(iconSize = 16)}
               <Button
                 class="btn--labels"
@@ -2362,21 +2732,12 @@
               </svg>
             </a>
           </div>
-          {#if !stalePR && !phonePresentation}
-            <SelectDropdown
-              class="kanban-select kanban-select--header kanban-select--{pr.KanbanStatus.replace('_', '-')}"
-              value={pr.KanbanStatus}
-              options={kanbanOptions}
-              onchange={onKanbanChange}
-              title="Change workflow status"
-            />
-          {/if}
         {/if}
       </div>
 
       <!-- Meta row -->
       <div class="meta-row">
-        <span class="meta-item">{detail.repo_owner}/{detail.repo_name}</span>
+        <span class="meta-item">{detail.repo_owner}/{detail.repo_name}<RepoPrivateIcon isPrivate={detail.repo.private} /></span>
         <span class="meta-sep">·</span>
         <CopyItemNumber kind="pull" number={pr.Number} url={pr.URL} />
         <span class="meta-sep">·</span>
@@ -2414,46 +2775,20 @@
 
       <div class="chips-row">
         {#if !(pr.IsLocked && lockedSupported)}
-          {@const stateLabel = visiblePRStateLabel(pr)}
-          {@const markDraftGate = operationGate(repoOperations?.mark_draft)}
-          {@const canOpenStateMenu = pr.State === "open" && !pr.IsDraft && capabilities.draft_mutation}
-          <span class="state-menu-wrap" bind:this={stateMenuWrapEl}>
-            {#snippet stateChevron()}
-              <ChevronDownIcon size="12" strokeWidth="2.2" aria-hidden="true" />
-            {/snippet}
-            <Chip size="sm"
-              tone={visiblePRState(pr) === "merged"
-                ? "merged"
-                : visiblePRState(pr) === "closed"
-                  ? "danger"
-                  : visiblePRState(pr) === "draft"
-                    ? "warning"
-                    : "success"}
-              interactive={canOpenStateMenu}
-              disabled={stateSubmitting || stalePR || markDraftGate.unavailable}
-              expanded={canOpenStateMenu ? stateMenuOpen : undefined}
-              title={markDraftGate.unavailable ? markDraftGate.reason : undefined}
-              ariaLabel={canOpenStateMenu ? `State: ${stateLabel}` : undefined}
-              onclick={canOpenStateMenu ? toggleStateMenu : undefined}
-              trailing={canOpenStateMenu ? (stateChevron as ChipTrailing) : undefined}
-            >
-              {stateLabel}
-            </Chip>
-            {#if canOpenStateMenu && stateMenuOpen}
-              <div class="state-menu" role="menu" aria-label="Pull request state">
-                <button
-                  type="button"
-                  role="menuitem"
-                  class="state-menu-item"
-                  disabled={stateSubmitting || markDraftGate.unavailable}
-                  title={markDraftGate.unavailable ? markDraftGate.reason : undefined}
-                  onclick={() => chooseState("draft")}
-                >
-                  Draft
-                </button>
-              </div>
-            {/if}
-          </span>
+          {@const stateLabel = visiblePRStateLabel(pr, mergeQueueEntry !== undefined)}
+          {@const visibleState = visiblePRState(pr, mergeQueueEntry !== undefined)}
+          <Chip
+            size="sm"
+            tone={visibleState === "merged"
+              ? "merged"
+              : visibleState === "closed"
+                ? "danger"
+                : visibleState === "draft" || visibleState === "queued"
+                  ? "warning"
+                  : "success"}
+          >
+            {stateLabel}
+          </Chip>
         {/if}
         {#if pr.IsLocked && lockedSupported}
           <Chip size="sm" tone="warning" title="This pull request is locked">Locked</Chip>
@@ -2471,12 +2806,49 @@
           ontoggle={(next) => { expandedPanel = next ? "ci" : null; }}
           showPanel={false}
         />
+        {#if detail.workspace || hasProviderReviews(detail.events)}
+          <Chip size="sm"
+            interactive={true}
+            tone="neutral"
+            dataTestid="roborev-chip"
+            onclick={() => { expandedPanel = expandedPanel === "roborev" ? null : "roborev"; }}
+            title={expandedPanel === "roborev" ? "Hide Roborev reviews" : "Show Roborev reviews"}
+            expanded={expandedPanel === "roborev"}
+          >
+            Roborev
+            {#snippet trailing()}
+              <ChevronDownIcon
+                class={["chip-chevron", expandedPanel === "roborev" && "chip-chevron--open"].filter(Boolean).join(" ")}
+                size={12}
+                strokeWidth={2.4}
+                aria-hidden="true"
+              />
+            {/snippet}
+          </Chip>
+        {/if}
         <MergeWarningsChip
-          warnings={mergeWarningEntries(pr, detail.warnings, stalePR)}
+          warnings={mergeWarningEntries(pr, mergeState, detail.warnings, stalePR)}
           pullURL={pr.URL}
           providerLabel={providerDisplayLabel(detail.repo?.provider ?? provider)}
           expanded={expandedPanel === "merge"}
           ontoggle={(next) => { expandedPanel = next ? "merge" : null; }}
+        />
+        <MergeQueueChip
+          entry={detail.merge_queue}
+          removal={detail.merge_queue_removal}
+          {provider}
+          {platformHost}
+          {repoPath}
+          {number}
+          baseBranch={pr.BaseBranch}
+          pullURL={pr.URL}
+          expanded={expandedPanel === "queue"}
+          ontoggle={(next) => { expandedPanel = next ? "queue" : null; }}
+          onmembernavigate={(ref) => {
+            keepExpandedPanelOnRouteChange = "queue";
+            expandedPanel = "queue";
+            return onStackMemberNavigate?.(ref);
+          }}
         />
         <StackStatus
           {owner}
@@ -2489,12 +2861,12 @@
           expanded={expandedPanel === "stack"}
           ontoggle={(next) => { expandedPanel = next ? "stack" : null; }}
           onmembernavigate={(ref) => {
-            keepStackExpandedOnRouteChange = true;
+            keepExpandedPanelOnRouteChange = "stack";
             expandedPanel = "stack";
             return onStackMemberNavigate?.(ref);
           }}
         />
-        {#if pr.ReviewDecision}
+        {#if pr.ReviewDecision && (pr.State === "open" || !reviewIsRequired(pr))}
           <ReviewDecisionChip
             decision={pr.ReviewDecision}
             events={detail.events}
@@ -2508,6 +2880,7 @@
             loadFiles={loadDiffSummaryFiles}
           />
         {/if}
+        <PRSizeSparkline history={pr.diff_size_history} currentHead={pr.platform_head_sha} currentBase={pr.platform_base_sha ?? ""} />
         {#if hasWorktreeLinks}
           <Chip size="sm" tone="workspace">Worktree</Chip>
         {/if}
@@ -2517,6 +2890,7 @@
             {@render labelActionButton()}
           </div>
         {/if}
+        {#key mutationRouteGeneration}
         <UserListEditor
           label="Assignees"
           users={prAssignees}
@@ -2531,6 +2905,7 @@
             <UsersIcon size={12} aria-hidden="true" />
           {/snippet}
         </UserListEditor>
+        {/key}
         {#key `${provider}:${platformHost}:${owner}:${name}:${number}`}
         <UserListEditor
           label="Reviewers"
@@ -2550,21 +2925,7 @@
         </UserListEditor>
         {/key}
         {#if labelPickerOpen}
-          <!-- Escape precedence: a non-empty filter claims Escape to clear itself
-               (kit SearchInput stops propagation); only an empty-field Escape
-               bubbles here and dismisses the picker. -->
-          <div
-            class="label-editor-popover"
-            style={labelPickerStyle}
-            bind:this={labelPickerPopover}
-            role="presentation"
-            onkeydown={(event) => {
-              if (event.key === "Escape") {
-                event.stopPropagation();
-                closeLabelPicker();
-              }
-            }}
-          >
+          {#snippet labelPicker()}
             <LabelPicker
               catalogLabels={labelCatalog}
               selectedLabels={labels}
@@ -2578,7 +2939,30 @@
               onclear={clearLabels}
               onclose={closeLabelPicker}
             />
-          </div>
+          {/snippet}
+          {#if phoneModals}
+            <PickerModal ariaLabel="Edit labels" onclose={closeLabelPicker}>
+              {@render labelPicker()}
+            </PickerModal>
+          {:else}
+            <!-- Escape precedence: a non-empty filter claims Escape to clear itself
+                 (kit SearchInput stops propagation); only an empty-field Escape
+                 bubbles here and dismisses the picker. -->
+            <div
+              class="label-editor-popover"
+              style={labelPickerStyle}
+              bind:this={labelPickerPopover}
+              role="presentation"
+              onkeydown={(event) => {
+                if (event.key === "Escape") {
+                  event.stopPropagation();
+                  closeLabelPicker();
+                }
+              }}
+            >
+              {@render labelPicker()}
+            </div>
+          {/if}
         {/if}
         <CIStatus
           status={pr.CIStatus}
@@ -2591,19 +2975,45 @@
           prKey={pr.PlatformExternalID}
           expanded={expandedPanel === "ci"}
           showButton={false}
+          fixPullRequest={{
+            owner,
+            name,
+            number: pr.Number,
+            url: pr.URL,
+            headBranch: pr.HeadBranch,
+            headRepoCloneURL: pr.HeadRepoCloneURL,
+            headSha: pr.platform_head_sha ?? "",
+          }}
         />
+        {#if expandedPanel === "roborev"}
+          <PRReviewTimeline
+            timeline={roborevTimeline}
+            events={detail.events}
+            headSha={detail.platform_head_sha}
+            workspaceId={detail.workspace?.status === "ready" ? detail.workspace.id : null}
+            workspacePending={detail.workspace != null && detail.workspace.status !== "ready"}
+            onRefresh={refreshDetail}
+          />
+        {/if}
       </div>
 
-      {#if !stalePR && !phonePresentation}
-        <SelectDropdown
-          class="kanban-select kanban-select--below-chips kanban-select--{pr.KanbanStatus.replace('_', '-')}"
-          value={pr.KanbanStatus}
-          options={kanbanOptions}
-          onchange={onKanbanChange}
-          title="Change workflow status"
-        />
-      {/if}
-
+      {#snippet updateBranchAction(compactLabels = false)}
+        {@const gate = operationGate(repoOperations?.update_branch)}
+        {@const phase = detailStore.pullBranchUpdate(mutationRef, number)}
+        <Button
+          size="sm"
+          surface="soft"
+          disabled={stalePR || headActionsBlocked || gate.unavailable || !latestPlatformHeadSha || phase !== undefined}
+          title={gate.unavailable ? gate.reason : phase ? "Refresh to check progress. If the head does not change, check the pull request on the provider." : "Merge the latest base branch into this branch"}
+          label={phase === "submitting" ? "Updating…" : phase === "requested" ? "Update requested" : phase === "uncertain" ? "Check provider" : "Update branch"}
+          onclick={() => {
+            closeActionMenu();
+            detailStore.updatePullBranch(mutationRef, number, latestPlatformHeadSha);
+          }}
+        >
+          <RefreshCwIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+        </Button>
+      {/snippet}
 
       {#snippet readyAction(compactLabels = false)}
         {@const readyGate = operationGate(repoOperations?.mark_ready_for_review)}
@@ -2667,57 +3077,62 @@
         {@const mergeGate = operationGate(mergeOp)}
         {@const mergeOpUnavailable = mergeGate.unavailable}
         {#if mergePending}
-          <Button class="btn--merge" disabled tone="success" surface="soft" size="sm" label="Merging" ariaLabel="Merging">
-            <Spinner size={14} label="Merging" />
+          {@const pendingLabel = mergeQueueEntry ? "Removing from merge queue" : deferredMergePending ? "Cancelling queued merge" : mergeQueueTarget ? "Adding to merge queue" : "Merging"}
+          <Button class="btn--merge" disabled tone="success" surface="soft" size="sm" label={mergeQueueEntry ? "Removing" : deferredMergePending ? "Cancelling" : mergeQueueTarget ? "Adding" : "Merging"} ariaLabel={pendingLabel}>
+            <Spinner size={14} label={pendingLabel} />
           </Button>
         {:else if repoSettings && hasEnabledMergeMethod(repoSettings) && (mergeOp !== undefined
             || (capabilities.merge_mutation && repoSettings.viewerCanMerge))}
           {@const mergeSettings = repoSettings}
-          {@const mergeDisabledByConflicts = hasMergeConflicts(pr)}
-          {@const mergeTitle = midStackMergeBlocked
-            ? `Merge #${midStackBlocker?.number ?? "the bottom branch"} first; mid-stack merges are disabled in settings`
-            : mergeDisabledByConflicts
-              ? "Resolve merge conflicts before merging"
-            : stateConflict
+          {@const mergeButton = mergeButtonPresentation(mergeSettings)}
+          {@const mergeDisabledByConflicts = !deferredMergePending && hasMergeConflicts(pr)}
+          {@const mergeTitle = mergeQueueEntry
+            ? mergeQueueEntryDescription(mergeQueueEntry)
+            : stateConflict && !deferredMergePending
               ? "Refresh and re-review the pull request before merging"
-              : headPinMissing
-              ? "The reviewed head commit has not been synced yet; merging is disabled until the next sync records it"
-              : mergeOpUnavailable
-                ? mergeGate.reason
-                : deferredMergePending
-                  ? "A background merge is queued to run if its pending CI checks pass. Click to merge immediately; close the pull request to cancel."
-                  : ""}
+              : mergeBlockedReason(pr)
+                ?? (deferredMergePending
+                  ? "Cancel queued merge"
+                  : "")}
           <Button
-            class={deferredMergePending ? "btn--merge btn--merge-queued" : "btn--merge"}
-            disabled={stalePR || midStackMergeBlocked || mergeDisabledByConflicts || mergeOpUnavailable || headActionsBlocked || headPinMissing}
+            class={mergeQueueEntry
+              ? "btn--merge btn--merge-in-queue"
+              : deferredMergePending
+                ? "btn--merge btn--merge-queued"
+                : "btn--merge"}
+            disabled={stalePR || !repoSettingsValidated || (mergeQueueEntry !== undefined && !capabilities.merge_queue_mutation) || (!mergeQueueEntry && !deferredMergePending && (mergeOpUnavailable || midStackMergeBlocked || mergeDisabledByConflicts || mergeDisabledByProvider || headActionsBlocked || headPinMissing))}
             title={mergeTitle}
             onclick={() => {
-              if (stalePR || midStackMergeBlocked || mergeOpUnavailable || headActionsBlocked || headPinMissing) return;
+              if (stalePR || !repoSettingsValidated) return;
+              if (mergeQueueEntry) {
+                if (capabilities.merge_queue_mutation) confirmDequeue = true;
+                return;
+              }
+              if (deferredMergePending) {
+                detailStore.cancelDeferredMerge(mutationRef, number);
+                return;
+              }
+              if (mergeOpUnavailable || midStackMergeBlocked || mergeDisabledByConflicts || mergeDisabledByProvider || headActionsBlocked || headPinMissing) return;
               runOpenMerge(buildOpenMergeInput(pr, capabilities));
             }}
             tone="success"
-            surface={deferredMergePending ? "soft" : "solid"}
+            surface={mergeQueueEntry || deferredMergePending ? "soft" : "solid"}
             size="sm"
-            ariaLabel={compactLabels
-              ? deferredMergePending
-                ? "Merge queued"
-                : mergeActionLabel(mergeSettings)
-              : undefined}
-            label={compactLabels
-              ? deferredMergePending
-                ? "Queued"
-                : mergeActionShortLabel(mergeSettings)
-              : deferredMergePending
-                ? "Merge queued"
-                : mergeActionLabel(mergeSettings)}
+            ariaLabel={mergeButtonAriaLabel(mergeButton, compactLabels)}
+            label={compactLabels ? mergeButton.shortLabel : mergeButton.label}
           >
-            {#if deferredMergePending}
+            {#if mergeButton.icon === "deferred"}
               <ClockIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+            {:else if mergeButton.icon === "queue"}
+              <ListOrderedIcon size="14" strokeWidth="2.2" aria-hidden="true" />
             {:else}
               <GitMergeIcon size="14" strokeWidth="2.2" aria-hidden="true" />
             {/if}
             {#snippet trailing()}
-              {#if !deferredMergePending && mergeActionHasMenu(mergeSettings)}
+              {#if mergeButton.count}
+                <Chip size="sm">{mergeButton.count}</Chip>
+              {/if}
+              {#if mergeButton.hasMenu}
                 <ChevronDownIcon size="13" strokeWidth="2.2" aria-hidden="true" />
               {/if}
             {/snippet}
@@ -2725,11 +3140,30 @@
         {/if}
       {/snippet}
 
+      {#snippet draftAction()}
+        {@const draftGate = operationGate(repoOperations?.mark_draft)}
+        <Button
+          class="btn--draft"
+          disabled={stateSubmitting !== null || stalePR || draftGate.unavailable}
+          title={draftGate.unavailable ? draftGate.reason : undefined}
+          onclick={() => {
+            if (stalePR || draftGate.unavailable) return;
+            closeActionMenu();
+            handleStateChange("draft");
+          }}
+          surface="soft"
+          size="sm"
+          label={stateSubmitting === "draft" ? "Converting..." : "Convert to draft"}
+        >
+          <FilePenIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+        </Button>
+      {/snippet}
+
       {#snippet closeAction(compactLabels = false)}
         {@const closeGate = operationGate(repoOperations?.close_pr)}
         <Button
           class="btn--close"
-          disabled={stateSubmitting || stalePR || closeGate.unavailable}
+          disabled={stateSubmitting !== null || stalePR || closeGate.unavailable}
           title={closeGate.unavailable ? closeGate.reason : undefined}
           onclick={() => {
             if (stalePR || closeGate.unavailable) return;
@@ -2739,7 +3173,7 @@
           tone="danger"
           surface="outline"
           size="sm"
-          label={stateSubmitting ? "Closing..." : "Close"}
+          label={stateSubmitting === "closed" ? "Closing..." : "Close"}
         >
           <XIcon size="14" strokeWidth="2.2" aria-hidden="true" />
         </Button>
@@ -2749,7 +3183,7 @@
         {@const reopenGate = operationGate(repoOperations?.reopen_pr)}
         <Button
           class="btn--reopen"
-          disabled={stateSubmitting || stalePR || reopenGate.unavailable}
+          disabled={stateSubmitting !== null || stalePR || reopenGate.unavailable}
           title={reopenGate.unavailable ? reopenGate.reason : undefined}
           onclick={() => {
             if (stalePR || reopenGate.unavailable) return;
@@ -2759,17 +3193,21 @@
           tone="success"
           surface="solid"
           size="sm"
-          label={stateSubmitting ? "Reopening..." : "Reopen"}
+          label={stateSubmitting === "open" ? "Reopening..." : "Reopen"}
         >
           <RefreshCwIcon size="14" strokeWidth="2.2" aria-hidden="true" />
         </Button>
       {/snippet}
 
       {#snippet primaryActionButtons(compactLabels = false)}
+        {#if canUpdateBranchFromActions}{@render updateBranchAction(compactLabels)}{/if}
         {#if canReadyAction}{@render readyAction(compactLabels)}{/if}
         {#if canApproveAction}{@render approveAction(compactLabels)}{/if}
         {#if canWorkflowsAction}{@render workflowsAction(compactLabels)}{/if}
         {#if canMergeAction}{@render mergeAction(compactLabels)}{/if}
+        <!-- Draft leaves the compact row first so Create Workspace keeps its
+             place in narrow drawers; the command palette still converts. -->
+        {#if canDraftAction && !compactLabels}{@render draftAction()}{/if}
         {#if canCloseAction}{@render closeAction(compactLabels)}{/if}
         {#if canReopenAction}{@render reopenAction(compactLabels)}{/if}
       {/snippet}
@@ -2777,22 +3215,41 @@
       {#snippet workspaceActionButton(compactLabels = false)}
         {#if workspace}
           {#if inlineWorkspace}
-            <Button
-              class="btn--workspace"
-              disabled={stalePR || workspaceDeletionLifecycle}
-              onclick={() => {
-                if (stalePR || workspaceDeletionLifecycle) return;
-                closeActionMenu();
-                inlineWorkspace.focusTerminal();
-              }}
-              tone="info"
-              surface="soft"
+            <WorkspaceCreateSplitButton
+              label="Focus Terminal"
               size="sm"
-              ariaLabel={compactLabels ? "Focus Terminal" : undefined}
-              label={compactLabels ? "Terminal" : "Focus Terminal"}
+              launchTargets={workspace.hostKey === undefined
+                ? settings.getLaunchTargets()
+                : (inlineWorkspace.launchTargets() ?? [])}
+              disabled={stalePR || workspaceDeletionLifecycle}
+              launchBusy={inlineWorkspace.sessionLaunching()}
+              onCreate={(targetKey) => {
+                closeActionMenu();
+                if (targetKey !== undefined) inlineWorkspace.launchSession(targetKey);
+              }}
+              quickActions={settings.getQuickActions()}
+              remoteHost={workspace.hostKey !== undefined}
+              onQuickAction={(action) => runQuickActionInWorkspace(workspace, action)}
             >
-              <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
-            </Button>
+              {#snippet primary()}
+                <Button
+                  class="btn--workspace create-primary"
+                  disabled={stalePR || workspaceDeletionLifecycle}
+                  onclick={() => {
+                    if (stalePR || workspaceDeletionLifecycle) return;
+                    closeActionMenu();
+                    inlineWorkspace.focusTerminal();
+                  }}
+                  tone="info"
+                  surface="soft"
+                  size="sm"
+                  ariaLabel={compactLabels ? "Focus Terminal" : undefined}
+                  label={compactLabels ? "Terminal" : "Focus Terminal"}
+                >
+                  <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+                </Button>
+              {/snippet}
+            </WorkspaceCreateSplitButton>
             <Button
               class="btn--workspace-secondary"
               disabled={stalePR}
@@ -2818,33 +3275,47 @@
               <ExternalLinkIcon size="14" strokeWidth="2.2" aria-hidden="true" />
             </Button>
           {:else}
-            <Button
-              class="btn--workspace"
-              disabled={stalePR}
-              onclick={() => {
-                if (stalePR) return;
-                closeActionMenu();
-                if (workspaceDeletionLifecycle) {
-                  if (onViewWorkspaces) onViewWorkspaces();
-                  else navigate("/workspaces");
-                } else if (onOpenWorkspace) {
-                  onOpenWorkspace(workspace.id);
-                } else {
-                  navigate(`/terminal/${workspace.id}`);
-                }
-              }}
-              tone="info"
-              surface="soft"
+            <!-- No hosted view here to launch a session in, so only quick
+                 actions, which the server runs. -->
+            <WorkspaceCreateSplitButton
+              label="Open Workspace"
               size="sm"
-              ariaLabel={compactLabels
-                ? workspaceDeletionLifecycle ? "View in Workspaces" : "Open Workspace"
-                : undefined}
-              label={workspaceDeletionLifecycle
-                ? compactLabels ? "Workspaces" : "View in Workspaces"
-                : compactLabels ? "Workspace" : "Open Workspace"}
+              launchTargets={settings.getLaunchTargets()}
+              disabled={stalePR || workspaceDeletionLifecycle}
+              quickActions={settings.getQuickActions()}
+              remoteHost={workspace.hostKey !== undefined}
+              onQuickAction={(action) => runQuickActionInWorkspace(workspace, action)}
             >
-              <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
-            </Button>
+              {#snippet primary()}
+                <Button
+                  class="btn--workspace create-primary"
+                  disabled={stalePR}
+                  onclick={() => {
+                    if (stalePR) return;
+                    closeActionMenu();
+                    if (workspaceDeletionLifecycle) {
+                      if (onViewWorkspaces) onViewWorkspaces();
+                      else navigate("/workspaces");
+                    } else if (onOpenWorkspace) {
+                      onOpenWorkspace(workspace.id, workspace.hostKey);
+                    } else {
+                      navigate(workspaceRoute(workspace));
+                    }
+                  }}
+                  tone="info"
+                  surface="soft"
+                  size="sm"
+                  ariaLabel={compactLabels
+                    ? workspaceDeletionLifecycle ? "View in Workspaces" : "Open Workspace"
+                    : undefined}
+                  label={workspaceDeletionLifecycle
+                    ? compactLabels ? "Workspaces" : "View in Workspaces"
+                    : compactLabels ? "Workspace" : "Open Workspace"}
+                >
+                  <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+                </Button>
+              {/snippet}
+            </WorkspaceCreateSplitButton>
           {/if}
         {:else}
           <WorkspaceCreateSplitButton
@@ -2853,28 +3324,42 @@
             size="sm"
             launchTargets={settings.getLaunchTargets()}
             busy={wsCreateBlocked}
-            disabled={stalePR || workspaceTarget.reason !== ""}
+            disabled={stalePR || fleetLookupPending || workspaceTarget.reason !== ""}
             disabledReason={stalePR
               ? "Refresh details before creating a workspace."
-              : workspaceTarget.reason || workspaceTarget.hint || createWorkspaceTitle}
+              : fleetLookupPending
+                ? "Checking other machines for a workspace."
+                : workspaceTarget.reason || workspaceTarget.hint || createWorkspaceTitle}
             descriptionId={createWorkspaceDescriptionId}
             onCreate={(targetKey) => createWorkspace(targetKey)}
             quickActions={settings.getQuickActions()}
             onQuickAction={(action) => createWorkspace(undefined, action)}
+            remoteHost={workspaceTarget.hostKey !== undefined}
           />
+          {#if !stalePR && workspaceTarget.alternatives.length > 0}
+            <WorkspaceHostAlternatives
+              reason={workspaceTarget.reason}
+              choices={workspaceTarget.alternatives}
+              disabled={wsCreateBlocked || fleetLookupPending}
+              onChoose={(choice) => createWorkspace(undefined, undefined, choice)}
+            />
+          {/if}
         {/if}
       {/snippet}
-      {#snippet workflowActionsMenu(floating: boolean)}
+      {#snippet workflowActionsMenu(presentation: "inline" | "floating" | "modal")}
         <section
           class={[
             "workflow-actions-menu",
             {
-              "actions-menu-popover workflow-actions-menu--floating": floating,
+              "actions-menu-popover workflow-actions-menu--floating": presentation === "floating",
+              "workflow-actions-menu--modal": presentation === "modal",
             },
           ]}
           aria-label={workflowProviderLabel}
         >
-          <div class="workflow-actions-menu__label">{workflowProviderLabel}</div>
+          {#if presentation !== "modal"}
+            <div class="workflow-actions-menu__label">{workflowProviderLabel}</div>
+          {/if}
           {#if workflowSnapshot?.loading.catalog}
             <p role="status">Loading workflows…</p>
           {:else if workflowSnapshot?.error && !workflowSnapshot?.catalog}
@@ -2918,8 +3403,14 @@
               <ChevronDownIcon size="14" strokeWidth="2.2" aria-hidden="true" />
             {/snippet}
           </Button>
-          {#if actionMenuOpen}
-            {@render workflowActionsMenu(true)}
+          {#if actionMenuOpen && phoneModals}
+            <!-- A trigger-anchored menu runs off the screen when this button
+                 sits in the right column of the phone action grid. -->
+            <PhoneModal title={workflowProviderLabel} width={360} showClose onClose={closeActionMenu}>
+              {@render workflowActionsMenu("modal")}
+            </PhoneModal>
+          {:else if actionMenuOpen}
+            {@render workflowActionsMenu("floating")}
           {/if}
         </div>
       {/snippet}
@@ -2931,6 +3422,11 @@
           inert
         >
           {#if pr.State === "open"}
+            {#if canUpdateBranchFromActions}
+              <Button size="sm" label="Update branch">
+                <RefreshCwIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+              </Button>
+            {/if}
             {#if pr.IsDraft && capabilities.ready_for_review}
               <Button
                 size="sm"
@@ -2967,32 +3463,40 @@
             {@const mergeOp = repoOperations?.merge_pr}
             {#if repoSettings && (mergeOp !== undefined
                 || (capabilities.merge_mutation && repoSettings.viewerCanMerge))}
+              {@const measuredMergeButton = mergeButtonPresentation(repoSettings)}
               <Button
                 size="sm"
-                label={compactLabels
-                  ? deferredMergePending
-                    ? "Queued"
-                    : mergeActionShortLabel(repoSettings)
-                  : deferredMergePending
-                    ? "Merge queued"
-                    : mergeActionLabel(repoSettings)}
+                label={compactLabels ? measuredMergeButton.shortLabel : measuredMergeButton.label}
               >
-                {#if deferredMergePending}
+                {#if measuredMergeButton.icon === "deferred"}
                   <ClockIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+                {:else if measuredMergeButton.icon === "queue"}
+                  <ListOrderedIcon size="14" strokeWidth="2.2" aria-hidden="true" />
                 {:else}
                   <GitMergeIcon size="14" strokeWidth="2.2" aria-hidden="true" />
                 {/if}
                 {#snippet trailing()}
-                  {#if !deferredMergePending && repoSettings !== null && mergeActionHasMenu(repoSettings)}
+                  {#if measuredMergeButton.count}
+                    <Chip size="sm">{measuredMergeButton.count}</Chip>
+                  {/if}
+                  {#if measuredMergeButton.hasMenu}
                     <ChevronDownIcon size="13" strokeWidth="2.2" aria-hidden="true" />
                   {/if}
                 {/snippet}
               </Button>
             {/if}
+            {#if canDraftAction && !compactLabels}
+              <Button
+                size="sm"
+                label={stateSubmitting === "draft" ? "Converting..." : "Convert to draft"}
+              >
+                <FilePenIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+              </Button>
+            {/if}
             {#if capabilities.state_mutation}
               <Button
                 size="sm"
-                label={stateSubmitting ? "Closing..." : "Close"}
+                label={stateSubmitting === "closed" ? "Closing..." : "Close"}
               >
                 <XIcon size="14" strokeWidth="2.2" aria-hidden="true" />
               </Button>
@@ -3000,7 +3504,7 @@
           {:else if pr.State === "closed" && capabilities.state_mutation}
             <Button
               size="sm"
-              label={stateSubmitting ? "Reopening..." : "Reopen"}
+              label={stateSubmitting === "open" ? "Reopening..." : "Reopen"}
             >
               <RefreshCwIcon size="14" strokeWidth="2.2" aria-hidden="true" />
             </Button>
@@ -3017,9 +3521,19 @@
           {#if !hideWorkspaceAction}
             {#if workspace}
               {#if inlineWorkspace}
-                <Button size="sm" label={compactLabels ? "Terminal" : "Focus Terminal"}>
-                  <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
-                </Button>
+                <div class="workspace-create-measure">
+                  <Button
+                    class="workspace-create-measure__primary"
+                    size="sm"
+                    label={compactLabels ? "Terminal" : "Focus Terminal"}
+                  >
+                    <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+                  </Button>
+                  {#if settings.getQuickActions().length > 0}
+                    <span class="workspace-create-measure__options"></span>
+                  {/if}
+                  <span class="workspace-create-measure__options"></span>
+                </div>
                 <Button
                   size="sm"
                   label={compactLabels
@@ -3029,14 +3543,20 @@
                   <ExternalLinkIcon size="14" strokeWidth="2.2" aria-hidden="true" />
                 </Button>
               {:else}
-                <Button
-                  size="sm"
-                  label={workspaceDeletionLifecycle
-                    ? compactLabels ? "Workspaces" : "View in Workspaces"
-                    : compactLabels ? "Workspace" : "Open Workspace"}
-                >
-                  <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
-                </Button>
+                <div class="workspace-create-measure">
+                  <Button
+                    class="workspace-create-measure__primary"
+                    size="sm"
+                    label={workspaceDeletionLifecycle
+                      ? compactLabels ? "Workspaces" : "View in Workspaces"
+                      : compactLabels ? "Workspace" : "Open Workspace"}
+                  >
+                    <MonitorUpIcon size="14" strokeWidth="2.2" aria-hidden="true" />
+                  </Button>
+                  {#if settings.getQuickActions().length > 0}
+                    <span class="workspace-create-measure__options"></span>
+                  {/if}
+                </div>
               {/if}
             {:else}
               <div class="workspace-create-measure">
@@ -3099,10 +3619,12 @@
         <div class="primary-actions-wrap">
           {#if phonePresentation}
             {@const phoneActionItems = [
+              ...(canUpdateBranchFromActions ? [{ id: "update-branch", content: updateBranchAction }] : []),
               ...(canReadyAction ? [{ id: "ready", content: readyAction }] : []),
               ...(canApproveAction ? [{ id: "approve", content: approveAction }] : []),
               ...(canWorkflowsAction ? [{ id: "workflows", content: workflowsAction }] : []),
               ...(canMergeAction ? [{ id: "merge", content: mergeAction }] : []),
+              ...(canDraftAction ? [{ id: "draft", content: draftAction }] : []),
               ...(canCloseAction ? [{ id: "close", content: closeAction }] : []),
               ...(canReopenAction ? [{ id: "reopen", content: reopenAction }] : []),
               ...(hideWorkspaceAction ? [] : [{ id: "workspace", content: workspaceActionButton }]),
@@ -3177,7 +3699,7 @@
               {/if}
               {#if actionMenuOpen && hasWorkflowActions
                 && hasPrimaryPRActions && primaryActionStage === 2}
-                {@render workflowActionsMenu(false)}
+                {@render workflowActionsMenu("inline")}
               {/if}
             </div>
             {#if hasPrimaryPRActions && primaryActionStage === 2}
@@ -3200,6 +3722,50 @@
           </div>
           {/if}
           {#if hasPrimaryPRActions}
+            {@const mergeBlocked = canMergeAction && !mergePending && !mergeQueueEntry && !stateConflict
+              ? mergeBlockedReason(pr)
+              : undefined}
+            {#if mergeBlocked}
+              <p class="merge-blocked-notice" role="status">
+                Merge unavailable: {mergeBlocked}.
+                {#if mergeDisabledByProvider && canonicalProvider(detail.repo?.provider ?? provider) === "github" && pr.URL}
+                  <a href={pr.URL} target="_blank" rel="noopener noreferrer">GitHub's merge box names the rule</a>
+                {/if}
+              </p>
+            {/if}
+            {#if branchBehindBlocksMerge}
+              <div class="merge-block-notice" role="status">
+                <AlertTriangleIcon class="merge-block-notice__icon" size="14" strokeWidth="2.2" aria-hidden="true" />
+                <div class="merge-block-notice__text">
+                  <p>This branch is behind {pr.BaseBranch} and must be updated before merging.</p>
+                </div>
+                {#if canUpdateBranch}{@render updateBranchAction()}{/if}
+              </div>
+            {/if}
+            {#if reviewBlocksMerge(pr, mergeState)}
+              <div class="merge-block-notice" role="status">
+                <AlertTriangleIcon class="merge-block-notice__icon" size="14" strokeWidth="2.2" aria-hidden="true" />
+                <div class="merge-block-notice__text">
+                  <p>This pull request needs an approving review before merging.</p>
+                </div>
+              </div>
+            {/if}
+            {#if mergeQueueRemoval && !mergeQueueEntry}
+              <p class="merge-queue-removal-notice" role="status">
+                Removed from the merge queue {formatRelativeTime(mergeQueueRemoval.removed_at)}: {mergeQueueRemovalReason(mergeQueueRemoval)}.
+                {#if mergeQueueRemoval.failed_checks?.length}
+                  Failed in the merge group:
+                  {#each mergeQueueRemoval.failed_checks as check, index (index)}
+                    {index > 0 ? ", " : ""}
+                    {#if check.url}
+                      <a href={check.url} target="_blank" rel="noopener noreferrer">{check.name}</a>
+                    {:else}
+                      {check.name}
+                    {/if}
+                  {/each}.
+                {/if}
+              </p>
+            {/if}
             {#if stateConflict === "stale_state"}
               <span class="action-error action-error--state" role="status">
                 The head commit changed since this pull request was reviewed. Re-review the latest changes before approving or merging.
@@ -3259,6 +3825,20 @@
         />
       {/if}
 
+      <ConfirmDialog
+        open={confirmDequeue && mergeQueueEntry !== undefined}
+        title="Remove from merge queue?"
+        message={`#${number} will not merge until it is queued again.`}
+        confirmLabel="Remove"
+        tone="danger"
+        frameId="merge-queue-remove-confirm"
+        onCancel={() => { confirmDequeue = false; }}
+        onConfirm={() => {
+          confirmDequeue = false;
+          detailStore.dequeuePull(mutationRef, number);
+        }}
+      />
+
       {#if showMergeModal && mergeModalSettings}
         {@const d = detailStore.getDetail()!}
         {@const p = d.merge_request}
@@ -3281,19 +3861,16 @@
           expectedHeadSha={detailHeadSha}
           requireHeadPin={capabilities.mutation_head_binding}
           routeGeneration={mutationRouteGeneration}
-          deferUntilChecksPass={shouldDeferMergeForCI(p.CIStatus, p.CIChecksJSON)}
-          ciFailed={ciStatusHasFailed(p.CIStatus)}
-          alreadyQueued={deferredMergePending}
-          workspaceId={d.workspace?.id}
-          stackNote={midStackBlocker
-            ? `Stack position ${d.stack?.position ?? "?"} of ${d.stack?.size ?? "?"}.`
-            : undefined}
+          {...mergeDialogContent(d)}
+          mergeQueue={d.merge_queue_target !== undefined}
           onstateconflict={handleStateConflict}
           onclose={() => { showMergeModal = false; }}
         />
       {/if}
 
-      {#if detailRepositoryKey}
+      <!-- A detail still showing the previous pull request would load its cards
+           under the new number, then again once the right detail lands. -->
+      {#if detailRepositoryKey && !detailMismatch}
         <ExternalContextCards ref={routeRef} repositoryKey={detailRepositoryKey} {number} headSha={detail.platform_head_sha} />
       {/if}
 
@@ -3437,7 +4014,9 @@
           </div>
         </div>
         {#if detailStore.getDiscussionLoaded()}
+          {#key mutationRouteGeneration}
           <EventTimeline
+            {visible}
             events={filteredTimelineEvents}
             orderingEvents={timelineEvents}
             {provider}
@@ -3473,6 +4052,7 @@
                 : undefined}
             {jumpToReviewThread}
           />
+          {/key}
         {:else if detailStore.isDetailSyncing()}
           <div class="loading-placeholder">
             <Spinner size={14} label="Syncing" />
@@ -3485,6 +4065,7 @@
           </div>
         </div>
         </ScrollBox>
+        <PRReviewTimelineDrawer timeline={roborevTimeline} events={detail.events} headSha={detail.platform_head_sha} />
       {/if}
     </div>
   {/if}
@@ -3551,6 +4132,7 @@
 
   .pull-detail-content {
     container: pull-detail / inline-size;
+    position: relative;
     display: flex;
     flex-direction: column;
     gap: 16px;
@@ -3714,39 +4296,16 @@
 
   .sync-indicator {
     position: absolute;
-    top: 0;
-    left: 0;
     right: 0;
-    height: 2px;
-    overflow: hidden;
-    pointer-events: none;
-    background: color-mix(in srgb, var(--accent-blue) 25%, transparent);
+    bottom: calc(100% + 5px);
+    display: flex;
+    /* Quick syncs, like the one that runs when a PR is opened, finish before this shows. */
+    animation: sync-indicator-fade-in 0.2s ease-out 0.4s backwards;
   }
 
-  .sync-indicator::before {
-    content: "";
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 0;
-    width: 40%;
-    background: var(--accent-blue);
-    animation: sync-bar-slide 1.2s ease-in-out infinite;
-  }
-
-  @keyframes sync-bar-slide {
+  @keyframes sync-indicator-fade-in {
     from {
-      transform: translateX(-100%);
-    }
-    to {
-      transform: translateX(250%);
-    }
-  }
-
-  @media (prefers-reduced-motion: reduce) {
-    .sync-indicator::before {
-      animation: none;
-      width: 100%;
+      opacity: 0;
     }
   }
 
@@ -3837,49 +4396,6 @@
     min-width: 0;
   }
 
-  .state-menu-wrap {
-    position: relative;
-    display: inline-flex;
-    z-index: 70;
-  }
-
-  .state-menu {
-    position: absolute;
-    z-index: 25;
-    top: calc(100% + 6px);
-    left: 0;
-    min-width: 120px;
-    padding: 4px;
-    border: 1px solid var(--border-default);
-    border-radius: var(--radius-md, 8px);
-    background: var(--bg-surface);
-    box-shadow: var(--shadow-lg);
-  }
-
-  .state-menu-item {
-    width: 100%;
-    min-height: 30px;
-    padding: 0 10px;
-    border: 0;
-    border-radius: var(--radius-sm);
-    background: transparent;
-    color: var(--text-primary);
-    font: inherit;
-    font-size: var(--font-size-sm);
-    font-weight: 600;
-    text-align: left;
-    cursor: pointer;
-  }
-
-  .state-menu-item:hover:not(:disabled) {
-    background: var(--bg-surface-hover);
-  }
-
-  .state-menu-item:disabled {
-    color: var(--text-muted);
-    cursor: not-allowed;
-  }
-
   .chips-row :global(.btn--labels) {
     min-height: 22px;
     padding: 0 8px;
@@ -3893,48 +4409,9 @@
     height: 13px;
   }
 
-  :global(.kanban-select) {
-    min-width: 150px;
-  }
-
-  :global(.kanban-select--header) {
-    flex-shrink: 0;
-    margin-left: auto;
-  }
-
-  :global(.kanban-select--below-chips) {
-    display: none;
-  }
-
-  :global(.kanban-select--new .kit-select-dropdown__trigger) {
-    color: var(--kanban-new);
-  }
-
-  :global(.kanban-select--reviewing .kit-select-dropdown__trigger) {
-    color: var(--accent-amber);
-  }
-
-  :global(.kanban-select--waiting .kit-select-dropdown__trigger) {
-    color: var(--accent-purple);
-  }
-
-  :global(.kanban-select--awaiting-merge .kit-select-dropdown__trigger) {
-    color: var(--accent-green);
-  }
-
   @container pull-detail (max-width: 640px) {
     .detail-header {
       flex-wrap: wrap;
-    }
-
-    :global(.kanban-select--header) {
-      display: none;
-    }
-
-    :global(.kanban-select--below-chips) {
-      display: block;
-      min-width: min(100%, 150px);
-      width: fit-content;
     }
   }
 
@@ -4096,6 +4573,11 @@
     padding-top: var(--space-4);
   }
 
+  .workflow-actions-menu--modal {
+    padding-top: 0;
+    border-top: 0;
+  }
+
   .workflow-actions-menu__label {
     padding: 0 var(--space-2) var(--space-2);
     color: var(--text-muted);
@@ -4173,8 +4655,13 @@
     flex-wrap: wrap;
   }
 
-  .actions-menu-popover > .actions-row--primary {
+  .actions-menu-popover > .actions-row--primary,
+  .actions-menu-popover > .actions-row--utility {
     flex-direction: column;
+    width: 100%;
+  }
+
+  .actions-menu-popover :global(.workspace-create-split) {
     width: 100%;
   }
 
@@ -4190,6 +4677,58 @@
   .action-error--state {
     display: block;
     margin-top: 6px;
+  }
+
+  .merge-blocked-notice {
+    margin: 6px 0 0;
+    color: var(--text-secondary);
+    font-size: var(--font-size-xs);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+  }
+
+  .merge-block-notice {
+    box-sizing: border-box;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--space-2) var(--space-3);
+    margin: 6px 0 0;
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid color-mix(in srgb, var(--accent-amber) 40%, var(--border-default));
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent-amber) 7%, var(--bg-surface));
+    color: var(--text-primary);
+    font-size: var(--font-size-xs);
+    line-height: 1.4;
+  }
+
+  .merge-block-notice :global(.merge-block-notice__icon) {
+    flex-shrink: 0;
+    color: var(--accent-amber);
+  }
+
+  .merge-block-notice__text {
+    flex: 1 1 200px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .merge-block-notice__text p {
+    margin: 0;
+  }
+
+  .merge-queue-removal-notice {
+    box-sizing: border-box;
+    margin: 6px 0 0;
+    padding: var(--space-3) var(--space-4);
+    border: 1px solid color-mix(in srgb, var(--accent-red) 40%, var(--border-default));
+    border-radius: var(--radius-sm);
+    background: color-mix(in srgb, var(--accent-red) 7%, var(--bg-surface));
+    color: var(--text-primary);
+    font-size: var(--font-size-xs);
+    line-height: 1.4;
+    overflow-wrap: anywhere;
   }
 
   .state-conflict-recovery {
@@ -4281,39 +4820,8 @@
   }
 
   .detail-tabs {
-    display: flex;
-    gap: 0;
-    border-bottom: 1px solid var(--border-default);
     background: var(--bg-surface);
     flex-shrink: 0;
-  }
-
-  .detail-tab {
-    font-size: var(--font-size-sm);
-    font-weight: 500;
-    padding: 8px 16px;
-    color: var(--text-secondary);
-    border-bottom: 2px solid transparent;
-    transition: color 0.1s, border-color 0.1s;
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    background: none;
-    border-top: none;
-    border-left: none;
-    border-right: none;
-    cursor: pointer;
-    font-family: inherit;
-  }
-
-  .detail-tab:hover {
-    color: var(--text-primary);
-    background: var(--bg-surface-hover);
-  }
-
-  .detail-tab--active {
-    color: var(--text-primary);
-    border-bottom-color: var(--accent-blue);
   }
 
   .edit-body-btn {
@@ -4392,6 +4900,10 @@
       max-width: 100%;
     }
 
+    .sync-indicator {
+      bottom: calc(100% + 2px);
+    }
+
     .detail-header,
     .title-line {
       gap: var(--detail-mobile-space-sm);
@@ -4439,7 +4951,7 @@
     .files-stat,
     .action-error,
     .loading-placeholder,
-    .detail-tab {
+    .detail-tabs :global(.kit-tabs__tab) {
       font-size: var(--font-size-sm);
       line-height: 1.35;
     }
@@ -4488,7 +5000,7 @@
 
     .actions-row :global(.kit-button),
     .actions-menu-trigger-host :global(.kit-button),
-    .detail-tab,
+    .detail-tabs :global(.kit-tabs__tab),
     .title-edit-save,
     .title-edit-cancel,
     .add-description-btn {

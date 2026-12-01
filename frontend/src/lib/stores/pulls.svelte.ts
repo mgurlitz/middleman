@@ -1,3 +1,4 @@
+import { createListPaging } from "./list-paging.svelte.js";
 import { untrack } from "svelte";
 import { Effect } from "effect";
 import { reuseUnchanged } from "../utils/reuse-unchanged.js";
@@ -5,8 +6,10 @@ import { executeGeneratedApiRequest, GeneratedApi } from "../api/generated-api.j
 import { TransientTransportError, type ApiProblemError } from "../api/effect-errors.js";
 import { retryIdempotentRead } from "../api/retry-policy.js";
 import { GeneratedProblemResponse } from "../api/runtime.js";
-import type { KanbanStatus, PullRequest, PullsParams, UnsetStarredParams } from "../api/types.js";
+import type { PullRequest, PullsParams, UnsetStarredParams } from "../api/types.js";
+import type { VisiblePullRef } from "../api/generated/models/visiblePullRef.js";
 import type { AppRuntime } from "../app/runtime.js";
+import { searchEmptyReporter } from "../app/telemetry.js";
 import {
   providerDefaultHost,
   providerRouteParams,
@@ -14,13 +17,27 @@ import {
   providerHostRouteParams,
   providerUsesHostRoute,
 } from "../api/provider-routes.js";
-import { bucketCIChecks, parseCIChecks } from "../utils/ci-buckets.js";
-import { groupByWorkflow, normalizeKanbanStatus } from "./workflow.svelte.js";
+import {
+  cycleFilterInSections,
+  PULL_ATTRIBUTE_SECTIONS,
+  pullMatchesAttributeFilters,
+  toggleFilterInSections,
+  type PullAttributeFilter,
+} from "../utils/pull-attributes.js";
+import { PULL_MENU_ATTRIBUTES } from "../components/shared/list-filter-menus.js";
+import {
+  cycleLabelFilter as cycleLabel,
+  labelFilterKey,
+  labelFilterParams,
+  type LabelFilterEntry,
+  type LabelFilters,
+} from "../utils/label-filter.js";
 import { showFlash } from "./flash.svelte.js";
 import { PullsWorkflow, type FetchPullResult } from "./pulls-workflow.js";
 import { ProviderMutations, providerMutationFailureMessage } from "./ordered-mutations.js";
 import { providerItemKey, providerMutationKey } from "./provider-key.js";
 import { nextWorkspaceLifecycleTick } from "./workspace-create-pending.svelte.js";
+import type { TriFilter } from "../utils/tri-filter.js";
 import { readInvolvesMeFilter, writeInvolvesMeFilter } from "./involves-me-filter.js";
 import { readUnassignedFilter, writeUnassignedFilter } from "./unassigned-filter.js";
 import { repoIdentityKey } from "../utils/repo-label.js";
@@ -41,15 +58,23 @@ export interface PullSelection {
 
 type PullIdentityRef = ProviderRouteRef;
 
-export type PullAttributeFilter = "approved" | "draft" | "ready" | "merge_conflicts" | "failed_ci" | "has_workspace";
-
 export interface PullsStoreOptions {
   runtime: AppRuntime;
   getGlobalRepo?: () => string | undefined;
   getGroupByRepo?: () => boolean;
-  getGroupByWorkflow?: () => boolean;
-  getUseWorkspaceActivityForRecency?: () => boolean;
   optimisticDetailStarUpdate?: (ref: ProviderRouteRef, number: number, starred: boolean, envelopeTick: number) => void;
+}
+
+/** Rows on each side of the opened pull request that a visible-set refresh covers. */
+const VISIBLE_REFRESH_RADIUS = 50;
+function visiblePullRef(ref: ProviderRouteRef, number: number): VisiblePullRef {
+  return {
+    provider: ref.provider,
+    ...(ref.platformHost && { platform_host: ref.platformHost }),
+    owner: ref.owner,
+    name: ref.name,
+    number,
+  };
 }
 
 function apiErrorMessage(error: { detail?: string; title?: string }, fallback: string): string {
@@ -61,6 +86,96 @@ function readErrorMessage(error: ApiProblemError | TransientTransportError): str
     return apiErrorMessage(error.problem, "failed to load pulls");
   }
   return "Could not reach Kenn Forge";
+}
+
+/** How the PR list shows each pull request: two-line rows, or one-line table rows like Activity's. */
+export type PullListLayout = "rows" | "table";
+
+/** The parts of a PR table row a person can hide. The title, number, and merge state always show. */
+export const PULL_TABLE_PARTS = ["repo", "author", "labels", "ci", "review", "stack", "star", "when"] as const;
+export type PullTablePart = (typeof PULL_TABLE_PARTS)[number];
+
+export const PULL_FILTERS_STORAGE_KEY = "kenn-forge:filters:pulls";
+
+const VALID_PULL_STATES = new Set(["open", "closed", "all"]);
+const VALID_PULL_ATTRIBUTES = new Set<string>(PULL_MENU_ATTRIBUTES);
+
+interface PersistedPullFilters {
+  readonly state: string;
+  readonly starred: boolean;
+  readonly attributes: PullAttributeFilter[];
+  readonly labels: LabelFilters;
+}
+
+function normalizePersistedAttributes(value: unknown): PullAttributeFilter[] {
+  if (!Array.isArray(value)) return [];
+  let result: PullAttributeFilter[] = [];
+  for (const item of value) {
+    if (typeof item !== "string" || !VALID_PULL_ATTRIBUTES.has(item)) continue;
+    const filter = item as PullAttributeFilter;
+    const siblings = PULL_ATTRIBUTE_SECTIONS.find((section) => section.includes(filter)) ?? [];
+    result = [...result.filter((existing) => !siblings.includes(existing)), filter];
+  }
+  return result;
+}
+
+function normalizePersistedLabels(value: unknown): LabelFilters {
+  const filters = new Map<string, LabelFilterEntry>();
+  if (!Array.isArray(value)) return filters;
+  for (const item of value) {
+    if (typeof item !== "object" || item === null) continue;
+    const { name, mode } = item as Record<string, unknown>;
+    if (typeof name === "string" && name.trim() !== "" && (mode === "require" || mode === "exclude")) {
+      filters.set(labelFilterKey(name), { name, mode });
+    }
+  }
+  return filters;
+}
+
+function readPullFilters(): PersistedPullFilters {
+  const defaults: PersistedPullFilters = {
+    state: "open",
+    starred: false,
+    attributes: [],
+    labels: new Map(),
+  };
+  try {
+    const raw: unknown = JSON.parse(localStorage.getItem(PULL_FILTERS_STORAGE_KEY) ?? "null");
+    if (typeof raw !== "object" || raw === null) return defaults;
+    const candidate = raw as Record<string, unknown>;
+    return {
+      state:
+        typeof candidate.state === "string" && VALID_PULL_STATES.has(candidate.state)
+          ? candidate.state
+          : defaults.state,
+      starred: candidate.starred === true,
+      attributes: normalizePersistedAttributes(candidate.attributes),
+      labels: normalizePersistedLabels(candidate.labels),
+    };
+  } catch {
+    return defaults;
+  }
+}
+
+function writePullFilters(filters: PersistedPullFilters): void {
+  try {
+    const hasCustomState = filters.state !== "open" && VALID_PULL_STATES.has(filters.state);
+    if (!hasCustomState && !filters.starred && filters.attributes.length === 0 && filters.labels.size === 0) {
+      localStorage.removeItem(PULL_FILTERS_STORAGE_KEY);
+      return;
+    }
+    localStorage.setItem(
+      PULL_FILTERS_STORAGE_KEY,
+      JSON.stringify({
+        ...(hasCustomState && { state: filters.state }),
+        ...(filters.starred && { starred: true }),
+        ...(filters.attributes.length > 0 && { attributes: filters.attributes }),
+        ...(filters.labels.size > 0 && { labels: [...filters.labels.values()] }),
+      }),
+    );
+  } catch {
+    // Keep the view usable when browser storage is unavailable.
+  }
 }
 
 export function createPullsStore(opts: PullsStoreOptions) {
@@ -94,6 +209,59 @@ export function createPullsStore(opts: PullsStoreOptions) {
     }
   }
 
+  // A per-browser display choice, like the theme: Settings > Appearance sets it.
+  const LIST_LAYOUT_KEY = "kenn-forge:pullListLayout";
+  let listLayout = $state<PullListLayout>(readListLayout());
+
+  function readListLayout(): PullListLayout {
+    try {
+      return localStorage.getItem(LIST_LAYOUT_KEY) === "table" ? "table" : "rows";
+    } catch {
+      return "rows";
+    }
+  }
+
+  function getListLayout(): PullListLayout {
+    return listLayout;
+  }
+
+  function setListLayout(value: PullListLayout): void {
+    listLayout = value;
+    try {
+      localStorage.setItem(LIST_LAYOUT_KEY, value);
+    } catch {
+      // Keep the view usable when browser storage is unavailable.
+    }
+  }
+
+  // The hidden parts are stored, so a part added later shows until someone hides it.
+  const TABLE_HIDDEN_PARTS_KEY = "kenn-forge:pullTableHiddenParts";
+  let tableHiddenParts = $state<PullTablePart[]>(readTableHiddenParts());
+
+  function readTableHiddenParts(): PullTablePart[] {
+    try {
+      const stored: unknown = JSON.parse(localStorage.getItem(TABLE_HIDDEN_PARTS_KEY) ?? "[]");
+      return Array.isArray(stored) ? PULL_TABLE_PARTS.filter((part) => stored.includes(part)) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  function isTablePartShown(part: PullTablePart): boolean {
+    return !tableHiddenParts.includes(part);
+  }
+
+  function setTablePartShown(part: PullTablePart, shown: boolean): void {
+    tableHiddenParts = PULL_TABLE_PARTS.filter((candidate) =>
+      candidate === part ? !shown : tableHiddenParts.includes(candidate),
+    );
+    try {
+      localStorage.setItem(TABLE_HIDDEN_PARTS_KEY, JSON.stringify(tableHiddenParts));
+    } catch {
+      // Keep the view usable when browser storage is unavailable.
+    }
+  }
+
   function toggleStack(key: string, expanded: boolean): void {
     stackExpansion[key] = { expanded: !expanded, selectionVersion };
   }
@@ -118,21 +286,32 @@ export function createPullsStore(opts: PullsStoreOptions) {
 
   // --- state ---
 
+  const persistedFilters = readPullFilters();
+
   // List responses are only ever replaced, never mutated, so skip deep proxies.
   let pulls = $state.raw<PullRequest[]>([]);
   let loading = $state(false);
   let listCapped = $state(false);
   let storeError = $state<string | null>(null);
-  let filterKanban = $state<KanbanStatus | undefined>(undefined);
-  let attributeFilters = $state<PullAttributeFilter[]>([]);
-  let kanbanStatusFilters = $state<KanbanStatus[]>([]);
-  let filterStarred = $state(false);
+  let attributeFilters = $state<PullAttributeFilter[]>(persistedFilters.attributes);
+  let labelFilters = $state.raw<LabelFilters>(persistedFilters.labels);
+  let filterStarred = $state(persistedFilters.starred);
   let involvesMe = $state(readInvolvesMeFilter("pulls"));
   let unassigned = $state(readUnassignedFilter("pulls"));
-  let filterState = $state<string>("open");
+  let filterState = $state<string>(persistedFilters.state);
   let searchQuery = $state<string | undefined>(undefined);
   let selectedPR = $state<PullSelection | null>(null);
   let activeListParams: PullsParams | undefined;
+  const paging = createListPaging();
+
+  function persistFilters(): void {
+    writePullFilters({
+      state: filterState,
+      starred: filterStarred,
+      attributes: attributeFilters,
+      labels: labelFilters,
+    });
+  }
 
   // --- reads ---
 
@@ -140,10 +319,13 @@ export function createPullsStore(opts: PullsStoreOptions) {
     return pulls;
   }
 
+  // The server applies every filter before its limit, so each page it returns
+  // already matches. The browser checks loaded rows against the PR conditions
+  // again only so rows from an earlier query never show while a refresh for new
+  // filters fails. Labels are left to the server, which matches them with full
+  // Unicode case folding.
   const filteredPulls = $derived(
-    attributeFilters.length === 0 && kanbanStatusFilters.length === 0
-      ? pulls
-      : pulls.filter((pr) => matchesAttributeFilters(pr) && matchesKanbanStatusFilters(pr)),
+    attributeFilters.length === 0 ? pulls : pulls.filter((pr) => pullMatchesAttributeFilters(pr, attributeFilters)),
   );
 
   function getFilteredPulls(): PullRequest[] {
@@ -227,20 +409,12 @@ export function createPullsStore(opts: PullsStoreOptions) {
     return filteredPullsByRepo;
   }
 
-  function getFilterKanban(): KanbanStatus | undefined {
-    return filterKanban;
-  }
-
   function getAttributeFilters(): PullAttributeFilter[] {
     return attributeFilters;
   }
 
-  function getKanbanStatusFilters(): KanbanStatus[] {
-    return kanbanStatusFilters;
-  }
-
-  function getLocalFilterCount(): number {
-    return attributeFilters.length + kanbanStatusFilters.length + Number(involvesMe) + Number(unassigned);
+  function getLabelFilters(): LabelFilters {
+    return labelFilters;
   }
 
   function getFilterStarred(): boolean {
@@ -249,22 +423,23 @@ export function createPullsStore(opts: PullsStoreOptions) {
 
   function setFilterStarred(v: boolean): void {
     filterStarred = v;
+    persistFilters();
   }
 
-  function getInvolvesMe(): boolean {
+  function getInvolvesMe(): TriFilter {
     return involvesMe;
   }
 
-  function setInvolvesMe(value: boolean): void {
+  function setInvolvesMe(value: TriFilter): void {
     involvesMe = value;
     writeInvolvesMeFilter("pulls", value);
   }
 
-  function getUnassigned(): boolean {
+  function getUnassigned(): TriFilter {
     return unassigned;
   }
 
-  function setUnassigned(value: boolean): void {
+  function setUnassigned(value: TriFilter): void {
     unassigned = value;
     writeUnassignedFilter("pulls", value);
   }
@@ -275,6 +450,7 @@ export function createPullsStore(opts: PullsStoreOptions) {
 
   function setFilterState(s: string): void {
     filterState = s;
+    persistFilters();
   }
 
   /** Returns PRs in display order: grouped by repo or flat chronological. */
@@ -285,11 +461,7 @@ export function createPullsStore(opts: PullsStoreOptions) {
   }
 
   function getDisplayGroups(): PullRequest[][] {
-    return opts.getGroupByWorkflow?.()
-      ? groupByWorkflow(getFilteredPulls(), opts.getUseWorkspaceActivityForRecency?.()).map((group) => group.items)
-      : getGroupByRepo()
-        ? [...pullsByRepo().values()]
-        : [getFilteredPulls()];
+    return getGroupByRepo() ? [...pullsByRepo().values()] : [getFilteredPulls()];
   }
 
   function getNavigationIndex(list: PullRequest[], selection: PullSelection): number {
@@ -342,30 +514,47 @@ export function createPullsStore(opts: PullsStoreOptions) {
 
   // --- writes ---
 
-  function setFilterKanban(kanban: KanbanStatus | undefined): void {
-    filterKanban = kanban;
+  function applyAttributeFilters(next: PullAttributeFilter[]): void {
+    attributeFilters = next;
+    persistFilters();
+    loadPulls(activeListParams);
   }
 
   function toggleAttributeFilter(filter: PullAttributeFilter): void {
-    attributeFilters = toggleFilterValue(attributeFilters, filter);
-    if (filter !== "has_workspace" && (involvesMe || unassigned)) loadPulls(activeListParams);
+    applyAttributeFilters(toggleFilterInSections(PULL_ATTRIBUTE_SECTIONS, attributeFilters, filter));
   }
 
-  function toggleKanbanStatusFilter(status: KanbanStatus): void {
-    kanbanStatusFilters = toggleFilterValue(kanbanStatusFilters, status);
+  /** Cycles an attribute through off, required, and its opposite. */
+  function cycleAttributeFilter(filter: PullAttributeFilter, opposite: PullAttributeFilter): void {
+    applyAttributeFilters(cycleFilterInSections(PULL_ATTRIBUTE_SECTIONS, attributeFilters, filter, opposite));
   }
 
-  function clearLocalFilters(): void {
-    attributeFilters = [];
-    kanbanStatusFilters = [];
-    setInvolvesMe(false);
-    setUnassigned(false);
+  function cycleLabelFilter(name: string): void {
+    labelFilters = cycleLabel(labelFilters, name);
+    persistFilters();
+    loadPulls(activeListParams);
+  }
+
+  function clearLabelFilters(): void {
+    if (labelFilters.size === 0) return;
+    labelFilters = new Map();
+    persistFilters();
+    loadPulls(activeListParams);
+  }
+
+  function setAttributeFilters(next: PullAttributeFilter[]): void {
+    applyAttributeFilters(next);
+  }
+
+  function clearAttributeFilters(): void {
+    if (attributeFilters.length > 0) applyAttributeFilters([]);
   }
 
   function getSearchQuery(): string | undefined {
     return searchQuery;
   }
 
+  const emptySearch = searchEmptyReporter(runtime);
   function setSearchQuery(q: string | undefined): void {
     searchQuery = q;
   }
@@ -386,11 +575,44 @@ export function createPullsStore(opts: PullsStoreOptions) {
       repoPath,
       number,
     };
+    const changed = untrack(() => JSON.stringify(selectedPR) !== JSON.stringify(selection));
     // A manual collapse lasts for this visit, not a later navigation back to the same PR.
-    untrack(() => {
-      if (JSON.stringify(selectedPR) !== JSON.stringify(selection)) selectionVersion += 1;
-    });
+    if (changed) untrack(() => (selectionVersion += 1));
     selectedPR = selection;
+    // After the selection lands, so a stack it expands is in the window.
+    if (changed) untrack(() => refreshVisibleAround(selection));
+  }
+
+  /**
+   * Asks the server to refresh what the user is probably looking at: the
+   * opened pull request and the rows around it. The server adds the opened
+   * pull request's stack and worktree-linked pull requests, checks them all
+   * in batched reads, and syncs only the stale ones.
+   */
+  // A selection made before the list loads is refreshed again with its rows
+  // once they arrive.
+  let visibleRefreshAwaitsRows: PullSelection | null = null;
+
+  function refreshVisibleAround(selection: PullSelection): void {
+    const rows = displayOrderPulls;
+    visibleRefreshAwaitsRows = rows.length === 0 ? selection : null;
+    const index = rows.findIndex((pr) => pullMatchesSelection(pr, selection));
+    const start = Math.max(0, index - VISIBLE_REFRESH_RADIUS);
+    const nearby = rows.slice(start, start + 2 * VISIBLE_REFRESH_RADIUS + 1);
+    const body = {
+      focus: visiblePullRef(selection, selection.number),
+      visible: nearby.map((pr) => visiblePullRef(pullRef(pr), pr.Number)),
+    };
+    runtime.runCommand(
+      executeGeneratedApiRequest("POST visible pull request refresh", (client, signal) =>
+        client.PullRequestsService.refreshVisiblePulls(body, { signal }),
+      ),
+      {
+        operation: "refresh visible pull requests",
+        safeContext: { visible: body.visible.length },
+        onFailure: () => {},
+      },
+    );
   }
 
   function selectPRFromPull(pr: PullRequest): void {
@@ -400,17 +622,6 @@ export function createPullsStore(opts: PullsStoreOptions) {
 
   function clearSelection(): void {
     selectedPR = null;
-  }
-
-  /** Returns the current kanban status for a PR. */
-  function getPullKanbanStatus(ref: PullIdentityRef, number: number): KanbanStatus | undefined {
-    const pr = pulls.find((p) => pullMatchesRef(p, ref, number));
-    return pr?.KanbanStatus as KanbanStatus | undefined;
-  }
-
-  /** Optimistically update a single PR's kanban status. */
-  function optimisticKanbanUpdate(ref: PullIdentityRef, number: number, status: KanbanStatus): void {
-    pulls = pulls.map((pr) => (pullMatchesRef(pr, ref, number) ? { ...pr, KanbanStatus: status } : pr));
   }
 
   function optimisticStarUpdate(ref: PullIdentityRef, number: number, starred: boolean): void {
@@ -519,6 +730,7 @@ export function createPullsStore(opts: PullsStoreOptions) {
               platform_host: data.platform_host,
               repo_owner: data.repo_owner,
               repo_name: data.repo_name,
+              head_repo_kind: data.head_repo_kind,
               detail_loaded: data.detail_loaded,
               ...(data.detail_fetched_at !== undefined && { detail_fetched_at: data.detail_fetched_at }),
               worktree_links: data.worktree_links,
@@ -568,22 +780,37 @@ export function createPullsStore(opts: PullsStoreOptions) {
     });
   }
 
-  function loadPullsEffect(params: PullsParams | undefined = activeListParams) {
+  function listQuery(params?: PullsParams): PullsParams {
     const globalRepo = getGlobalRepo();
     const query: PullsParams = {
       state: filterState,
       ...(globalRepo !== undefined && { repo: globalRepo }),
-      ...(filterKanban !== undefined && { kanban: filterKanban }),
       ...(filterStarred && { starred: true }),
-      ...(involvesMe && { involves_me: true }),
-      ...(unassigned && { unassigned: true }),
-      ...((involvesMe || unassigned) &&
-        attributeFilters.some((filter) => filter !== "has_workspace") && {
-          attributes: attributeFilters.filter((filter) => filter !== "has_workspace").join(","),
-        }),
+      ...(involvesMe === "require" && { involves_me: true }),
+      ...(involvesMe === "exclude" && { not_involves_me: true }),
+      ...(unassigned === "require" && { unassigned: true }),
+      ...(unassigned === "exclude" && { assigned: true }),
+      ...(attributeFilters.length > 0 && { attributes: attributeFilters.join(",") }),
+      ...labelFilterParams(labelFilters),
       ...(searchQuery !== undefined && { q: searchQuery }),
       ...params,
     };
+    return paging.withLimit(query);
+  }
+
+  function applyPage(query: PullsParams, result: readonly PullRequest[], params?: PullsParams): void {
+    pulls = reuseUnchanged(pulls, result, (item) => item.ID);
+    listCapped = query.limit !== undefined && result.length === query.limit;
+    paging.apply(query, params);
+  }
+
+  function isLoadingMore(): boolean {
+    return paging.isLoadingMore();
+  }
+
+  function loadPullsEffect(params: PullsParams | undefined = activeListParams, options?: { submitted?: boolean }) {
+    const query = listQuery(params);
+    const reportEmpty = options?.submitted ? emptySearch.submission(query.q) : undefined;
     const read = executeGeneratedApiRequest("GET /pulls", (client, signal) =>
       client.PullRequestsService.listPulls(query, { signal }),
     ).pipe(
@@ -602,15 +829,20 @@ export function createPullsStore(opts: PullsStoreOptions) {
       ),
       Effect.tap((result) =>
         Effect.sync(() => {
-          pulls = reuseUnchanged(pulls, result, (item) => item.ID);
-          listCapped = query.limit !== undefined && result.length === query.limit;
+          applyPage(query, result, params);
+          if (result.length === 0) reportEmpty?.();
           loading = false;
+          const awaiting = visibleRefreshAwaitsRows;
+          if (awaiting !== null && JSON.stringify(awaiting) === untrack(() => JSON.stringify(selectedPR))) {
+            untrack(() => refreshVisibleAround(awaiting));
+          }
         }),
       ),
       Effect.tapError((failure) =>
         Effect.sync(() => {
           storeError = readErrorMessage(failure);
           loading = false;
+          paging.rollback(query, params, { detail: storeError, retryable: true });
         }),
       ),
     );
@@ -618,21 +850,7 @@ export function createPullsStore(opts: PullsStoreOptions) {
 
   function reconcilePullsEffect(params: PullsParams | undefined = activeListParams) {
     return Effect.suspend(() => {
-      const globalRepo = getGlobalRepo();
-      const query: PullsParams = {
-        state: filterState,
-        ...(globalRepo !== undefined && { repo: globalRepo }),
-        ...(filterKanban !== undefined && { kanban: filterKanban }),
-        ...(filterStarred && { starred: true }),
-        ...(involvesMe && { involves_me: true }),
-        ...(unassigned && { unassigned: true }),
-        ...((involvesMe || unassigned) &&
-          attributeFilters.some((filter) => filter !== "has_workspace") && {
-            attributes: attributeFilters.filter((filter) => filter !== "has_workspace").join(","),
-          }),
-        ...(searchQuery !== undefined && { q: searchQuery }),
-        ...params,
-      };
+      const query = listQuery(params);
       const read = executeGeneratedApiRequest("GET /pulls after provider event", (client, signal) =>
         client.PullRequestsService.listPulls(query, { signal }),
       ).pipe(
@@ -643,17 +861,16 @@ export function createPullsStore(opts: PullsStoreOptions) {
         const workflow = yield* PullsWorkflow;
         yield* workflow.reconcile(read, (result) =>
           Effect.sync(() => {
-            pulls = reuseUnchanged(pulls, result, (item) => item.ID);
-            listCapped = query.limit !== undefined && result.length === query.limit;
+            applyPage(query, result, params);
           }),
         );
       });
     });
   }
 
-  function loadPulls(params?: PullsParams): void {
+  function loadPulls(params?: PullsParams, options?: { submitted?: boolean }): void {
     activeListParams = params;
-    runtime.runCommand(loadPullsEffect(params), {
+    runtime.runCommand(loadPullsEffect(params, options), {
       operation: "load pull requests",
       safeContext: {},
       onFailure: (failure) => {
@@ -663,56 +880,9 @@ export function createPullsStore(opts: PullsStoreOptions) {
     });
   }
 
-  function toggleFilterValue<T extends string>(values: T[], value: T): T[] {
-    if (values.includes(value)) {
-      return values.filter((item) => item !== value);
-    }
-    return [...values, value];
-  }
-
-  function matchesAttributeFilters(pr: PullRequest): boolean {
-    if (attributeFilters.includes("has_workspace") && pr.workspace === undefined) return false;
-    const prFilters = attributeFilters.filter((filter) => filter !== "has_workspace");
-    // The server unions involvement/assignment matches with PR attributes before pagination.
-    return (
-      involvesMe ||
-      unassigned ||
-      prFilters.length === 0 ||
-      prFilters.some((filter) => matchesAttributeFilter(pr, filter))
-    );
-  }
-
-  function matchesAttributeFilter(pr: PullRequest, filter: PullAttributeFilter): boolean {
-    if (filter === "approved") {
-      return pr.ReviewDecision.trim().toUpperCase() === "APPROVED";
-    }
-    if (filter === "draft") {
-      return pr.IsDraft;
-    }
-    if (filter === "ready") {
-      return pr.State === "open" && !pr.IsDraft;
-    }
-    if (filter === "merge_conflicts") {
-      return pr.MergeableState === "dirty";
-    }
-    if (filter === "failed_ci") {
-      return hasFailedCI(pr);
-    }
-    return pr.workspace !== undefined;
-  }
-
-  function hasFailedCI(pr: PullRequest): boolean {
-    const status = pr.CIStatus.trim().toLowerCase();
-    if (status === "failure" || status === "failed" || status === "error") {
-      return true;
-    }
-    const parsed = parseCIChecks(pr.CIChecksJSON);
-    if (parsed.error !== null) return false;
-    return bucketCIChecks(parsed.checks).failed.length > 0;
-  }
-
-  function matchesKanbanStatusFilters(pr: PullRequest): boolean {
-    return kanbanStatusFilters.length === 0 || kanbanStatusFilters.includes(normalizeKanbanStatus(pr.KanbanStatus));
+  function loadMorePulls(): void {
+    if (!paging.loadMore(listCapped)) return;
+    loadPulls(activeListParams);
   }
 
   return {
@@ -720,13 +890,13 @@ export function createPullsStore(opts: PullsStoreOptions) {
     getFilteredPulls,
     isLoading,
     isListCapped,
+    isLoadingMore,
+    getMoreRows: () => paging,
     getError,
     getSelectedPR,
     pullsByRepo,
-    getFilterKanban,
     getAttributeFilters,
-    getKanbanStatusFilters,
-    getLocalFilterCount,
+    getLabelFilters,
     getFilterStarred,
     setFilterStarred,
     getInvolvesMe,
@@ -739,22 +909,28 @@ export function createPullsStore(opts: PullsStoreOptions) {
     getSidebarRows,
     getStackTree,
     setStackTree,
+    getListLayout,
+    setListLayout,
+    isTablePartShown,
+    setTablePartShown,
     toggleStack,
     selectNextPR,
     selectPrevPR,
-    setFilterKanban,
     toggleAttributeFilter,
-    toggleKanbanStatusFilter,
-    clearLocalFilters,
+    cycleAttributeFilter,
+    cycleLabelFilter,
+    clearLabelFilters,
+    clearAttributeFilters,
+    setAttributeFilters,
     getSearchQuery,
     setSearchQuery,
+    searchTextChanged: emptySearch.textChanged,
     selectPR,
     clearSelection,
-    getPullKanbanStatus,
-    optimisticKanbanUpdate,
     optimisticStarUpdate,
     togglePRStar,
     loadPulls,
+    loadMorePulls,
     loadPullsEffect,
     reconcilePullsEffect,
     fetchSinglePull,

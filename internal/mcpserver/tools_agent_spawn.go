@@ -13,7 +13,6 @@ import (
 	"unicode/utf8"
 
 	"go.kenn.io/forge/internal/workspace/agenthandoff"
-	"go.kenn.io/forge/platform"
 )
 
 const (
@@ -25,9 +24,18 @@ const (
 )
 
 type workspaceSourceInput struct {
-	Type  string                `json:"type" jsonschema:"source type: item or adhoc"`
+	Type  string                `json:"type" jsonschema:"item, adhoc or kata"`
 	Item  *itemRefInput         `json:"item,omitempty"`
 	AdHoc *adHocWorkspaceSource `json:"adhoc,omitempty"`
+	Kata  *kataWorkspaceSource  `json:"kata,omitempty"`
+}
+
+// kataWorkspaceSource names a Kata task by the IDs workspace creation
+// consumes; the output-only qualified reference is not an input.
+type kataWorkspaceSource struct {
+	DaemonID   string `json:"daemon_id"`
+	ProjectUID string `json:"project_uid"`
+	IssueUID   string `json:"issue_uid"`
 }
 
 type adHocWorkspaceSource struct {
@@ -38,7 +46,7 @@ type adHocWorkspaceSource struct {
 type spawnWorkspaceWithAgentInput struct {
 	Source         *workspaceSourceInput `json:"source,omitempty"`
 	Resume         *agentHandoffResume   `json:"resume,omitempty"`
-	AgentTarget    string                `json:"agent_target,omitempty" jsonschema:"configured coding-agent target; omit on a new handoff to use recent workspace launch history"`
+	AgentTarget    string                `json:"agent_target,omitempty" jsonschema:"omit for the most used agent"`
 	InitialMessage string                `json:"initial_message"`
 	Timeout        string                `json:"timeout,omitempty"`
 }
@@ -81,6 +89,11 @@ func (s *Server) spawnWorkspaceWithAgent(
 	in = normalized
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	if in.Source != nil {
+		if err := s.resolveSpawnSource(ctx, in.Source); err != nil {
+			return spawnWorkspaceWithAgentOutput{}, err
+		}
+	}
 
 	out := spawnWorkspaceWithAgentOutput{Source: in.Source}
 	workspace, runtime, err := s.prepareAgentHandoff(ctx, in, &out)
@@ -161,26 +174,27 @@ func validateSpawnWorkspaceInput(
 	in.Source.Type = strings.ToLower(strings.TrimSpace(in.Source.Type))
 	switch in.Source.Type {
 	case "item":
-		if in.Source.Item == nil || in.Source.AdHoc != nil {
+		if in.Source.Item == nil || in.Source.AdHoc != nil || in.Source.Kata != nil {
 			return in, 0, errors.New("source must contain exactly one tagged item")
 		}
-		item, err := normalizeSpawnItem(*in.Source.Item)
-		if err != nil {
-			return in, 0, err
-		}
-		in.Source.Item = &item
 	case "adhoc":
-		if in.Source.AdHoc == nil || in.Source.Item != nil {
+		if in.Source.AdHoc == nil || in.Source.Item != nil || in.Source.Kata != nil {
 			return in, 0, errors.New("source must contain exactly one tagged adhoc repo")
 		}
-		repo, err := normalizeSpawnRepo(in.Source.AdHoc.Repo)
-		if err != nil {
-			return in, 0, err
-		}
-		in.Source.AdHoc.Repo = repo
 		in.Source.AdHoc.Branch = strings.TrimSpace(in.Source.AdHoc.Branch)
+	case "kata":
+		kata := in.Source.Kata
+		if kata == nil || in.Source.Item != nil || in.Source.AdHoc != nil {
+			return in, 0, errors.New("source must contain exactly one tagged kata task")
+		}
+		kata.DaemonID = strings.TrimSpace(kata.DaemonID)
+		kata.ProjectUID = strings.TrimSpace(kata.ProjectUID)
+		kata.IssueUID = strings.TrimSpace(kata.IssueUID)
+		if kata.DaemonID == "" || kata.ProjectUID == "" || kata.IssueUID == "" {
+			return in, 0, errors.New("source.kata requires daemon_id, project_uid and issue_uid")
+		}
 	default:
-		return in, 0, errors.New("source.type must be item or adhoc")
+		return in, 0, errors.New("source.type must be item, adhoc or kata")
 	}
 	return in, timeout, nil
 }
@@ -315,86 +329,49 @@ func spawnedRuntimeFrom(runtime RuntimeSession) spawnedRuntime {
 	}
 }
 
-func normalizeSpawnItem(item itemRefInput) (itemRefInput, error) {
-	item.Type = strings.ToLower(strings.TrimSpace(item.Type))
-	item.Provider = strings.ToLower(strings.TrimSpace(item.Provider))
-	item.PlatformHost = strings.TrimSpace(item.PlatformHost)
-	item.Owner = strings.Trim(strings.TrimSpace(item.Owner), "/")
-	item.Name = strings.Trim(strings.TrimSpace(item.Name), "/")
-	identity, err := item.itemIdentity()
-	if err != nil {
-		return item, err
+// spawnItemInput encodes a normalized item as the canonical flat source
+// echoed in the handoff output.
+func spawnItemInput(identity ItemIdentity) itemRefInput {
+	item := itemRefInput{
+		Type: identity.Type, Provider: identity.Provider, PlatformHost: identity.PlatformHost,
+		Owner: identity.Owner, Name: identity.Name, Number: identity.Number,
 	}
 	item.PlatformRepoID, item.BitbucketRepositoryUUID = repositoryKeyFields(identity.RepoKey)
-	kind, err := platform.NormalizeKind(item.Provider)
-	if err != nil {
-		return item, err
-	}
-	metadata, ok := platform.MetadataFor(kind)
-	if !ok {
-		return item, fmt.Errorf("unsupported provider %q", item.Provider)
-	}
-	item.Provider = string(kind)
-	if item.PlatformHost == "" {
-		item.PlatformHost = metadata.DefaultHost
-	}
-	return item, nil
+	return item
 }
 
-func normalizeSpawnRepo(repo repoFilterInput) (repoFilterInput, error) {
-	repo.Provider = strings.ToLower(strings.TrimSpace(repo.Provider))
-	repo.PlatformHost = strings.TrimSpace(repo.PlatformHost)
-	repo.RepoPath = strings.Trim(strings.TrimSpace(repo.RepoPath), "/")
-	repo.Owner = strings.Trim(strings.TrimSpace(repo.Owner), "/")
-	repo.Name = strings.Trim(strings.TrimSpace(repo.Name), "/")
-	if repo.Provider == "" {
-		return repo, errors.New("repo provider is required")
+func spawnRepoInput(identity RepositoryIdentity) repoFilterInput {
+	repo := repoFilterInput{
+		Provider: identity.Provider, PlatformHost: identity.PlatformHost,
+		RepoPath: repositoryPath(identity), Owner: identity.Owner, Name: identity.Name,
 	}
-	key, err := repositoryKeyFromInput("repo ", repo.PlatformRepoID, repo.BitbucketRepositoryUUID)
-	if err != nil {
-		return repo, err
-	}
-	repo.PlatformRepoID, repo.BitbucketRepositoryUUID = repositoryKeyFields(key)
-	kind, err := platform.NormalizeKind(repo.Provider)
-	if err != nil {
-		return repo, err
-	}
-	metadata, ok := platform.MetadataFor(kind)
-	if !ok {
-		return repo, fmt.Errorf("unsupported provider %q", repo.Provider)
-	}
-	repo.Provider = string(kind)
-	if repo.PlatformHost == "" {
-		repo.PlatformHost = metadata.DefaultHost
-	}
-	if repo.RepoPath != "" {
-		parts := strings.Split(repo.RepoPath, "/")
-		if len(parts) < 2 || slicesContainEmpty(parts) {
-			return repo, errors.New("repo_path must contain an owner and repository name")
-		}
-		pathOwner := strings.Join(parts[:len(parts)-1], "/")
-		pathName := parts[len(parts)-1]
-		if (repo.Owner != "" || repo.Name != "") &&
-			(repo.Owner != pathOwner || repo.Name != pathName) {
-			return repo, errors.New("repo_path conflicts with repo owner or name")
-		}
-		repo.Owner = pathOwner
-		repo.Name = pathName
-	}
-	if repo.Owner == "" {
-		return repo, errors.New("repo owner is required")
-	}
-	if repo.Name == "" {
-		return repo, errors.New("repo name is required")
-	}
-	if repo.RepoPath == "" {
-		repo.RepoPath = repo.Owner + "/" + repo.Name
-	}
-	return repo, nil
+	repo.PlatformRepoID, repo.BitbucketRepositoryUUID = repositoryKeyFields(identity.Key)
+	return repo
 }
 
-func slicesContainEmpty(values []string) bool {
-	return slices.Contains(values, "")
+// resolveSpawnSource fills the repository key of a normalized source that
+// named only a route, before the source is echoed or used.
+func (s *Server) resolveSpawnSource(ctx context.Context, source *workspaceSourceInput) error {
+	if source.Item != nil {
+		identity, err := s.itemIdentity(ctx, *source.Item, "source.item.")
+		if err != nil {
+			return err
+		}
+		item := spawnItemInput(identity)
+		source.Item = &item
+	}
+	if source.AdHoc != nil {
+		identity, err := source.AdHoc.Repo.normalize("source.adhoc.repo.")
+		if err != nil {
+			return err
+		}
+		identity, err = s.resolveRepositoryKey(ctx, identity)
+		if err != nil {
+			return err
+		}
+		source.AdHoc.Repo = spawnRepoInput(identity)
+	}
+	return nil
 }
 
 func normalizeSpawnInitialMessage(message string) (string, error) {
@@ -471,7 +448,7 @@ func (s *Server) resolveOrCreateWorkspace(
 	source workspaceSourceInput,
 ) (Workspace, bool, error) {
 	if source.Item != nil {
-		item, err := source.Item.itemIdentity()
+		item, err := source.Item.normalize("source.item.")
 		if err != nil {
 			return Workspace{}, false, err
 		}
@@ -484,6 +461,15 @@ func (s *Server) resolveOrCreateWorkspace(
 	}
 	if source.AdHoc != nil {
 		return s.createAdHocWorkspace(ctx, *source.AdHoc)
+	}
+	if source.Kata != nil {
+		workspace, err := s.backend.CreateKataWorkspace(ctx, WorkspaceKataTarget{
+			DaemonID: source.Kata.DaemonID, ProjectUID: source.Kata.ProjectUID, IssueUID: source.Kata.IssueUID,
+		})
+		if err != nil {
+			return Workspace{}, false, err
+		}
+		return workspace, !workspace.Created, nil
 	}
 	return Workspace{}, false, errors.New("unsupported workspace source")
 }
@@ -547,7 +533,7 @@ func (s *Server) createAdHocWorkspace(
 	ctx context.Context,
 	source adHocWorkspaceSource,
 ) (Workspace, bool, error) {
-	repository, err := source.Repo.repositoryIdentity()
+	repository, err := source.Repo.normalize("source.adhoc.repo.")
 	if err != nil {
 		return Workspace{}, false, err
 	}

@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,8 +32,10 @@ import (
 
 	ghclient "go.kenn.io/forge/internal/github"
 	"go.kenn.io/forge/internal/procutil"
+	"go.kenn.io/forge/internal/server/itemapi"
 	"go.kenn.io/forge/internal/server/routepolicy"
 	"go.kenn.io/forge/internal/server/spokeapi"
+	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/internal/testutil"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 	"go.kenn.io/forge/internal/testutil/gitfixture"
@@ -184,6 +187,33 @@ func setupWrapperServerWithScriptAndDBAndServer(
 	srv *Server,
 ) {
 	t.Helper()
+	return setupWrapperServerWithOptions(t, script, ServerOptions{})
+}
+
+// workspaceRefreshClock is a workspace clock that a test can move past the
+// enrichment TTL. Without it, a read refreshes terminal activity at most once
+// every five seconds, so one slow tmux probe on a loaded runner can push new
+// output past a test's wait.
+type workspaceRefreshClock struct{ offset atomic.Int64 }
+
+func (c *workspaceRefreshClock) now() time.Time {
+	return time.Now().Add(time.Duration(c.offset.Load()))
+}
+
+// expire makes the next workspace read start a fresh terminal probe.
+func (c *workspaceRefreshClock) expire() {
+	c.offset.Add(int64(workspaceapi.EnrichmentTTL))
+}
+
+func setupWrapperServerWithOptions(
+	t *testing.T, script string, options ServerOptions,
+) (
+	client *apiclient.Client,
+	baseURL string,
+	database *db.DB,
+	srv *Server,
+) {
+	t.Helper()
 	if testing.Short() {
 		t.Skip("e2e tests skipped in short mode")
 	}
@@ -194,6 +224,7 @@ func setupWrapperServerWithScriptAndDBAndServer(
 	bareDir := filepath.Join(dir, "clones")
 	require.NoError(t, os.MkdirAll(bareDir, 0o755))
 	clones := gitclone.New(bareDir, nil)
+	t.Cleanup(clones.Wait)
 	bare, err := clones.ClonePathForContext(
 		gitclone.WithRepositoryIdentity(t.Context(), platform.RepositoryIdentity{Key: platform.RepositoryIDKey(testutil.FixtureRepoID("acme", "widget"))}),
 		"github", "github.com", "acme", "widget",
@@ -240,10 +271,9 @@ func setupWrapperServerWithScriptAndDBAndServer(
 			Command: []string{script, "wrap"},
 		},
 	}
-	srv = New(database, syncer, nil, "/", cfg, ServerOptions{
-		Clones:      clones,
-		WorktreeDir: worktreeDir,
-	})
+	options.Clones = clones
+	options.WorktreeDir = worktreeDir
+	srv = New(database, syncer, nil, "/", cfg, options)
 	serverfake.SeedPR(t, database, "acme", "widget", 1)
 
 	// Real listener — WebSocket Dial needs a real TCP endpoint.
@@ -259,7 +289,7 @@ func setupWrapperServerWithScriptAndDBAndServer(
 	baseURL = "http://" + ln.Addr().String()
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(
-			context.Background(), 5*time.Second,
+			context.WithoutCancel(t.Context()), 5*time.Second,
 		)
 		defer cancel()
 		require.NoError(t, srv.Shutdown(ctx))
@@ -311,7 +341,7 @@ func TestTmuxWrapperNewSession(t *testing.T) {
 	require.NotNil(createResp.JSON202)
 
 	// Workspace setup runs asynchronously. Poll the record file
-	// until the new-session invocation shows up, up to ~5s.
+	// until the new-session invocation shows up within the setup budget.
 	var argvs [][]string
 	require.Eventually(
 		func() bool {
@@ -323,7 +353,7 @@ func TestTmuxWrapperNewSession(t *testing.T) {
 			}
 			return false
 		},
-		5*time.Second, 50*time.Millisecond,
+		workspaceSetupWait, 50*time.Millisecond,
 		"new-session argv not recorded",
 	)
 
@@ -351,12 +381,13 @@ func TestTmuxWrapperNewSession(t *testing.T) {
 
 func TestWorkspaceResponseIncludesTmuxWorkingState(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
+	acquireRootWorkspaceGitSlot(t)
 	require := require.New(t)
 	assert := assert.New(t)
 	client, _, record := setupWrapperServer(t)
 	setTmuxRecorderPaneTitle(t, record, "⠴ t3code-b5014b03")
 	setTmuxRecorderPaneOutput(t, record, "stable output")
-	ctx := context.Background()
+	ctx := t.Context()
 
 	createResp, err := client.HTTP.CreateWorkspaceWithResponse(ctx, &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
 		Provider:     "github",
@@ -372,16 +403,11 @@ func TestWorkspaceResponseIncludesTmuxWorkingState(t *testing.T) {
 
 	waitForWorkspaceReady(t, ctx, client, wsID)
 
-	var got struct {
-		TmuxPaneTitle      *string `json:"tmux_pane_title"`
-		TmuxWorking        bool    `json:"tmux_working"`
-		TmuxActivitySource string  `json:"tmux_activity_source"`
-		TmuxLastOutputAt   *string `json:"tmux_last_output_at"`
-	}
-	require.Eventually(func() bool {
-		got = getRawWorkspaceActivity(t, client, ctx, wsID)
-		return got.TmuxPaneTitle != nil && got.TmuxWorking
-	}, time.Second, 10*time.Millisecond)
+	// Failed activity enrichment waits for the next five-second refresh.
+	// Allow that retry before declaring the fixture baseline unavailable.
+	got := waitForWorkspaceActivity(t, client, ctx, wsID, func(activity workspaceActivityResponse) bool {
+		return activity.TmuxPaneTitle != nil && activity.TmuxWorking
+	})
 	require.NotNil(got.TmuxPaneTitle)
 	assert.Equal("⠴ t3code-b5014b03", *got.TmuxPaneTitle)
 	assert.True(got.TmuxWorking)
@@ -393,17 +419,29 @@ func TestWorkspaceResponseIncludesTmuxWorkingState(t *testing.T) {
 			TmuxWorking   bool    `json:"tmux_working"`
 		} `json:"workspaces"`
 	}
-	require.Eventually(func() bool {
-		listResp, listErr := client.HTTP.ListWorkspacesRaw(ctx, client.Transport)
+	listCtx, cancel := context.WithTimeout(ctx, workspaceActivityWait)
+	defer cancel()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		listResp, listErr := client.HTTP.ListWorkspacesRaw(listCtx, client.Transport)
 		require.NoError(listErr)
-		defer listResp.Body.Close()
-		require.Equal(http.StatusOK, listResp.StatusCode)
 		listed.Workspaces = nil
-		require.NoError(json.NewDecoder(listResp.Body).Decode(&listed))
-		return len(listed.Workspaces) == 1 &&
+		decodeErr := json.NewDecoder(listResp.Body).Decode(&listed)
+		_ = listResp.Body.Close()
+		require.Equal(http.StatusOK, listResp.StatusCode)
+		require.NoError(decodeErr)
+		if len(listed.Workspaces) == 1 &&
 			listed.Workspaces[0].TmuxPaneTitle != nil &&
-			listed.Workspaces[0].TmuxWorking
-	}, time.Second, 10*time.Millisecond)
+			listed.Workspaces[0].TmuxWorking {
+			break
+		}
+		select {
+		case <-listCtx.Done():
+			require.NoError(listCtx.Err(), "listed workspace activity did not converge")
+		case <-ticker.C:
+		}
+	}
 	require.Len(listed.Workspaces, 1)
 	assert.Equal(wsID, listed.Workspaces[0].ID)
 	require.NotNil(listed.Workspaces[0].TmuxPaneTitle)
@@ -419,11 +457,12 @@ func TestFilteredActivityIncrementalPollRetainsWorkspaceSubject(t *testing.T) {
 	assert := assert.New(t)
 	script, record := writeTmuxRecorder(t)
 	setTmuxRecorderPaneOutput(t, record, "baseline output")
-	client, _, database, srv := setupWrapperServerWithScriptAndDBAndServer(t, script)
+	clock := &workspaceRefreshClock{}
+	client, _, database, srv := setupWrapperServerWithOptions(t, script, ServerOptions{WorkspaceNow: clock.now})
 	srv.cfgMu.Lock()
 	srv.cfg.Activity.UseWorkspaceActivityForRecency = true
 	srv.cfgMu.Unlock()
-	ctx := context.Background()
+	ctx := t.Context()
 	now := time.Now().UTC().Truncate(time.Second)
 
 	repo, err := database.GetRepoByIdentity(ctx, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
@@ -451,10 +490,9 @@ func TestFilteredActivityIncrementalPollRetainsWorkspaceSubject(t *testing.T) {
 	workspaceID := createResp.JSON202.ID
 	waitForWorkspaceReady(t, ctx, client, workspaceID)
 
-	require.Eventually(func() bool {
-		activity := getRawWorkspaceActivity(t, client, ctx, workspaceID)
+	waitForWorkspaceActivity(t, client, ctx, workspaceID, func(activity workspaceActivityResponse) bool {
 		return activity.TmuxActivitySource == "none" && activity.TmuxLastOutputAt == nil
-	}, 3*time.Second, 50*time.Millisecond, "tmux baseline was not observed")
+	})
 	setTmuxRecorderPaneOutput(t, record, "changed output")
 
 	search := "search-reviewer"
@@ -464,6 +502,7 @@ func TestFilteredActivityIncrementalPollRetainsWorkspaceSubject(t *testing.T) {
 	require.Equalf(http.StatusOK, probe.StatusCode, "activity response: %s", probe.Body)
 	var initial *generated.ListActivityResp
 	require.Eventually(func() bool {
+		clock.expire()
 		response, requestErr := client.HTTP.ListActivityWithResponse(ctx, &generated.ListActivityRequestOptions{Query: &generated.ListActivityQuery{Search: &search, Since: &since}})
 		if requestErr != nil || response.JSON200 == nil || response.JSON200.WorkspaceActivity == nil {
 			return false
@@ -519,6 +558,91 @@ func TestFilteredActivityIncrementalPollRetainsWorkspaceSubject(t *testing.T) {
 	assert.Equal(workspaceID, authorWorkspace.Workspace.ID)
 }
 
+func TestWorkspaceActivitySearchFindsOlderSubjectsPastSafetyCap(t *testing.T) {
+	for _, projection := range []generated.ListActivityQueryProjection{
+		generated.ListActivityQueryProjectionFull, generated.ListActivityQueryProjectionCollapsed,
+	} {
+		t.Run(string(projection), func(t *testing.T) {
+			serverfake.RunParallelServerTest(t)
+			acquireRootWorkspaceGitSlot(t)
+
+			require := require.New(t)
+			assert := assert.New(t)
+			script, record := writeTmuxRecorder(t)
+			setTmuxRecorderPaneOutput(t, record, "baseline output")
+			client, _, database, srv := setupWrapperServerWithScriptAndDBAndServer(t, script)
+			srv.cfgMu.Lock()
+			srv.cfg.Activity.UseWorkspaceActivityForRecency = true
+			srv.cfgMu.Unlock()
+			ctx := t.Context()
+			now := time.Now().UTC().Truncate(time.Second)
+
+			repo, err := database.GetRepoByIdentity(ctx, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+			require.NoError(err)
+			require.NotNil(repo)
+			mr, err := database.GetMergeRequestByRepoIDAndNumber(ctx, repo.ID, 1)
+			require.NoError(err)
+			require.NotNil(mr)
+			require.NoError(database.UpsertMREvents(ctx, []db.MREvent{{
+				MergeRequestID: mr.ID, EventType: "issue_comment", Author: "search-reviewer",
+				Body: "matches only provider event fields", CreatedAt: now, DedupeKey: "older-workspace-comment",
+			}}))
+			createResp, err := client.HTTP.CreateWorkspaceWithResponse(ctx, &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
+				Provider: "github", PlatformHost: "github.com",
+				Owner: "acme", Name: "widget", MrNumber: 1,
+			}})
+			require.NoError(err)
+			require.Equal(http.StatusAccepted, createResp.StatusCode)
+			require.NotNil(createResp.JSON202)
+			waitForWorkspaceReady(t, ctx, client, createResp.JSON202.ID)
+			waitForWorkspaceActivity(t, client, ctx, createResp.JSON202.ID, func(activity workspaceActivityResponse) bool {
+				return activity.TmuxActivitySource == "none" && activity.TmuxLastOutputAt == nil
+			})
+
+			setTmuxRecorderPaneOutput(t, record, "changed output")
+			waitForWorkspaceActivity(t, client, ctx, createResp.JSON202.ID, func(activity workspaceActivityResponse) bool {
+				return activity.TmuxLastOutputAt != nil
+			})
+
+			// More newer matching subjects, each with a newer matching event,
+			// than the safety cap reads, so only the SQL search reaches PR 1.
+			newer := now.Add(time.Minute)
+			_, err = database.WriteDB().ExecContext(ctx, `
+				WITH RECURSIVE n(i) AS (VALUES (1) UNION ALL SELECT i + 1 FROM n WHERE i < ?)
+				INSERT INTO forge_merge_requests (
+					repo_id, platform_id, number, url, title, author, state,
+					created_at, updated_at, last_activity_at
+				)
+				SELECT ?, i + 100000, i + 100, 'https://github.com/acme/widget/pull/' || (i + 100),
+				       'search-reviewer parent ' || i, 'testuser', 'open', ?, ?, ?
+				FROM n`, itemapi.ActivitySafetyCap+1, repo.ID, newer, newer, newer)
+			require.NoError(err)
+			_, err = database.WriteDB().ExecContext(ctx, `
+				INSERT INTO forge_mr_events (merge_request_id, repo_id, event_type, author, body, created_at, dedupe_key)
+				SELECT id, repo_id, 'issue_comment', 'search-reviewer', 'newer match', ?, 'newer-' || id
+				FROM forge_merge_requests WHERE number > 100`, newer)
+			require.NoError(err)
+
+			search := "search-reviewer"
+			since := now.Add(-time.Hour).Format(time.RFC3339)
+			limit := int64(1)
+			var cursor *string
+			for page := range 2 {
+				response, err := client.HTTP.ListActivityWithResponse(ctx, &generated.ListActivityRequestOptions{Query: &generated.ListActivityQuery{
+					Search: &search, Since: &since, Limit: &limit, Projection: &projection, SubjectBefore: cursor,
+				}})
+				require.NoError(err)
+				require.NotNil(response.JSON200)
+				require.NotNil(response.JSON200.NextSubjectCursor, "page %d", page)
+				assert.Len(response.JSON200.ItemActivity, 1, "page %d keeps its cursor limit", page)
+				require.Len(response.JSON200.WorkspaceActivity, 1, "page %d", page)
+				assert.EqualValues(1, response.JSON200.WorkspaceActivity[0].ItemNumber)
+				cursor = response.JSON200.NextSubjectCursor
+			}
+		})
+	}
+}
+
 func TestActivityAuthorsIncludeWorkspaceOnlySubject(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
 	acquireRootWorkspaceGitSlot(t)
@@ -527,7 +651,8 @@ func TestActivityAuthorsIncludeWorkspaceOnlySubject(t *testing.T) {
 	assert := assert.New(t)
 	script, record := writeTmuxRecorder(t)
 	setTmuxRecorderPaneOutput(t, record, "baseline output")
-	client, _, database, srv := setupWrapperServerWithScriptAndDBAndServer(t, script)
+	clock := &workspaceRefreshClock{}
+	client, _, database, srv := setupWrapperServerWithOptions(t, script, ServerOptions{WorkspaceNow: clock.now})
 	srv.cfgMu.Lock()
 	srv.cfg.Activity.UseWorkspaceActivityForRecency = true
 	srv.cfgMu.Unlock()
@@ -551,16 +676,18 @@ func TestActivityAuthorsIncludeWorkspaceOnlySubject(t *testing.T) {
 	require.NotNil(createResp.JSON202)
 	waitForWorkspaceReady(t, ctx, client, createResp.JSON202.ID)
 
-	require.Eventually(func() bool {
-		activity := getRawWorkspaceActivity(t, client, ctx, createResp.JSON202.ID)
+	waitForWorkspaceActivity(t, client, ctx, createResp.JSON202.ID, func(activity workspaceActivityResponse) bool {
 		return activity.TmuxActivitySource == "none" && activity.TmuxLastOutputAt == nil
-	}, 3*time.Second, 50*time.Millisecond, "tmux baseline was not observed")
-	since := time.Now().UTC().Format(time.RFC3339Nano)
+	})
+	// Provider activity is seeded at CreatedAt. Start at the next whole second
+	// to exclude it using the same precision as terminal activity timestamps.
+	since := mr.CreatedAt.Add(time.Second).Format(time.RFC3339)
 	setTmuxRecorderPaneOutput(t, record, "workspace-only activity")
 
 	params := &generated.ListActivityAuthorsQuery{Since: &since}
 	var response *generated.ListActivityAuthorsResp
 	require.Eventually(func() bool {
+		clock.expire()
 		got, requestErr := client.HTTP.ListActivityAuthorsWithResponse(ctx, &generated.ListActivityAuthorsRequestOptions{Query: params})
 		if requestErr != nil || got.JSON200 == nil || got.JSON200.Authors == nil {
 			return false
@@ -605,10 +732,20 @@ func TestFederatedActivityIncludesNodeWorkspaceOnlySubject(t *testing.T) {
 	require := require.New(t)
 	script, record := writeTmuxRecorder(t)
 	setTmuxRecorderPaneOutput(t, record, "baseline output")
-	client, _, database, srv := setupWrapperServerWithScriptAndDBAndServer(t, script)
+	clock := &workspaceRefreshClock{}
+	client, _, database, srv := setupWrapperServerWithOptions(t, script, ServerOptions{WorkspaceNow: clock.now})
 	srv.cfgMu.Lock()
 	srv.cfg.Fleet.Enabled = true
 	srv.cfgMu.Unlock()
+
+	repo, err := database.GetRepoByIdentity(
+		t.Context(), serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"),
+	)
+	require.NoError(err)
+	require.NotNil(repo)
+	mr, err := database.GetMergeRequestByRepoIDAndNumber(t.Context(), repo.ID, 1)
+	require.NoError(err)
+	require.NotNil(mr)
 
 	createResp, err := client.HTTP.CreateWorkspaceWithResponse(t.Context(), &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
 		Provider: "github", PlatformHost: "github.com",
@@ -618,19 +755,21 @@ func TestFederatedActivityIncludesNodeWorkspaceOnlySubject(t *testing.T) {
 	require.Equal(http.StatusAccepted, createResp.StatusCode)
 	require.NotNil(createResp.JSON202)
 	waitForWorkspaceReady(t, t.Context(), client, createResp.JSON202.ID)
-	require.Eventually(func() bool {
-		activity := getRawWorkspaceActivity(t, client, t.Context(), createResp.JSON202.ID)
+	waitForWorkspaceActivity(t, client, t.Context(), createResp.JSON202.ID, func(activity workspaceActivityResponse) bool {
 		return activity.TmuxActivitySource == "none" && activity.TmuxLastOutputAt == nil
-	}, 3*time.Second, 50*time.Millisecond)
+	})
 
 	providerClient := providerPlaneClientFunc(func(
 		_ context.Context, scope federationauth.Scope, request *http.Request,
 	) (*http.Response, error) {
 		require.Equal(federationauth.ScopeProviderRead, scope)
 		body := `{"items":[],"item_activity":[],"workspace_activity":[],"use_workspace_activity_for_recency":true}`
-		if request.URL.Path == "/api/v1/activity/authors" {
+		switch request.URL.Path {
+		case "/api/v1/activity/authors":
 			body = `{"authors":["hub author"],"use_workspace_activity_for_recency":true}`
-		} else {
+		case "/api/v1/federation/provider/workspace-state/query":
+			body = `{"workspaces":[]}`
+		default:
 			require.Equal("/api/v1/activity", request.URL.Path)
 		}
 		return &http.Response{
@@ -640,13 +779,16 @@ func TestFederatedActivityIncludesNodeWorkspaceOnlySubject(t *testing.T) {
 		}, nil
 	})
 	srv.providerSource = &spokeapi.HubProviderSource{Client: providerClient}
-	srv.providerProxy = routepolicy.NewProviderProxy(providerClient)
+	srv.providerProxy = routepolicy.NewProviderProxy(providerClient, t.Context())
 	srv.providerRouteSpoke = true
 
-	since := time.Now().UTC().Format(time.RFC3339Nano)
+	// Provider activity is seeded at CreatedAt. Start at the next whole second
+	// to exclude it using the same precision as terminal activity timestamps.
+	since := mr.CreatedAt.Add(time.Second).Format(time.RFC3339)
 	setTmuxRecorderPaneOutput(t, record, "workspace-only activity")
 	var response *generated.ListActivityResp
 	require.Eventually(func() bool {
+		clock.expire()
 		got, requestErr := client.HTTP.ListActivityWithResponse(t.Context(), &generated.ListActivityRequestOptions{Query: &generated.ListActivityQuery{Since: &since}})
 		if requestErr != nil || got.JSON200 == nil || got.JSON200.WorkspaceActivity == nil {
 			return false
@@ -657,15 +799,6 @@ func TestFederatedActivityIncludesNodeWorkspaceOnlySubject(t *testing.T) {
 	require.NotNil(response)
 	require.Len(response.JSON200.WorkspaceActivity, 1)
 	require.Equal(createResp.JSON202.ID, response.JSON200.WorkspaceActivity[0].Workspace.ID)
-
-	repo, err := database.GetRepoByIdentity(
-		t.Context(), serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"),
-	)
-	require.NoError(err)
-	require.NotNil(repo)
-	mr, err := database.GetMergeRequestByRepoIDAndNumber(t.Context(), repo.ID, 1)
-	require.NoError(err)
-	require.NotNil(mr)
 	authors, err := client.HTTP.ListActivityAuthorsWithResponse(t.Context(), &generated.ListActivityAuthorsRequestOptions{Query: &generated.ListActivityAuthorsQuery{Since: &since}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, authors.StatusCode)
@@ -682,7 +815,8 @@ func TestWorkspaceActivityNumberSearchIncludesEventlessSubject(t *testing.T) {
 	assert := assert.New(t)
 	script, record := writeTmuxRecorder(t)
 	setTmuxRecorderPaneOutput(t, record, "baseline output")
-	client, _, database, srv := setupWrapperServerWithScriptAndDBAndServer(t, script)
+	clock := &workspaceRefreshClock{}
+	client, _, database, srv := setupWrapperServerWithOptions(t, script, ServerOptions{WorkspaceNow: clock.now})
 	srv.cfgMu.Lock()
 	srv.cfg.Activity.UseWorkspaceActivityForRecency = true
 	srv.cfgMu.Unlock()
@@ -710,16 +844,18 @@ func TestWorkspaceActivityNumberSearchIncludesEventlessSubject(t *testing.T) {
 	workspaceID := createResp.JSON202.ID
 	waitForWorkspaceReady(t, ctx, client, workspaceID)
 
-	require.Eventually(func() bool {
-		activity := getRawWorkspaceActivity(t, client, ctx, workspaceID)
+	waitForWorkspaceActivity(t, client, ctx, workspaceID, func(activity workspaceActivityResponse) bool {
 		return activity.TmuxActivitySource == "none" && activity.TmuxLastOutputAt == nil
-	}, 3*time.Second, 50*time.Millisecond, "tmux baseline was not observed")
-	since := time.Now().UTC().Format(time.RFC3339Nano)
+	})
+	// Provider activity is seeded at CreatedAt. Start at the next whole second
+	// to exclude it using the same precision as terminal activity timestamps.
+	since := mr.CreatedAt.Add(time.Second).Format(time.RFC3339)
 	setTmuxRecorderPaneOutput(t, record, "changed output")
 
 	for _, search := range []string{"1", "#1"} {
 		var response *generated.ListActivityResp
 		require.Eventually(func() bool {
+			clock.expire()
 			got, requestErr := client.HTTP.ListActivityWithResponse(ctx, &generated.ListActivityRequestOptions{Query: &generated.ListActivityQuery{Search: &search, Since: &since}})
 			if requestErr != nil || got.JSON200 == nil || got.JSON200.WorkspaceActivity == nil {
 				return false
@@ -741,29 +877,50 @@ func TestWorkspaceActivityNumberSearchIncludesEventlessSubject(t *testing.T) {
 	}
 }
 
+const workspaceActivityWait = 10 * time.Second
+
+type workspaceActivityResponse struct {
+	TmuxPaneTitle      *string `json:"tmux_pane_title"`
+	TmuxWorking        bool    `json:"tmux_working"`
+	TmuxActivitySource string  `json:"tmux_activity_source"`
+	TmuxLastOutputAt   *string `json:"tmux_last_output_at"`
+}
+
+func waitForWorkspaceActivity(
+	t *testing.T, client *apiclient.Client, ctx context.Context, workspaceID string,
+	matches func(workspaceActivityResponse) bool,
+) workspaceActivityResponse {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(ctx, workspaceActivityWait)
+	defer cancel()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		activity := getRawWorkspaceActivity(t, client, waitCtx, workspaceID)
+		if matches(activity) {
+			return activity
+		}
+		select {
+		case <-waitCtx.Done():
+			require.NoError(t, waitCtx.Err(), "workspace activity did not converge: %+v", activity)
+		case <-ticker.C:
+		}
+	}
+}
+
 func getRawWorkspaceActivity(
 	t *testing.T,
 	client *apiclient.Client,
 	ctx context.Context,
 	wsID string,
-) struct {
-	TmuxPaneTitle      *string `json:"tmux_pane_title"`
-	TmuxWorking        bool    `json:"tmux_working"`
-	TmuxActivitySource string  `json:"tmux_activity_source"`
-	TmuxLastOutputAt   *string `json:"tmux_last_output_at"`
-} {
+) workspaceActivityResponse {
 	t.Helper()
 	resp, err := client.HTTP.GetWorkspaceRaw(ctx, client.Transport, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 
-	var got struct {
-		TmuxPaneTitle      *string `json:"tmux_pane_title"`
-		TmuxWorking        bool    `json:"tmux_working"`
-		TmuxActivitySource string  `json:"tmux_activity_source"`
-		TmuxLastOutputAt   *string `json:"tmux_last_output_at"`
-	}
+	var got workspaceActivityResponse
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&got))
 	return got
 }
@@ -901,7 +1058,7 @@ func TestWorkspaceShutdownCancellationPersistsFailureViaAPI(t *testing.T) {
 			}
 			return false
 		},
-		5*time.Second,
+		workspaceSetupWait,
 		50*time.Millisecond,
 	)
 
@@ -963,6 +1120,7 @@ func TestWorkspaceShutdownCancellationPersistsFailureViaAPI(t *testing.T) {
 
 func TestWorkspaceSetupFailureRollbackCleansWorktreeViaAPI(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
+	acquireRootWorkspaceGitSlot(t)
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -1005,24 +1163,7 @@ func TestWorkspaceSetupFailureRollbackCleansWorktreeViaAPI(t *testing.T) {
 	require.NotNil(createResp.JSON202)
 	wsID := createResp.JSON202.ID
 
-	var failed *generated.WorkspaceResponse
-	require.Eventually(
-		func() bool {
-			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-			require.NoError(getErr)
-			if getResp.StatusCode != http.StatusOK || getResp.JSON200 == nil {
-				return false
-			}
-			if getResp.JSON200.Status != "error" {
-				return false
-			}
-			failed = getResp.JSON200
-			return true
-		},
-		5*time.Second,
-		50*time.Millisecond,
-	)
-
+	failed := waitForWorkspaceStatus(t, ctx, client, wsID, "error")
 	require.NotNil(failed)
 	assert.Equal(featureSHA, gitfixture.SHA(t, clonePath, "refs/heads/feature"))
 	assert.Eventually(
@@ -1081,7 +1222,7 @@ func TestWorkspaceRetryWhileCreatingQueuesAndRunsAfterFailureViaAPI(t *testing.T
 	client, _, database := setupWrapperServerWithScriptAndDB(
 		t, script,
 	)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	createResp, err := client.HTTP.CreateWorkspaceWithResponse(ctx, &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
 		Provider:     "github",
@@ -1105,7 +1246,7 @@ func TestWorkspaceRetryWhileCreatingQueuesAndRunsAfterFailureViaAPI(t *testing.T
 			}
 			return false
 		},
-		5*time.Second,
+		workspaceSetupWait,
 		50*time.Millisecond,
 	)
 
@@ -1125,10 +1266,14 @@ func TestWorkspaceRetryWhileCreatingQueuesAndRunsAfterFailureViaAPI(t *testing.T
 	require.NoError(os.WriteFile(release, []byte("go\n"), 0o644))
 
 	var ready *generated.WorkspaceResponse
+	var pollErr error
 	require.Eventually(
 		func() bool {
 			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-			require.NoError(getErr)
+			if getErr != nil {
+				pollErr = getErr
+				return true
+			}
 			if getResp.StatusCode != http.StatusOK || getResp.JSON200 == nil {
 				return false
 			}
@@ -1141,6 +1286,7 @@ func TestWorkspaceRetryWhileCreatingQueuesAndRunsAfterFailureViaAPI(t *testing.T
 		15*time.Second,
 		50*time.Millisecond,
 	)
+	require.NoError(pollErr)
 	require.NotNil(ready)
 	assert.Nil(ready.ErrorMessage)
 
@@ -1215,7 +1361,7 @@ func TestWorkspaceShutdownCancellationDoesNotPersistAfterDeadlineBudgetExhausted
 			}
 			return false
 		},
-		5*time.Second,
+		workspaceSetupWait,
 		50*time.Millisecond,
 	)
 
@@ -1262,7 +1408,7 @@ func TestWorkspaceShutdownCancellationDoesNotPersistAfterDeadlineBudgetExhausted
 	var releaseOnce sync.Once
 	httpSrv.RegisterOnShutdown(func() { releaseOnce.Do(func() { close(blockRelease) }) })
 
-	shutdownCtx, cancel := context.WithTimeout( //nolint:kennlint // the deadline is the expected result; the held setup transaction keeps Shutdown waiting until it fires
+	shutdownCtx, cancel := context.WithTimeout( //nolint:kennlint // deadlinetest: the deadline is the expected result; the held setup transaction keeps Shutdown waiting until it fires
 		t.Context(), 400*time.Millisecond,
 	)
 	defer cancel()
@@ -1316,16 +1462,7 @@ func TestTmuxWrapperAttachSession(t *testing.T) {
 	wsID := createResp.JSON202.ID
 
 	// Poll for status == "ready".
-	require.Eventually(
-		func() bool {
-			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-			if getErr != nil || getResp.JSON200 == nil {
-				return false
-			}
-			return getResp.JSON200.Status == "ready"
-		},
-		5*time.Second, 50*time.Millisecond,
-	)
+	waitForWorkspaceReady(t, ctx, client, wsID)
 
 	// Connect to the WebSocket terminal endpoint using the
 	// httptest baseURL (the generated client cannot upgrade to
@@ -1384,6 +1521,7 @@ func TestTmuxWrapperAttachSession(t *testing.T) {
 
 func TestTerminalRouteE2EPropagatesWorkspaceID(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
+	acquireRootWorkspaceGitSlot(t)
 	assert := assert.New(t)
 	_, baseURL, _ := setupWrapperServer(t)
 
@@ -1402,6 +1540,7 @@ func TestTerminalRouteE2EPropagatesWorkspaceID(t *testing.T) {
 
 func TestWorkspaceSetupResourceExhaustionGetsHelpfulErrorViaAPI(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
+	acquireRootWorkspaceGitSlot(t)
 	assert := assert.New(t)
 	require := require.New(t)
 
@@ -1425,7 +1564,7 @@ func TestWorkspaceSetupResourceExhaustionGetsHelpfulErrorViaAPI(t *testing.T) {
 	require.NoError(os.WriteFile(script, []byte(body), 0o755))
 
 	client, _, _ := setupWrapperServerWithScriptAndDB(t, script)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	createResp, err := client.HTTP.CreateWorkspaceWithResponse(ctx, &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
 		Provider:     "github",
@@ -1439,22 +1578,7 @@ func TestWorkspaceSetupResourceExhaustionGetsHelpfulErrorViaAPI(t *testing.T) {
 	require.NotNil(createResp.JSON202)
 	wsID := createResp.JSON202.ID
 
-	var failed *generated.WorkspaceResponse
-	require.Eventually(
-		func() bool {
-			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-			require.NoError(getErr)
-			if getResp.StatusCode != http.StatusOK || getResp.JSON200 == nil {
-				return false
-			}
-			if getResp.JSON200.Status != "error" {
-				return false
-			}
-			failed = getResp.JSON200
-			return true
-		},
-		5*time.Second, 50*time.Millisecond,
-	)
+	failed := waitForWorkspaceStatus(t, ctx, client, wsID, "error")
 	require.NotNil(failed)
 	require.NotNil(failed.ErrorMessage)
 	assert.Contains(*failed.ErrorMessage, "host process limit reached")
@@ -1470,7 +1594,7 @@ func TestWorkspaceListReturnsWhileSubprocessCapacityIsHeld(t *testing.T) { //nol
 	t.Cleanup(restoreLimiter)
 
 	client, _, _ := setupWrapperServer(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	createResp, err := client.HTTP.CreateWorkspaceWithResponse(ctx, &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
 		Provider:     "github",
@@ -1485,7 +1609,7 @@ func TestWorkspaceListReturnsWhileSubprocessCapacityIsHeld(t *testing.T) { //nol
 	waitForWorkspaceReady(t, ctx, client, createResp.JSON202.ID)
 
 	releaseHeld, err := procutil.TryAcquire(
-		context.Background(), "test-held subprocess capacity",
+		t.Context(), "test-held subprocess capacity",
 	)
 	require.NoError(err)
 	defer releaseHeld()
@@ -1496,7 +1620,7 @@ func TestWorkspaceListReturnsWhileSubprocessCapacityIsHeld(t *testing.T) { //nol
 	}
 	listDone := make(chan listResult, 1)
 	go func() {
-		resp, listErr := client.HTTP.ListWorkspacesRaw(ctx, client.Transport)
+		resp, listErr := client.HTTP.ListWorkspacesRaw(ctx, client.Transport) //nolint:bodyclose // the receiver closes the body after reading listDone.
 		listDone <- listResult{resp: resp, err: listErr}
 	}()
 
@@ -1526,15 +1650,15 @@ func TestWorkspaceSetupLimiterTimeoutSurfacesResourceExhaustionViaAPI(t *testing
 	require := require.New(t)
 
 	restoreLimiter := procutil.SetDefaultLimiterForTest(
-		procutil.NewLimiterWithAcquireTimeout(1, 25*time.Millisecond),
+		procutil.NewLimiterWithAcquireTimeout(1, 25*time.Millisecond), //nolint:kennlint // deadlinetest: the held process slot must expire to surface resource exhaustion
 	)
 	t.Cleanup(restoreLimiter)
 
 	client, _, _ := setupWrapperServer(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	releaseHeld, err := procutil.TryAcquire(
-		context.Background(), "test-held subprocess capacity",
+		t.Context(), "test-held subprocess capacity",
 	)
 	require.NoError(err)
 	defer releaseHeld()
@@ -1550,22 +1674,7 @@ func TestWorkspaceSetupLimiterTimeoutSurfacesResourceExhaustionViaAPI(t *testing
 	require.Equal(http.StatusAccepted, createResp.StatusCode)
 	require.NotNil(createResp.JSON202)
 
-	var failed *generated.WorkspaceResponse
-	require.Eventually(
-		func() bool {
-			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: createResp.JSON202.ID}})
-			require.NoError(getErr)
-			if getResp.StatusCode != http.StatusOK || getResp.JSON200 == nil {
-				return false
-			}
-			if getResp.JSON200.Status != "error" {
-				return false
-			}
-			failed = getResp.JSON200
-			return true
-		},
-		5*time.Second, 25*time.Millisecond,
-	)
+	failed := waitForWorkspaceStatus(t, ctx, client, createResp.JSON202.ID, "error")
 	require.NotNil(failed)
 	require.NotNil(failed.ErrorMessage)
 	assert.Contains(*failed.ErrorMessage, "host process limit reached")
@@ -1599,16 +1708,7 @@ func TestTmuxWrapperKillSession(t *testing.T) {
 
 	// Poll for status == "ready" before deleting so the tmux
 	// session is known to exist from the manager's perspective.
-	require.Eventually(
-		func() bool {
-			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-			if getErr != nil || getResp.JSON200 == nil {
-				return false
-			}
-			return getResp.JSON200.Status == "ready"
-		},
-		5*time.Second, 50*time.Millisecond,
-	)
+	waitForWorkspaceReady(t, ctx, client, wsID)
 
 	force := true
 	delResp, err := client.HTTP.DeleteWorkspaceWithResponse(ctx, &generated.DeleteWorkspaceRequestOptions{PathParams: &generated.DeleteWorkspacePath{ID: wsID}, Query: &generated.DeleteWorkspaceQuery{Force: &force}})
@@ -1634,6 +1734,7 @@ func TestTmuxWrapperKillSession(t *testing.T) {
 
 func TestDeleteWorkspacePreservesRowWhenTmuxKillFails(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
+	acquireRootWorkspaceGitSlot(t)
 	require := require.New(t)
 	assert := assert.New(t)
 
@@ -1654,7 +1755,7 @@ func TestDeleteWorkspacePreservesRowWhenTmuxKillFails(t *testing.T) {
 	require.NoError(os.WriteFile(script, []byte(body), 0o755))
 
 	client, _, _ := setupWrapperServerWithScriptAndDB(t, script)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	createResp, err := client.HTTP.CreateWorkspaceWithResponse(ctx, &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
 		Provider:     "github",
@@ -1668,16 +1769,7 @@ func TestDeleteWorkspacePreservesRowWhenTmuxKillFails(t *testing.T) {
 	require.NotNil(createResp.JSON202)
 	wsID := createResp.JSON202.ID
 
-	require.Eventually(
-		func() bool {
-			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-			if getErr != nil || getResp.JSON200 == nil {
-				return false
-			}
-			return getResp.JSON200.Status == "ready"
-		},
-		5*time.Second, 50*time.Millisecond,
-	)
+	waitForWorkspaceReady(t, ctx, client, wsID)
 
 	force := true
 	delResp, err := client.HTTP.DeleteWorkspaceWithResponse(ctx, &generated.DeleteWorkspaceRequestOptions{PathParams: &generated.DeleteWorkspacePath{ID: wsID}, Query: &generated.DeleteWorkspaceQuery{Force: &force}})
@@ -1700,69 +1792,6 @@ func TestDeleteWorkspacePreservesRowWhenTmuxKillFails(t *testing.T) {
 	require.Equal(http.StatusOK, getResp.StatusCode)
 	require.NotNil(getResp.JSON200)
 	assert.Equal(wsID, getResp.JSON200.ID)
-}
-
-func TestDeleteWorkspaceTreatsTmuxServerExitAsGoneE2E(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	acquireRootWorkspaceGitSlot(t)
-
-	require := require.New(t)
-	assert := assert.New(t)
-
-	dir := t.TempDir()
-	script := filepath.Join(dir, "fake-tmux")
-	body := "#!/bin/sh\n" +
-		`for a in "$@"; do` + "\n" +
-		`  if [ "$a" = "has-session" ]; then` + "\n" +
-		`    echo "can't find session: sim" >&2` + "\n" +
-		`    exit 1` + "\n" +
-		`  fi` + "\n" +
-		`  if [ "$a" = "kill-session" ]; then` + "\n" +
-		`    echo "server exited unexpectedly" >&2` + "\n" +
-		`    exit 1` + "\n" +
-		`  fi` + "\n" +
-		"done\n" +
-		"exit 0\n"
-	require.NoError(os.WriteFile(script, []byte(body), 0o755))
-
-	client, _, database := setupWrapperServerWithScriptAndDB(t, script)
-
-	createResp, err := client.HTTP.CreateWorkspaceWithResponse(t.Context(), &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
-		Provider:     "github",
-		PlatformHost: "github.com",
-		Owner:        "acme",
-		Name:         "widget",
-		MrNumber:     1,
-	}})
-	require.NoError(err)
-	require.Equal(http.StatusAccepted, createResp.StatusCode)
-	require.NotNil(createResp.JSON202)
-	wsID := createResp.JSON202.ID
-
-	require.Eventually(
-		func() bool {
-			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(t.Context(), &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-			if getErr != nil || getResp.JSON200 == nil {
-				return false
-			}
-			return getResp.JSON200.Status == "ready"
-		},
-		15*time.Second, 50*time.Millisecond,
-	)
-
-	force := true
-	delResp, err := client.HTTP.DeleteWorkspaceWithResponse(t.Context(), &generated.DeleteWorkspaceRequestOptions{PathParams: &generated.DeleteWorkspacePath{ID: wsID}, Query: &generated.DeleteWorkspaceQuery{Force: &force}})
-	require.NoError(err)
-	require.Equal(http.StatusNoContent, delResp.StatusCode)
-
-	getResp, err := client.HTTP.GetWorkspaceWithResponse(t.Context(), &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-	require.Error(err)
-	require.NotNil(getResp)
-	require.Equal(http.StatusNotFound, getResp.StatusCode)
-
-	stored, err := database.GetWorkspace(t.Context(), wsID)
-	require.NoError(err)
-	assert.Nil(stored)
 }
 
 func TestDeleteErroredWorkspaceAllowsUnavailableTmux(t *testing.T) {
@@ -1793,7 +1822,7 @@ func TestDeleteErroredWorkspaceAllowsUnavailableTmux(t *testing.T) {
 	require.NoError(os.WriteFile(script, []byte(body), 0o755))
 
 	client, _, _ := setupWrapperServerWithScriptAndDB(t, script)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	createResp, err := client.HTTP.CreateWorkspaceWithResponse(ctx, &generated.CreateWorkspaceRequestOptions{Body: &generated.CreateWorkspaceInputBody{
 		Provider:     "github",
@@ -1884,16 +1913,7 @@ func attachWebsocketAndExpectInternalError(t *testing.T, scriptBody string) {
 	require.NotNil(createResp.JSON202)
 	wsID := createResp.JSON202.ID
 
-	require.Eventually(
-		func() bool {
-			getResp, getErr := client.HTTP.GetWorkspaceWithResponse(ctx, &generated.GetWorkspaceRequestOptions{PathParams: &generated.GetWorkspacePath{ID: wsID}})
-			if getErr != nil || getResp.JSON200 == nil {
-				return false
-			}
-			return getResp.JSON200.Status == "ready"
-		},
-		5*time.Second, 50*time.Millisecond,
-	)
+	waitForWorkspaceReady(t, ctx, client, wsID)
 
 	wsURL := strings.Replace(baseURL, "http://", "ws://", 1) +
 		"/ws/v1/workspaces/" + wsID + "/terminal"

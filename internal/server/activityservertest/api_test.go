@@ -9,11 +9,13 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/apiclient/generated"
@@ -27,6 +29,7 @@ import (
 	"go.kenn.io/forge/internal/platformdb"
 	"go.kenn.io/forge/internal/server"
 	"go.kenn.io/forge/internal/server/itemapi"
+	"go.kenn.io/forge/internal/server/pullapi"
 	"go.kenn.io/forge/internal/testutil"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 	"go.kenn.io/forge/internal/testutil/reposeed"
@@ -72,6 +75,8 @@ func setupTestServerWithMock(t *testing.T, mock *serverfake.MockGH) (*server.Ser
 func setupTestServerWithRepos(
 	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef,
 ) (*server.Server, *db.DB, *ghclient.Syncer) {
+	t.Helper()
+
 	return setupTestServerWithReposAndOptions(t, mock, repos, server.ServerOptions{})
 }
 
@@ -344,89 +349,83 @@ func TestAPIListActivity(t *testing.T) {
 	assert.Len(unfiltered.JSON200.Items, len(resp.JSON200.Items))
 }
 
-func TestAPIListCollapsedActivityHonorsLimit(t *testing.T) {
+func TestAPIListActivityLimitBoundary(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
-	assert := assert.New(t)
-	require := require.New(t)
+	srv, _, _ := setupTestServer(t)
+	client := servertest.SetupTestClient(t, srv)
+	for _, tc := range []struct {
+		limit  int64
+		status int
+	}{
+		{5000, http.StatusOK},
+		{5001, http.StatusUnprocessableEntity},
+	} {
+		t.Run(strconv.FormatInt(tc.limit, 10), func(t *testing.T) {
+			resp, err := client.HTTP.ListActivityWithResponse(t.Context(), &generated.ListActivityRequestOptions{
+				Query: &generated.ListActivityQuery{Limit: &tc.limit},
+			})
+			if tc.status == http.StatusOK {
+				require.NoError(t, err)
+			} else {
+				require.Error(t, err)
+			}
+			require.NotNil(t, resp)
+			assert.Equal(t, tc.status, resp.StatusCode)
+		})
+	}
+}
+
+func TestAPIListActivityHonorsLimit(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
 	srv, database, _ := setupTestServer(t)
+	client := servertest.SetupTestClient(t, srv)
 	now := time.Now().UTC().Truncate(time.Second)
 	for number := 1; number <= 11; number++ {
 		activityAt := now.Add(-time.Duration(number) * time.Minute)
-		serverfake.SeedPR(
-			t, database, "acme", "widget", number,
-			serverfake.WithSeedPRTimes(activityAt, activityAt, activityAt),
-		)
+		serverfake.SeedPR(t, database, "acme", "widget", number,
+			serverfake.WithSeedPRTimes(activityAt, activityAt, activityAt))
 	}
-
-	since := url.QueryEscape(now.Add(-7 * 24 * time.Hour).Format(time.RFC3339))
-	rr := testutil.DoJSON(
-		t,
-		srv,
-		http.MethodGet,
-		"/api/v1/activity?since="+since+"&projection=collapsed&limit=10",
-		nil)
-
-	require.Equal(http.StatusOK, rr.Code)
-	var body itemapi.ActivityResponse
-	require.NoError(json.NewDecoder(rr.Body).Decode(&body))
-	require.Len(body.ItemActivity, 10)
-	assert.True(body.ItemActivityCapped)
-	assert.Equal(1, body.ItemActivity[0].ItemNumber)
+	since := now.Add(-7 * 24 * time.Hour).Format(time.RFC3339)
+	limit := int64(1)
+	for _, tc := range []struct {
+		name       string
+		projection *generated.ListActivityQueryProjection
+	}{
+		{name: "full"},
+		{name: "collapsed", projection: new(generated.ListActivityQueryProjectionCollapsed)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			resp, err := client.HTTP.ListActivityWithResponse(t.Context(), &generated.ListActivityRequestOptions{
+				Query: &generated.ListActivityQuery{Since: &since, Limit: &limit, Projection: tc.projection},
+			})
+			require.NoError(err)
+			require.Equal(http.StatusOK, resp.StatusCode)
+			require.NotNil(resp.JSON200)
+			if tc.projection == nil {
+				assert.Len(resp.JSON200.Items, int(limit))
+				assert.True(resp.JSON200.Capped)
+			}
+			require.Len(resp.JSON200.ItemActivity, int(limit))
+			assert.True(resp.JSON200.ItemActivityCapped)
+			assert.Equal(int64(1), resp.JSON200.ItemActivity[0].ItemNumber)
+			require.NotNil(resp.JSON200.NextSubjectCursor)
+			next, err := client.HTTP.ListActivityWithResponse(t.Context(), &generated.ListActivityRequestOptions{
+				Query: &generated.ListActivityQuery{Since: &since, Limit: &limit, Projection: tc.projection, SubjectBefore: resp.JSON200.NextSubjectCursor},
+			})
+			require.NoError(err)
+			require.Len(next.JSON200.ItemActivity, 1)
+			assert.Equal(int64(2), next.JSON200.ItemActivity[0].ItemNumber)
+		})
+	}
 }
 
-func TestAPIListCollapsedActivitySearchLimitCountsDistinctParents(t *testing.T) {
+func TestAPIListActivityRejectsInvalidSubjectCursor(t *testing.T) {
 	serverfake.RunParallelServerTest(t)
-	assert := assert.New(t)
-	require := require.New(t)
-	srv, database, _ := setupTestServer(t)
-	ctx := t.Context()
-	base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
-
-	olderPRID := serverfake.SeedPR(
-		t, database, "acme", "widget", 1,
-		serverfake.WithSeedPRTitle("Unrelated older parent"),
-		serverfake.WithSeedPRTimes(base, base, base),
-	)
-	require.NoError(database.UpsertMREvents(ctx, []db.MREvent{{
-		MergeRequestID: olderPRID,
-		EventType:      "issue_comment",
-		Author:         "reviewer",
-		Body:           "needle in an older event",
-		CreatedAt:      base.Add(time.Minute),
-		DedupeKey:      "older-search-match",
-	}}))
-	newerPRID := serverfake.SeedPR(
-		t, database, "acme", "widget", 2,
-		serverfake.WithSeedPRTitle("Unrelated newer parent"),
-		serverfake.WithSeedPRTimes(base, base, base),
-	)
-	newerEvents := make([]db.MREvent, 31)
-	for i := range newerEvents {
-		newerEvents[i] = db.MREvent{
-			MergeRequestID: newerPRID,
-			EventType:      "issue_comment",
-			Author:         "reviewer",
-			Body:           "needle repeated",
-			CreatedAt:      base.Add(2*time.Minute + time.Duration(i)*time.Second),
-			DedupeKey:      fmt.Sprintf("newer-search-match-%d", i),
-		}
-	}
-	require.NoError(database.UpsertMREvents(ctx, newerEvents))
-
-	since := url.QueryEscape(base.Add(-time.Minute).Format(time.RFC3339))
-	rr := testutil.DoJSON(
-		t,
-		srv,
-		http.MethodGet,
-		"/api/v1/activity?since="+since+"&projection=collapsed&limit=30&search=needle",
-		nil)
-
-	require.Equal(http.StatusOK, rr.Code)
-	var body itemapi.ActivityResponse
-	require.NoError(json.NewDecoder(rr.Body).Decode(&body))
-	require.Len(body.ItemActivity, 2)
-	assert.Equal([]int{2, 1}, []int{body.ItemActivity[0].ItemNumber, body.ItemActivity[1].ItemNumber})
-	assert.False(body.ItemActivityCapped)
+	srv, _, _ := setupTestServer(t)
+	rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?subject_before=invalid", nil)
+	assert.Equal(t, http.StatusBadRequest, rr.Code)
 }
 
 func TestAPIListCollapsedActivityIncludesParentRecentOnlyByNotification(t *testing.T) {
@@ -533,6 +532,361 @@ func TestAPIListCollapsedActivityRetainsVisibleEventsForBotParents(t *testing.T)
 	assert.Equal(81, body.Items[0].ItemNumber)
 	assert.Equal("human-reviewer", body.Items[0].Author)
 	assert.Empty(body.ItemActivity)
+}
+
+func TestAPIListActivityHideMergeQueuedAppliesToEveryProjection(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	require := require.New(t)
+	assert := assert.New(t)
+	srv, database, _ := setupTestServer(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	var queuedID int64
+	var repoID int64
+	// 91 is in the merge queue and 94 has provider auto-merge on.
+	for _, number := range []int{91, 92, 93, 94} {
+		id := serverfake.SeedPR(t, database, "acme", "widget", number,
+			serverfake.WithSeedPRTimes(now.Add(-time.Hour), now.Add(-time.Hour), now.Add(-time.Hour)),
+			func(pr *db.MergeRequest) { repoID, pr.AutoMergeEnabled = pr.RepoID, number == 94 },
+		)
+		if number == 91 {
+			queuedID = id
+		}
+	}
+	_, err := database.UpsertMergeQueueState(ctx, repoID, db.MergeQueueState{
+		Number: 91, Queued: true, State: "AWAITING_CHECKS", ObservedAt: now,
+	})
+	require.NoError(err)
+	_, err = database.UpsertMergeQueueState(ctx, repoID, db.MergeQueueState{
+		Number: 93, RemovedAt: &now, RemovalReason: "checks_failed", ObservedAt: now,
+	})
+	require.NoError(err)
+	require.NoError(database.UpsertMREvents(ctx, []db.MREvent{{
+		MergeRequestID: queuedID, EventType: "issue_comment", Author: "reviewer",
+		Body: "Queued comment", CreatedAt: now, DedupeKey: "queued-comment",
+	}}))
+	for _, projection := range []string{"full", "collapsed", "events"} {
+		rr := testutil.DoJSON(t, srv, http.MethodGet,
+			"/api/v1/activity?projection="+projection+"&hide_merge_queued=true", nil)
+		require.Equal(http.StatusOK, rr.Code, projection)
+		var body itemapi.ActivityResponse
+		require.NoError(json.NewDecoder(rr.Body).Decode(&body))
+		for _, item := range body.Items {
+			assert.Contains([]int{92, 93}, item.ItemNumber, projection)
+		}
+		if projection != "events" {
+			require.Len(body.ItemActivity, 2, projection)
+			for _, subject := range body.ItemActivity {
+				assert.Contains([]int{92, 93}, subject.ItemNumber, projection)
+			}
+		}
+
+		rr = testutil.DoJSON(t, srv, http.MethodGet,
+			"/api/v1/activity?projection="+projection+"&merge_queued=true", nil)
+		require.Equal(http.StatusOK, rr.Code, projection)
+		body = itemapi.ActivityResponse{}
+		require.NoError(json.NewDecoder(rr.Body).Decode(&body))
+		if projection != "collapsed" {
+			require.NotEmpty(body.Items, projection)
+		}
+		for _, item := range body.Items {
+			assert.Contains([]int{91, 94}, item.ItemNumber, projection)
+		}
+		if projection != "events" {
+			require.Len(body.ItemActivity, 2, projection)
+			for _, subject := range body.ItemActivity {
+				assert.Contains([]int{91, 94}, subject.ItemNumber, projection)
+			}
+		}
+	}
+	thread := testutil.DoJSON(t, srv, http.MethodGet,
+		"/api/v1/activity/thread-events?provider=github&platform_host=github.com"+
+			"&platform_repo_id="+strconv.FormatInt(testutil.FixtureRepoID("acme", "widget"), 10)+
+			"&item_type=pr&item_number=91&hide_merge_queued=true", nil)
+	require.Equal(http.StatusOK, thread.Code)
+	var body itemapi.ActivityResponse
+	require.NoError(json.NewDecoder(thread.Body).Decode(&body))
+	assert.Empty(body.Items)
+}
+
+func TestAPIListActivityHideDraftsAppliesToEveryProjection(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	srv, database, _ := setupTestServer(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	draftID := serverfake.SeedPR(
+		t, database, "acme", "widget", 91,
+		serverfake.WithSeedPRTitle("Draft pull request"),
+		serverfake.WithSeedPRTimes(now.Add(-time.Hour), now.Add(-time.Hour), now.Add(-time.Hour)),
+		func(pr *db.MergeRequest) { pr.IsDraft = true },
+	)
+	serverfake.SeedPR(
+		t, database, "acme", "widget", 92,
+		serverfake.WithSeedPRTitle("Ready pull request"),
+		serverfake.WithSeedPRTimes(now.Add(-2*time.Hour), now.Add(-2*time.Hour), now.Add(-2*time.Hour)),
+	)
+	require.NoError(database.UpsertMREvents(ctx, []db.MREvent{{
+		MergeRequestID: draftID,
+		EventType:      "issue_comment",
+		Author:         "reviewer",
+		Body:           "Comment on a draft",
+		CreatedAt:      now,
+		DedupeKey:      "api-draft-comment",
+	}}))
+
+	since := url.QueryEscape(now.Add(-7 * 24 * time.Hour).Format(time.RFC3339))
+	for _, projection := range []string{"full", "collapsed"} {
+		rr := testutil.DoJSON(
+			t,
+			srv,
+			http.MethodGet,
+			"/api/v1/activity?since="+since+"&projection="+projection+"&hide_drafts=true",
+			nil)
+
+		require.Equal(http.StatusOK, rr.Code, projection)
+		var body itemapi.ActivityResponse
+		require.NoError(json.NewDecoder(rr.Body).Decode(&body))
+		for _, item := range body.Items {
+			assert.Equal(92, item.ItemNumber, projection)
+		}
+		require.Len(body.ItemActivity, 1, projection)
+		assert.Equal(92, body.ItemActivity[0].ItemNumber, projection)
+	}
+
+	thread := testutil.DoJSON(
+		t,
+		srv,
+		http.MethodGet,
+		"/api/v1/activity/thread-events?provider=github&platform_host=github.com"+
+			"&platform_repo_id="+strconv.FormatInt(testutil.FixtureRepoID("acme", "widget"), 10)+
+			"&item_type=pr&item_number=91&since="+since+"&hide_drafts=true",
+		nil)
+
+	require.Equal(http.StatusOK, thread.Code)
+	var threadBody itemapi.ActivityResponse
+	require.NoError(json.NewDecoder(thread.Body).Decode(&threadBody))
+	assert.Empty(threadBody.Items)
+}
+
+// Activity takes the pull request list's filters, which decide only which pull
+// request activity shows, and reports each pull request's head repository kind
+// so the browser can filter forks.
+func TestAPIListActivityPullFiltersKeepIssuesAndReportHeadRepository(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	srv, database, _ := setupTestServer(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	serverfake.SeedPR(
+		t, database, "acme", "widget", 91,
+		serverfake.WithSeedPRTimes(now.Add(-time.Hour), now.Add(-time.Hour), now.Add(-time.Hour)),
+		func(pr *db.MergeRequest) {
+			pr.IsDraft = true
+			pr.HeadRepoCloneURL = "https://github.com/contributor/widget.git"
+		},
+	)
+	serverfake.SeedPR(
+		t, database, "acme", "widget", 92,
+		serverfake.WithSeedPRTimes(now.Add(-2*time.Hour), now.Add(-2*time.Hour), now.Add(-2*time.Hour)),
+		func(pr *db.MergeRequest) { pr.ReviewDecision = "APPROVED" },
+	)
+	serverfake.SeedIssue(t, database, "acme", "widget", 93, "open")
+
+	since := url.QueryEscape(now.Add(-7 * 24 * time.Hour).Format(time.RFC3339))
+	list := func(query string) itemapi.ActivityResponse {
+		rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?since="+since+query, nil)
+		require.Equal(http.StatusOK, rr.Code, rr.Body.String())
+		var body itemapi.ActivityResponse
+		require.NoError(json.NewDecoder(rr.Body).Decode(&body))
+		return body
+	}
+	parents := func(body itemapi.ActivityResponse) map[int]pullapi.HeadRepoKind {
+		kinds := map[int]pullapi.HeadRepoKind{}
+		for _, subject := range body.ItemActivity {
+			kinds[subject.ItemNumber] = subject.HeadRepoKind
+		}
+		return kinds
+	}
+
+	all := list("")
+	assert.Equal(map[int]pullapi.HeadRepoKind{
+		91: pullapi.HeadRepoKindFork, 92: pullapi.HeadRepoKindSameRepo, 93: "",
+	}, parents(all))
+	for _, item := range all.Items {
+		if item.ItemNumber == 91 {
+			assert.Equal(pullapi.HeadRepoKindFork, item.HeadRepoKind)
+		}
+	}
+
+	assert.Equal(map[int]pullapi.HeadRepoKind{91: pullapi.HeadRepoKindFork, 93: ""},
+		parents(list("&attributes=draft&hide_drafts=true")), "a required draft choice wins over the saved hide")
+	assert.Equal(map[int]pullapi.HeadRepoKind{92: pullapi.HeadRepoKindSameRepo, 93: ""},
+		parents(list("&attributes=approved")))
+	assert.Equal(map[int]pullapi.HeadRepoKind{91: pullapi.HeadRepoKindFork, 93: ""},
+		parents(list("&attributes=not_approved")))
+
+	invalid := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?attributes=ready", nil)
+	assert.Equal(http.StatusBadRequest, invalid.Code, invalid.Body.String())
+}
+
+// The Roborev filters that Activity shares with the pull request list keep only
+// pull request activity whose current head's roborev review matches, and keep issues.
+func TestAPIListActivityRoborevFilters(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	srv, database, _ := setupTestServer(t)
+	now := time.Now().UTC().Truncate(time.Second)
+	reviewed := func(number int, verdict string) {
+		head := strings.Repeat(strconv.Itoa(number%10), 40)
+		mrID := serverfake.SeedPR(t, database, "acme", "widget", number,
+			serverfake.WithSeedPRTimes(now.Add(-time.Hour), now.Add(-time.Hour), now.Add(-time.Hour)),
+			serverfake.WithSeedPRHeadSHA(head))
+		if verdict == "" {
+			return
+		}
+		platformID := int64(1000 + number)
+		require.NoError(database.UpsertMREvents(t.Context(), []db.MREvent{{
+			MergeRequestID: mrID, PlatformID: &platformID, EventType: "issue_comment", Author: "roborev-ci[bot]",
+			Body:      "<!-- roborev-pr-comment -->\n## roborev: Combined Review (`" + head[:7] + "`)\n\n" + verdict + "\n",
+			CreatedAt: now.Add(-time.Hour), DedupeKey: fmt.Sprintf("roborev-%d", number),
+		}}))
+	}
+	reviewed(91, "**Verdict:** Changes require fixes for 1 finding.")
+	reviewed(92, "**Verdict:** No issues found.")
+	reviewed(93, "")
+	serverfake.SeedIssue(t, database, "acme", "widget", 94, "open")
+
+	since := url.QueryEscape(now.Add(-7 * 24 * time.Hour).Format(time.RFC3339))
+	parents := func(query string) []int {
+		rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?since="+since+query, nil)
+		require.Equal(http.StatusOK, rr.Code, rr.Body.String())
+		var body itemapi.ActivityResponse
+		require.NoError(json.NewDecoder(rr.Body).Decode(&body))
+		numbers := []int{}
+		for _, subject := range body.ItemActivity {
+			numbers = append(numbers, subject.ItemNumber)
+		}
+		slices.Sort(numbers)
+		return numbers
+	}
+	assert.Equal([]int{91, 94}, parents("&attributes=roborev_findings"))
+	assert.Equal([]int{92, 94}, parents("&attributes=roborev_clean"))
+	assert.Equal([]int{91, 92, 94}, parents("&attributes=roborev_findings,roborev_clean"),
+		"the two verdicts are one pick-one section")
+}
+
+// Activity's server filters reach every projection and the thread-events route. PR attributes
+// narrow only pull request activity; issue filters narrow only issue activity.
+func TestAPIListActivityServerItemFilters(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	assert := assert.New(t)
+	require := require.New(t)
+	srv, database, _ := setupTestServer(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	at := func(number int) time.Time { return now.Add(time.Duration(number-100) * time.Minute) }
+	labelled := func(names ...string) []db.Label {
+		set := []db.Label{}
+		for _, name := range names {
+			set = append(set, db.Label{Name: name, Color: "ffffff"})
+		}
+		return set
+	}
+	serverfake.SeedPR(t, database, "acme", "widget", 91, serverfake.WithSeedPRTimes(at(91), at(91), at(91)),
+		func(pr *db.MergeRequest) {
+			pr.HeadRepoCloneURL = "https://github.com/contributor/widget.git"
+			pr.Labels = labelled("Bug")
+		})
+	serverfake.SeedPR(t, database, "acme", "widget", 92, serverfake.WithSeedPRTimes(at(92), at(92), at(92)),
+		func(pr *db.MergeRequest) { pr.Labels = labelled("bug", "wontfix") })
+	repo, err := database.GetRepoByIdentity(ctx, serverfake.VerifiedGitHubRepoIdentity("github.com", "acme", "widget"))
+	require.NoError(err)
+	require.NotNil(repo)
+	issue := func(number int, author string, labels ...string) int64 {
+		id := serverfake.SeedIssue(t, database, "acme", "widget", number, "open")
+		_, err := database.WriteDB().ExecContext(ctx,
+			`UPDATE forge_issues SET author = ?, created_at = ?, last_activity_at = ? WHERE id = ?`,
+			author, at(number), at(number), id)
+		require.NoError(err)
+		require.NoError(database.ReplaceIssueLabels(ctx, repo.ID, id, labelled(labels...)))
+		return id
+	}
+	issue(93, "renovate[bot]", "BUG")
+	referencedID := issue(94, "testuser")
+	issue(95, "testuser")
+	require.NoError(database.UpsertIssueEvents(ctx, []db.IssueEvent{{
+		IssueID: referencedID, EventType: "cross_referenced", CreatedAt: at(94), DedupeKey: "cross-reference-94",
+		MetadataJSON: `{"source_type":"PullRequest","source_owner":"acme","source_repo":"client","source_number":42,"source_url":"https://github.com/acme/client/pull/42"}`,
+	}}))
+	require.NoError(database.SetStarred(ctx, db.ItemTypePR, repo.ID, 91))
+	require.NoError(database.InsertWorkspace(ctx, &db.Workspace{
+		ID: "ws-pull-91", Platform: "github", PlatformHost: "github.com",
+		RepoOwner: "acme", RepoName: "widget", ItemType: db.WorkspaceItemTypePullRequest,
+		ItemNumber: 91, WorktreePath: t.TempDir(), Status: "ready",
+	}))
+
+	since := url.QueryEscape(now.Add(-7 * 24 * time.Hour).Format(time.RFC3339))
+	get := func(path string) itemapi.ActivityResponse {
+		rr := testutil.DoJSON(t, srv, http.MethodGet, path, nil)
+		require.Equal(http.StatusOK, rr.Code, rr.Body.String())
+		var body itemapi.ActivityResponse
+		require.NoError(json.NewDecoder(rr.Body).Decode(&body))
+		return body
+	}
+	parents := func(query string) []int {
+		numbers := []int{}
+		for _, subject := range get("/api/v1/activity?since=" + since + query).ItemActivity {
+			numbers = append(numbers, subject.ItemNumber)
+		}
+		return numbers
+	}
+	events := func(query string) []int {
+		numbers := []int{}
+		for _, item := range get("/api/v1/activity?since=" + since + "&projection=events&limit=50" + query).Items {
+			if !slices.Contains(numbers, item.ItemNumber) {
+				numbers = append(numbers, item.ItemNumber)
+			}
+		}
+		return numbers
+	}
+
+	for _, tc := range []struct {
+		query string
+		want  []int
+	}{
+		{"&attributes=fork", []int{95, 94, 93, 91}},
+		{"&attributes=not_fork", []int{95, 94, 93, 92}},
+		{"&attributes=has_workspace", []int{95, 94, 93, 91}},
+		{"&attributes=no_workspace", []int{95, 94, 93, 92}},
+		{"&labels=bUG", []int{93, 92, 91}},
+		{"&labels=bug&exclude_labels=WONTFIX", []int{93, 91}},
+		{"&hide_bot_authored_issues=true", []int{95, 94, 92, 91}},
+		{"&starred=true", []int{91}},
+		{"&referenced_by_pr=true", []int{94, 92, 91}},
+		{"&not_referenced_by_pr=true", []int{95, 93, 92, 91}},
+	} {
+		assert.Equal(tc.want, parents(tc.query), "full projection %s", tc.query)
+		assert.Equal(tc.want, parents("&projection=collapsed"+tc.query), "collapsed projection %s", tc.query)
+		assert.Equal(tc.want, events(tc.query), "events projection %s", tc.query)
+	}
+	assert.Equal([]int{91}, parents("&projection=collapsed&limit=1&attributes=fork&item_types=pr"),
+		"the filter applies before the limit")
+	assert.Equal([]int{94}, parents("&projection=collapsed&limit=1&referenced_by_pr=true&item_types=issue"))
+
+	thread := func(number int, query string) int {
+		return len(get(fmt.Sprintf("/api/v1/activity/thread-events?provider=github&platform_host=github.com"+
+			"&platform_repo_id=%d&item_type=pr&item_number=%d%s", testutil.FixtureRepoID("acme", "widget"), number, query)).Items)
+	}
+	assert.NotZero(thread(92, "&labels=WontFix"))
+	assert.Zero(thread(92, "&exclude_labels=WontFix"))
+	assert.Zero(thread(92, "&attributes=fork"))
+	assert.Zero(thread(92, "&starred=true"))
+
+	invalid := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?attributes=forked", nil)
+	assert.Equal(http.StatusBadRequest, invalid.Code, invalid.Body.String())
 }
 
 func TestAPIListActivityReturnsRecentParentWhenItsVisibleEventsAreFiltered(t *testing.T) {
@@ -894,64 +1248,56 @@ func TestAPIListActivityAppliesTrackedRepoScopeBeforeAuthorLimit(t *testing.T) {
 	assert.False(feedBody.Capped)
 }
 
-func TestAPIListActivitySearchReportsParentTruncationWhenMatchesOverflowEventCap(t *testing.T) {
-	serverfake.RunParallelServerTest(t)
-	require := require.New(t)
-	assert := assert.New(t)
-	srv, database, _ := setupTestServer(t)
-	ctx := t.Context()
-	base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
-
-	// The older parent matches the search only through its event body, and
-	// that event sits behind more than a full event page of newer matches on
-	// another parent, so it can only be recognised as a truncated parent.
-	olderPRID := serverfake.SeedPR(
-		t, database, "acme", "widget", 1,
-		serverfake.WithSeedPRTitle("Unrelated older parent"),
-		serverfake.WithSeedPRTimes(base, base, base),
-	)
-	require.NoError(database.UpsertMREvents(ctx, []db.MREvent{{
-		MergeRequestID: olderPRID,
-		EventType:      "issue_comment",
-		Author:         "reviewer",
-		Body:           "needle in an older event",
-		CreatedAt:      base.Add(time.Minute),
-		DedupeKey:      "older-needle",
-	}}))
-	noisyPRID := serverfake.SeedPR(
-		t, database, "acme", "widget", 2,
-		serverfake.WithSeedPRTitle("Unrelated noisy parent"),
-		serverfake.WithSeedPRTimes(base, base, base),
-	)
-	noisyEvents := make([]db.MREvent, itemapi.ActivitySafetyCap+1)
-	for i := range noisyEvents {
-		noisyEvents[i] = db.MREvent{
-			MergeRequestID: noisyPRID,
-			EventType:      "issue_comment",
-			Author:         "reviewer",
-			Body:           "needle repeated",
-			CreatedAt:      base.Add(2*time.Minute + time.Duration(i)*time.Second),
-			DedupeKey:      fmt.Sprintf("noisy-needle-%d", i),
-		}
+func TestAPIListActivitySearchFindsParentsBeyondEventCap(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		limit string
+	}{{"page limit", 201, "&limit=200"}, {"safety cap", itemapi.ActivitySafetyCap + 1, ""}} {
+		t.Run(tc.name, func(t *testing.T) {
+			serverfake.RunParallelServerTest(t)
+			srv, database, _ := setupTestServer(t)
+			ctx := t.Context()
+			base := time.Now().UTC().Add(-2 * time.Hour).Truncate(time.Second)
+			olderPRID := serverfake.SeedPR(t, database, "acme", "widget", 1,
+				serverfake.WithSeedPRTitle("Unrelated older parent"),
+				serverfake.WithSeedPRTimes(base, base, base))
+			require.NoError(t, database.UpsertMREvents(ctx, []db.MREvent{{
+				MergeRequestID: olderPRID, EventType: "issue_comment", Author: "reviewer",
+				Body: "needle in an older event", CreatedAt: base.Add(time.Minute), DedupeKey: "older-needle",
+			}}))
+			noisyPRID := serverfake.SeedPR(t, database, "acme", "widget", 2,
+				serverfake.WithSeedPRTitle("Unrelated noisy parent"),
+				serverfake.WithSeedPRTimes(base, base, base))
+			noisyEvents := make([]db.MREvent, tc.count)
+			for i := range noisyEvents {
+				noisyEvents[i] = db.MREvent{
+					MergeRequestID: noisyPRID, EventType: "issue_comment", Author: "reviewer",
+					Body: "needle repeated", CreatedAt: base.Add(2*time.Minute + time.Duration(i)*time.Second),
+					DedupeKey: fmt.Sprintf("noisy-needle-%d", i),
+				}
+			}
+			require.NoError(t, database.UpsertMREvents(ctx, noisyEvents))
+			since := url.QueryEscape(base.Add(-time.Minute).Format(time.RFC3339))
+			for _, projection := range []string{"full", "collapsed"} {
+				t.Run(projection, func(t *testing.T) {
+					rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?since="+since+"&search=needle"+tc.limit+"&projection="+projection, nil)
+					require.Equal(t, http.StatusOK, rr.Code)
+					var body itemapi.ActivityResponse
+					require.NoError(t, json.NewDecoder(rr.Body).Decode(&body))
+					require.Len(t, body.ItemActivity, 2)
+					for i, number := range []int{2, 1} {
+						assert.Equal(t, number, body.ItemActivity[i].ItemNumber)
+					}
+					assert.False(t, body.ItemActivityCapped)
+					if projection == "full" {
+						assert.True(t, body.Capped)
+						assert.Len(t, body.Items, tc.count-1)
+					}
+				})
+			}
+		})
 	}
-	require.NoError(database.UpsertMREvents(ctx, noisyEvents))
-
-	since := url.QueryEscape(base.Add(-time.Minute).Format(time.RFC3339))
-	rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?since="+since+"&search=needle", nil)
-	require.Equal(http.StatusOK, rr.Code)
-	var body struct {
-		Items              []itemapi.ActivityItemResponse    `json:"items"`
-		ItemActivity       []itemapi.ActivitySubjectResponse `json:"item_activity"`
-		Capped             bool                              `json:"capped"`
-		ItemActivityCapped bool                              `json:"item_activity_capped"`
-	}
-	require.NoError(json.NewDecoder(rr.Body).Decode(&body))
-	require.Len(body.Items, itemapi.ActivitySafetyCap)
-	assert.True(body.Capped)
-	assert.True(body.ItemActivityCapped,
-		"parents matched only through truncated events must be reported as truncated")
-	require.Len(body.ItemActivity, 1)
-	assert.Equal(2, body.ItemActivity[0].ItemNumber)
 }
 
 func TestAPIListActivityReturnsDefaultBranchActivity(t *testing.T) {

@@ -109,8 +109,11 @@ func TestControllerDevboxCreatesCommitsPushesAndReattachesAfterRestart(t *testin
 		DaemonAccess: authapi.DaemonAccessOptions{Token: "controller-bearer", RequireAPIAuth: true},
 	})
 	controllerHTTP := httptest.NewServer(controller)
-	t.Cleanup(func() { controllerHTTP.Close(); assert.NoError(controller.Shutdown(context.Background())) })
-	t.Cleanup(func() { httpServer.Close(); assert.NoError(srv.Shutdown(context.Background())) })
+	t.Cleanup(func() {
+		controllerHTTP.Close()
+		assert.NoError(controller.Shutdown(context.WithoutCancel(t.Context())))
+	})
+	t.Cleanup(func() { httpServer.Close(); assert.NoError(srv.Shutdown(context.WithoutCancel(t.Context()))) })
 	request := func(method, path string, body any, status int, result any) {
 		t.Helper()
 		payload, err := json.Marshal(body)
@@ -137,7 +140,7 @@ func TestControllerDevboxCreatesCommitsPushesAndReattachesAfterRestart(t *testin
 		return ws.Status == "ready" || ws.Status == "error"
 	}, 10*time.Second, 20*time.Millisecond)
 	require.Equal("ready", ws.Status, ws.ErrorMessage)
-	getSnapshot, err := http.NewRequestWithContext(ctx, "GET", controllerHTTP.URL+"/api/v1/snapshot?include_peers=true", nil)
+	getSnapshot, err := http.NewRequestWithContext(ctx, http.MethodGet, controllerHTTP.URL+"/api/v1/snapshot?include_peers=true", nil)
 	require.NoError(err)
 	getSnapshot.Header.Set("Authorization", "Bearer controller-bearer")
 	snapshotResponse, err := controllerHTTP.Client().Do(getSnapshot)
@@ -161,7 +164,10 @@ func TestControllerDevboxCreatesCommitsPushesAndReattachesAfterRestart(t *testin
 	attach := func() *websocket.Conn {
 		t.Helper()
 		url := "ws" + strings.TrimPrefix(controllerHTTP.URL, "http") + "/ws/v1/devboxes/fixture/workspaces/" + ws.ID + "/runtime/sessions/" + session.Key + "/terminal?cols=100&rows=30"
-		conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer controller-bearer"}}})
+		conn, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"Authorization": {"Bearer controller-bearer"}}})
+		if err != nil && resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
 		require.NoError(err)
 		return conn
 	}
@@ -180,7 +186,7 @@ func TestControllerDevboxCreatesCommitsPushesAndReattachesAfterRestart(t *testin
 	request("POST", "/workspaces/"+ws.ID+"/refresh", nil, 200, &refreshed)
 	assert.Equal(detail.PushState, refreshed.PushState)
 	assert.Equal(detail.CommitAttribution, refreshed.CommitAttribution)
-	require.NoError(srv.Shutdown(context.Background()))
+	require.NoError(srv.Shutdown(t.Context()))
 	srv = server.New(database, nil, nil, "/", cfg, opts)
 	conn = attach()
 	workspaceTerminalConnWriteRead(t, ctx, conn, "printf 'REATTACHED-%s\\n' OK\r", "REATTACHED-OK")

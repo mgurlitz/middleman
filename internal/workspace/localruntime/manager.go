@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -35,6 +37,9 @@ const (
 	SessionStatusRunning  SessionStatus = "running"
 	SessionStatusExited   SessionStatus = "exited"
 	SessionStatusError    SessionStatus = "error"
+	// SessionStatusParked marks a stored runtime idle stop parked; it resumes
+	// when its workspace shows.
+	SessionStatusParked SessionStatus = "parked"
 )
 
 const initialMessageWriteTimeout = 30 * time.Second
@@ -107,17 +112,43 @@ type RestoredRuntimeSession struct {
 	TmuxSession string
 	CWD         string
 	CreatedAt   time.Time
+	// AttachOnly attaches an ACP chat's running, compatible owner and starts,
+	// replaces, or reloads nothing. A chat with no such owner, or one another
+	// caller is starting, returns ErrACPNotRunning.
+	AttachOnly bool
 }
 
 type Options struct {
+	// TmuxEnvironmentDir holds the short-lived terminal handoff files.
+	TmuxEnvironmentDir string
 	AgentMCPURL        string
 	AgentMCPToken      string
 	ACPPreferencesPath string
 	ACPSessionsDir     string
+	// TerminalAgentMCPToken authenticates terminal agents to the MCP
+	// companion; empty when the companion is inactive.
+	TerminalAgentMCPToken string
+	// ParkedDir holds a marker per runtime session idle stop parked.
+	ParkedDir string
+	// AgentExitDir holds how each tmux-backed agent exited, so a clean tmux
+	// exit caused by a killed agent can be told apart from the agent
+	// finishing. Empty disables the record.
+	AgentExitDir string
 	// AgentActivityDir is where ACP owners report turn state for the
 	// workspace activity views, alongside hook-reported agents.
 	AgentActivityDir string
 	ACPOwnerCommand  []string
+	// ACPIdleTimeout is how long ACP owners keep an idle, unviewed chat's
+	// agent running before parking it; zero uses the default.
+	ACPIdleTimeout time.Duration
+	// ShareACPAgents runs chats of agents that support it on shared agent
+	// hosts, one agent process for many chats; see acp_host.go.
+	ShareACPAgents bool
+	// ACPHostCommand starts a shared agent host; empty runs this executable's
+	// acp-host command. ACPHostIdleTimeout is how long a host with no chats
+	// stays up; zero uses the default.
+	ACPHostCommand     []string
+	ACPHostIdleTimeout time.Duration
 
 	Targets      []LaunchTarget
 	ShellCommand []string
@@ -141,7 +172,9 @@ type Options struct {
 	// built-in credential prefixes (e.g. a configured token env).
 	StripEnvVars []string
 	// OnSessionExit is called after a launched runtime session exits naturally
-	// and is removed from the manager's active session map.
+	// and is removed from the manager's active session map. An ACP chat whose
+	// owner parked it arrives with SessionStatusParked: it has not exited, and
+	// restoring it loads the saved session.
 	OnSessionExit func(SessionInfo)
 	// PtyOwnerRuntime starts non-tmux runtime PTYs through the durable PTY
 	// owner so server restarts can detach and reconnect later.
@@ -149,6 +182,11 @@ type Options struct {
 	// KnownPtyOwnerSessionKeys returns durable session keys that may no longer
 	// have an in-memory attachment after a server restart.
 	KnownPtyOwnerSessionKeys func(context.Context, string) ([]string, error)
+	// WorktreeRoots are Forge-managed worktree roots whose per-repository
+	// directories partition worktrees by repository identity. Used to reuse
+	// Antigravity workspace trust across sibling worktrees even after earlier
+	// ones have been deleted.
+	WorktreeRoots []string
 	// DetachSessionsForServerRestart marks shutdown-driven attachment loss as
 	// recoverable so terminal bridges do not report a natural process exit.
 	// Normal shutdown behavior is unchanged unless the caller opts in.
@@ -156,14 +194,34 @@ type Options struct {
 }
 
 type Manager struct {
+	tmuxEnvironmentDir string
 	agentMCPURL        string
 	agentMCPToken      string
 	acpPreferencesMu   sync.Mutex
+	// acpImportMu holds a resumed session's check and pending mark together;
+	// see importACPLaunchCommand. acpImports, guarded by mu, are the marks.
+	acpImportMu        sync.Mutex
+	acpImports         map[string]pendingACPImport
 	acpPreferencesPath string
 	acpSessionsDir     string
+	parkedDir          string
+	inputObserver      atomic.Pointer[func(workspaceID string)]
 	agentActivityDir   string
+	agentExitDir       string
 	acpOwnerCommand    []string
+	acpIdleTimeout     time.Duration
+	shareACPAgents     bool
+	acpHostCommand     []string
+	acpHostIdleTimeout time.Duration
 	acpPreferences     map[string]map[string]string
+	// terminalAgentMCPToken is the companion bearer terminal agents
+	// receive in their environment; see terminalAgentEnv.
+	terminalAgentMCPToken string
+
+	// exitCallbacks counts running OnSessionExit calls. A session gains one
+	// when it leaves sessions, under mu, so every call Shutdown must wait for
+	// is counted before Shutdown clears sessions.
+	exitCallbacks sync.WaitGroup
 
 	mu          sync.Mutex
 	targets     map[string]LaunchTarget
@@ -172,7 +230,10 @@ type Manager struct {
 	// exited holds the keys of sessions this manager saw exit on their own.
 	// Their stored records are forgotten in the background, and a restore in
 	// the meantime must not relaunch an agent that already finished.
-	exited            map[string]struct{}
+	exited map[string]SessionInfo
+	// parked holds the ACP chats whose owners parked them while this manager
+	// was attached: not exited, and restorable from their saved sessions.
+	parked            map[string]SessionInfo
 	labelReservations map[string]map[string]int
 	shellCommand      []string
 	tmuxCommand       []string
@@ -185,8 +246,10 @@ type Manager struct {
 	onSessionExit     func(SessionInfo)
 	ptyOwnerRuntime   ptyownerruntime.Owner
 	knownSessionKeys  func(context.Context, string) ([]string, error)
+	worktreeRoots     []string
 	detachForRestart  bool
 	startLocks        map[string]*sync.Mutex
+	handoffLocks      map[string]*sync.Mutex
 	stoppingWS        map[string]int
 	inflightWS        map[string]int
 	inflightCh        map[string]chan struct{}
@@ -246,6 +309,7 @@ type session struct {
 	alternateScreenActive     bool
 	alternateScreenTail       []byte
 	terminalSequenceTail      []byte
+	terminalSequenceScan      terminalSequenceScanner
 	inputModes                terminalInputModeState
 	lifecycleMu               sync.Mutex
 	lifecycleClosed           bool
@@ -314,18 +378,28 @@ func NewManager(options Options) *Manager {
 		targetsList = append(targetsList, cloneTarget(cloned))
 	}
 	return &Manager{
+		tmuxEnvironmentDir: options.TmuxEnvironmentDir,
 		agentMCPURL:        options.AgentMCPURL,
 		agentMCPToken:      options.AgentMCPToken,
 		acpPreferencesPath: options.ACPPreferencesPath,
 		acpSessionsDir:     options.ACPSessionsDir,
+		parkedDir:          options.ParkedDir,
 		agentActivityDir:   options.AgentActivityDir,
+		agentExitDir:       options.AgentExitDir,
 		acpOwnerCommand:    slices.Clone(options.ACPOwnerCommand),
+		acpIdleTimeout:     options.ACPIdleTimeout,
+		shareACPAgents:     options.ShareACPAgents,
+		acpHostCommand:     slices.Clone(options.ACPHostCommand),
+		acpHostIdleTimeout: options.ACPHostIdleTimeout,
 		acpPreferences:     make(map[string]map[string]string),
+
+		terminalAgentMCPToken: options.TerminalAgentMCPToken,
 
 		targets:           targets,
 		targetsList:       targetsList,
 		sessions:          make(map[string]*session),
-		exited:            make(map[string]struct{}),
+		exited:            make(map[string]SessionInfo),
+		parked:            make(map[string]SessionInfo),
 		labelReservations: make(map[string]map[string]int),
 		shellCommand:      slices.Clone(options.ShellCommand),
 		tmuxCommand:       slices.Clone(options.TmuxCommand),
@@ -338,10 +412,13 @@ func NewManager(options Options) *Manager {
 		onSessionExit:     options.OnSessionExit,
 		ptyOwnerRuntime:   options.PtyOwnerRuntime,
 		knownSessionKeys:  options.KnownPtyOwnerSessionKeys,
+		worktreeRoots:     dedupeStrings(options.WorktreeRoots),
 		detachForRestart:  options.DetachSessionsForServerRestart,
 		startLocks:        make(map[string]*sync.Mutex),
+		handoffLocks:      make(map[string]*sync.Mutex),
 		stoppingWS:        make(map[string]int),
 		inflightWS:        make(map[string]int),
+		acpImports:        make(map[string]pendingACPImport),
 		inflightCh:        make(map[string]chan struct{}),
 	}
 }
@@ -375,31 +452,60 @@ func maxByteSliceLen(slices [][]byte) int {
 	return maxLen
 }
 
+// LaunchOption customizes a single workspace runtime launch.
+type LaunchOption func(*launchConfig)
+
+type launchConfig struct {
+	allowSiblingTrust bool
+}
+
+// WithSiblingTrustReuse opts a launch in to carrying existing Antigravity
+// workspace trust from sibling worktrees of the same repository. Callers must
+// omit it for external fork or unknown-head PR workspaces.
+func WithSiblingTrustReuse() LaunchOption {
+	return func(cfg *launchConfig) {
+		cfg.allowSiblingTrust = true
+	}
+}
+
+func resolveLaunchConfig(opts []LaunchOption) launchConfig {
+	var cfg launchConfig
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return cfg
+}
+
 func (m *Manager) Launch(
 	ctx context.Context,
 	workspaceID string,
 	cwd string,
 	targetKey string,
+	opts ...LaunchOption,
 ) (SessionInfo, error) {
-	return m.launch(ctx, workspaceID, cwd, targetKey, nil, "", "", "")
+	return m.launch(ctx, workspaceID, cwd, targetKey, nil, "", "", "", nil, nil, resolveLaunchConfig(opts))
 }
 
-// LaunchWithInitialMessage uses Claude's native prompt argument so startup
-// dialogs cannot consume the prompt or its submit keystroke. Other targets
-// still need their prompt delivered through SubmitInitialMessage.
+// LaunchWithInitialMessage uses native CLI prompt arguments (Claude, agy) so
+// startup dialogs cannot consume the prompt or its submit keystroke. Other
+// targets still need their prompt delivered through SubmitInitialMessage.
+// acpOptions are ACP session options for this chat only, applied over the
+// remembered ones; other target kinds refuse them.
 func (m *Manager) LaunchWithInitialMessage(
-	ctx context.Context, workspaceID, cwd, targetKey, message string,
+	ctx context.Context, workspaceID, cwd, targetKey, message string, acpOptions map[string]string, opts ...LaunchOption,
 ) (SessionInfo, error) {
-	return m.launch(ctx, workspaceID, cwd, targetKey, nil, "", "", message)
+	return m.launch(ctx, workspaceID, cwd, targetKey, nil, "", "", message, acpOptions, nil, resolveLaunchConfig(opts))
 }
 
 // Resume launches the saved conversation under its original runtime key.
 // It never submits an opening prompt or falls back to a new conversation.
 func (m *Manager) Resume(ctx context.Context, restored RestoredRuntimeSession, agent, sessionID string) (SessionInfo, error) {
-	return m.launch(ctx, restored.WorkspaceID, restored.CWD, restored.TargetKey, &restored, agent, sessionID, "")
+	return m.launch(ctx, restored.WorkspaceID, restored.CWD, restored.TargetKey, &restored, agent, sessionID, "", nil, nil, launchConfig{})
 }
 
-func (m *Manager) launch(ctx context.Context, workspaceID, cwd, targetKey string, restored *RestoredRuntimeSession, agent, sessionID, initialMessage string) (SessionInfo, error) {
+func (m *Manager) launch(ctx context.Context, workspaceID, cwd, targetKey string, restored *RestoredRuntimeSession, agent, sessionID, initialMessage string, acpOptions map[string]string, resume *acpImport, launchCfg launchConfig) (SessionInfo, error) {
 	slog.Debug(
 		"runtime launch requested",
 		"workspace_id", workspaceID,
@@ -434,20 +540,26 @@ func (m *Manager) launch(ctx context.Context, workspaceID, cwd, targetKey string
 			"target %q has no command", targetKey,
 		)
 	}
+	if len(acpOptions) > 0 && target.Kind != LaunchTargetACP {
+		return SessionInfo{}, fmt.Errorf("target %q is not an ACP agent and takes no ACP options", targetKey)
+	}
 
-	if restored != nil {
-		if target.Kind != LaunchTargetAgent {
-			return SessionInfo{}, fmt.Errorf("target %q is not an agent", targetKey)
-		}
+	importSession := resume != nil
+	switch {
+	case importSession && target.Kind != LaunchTargetACP:
+		return SessionInfo{}, fmt.Errorf("target %q is not an ACP agent and cannot resume a session", targetKey)
+	case restored == nil:
+	case target.Kind == LaunchTargetAgent:
 		target.Command, err = agentResumeCommand(target.Command, agent, sessionID)
 		if err != nil {
 			return SessionInfo{}, err
 		}
+	case target.Kind != LaunchTargetPlainShell:
+		return SessionInfo{}, fmt.Errorf("target %q is not an agent or shell", targetKey)
 	}
-	initialMessageProvided := initialMessage != "" && target.Kind == LaunchTargetAgent &&
-		strings.TrimSuffix(filepath.Base(target.Command[0]), ".exe") == "claude"
-	if initialMessageProvided {
-		target.Command = append(target.Command, "--", initialMessage)
+	initialMessageProvided := false
+	if initialMessage != "" && target.Kind == LaunchTargetAgent {
+		target.Command, initialMessageProvided = appendNativeInitialMessage(target.Command, initialMessage)
 	}
 
 	if err := m.ensureOpen(); err != nil {
@@ -485,12 +597,36 @@ func (m *Manager) launch(ctx context.Context, workspaceID, cwd, targetKey string
 		label = restored.Label
 	}
 	if target.Kind == LaunchTargetAgent {
-		if err := codexhooks.ReuseApprovals(ctx, target.Command, cwd); err != nil {
+		// Approval and trust reuse read the agent home the agent itself will use.
+		env := procutil.MergeEnvironment(SessionEnvironment(os.Environ(), m.currentStripEnvVars()), target.Env)
+		if err := codexhooks.ReuseApprovals(ctx, target.Command, env, cwd); err != nil {
 			slog.Warn("reuse Codex hook approvals", "workspace_id", workspaceID, "err", err)
+		}
+		if updated, err := reuseAgyWorkspaceTrust(
+			ctx, target.Command, env, cwd, m.worktreeRoots, launchCfg.allowSiblingTrust,
+		); err != nil {
+			slog.Warn("reuse Antigravity workspace trust", "workspace_id", workspaceID, "err", err)
+		} else {
+			target.Command = updated
 		}
 	}
 
-	launch, err := m.launchCommand(ctx, target, workspaceID, key, cwd)
+	// The runtime starts before its pane does, so even the agent's first hook
+	// is never older than the runtime it reports for.
+	createdAt := time.Now().UTC()
+	var launch launchCommand
+	switch {
+	case resume != nil:
+		launch, err = m.importACPLaunchCommand(ctx, target, workspaceID, key, cwd, *resume, acpOptions)
+		if err == nil {
+			// Ended on return: by then the chat is stored as running, or it failed.
+			defer m.endACPImport(key)
+		}
+	case target.Kind == LaunchTargetACP:
+		launch, err = m.acpLaunchCommand(ctx, target, workspaceID, key, cwd, acpOptions)
+	default:
+		launch, err = m.launchCommand(ctx, target, workspaceID, key, cwd)
+	}
 	if err != nil {
 		slog.Debug(
 			"runtime launch command failed",
@@ -518,12 +654,18 @@ func (m *Manager) launch(ctx context.Context, workspaceID, cwd, targetKey string
 		Label:                  label,
 		Kind:                   target.Kind,
 		Status:                 SessionStatusStarting,
-		CreatedAt:              time.Now().UTC(),
+		CreatedAt:              createdAt,
 		TmuxSession:            launch.TmuxSession,
 		tmuxLaunchID:           launch.TmuxLaunchID,
 		Reused:                 launch.TmuxSession != "" && !launch.TmuxCreated,
-	}, launch.Command, cwd, m.currentStripEnvVars())
+	}, launch.Command, cwd, m.currentStripEnvVars(), launch.Env)
 	if err != nil {
+		if importSession {
+			// No chat holds the session, so it stays available to resume.
+			if removeErr := os.Remove(m.acpSessionPath(key)); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+				slog.Warn("remove resumed ACP session record", "session_key", key, "err", removeErr)
+			}
+		}
 		if launch.TmuxCreated {
 			cleanupCtx, cancel := context.WithTimeout(
 				context.WithoutCancel(ctx), 5*time.Second,
@@ -555,8 +697,7 @@ func (m *Manager) launch(ctx context.Context, workspaceID, cwd, targetKey string
 		)
 		return SessionInfo{}, errManagerShutdown
 	}
-	m.sessions[key] = started
-	delete(m.exited, key)
+	m.storeSessionLocked(key, started)
 	m.mu.Unlock()
 	go m.watchSession(started)
 	slog.Debug(
@@ -633,7 +774,11 @@ func (m *Manager) restoreRuntimeSession(
 		return nil
 	}
 	startMu := m.startLock(key)
-	startMu.Lock()
+	if !restored.AttachOnly {
+		startMu.Lock()
+	} else if !startMu.TryLock() {
+		return ErrACPNotRunning
+	}
 	defer startMu.Unlock()
 
 	if err := m.ensureOpen(); err != nil {
@@ -652,6 +797,23 @@ func (m *Manager) restoreRuntimeSession(
 	if m.Exited(key) {
 		return fmt.Errorf("%w: %q already exited", ErrSessionUnavailable, key)
 	}
+	restored.WorkspaceID = workspaceID
+	restored.TargetKey = targetKey
+	restored.TmuxSession = tmuxSession
+	restored.SessionKey = key
+	return m.startRestoredSession(ctx, restored)
+}
+
+// startRestoredSession attaches or relaunches a stored session. The caller
+// holds the key's start lock and has found no running session for it.
+func (m *Manager) startRestoredSession(
+	ctx context.Context,
+	restored RestoredRuntimeSession,
+) error {
+	workspaceID := restored.WorkspaceID
+	targetKey := restored.TargetKey
+	tmuxSession := restored.TmuxSession
+	key := restored.SessionKey
 	if restored.Kind != LaunchTargetACP && tmuxSession != "" {
 		if err := m.requireTmuxSession(ctx, tmuxSession); err != nil {
 			return err
@@ -727,7 +889,7 @@ func (m *Manager) restoreRuntimeSession(
 	}
 	var started *session
 	if info.Kind == LaunchTargetACP {
-		started, err = m.restoreACP(ctx, info, restored.CWD)
+		started, err = m.restoreACP(ctx, info, restored.CWD, restored.AttachOnly)
 	} else if tmuxSession == "" {
 		started, err = attachPtyOwnerSession(ctx, m.ptyOwnerRuntime, info)
 	} else {
@@ -736,7 +898,7 @@ func (m *Manager) restoreRuntimeSession(
 			return commandErr
 		}
 		started, err = m.startOwnedSession(
-			ctx, info, command, "", m.currentStripEnvVars(),
+			ctx, info, command, "", m.currentStripEnvVars(), nil,
 		)
 	}
 	if err != nil {
@@ -760,8 +922,7 @@ func (m *Manager) restoreRuntimeSession(
 		waitSessionDone(started)
 		return errManagerShutdown
 	}
-	m.sessions[key] = started
-	delete(m.exited, key)
+	m.storeSessionLocked(key, started)
 	m.mu.Unlock()
 	// startSession already starts drainOutput; restored tmux attach
 	// sessions only need the process watcher here.
@@ -797,7 +958,6 @@ func isTmuxCommandUnavailable(err error) bool {
 
 func (m *Manager) LaunchTargets() []LaunchTarget {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 
 	targets := make([]LaunchTarget, 0, len(m.targetsList))
 	for _, target := range m.targetsList {
@@ -805,6 +965,10 @@ func (m *Manager) LaunchTargets() []LaunchTarget {
 			continue
 		}
 		targets = append(targets, cloneTarget(target))
+	}
+	m.mu.Unlock()
+	for i := range targets {
+		targets[i] = refreshBuiltinAvailability(targets[i], exec.LookPath)
 	}
 	return targets
 }
@@ -895,7 +1059,7 @@ func (m *Manager) ReattachTmuxClients(ctx context.Context) error {
 			continue
 		}
 		replacement, err := m.startOwnedSession(
-			ctx, info, command, "", m.currentStripEnvVars(),
+			ctx, info, command, "", m.currentStripEnvVars(), nil,
 		)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("reattach %q: %w", key, err))
@@ -913,8 +1077,7 @@ func (m *Manager) ReattachTmuxClients(ctx context.Context) error {
 			startMu.Unlock()
 			continue
 		}
-		m.sessions[key] = replacement
-		delete(m.exited, key)
+		m.storeSessionLocked(key, replacement)
 		m.mu.Unlock()
 		go m.watchSession(replacement)
 		startMu.Unlock()
@@ -1313,7 +1476,7 @@ func (m *Manager) killTmuxSession(
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	err = procutil.Run(ctx, cmd, "tmux subprocess capacity")
-	if err == nil || isTmuxSessionAbsent(stderr.Bytes(), err) {
+	if IsTmuxKillSessionGone(stderr.Bytes(), err) {
 		return nil
 	}
 	msg := strings.TrimSpace(stderr.String())
@@ -1392,6 +1555,15 @@ func (m *Manager) refreshTmuxSessionClients(
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// IsTmuxKillSessionGone reports whether kill-session succeeded or the session is already gone.
+func IsTmuxKillSessionGone(stderr []byte, err error) bool {
+	if err == nil || isTmuxSessionAbsent(stderr, err) {
+		return true
+	}
+	exitErr, ok := errors.AsType[*exec.ExitError](err)
+	return ok && exitErr.ExitCode() == 1 && strings.Contains(string(stderr), "server exited unexpectedly")
 }
 
 func isTmuxSessionAbsent(stderr []byte, err error) bool {
@@ -1508,7 +1680,7 @@ func (m *Manager) AttachSessionWithOptions(
 	s := m.sessions[key]
 	m.mu.Unlock()
 	attachment, err := attachToSession(
-		s, workspaceID, key, m.refreshSession, options,
+		s, workspaceID, key, m.refreshSession, func() { m.noteInput(workspaceID) }, options,
 	)
 	if err != nil {
 		slog.Debug(
@@ -1535,13 +1707,16 @@ func (m *Manager) SubmitInitialMessage(
 	workspaceID string,
 	sessionKey string,
 	message string,
+	sender ACPSender,
 ) error {
-	return m.SubmitAgentMessage(ctx, workspaceID, sessionKey, message)
+	return m.SubmitAgentMessage(ctx, workspaceID, sessionKey, message, sender)
 }
 
 // SubmitAgentMessage writes one bounded, already-normalized prompt through a
-// live agent runtime. ACP runtimes receive it as a chat prompt, queued behind
-// any running turn, and reject it unwritten only while disconnected. Terminal
+// live agent runtime. ACP runtimes receive it as a chat prompt from sender,
+// queued behind any running turn. They reject it unwritten while
+// disconnected, and a coordinator's with ErrACPSupervised while another
+// coordinator supervises the chat. Terminal
 // runtimes require observed bracketed-paste mode and receive the complete
 // paste frame and Enter in one serialized terminal operation.
 func (m *Manager) SubmitAgentMessage(
@@ -1549,12 +1724,13 @@ func (m *Manager) SubmitAgentMessage(
 	workspaceID string,
 	sessionKey string,
 	message string,
+	sender ACPSender,
 ) error {
 	if err := context.Cause(ctx); err != nil {
 		return fmt.Errorf("%w: %w", ErrInitialMessageNotWritten, err)
 	}
 	if acp, err := m.ACP(workspaceID, sessionKey); err == nil {
-		err := acp.Prompt(message)
+		err := acp.Prompt(message, sender)
 		if errors.Is(err, ErrACPAgentUnavailable) {
 			return fmt.Errorf("%w: %w", ErrInitialMessageNotWritten, err)
 		}
@@ -1579,6 +1755,19 @@ func (m *Manager) SubmitAgentMessage(
 		}
 	}
 	return attachment.submitInitialMessage(ctx, message)
+}
+
+// SetInputObserver reports each workspace whose runtimes receive input:
+// terminal input from any attachment, a submitted message, or an ACP prompt
+// or reply.
+func (m *Manager) SetInputObserver(observe func(workspaceID string)) {
+	m.inputObserver.Store(&observe)
+}
+
+func (m *Manager) noteInput(workspaceID string) {
+	if observe := m.inputObserver.Load(); observe != nil {
+		(*observe)(workspaceID)
+	}
 }
 
 func (a *Attachment) Write(data []byte) error {
@@ -1791,6 +1980,7 @@ func (m *Manager) shellLaunchCommand(
 		os.Environ(), resolvedCommand, m.currentStripEnvVars(),
 	)
 	prepared, err := tmuxLauncher{
+		EnvironmentDir:  m.tmuxEnvironmentDir,
 		TmuxCommand:     tmuxCommand,
 		Session:         tmuxSession,
 		CWD:             cwd,
@@ -1816,6 +2006,9 @@ func (m *Manager) shellLaunchCommand(
 	return result, nil
 }
 
+// exitCallbackShutdownWait bounds how long Shutdown waits for exit handling.
+const exitCallbackShutdownWait = 5 * time.Second
+
 func (m *Manager) Shutdown() {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
@@ -1840,12 +2033,36 @@ func (m *Manager) Shutdown() {
 		}
 		s.detach()
 	}
+	m.waitSessionsDone(ctx, sessions)
+	m.waitExitCallbacks()
+}
+
+func (m *Manager) waitSessionsDone(ctx context.Context, sessions []*session) {
 	for _, s := range sessions {
 		select {
 		case <-s.done:
 		case <-ctx.Done():
 			return
 		}
+	}
+}
+
+// waitExitCallbacks lets exit handling that began before shutdown finish, such
+// as forgetting a finished agent's record, so the process does not exit or
+// close its database first. The wait is bounded so a stuck callback cannot
+// hold shutdown forever.
+func (m *Manager) waitExitCallbacks() {
+	done := make(chan struct{})
+	go func() {
+		m.exitCallbacks.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(exitCallbackShutdownWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		slog.Warn("shutdown stopped waiting for runtime exit handling")
 	}
 }
 
@@ -1858,16 +2075,22 @@ func (m *Manager) ensureOpen() error {
 	return nil
 }
 
-func (m *Manager) startLock(key string) *sync.Mutex {
+func (m *Manager) startLock(key string) *sync.Mutex { return m.keyedLock(m.startLocks, key) }
+
+// handoffLock serializes every view's handoff of a mirrored chat. It is
+// separate from startLock, which the start the handoff runs takes itself.
+func (m *Manager) handoffLock(key string) *sync.Mutex { return m.keyedLock(m.handoffLocks, key) }
+
+func (m *Manager) keyedLock(locks map[string]*sync.Mutex, key string) *sync.Mutex {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	startMu := m.startLocks[key]
-	if startMu == nil {
-		startMu = &sync.Mutex{}
-		m.startLocks[key] = startMu
+	mu := locks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		locks[key] = mu
 	}
-	return startMu
+	return mu
 }
 
 // CommandSessionStartLockHeldForTest reports whether the keyed command-session
@@ -1898,17 +2121,35 @@ func (m *Manager) finishStart() {
 
 func (m *Manager) target(key string) (LaunchTarget, error) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	target, ok := m.targets[key]
+	target = cloneTarget(target)
+	m.mu.Unlock()
 	if !ok {
 		return LaunchTarget{}, fmt.Errorf("target not found: %s", key)
 	}
-	return cloneTarget(target), nil
+	target = refreshBuiltinAvailability(target, exec.LookPath)
+	target.Command = agentCommand(target.Command, target.Env)
+	return target, nil
+}
+
+// agentCommand finds a bare command name on the PATH an agent's environment
+// configures, so the binary the agent's own PATH selects is the one started.
+// Without a configured PATH, or when it holds no match, the daemon's PATH
+// resolves it as before.
+func agentCommand(command []string, env map[string]string) []string {
+	path, ok := env["PATH"]
+	if !ok || len(command) == 0 {
+		return command
+	}
+	command = slices.Clone(command)
+	command[0] = procutil.ResolveBinaryIn(command[0], path)
+	return command
 }
 
 type launchCommand struct {
-	Command      []string
+	Command []string
+	// Env sets the agent's environment when no tmux pane carries it.
+	Env          map[string]string
 	TmuxSession  string
 	TmuxLaunchID string
 	TmuxCreated  bool
@@ -1929,7 +2170,7 @@ func (m *Manager) launchCommand(
 	}
 	command := slices.Clone(target.Command)
 	if target.Kind == LaunchTargetACP {
-		return m.acpLaunchCommand(ctx, target, workspaceID, sessionKey, cwd)
+		return m.acpLaunchCommand(ctx, target, workspaceID, sessionKey, cwd, nil)
 	}
 	if target.Kind == LaunchTargetPlainShell {
 		if len(command) == 0 {
@@ -1940,14 +2181,18 @@ func (m *Manager) launchCommand(
 		}
 		return m.shellLaunchCommand(ctx, command, workspaceID, sessionKey, cwd)
 	}
-	if target.Kind != LaunchTargetAgent || !m.wrapAgentsInTmux {
-		return launchCommand{Command: command}, nil
+	if target.Kind != LaunchTargetAgent {
+		return launchCommand{Command: command, Env: target.Env}, nil
+	}
+	agentEnv := m.terminalAgentEnv(target)
+	if !m.wrapAgentsInTmux {
+		return launchCommand{Command: command, Env: agentEnv}, nil
 	}
 
 	tmux, tmuxErr := m.target(string(LaunchTargetShell))
 	useTmux := tmuxErr == nil && tmux.Available
 	if !useTmux {
-		return launchCommand{Command: command}, nil
+		return launchCommand{Command: command, Env: agentEnv}, nil
 	}
 	tmuxCommand := slices.Clone(m.tmuxCommand)
 	if len(tmuxCommand) == 0 {
@@ -1974,12 +2219,22 @@ func (m *Manager) launchCommand(
 		return launchCommand{}, err
 	}
 
+	paneExtra := maps.Clone(agentEnv)
+	if paneExtra == nil {
+		paneExtra = make(map[string]string, 1)
+	}
+	paneExtra[agentactivity.RuntimeSessionKeyEnv] = sessionKey
 	paneEnv := tmuxAgentEnvPolicy.paneEnvironmentWithExtra(
-		os.Environ(), resolvedAgentCommand, m.currentStripEnvVars(), map[string]string{
-			agentactivity.RuntimeSessionKeyEnv: sessionKey,
-		},
+		os.Environ(), resolvedAgentCommand, m.currentStripEnvVars(), paneExtra,
 	)
+	if m.agentExitDir != "" {
+		if err := os.MkdirAll(m.agentExitDir, 0o700); err != nil {
+			return launchCommand{}, fmt.Errorf("create agent exit directory: %w", err)
+		}
+		paneEnv.paneCommand = recordAgentExitPaneCommand(paneEnv.paneCommand, m.agentExitPaths(tmuxSession))
+	}
 	prepared, err := tmuxLauncher{
+		EnvironmentDir:  m.tmuxEnvironmentDir,
 		TmuxCommand:     tmuxCommand,
 		Session:         tmuxSession,
 		CWD:             cwd,
@@ -2045,9 +2300,10 @@ func (m *Manager) runningSession(
 		return nil
 	}
 	info := s.snapshot()
+	// Only watch sets another status, and its watcher removes the session
+	// next while recording the exit. Removing it here would lose that exit.
 	if info.Status != SessionStatusRunning &&
 		info.Status != SessionStatusStarting {
-		delete(sessions, key)
 		return nil
 	}
 	// drainOutput closes outputClosed as soon as the PTY hits EOF,
@@ -2116,17 +2372,42 @@ func (m *Manager) watchSession(
 		return
 	}
 	if m.removeExitedSession(info, s) && m.onSessionExit != nil {
+		defer m.exitCallbacks.Done()
 		m.onSessionExit(info)
 	}
+}
+
+// storeSessionLocked makes s the running session for key, which is then
+// neither exited nor parked. The caller holds m.mu.
+func (m *Manager) storeSessionLocked(key string, s *session) {
+	m.sessions[key] = s
+	delete(m.exited, key)
+	delete(m.parked, key)
+}
+
+// ParkedSession returns the chat this manager saw its owner park under key,
+// until the chat runs again or is stopped.
+func (m *Manager) ParkedSession(key string) (SessionInfo, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	info, parked := m.parked[key]
+	return info, parked
 }
 
 // Exited reports whether this manager saw the session exit on its own. Such a
 // session is finished even while its stored record is still being forgotten.
 func (m *Manager) Exited(key string) bool {
+	_, exited := m.ExitedSession(key)
+	return exited
+}
+
+// ExitedSession returns how a session this manager saw exit on its own ended,
+// including its exit code.
+func (m *Manager) ExitedSession(key string) (SessionInfo, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	_, exited := m.exited[key]
-	return exited
+	info, exited := m.exited[key]
+	return info, exited
 }
 
 func (m *Manager) removeExitedSession(
@@ -2141,7 +2422,17 @@ func (m *Manager) removeExitedSession(
 		return false
 	}
 	delete(m.sessions, info.Key)
-	m.exited[info.Key] = struct{}{}
+	// An owner that parked its chat keeps the saved session for a reload,
+	// so the chat has not exited. It is recorded in the same step that removes
+	// it, so nothing can see it gone without seeing it parked.
+	if info.Status == SessionStatusParked {
+		m.parked[info.Key] = info
+	} else {
+		m.exited[info.Key] = info
+	}
+	if m.onSessionExit != nil {
+		m.exitCallbacks.Add(1)
+	}
 	return true
 }
 
@@ -2151,6 +2442,7 @@ func (m *Manager) startOwnedSession(
 	command []string,
 	cwd string,
 	extraStripVars []string,
+	env map[string]string,
 ) (*session, error) {
 	if info.Kind == LaunchTargetACP {
 		return m.startACPOwner(ctx, info, command, cwd, extraStripVars)
@@ -2160,7 +2452,7 @@ func (m *Manager) startOwnedSession(
 	}
 	if m.ptyOwnerRuntime != nil {
 		return startPtyOwnerSession(
-			ctx, m.ptyOwnerRuntime, info, command, cwd, extraStripVars,
+			ctx, m.ptyOwnerRuntime, info, command, cwd, extraStripVars, env,
 		)
 	}
 	return nil, errors.New("runtime sessions require tmux or ptyowner")
@@ -2189,6 +2481,9 @@ func (s *session) watch() SessionInfo {
 		exitCode := s.acp.ExitCode()
 		s.mu.Lock()
 		s.info.Status = SessionStatusExited
+		if s.acp.Parked() {
+			s.info.Status = SessionStatusParked
+		}
 		s.info.ExitedAt = new(time.Now().UTC())
 		s.info.ExitCode = &exitCode
 		info := s.info
@@ -2392,20 +2687,31 @@ func (s *session) appendReplayOutputLocked(chunk []byte) {
 }
 
 func (s *session) updateTerminalSequenceTailLocked(chunk []byte) {
-	scan := append(slices.Clone(s.terminalSequenceTail), chunk...)
-	tailLen := trailingIncompleteTerminalDataLen(scan)
+	hadTail := len(s.terminalSequenceTail) > 0
+	scan := chunk
+	if hadTail {
+		scan = s.terminalSequenceTail
+		scan = append(scan, chunk...)
+	}
+	tailLen := s.terminalSequenceScan.scan(scan)
 	if tailLen == 0 || tailLen > maxSessionOutputReplay {
 		s.terminalSequenceTail = nil
+		s.terminalSequenceScan = terminalSequenceScanner{}
 		return
 	}
-	s.terminalSequenceTail = slices.Clone(scan[len(scan)-tailLen:])
+	s.terminalSequenceTail = scan[len(scan)-tailLen:]
+	if !hadTail {
+		s.terminalSequenceTail = slices.Clone(s.terminalSequenceTail)
+	}
+	s.terminalSequenceScan.rebase(len(scan) - tailLen)
 }
 
 func (s *session) appendOutputBufferLocked(chunk []byte) {
 	s.outputBuffer = append(s.outputBuffer, chunk...)
-	if extra := len(s.outputBuffer) - maxSessionOutputReplay; extra > 0 {
-		start := replaySuffixStart(s.outputBuffer, extra)
-		s.outputBuffer = slices.Clone(s.outputBuffer[start:])
+	if len(s.outputBuffer) > 2*maxSessionOutputReplay {
+		start := replaySuffixStart(s.outputBuffer, len(s.outputBuffer)-maxSessionOutputReplay)
+		n := copy(s.outputBuffer, s.outputBuffer[start:])
+		s.outputBuffer = s.outputBuffer[:n]
 	}
 }
 
@@ -2431,7 +2737,16 @@ func replaySuffixStart(data []byte, start int) int {
 
 func alternateScreenEvents(data []byte) []alternateScreenEvent {
 	events := make([]alternateScreenEvent, 0, 2)
-	for i := range data {
+	for next := 0; next < len(data); {
+		offset := bytes.IndexByte(data[next:], 0x1b)
+		if offset < 0 {
+			break
+		}
+		i := next + offset
+		next = i + 1
+		if !bytes.HasPrefix(data[next:], []byte("[?")) {
+			continue
+		}
 		if seq, ok := matchingSequence(data[i:], alternateScreenEnterSequences); ok {
 			events = append(events, alternateScreenEvent{
 				start:  i,
@@ -2489,7 +2804,8 @@ func (s *session) subscribeInternal(
 	if includeReplay {
 		replay := make([]byte, 0)
 		if !s.alternateScreenActive {
-			replay = append(replay, s.outputBuffer...)
+			start := replaySuffixStart(s.outputBuffer, max(0, len(s.outputBuffer)-maxSessionOutputReplay))
+			replay = append(replay, s.outputBuffer[start:]...)
 		}
 		var replayModes terminalInputModeState
 		replayModes.observe(replay)
@@ -2920,6 +3236,7 @@ func resolveTmuxCommand(command []string) ([]string, error) {
 // or API keys that an agent process running inside an untrusted
 // workspace must not be able to read.
 var sessionVarPrefixes = []string{
+	"KENN_FORGE_ROBOREV_AUTH_KEY",
 	"KENN_FORGE_GITHUB_TOKEN",
 	"KENN_FORGE_GITLAB_TOKEN",
 	"KENN_FORGE_FORGEJO_TOKEN",
@@ -3036,6 +3353,7 @@ func attachToSession(
 	workspaceID string,
 	key string,
 	refresh func(context.Context, *session) error,
+	typed func(),
 	options AttachSessionOptions,
 ) (*Attachment, error) {
 	if s == nil {
@@ -3070,9 +3388,17 @@ func attachToSession(
 		write: func(data []byte) error {
 			s.inputMu.Lock()
 			defer s.inputMu.Unlock()
-			return s.writeInput(data)
+			if err := s.writeInput(data); err != nil {
+				return err
+			}
+			if !TerminalRepliesOnly(data) {
+				typed()
+			}
+			return nil
 		},
-		submitInitialMessage: s.submitInitialMessage,
+		submitInitialMessage: func(ctx context.Context, message string) error {
+			return s.submitInitialMessage(ctx, message, typed)
+		},
 		resize: func(geometry ptysize.Geometry) error {
 			_, err := s.resizeAttachment(resizeAttachmentID, geometry, false)
 			return err
@@ -3119,7 +3445,9 @@ func attachToSession(
 	}, nil
 }
 
-func (s *session) submitInitialMessage(ctx context.Context, message string) error {
+// submitInitialMessage reports the paste through typed once it is written,
+// even after the caller stopped waiting.
+func (s *session) submitInitialMessage(ctx context.Context, message string, typed func()) error {
 	s.mu.Lock()
 	if !s.inputModes.observed[2004] {
 		s.mu.Unlock()
@@ -3156,6 +3484,7 @@ func (s *session) submitInitialMessage(ctx context.Context, message string) erro
 			result <- err
 			return
 		}
+		typed()
 		time.Sleep(initialMessageEnterDelay)
 		result <- s.writeInput([]byte("\r"))
 	}()

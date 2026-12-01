@@ -2,10 +2,15 @@ package pullapi
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
+	"slices"
+	"strings"
+	"sync"
 
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/providerplane"
+	"go.kenn.io/forge/internal/semantic"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/platform"
@@ -16,29 +21,36 @@ import (
 type ProviderSource interface {
 	ListPulls(context.Context, ListQuery) ([]MergeRequestResponse, error)
 	GetPull(context.Context, ItemIdentity) (MergeRequestDetailResponse, error)
+	GetPulls(context.Context, []ItemIdentity) ([]MergeRequestDetailResponse, error)
 	GetDiffDescriptor(context.Context, ItemIdentity) (providerplane.DiffDescriptor, error)
 }
 
 type ListQuery struct {
-	Attributes string
-	Label      string
-	Repo       string
-	State      string
-	Kanban     string
-	Starred    bool
-	InvolvesMe bool
-	Unassigned bool
-	Text       string
-	Limit      int
-	Offset     int
+	Numbers       []int64
+	Attributes    string
+	Label         string
+	Labels        []string
+	ExcludeLabels []string
+	Repo          string
+	State         string
+	Starred       bool
+	InvolvesMe    bool
+	Unassigned    bool
+	Text          string
+	Semantic      bool
+	Limit         int
+	Offset        int
+	// NotInvolvesMe and Assigned are the opposites of InvolvesMe and Unassigned.
+	NotInvolvesMe bool
+	Assigned      bool
 }
 
 type ItemIdentity struct {
-	Provider     string
-	PlatformHost string
-	Owner        string
-	Name         string
-	Number       int
+	Provider     string `json:"provider"`
+	PlatformHost string `json:"platform_host"`
+	Owner        string `json:"owner"`
+	Name         string `json:"name"`
+	Number       int    `json:"number" minimum:"1"`
 }
 
 type StackContext struct {
@@ -47,7 +59,11 @@ type StackContext struct {
 	Position int
 	Size     int
 	Health   string
-	Members  []StackMember
+	Native   bool
+	// MidStackBlocker is the member a merge would leave behind; see
+	// stackContextResponse.MidStackBlocker.
+	MidStackBlocker int
+	Members         []StackMember
 }
 
 type StackMember struct {
@@ -61,6 +77,8 @@ type StackMember struct {
 	IsDraft        bool
 	BaseBranch     string
 	BlockedBy      *int
+	// ReviewedHeadSHA is the head a merge of this member pins.
+	ReviewedHeadSHA string
 }
 
 type DiffQuery struct {
@@ -71,17 +89,53 @@ type DiffQuery struct {
 }
 
 func (s *Handler) ListService(ctx context.Context, req ListQuery) ([]MergeRequestResponse, error) {
+	subjects, discardSubjects := s.startWorkspaceSubjects(ctx)
+	defer discardSubjects()
 	var rows []MergeRequestResponse
 	var err error
 	if s.providerSource != nil {
+		// The hub cannot see this server's workspaces, so has_workspace and no_workspace
+		// apply to its rows here, after its limit.
+		var workspaceAttributes []string
+		req.Attributes, workspaceAttributes = SplitWorkspaceAttributes(req.Attributes)
 		rows, err = s.providerSource.ListPulls(ctx, req)
-	} else {
-		rows, err = s.ListProviderService(ctx, req)
+		if err != nil {
+			return nil, err
+		}
+		rows, err = s.overlayLocalWorkspaces(rows, subjects)
+		if err != nil || len(workspaceAttributes) == 0 {
+			return rows, err
+		}
+		return slices.DeleteFunc(rows, func(row MergeRequestResponse) bool {
+			matches := "no_workspace"
+			if row.Workspace != nil {
+				matches = "has_workspace"
+			}
+			return !slices.Contains(workspaceAttributes, matches)
+		}), nil
 	}
+	rows, err = s.ListProviderService(ctx, req)
 	if err != nil {
 		return nil, err
 	}
-	return s.overlayLocalPullWorkspaces(ctx, rows)
+	return s.overlayLocalWorkspaces(rows, subjects)
+}
+
+// SplitWorkspaceAttributes removes has_workspace and no_workspace from comma-separated
+// attributes and returns them separately.
+func SplitWorkspaceAttributes(attributes string) (string, []string) {
+	if attributes == "" {
+		return "", nil
+	}
+	var forwarded, workspace []string
+	for attribute := range strings.SplitSeq(attributes, ",") {
+		if attribute == "has_workspace" || attribute == "no_workspace" {
+			workspace = append(workspace, attribute)
+		} else {
+			forwarded = append(forwarded, attribute)
+		}
+	}
+	return strings.Join(forwarded, ","), workspace
 }
 
 // ListProviderService returns provider-owned rows in hub order. It
@@ -90,10 +144,33 @@ func (s *Handler) ListProviderService(
 	ctx context.Context, req ListQuery,
 ) ([]MergeRequestResponse, error) {
 	output, err := s.listPullsRouteCore(ctx, &listPullsInput{
-		Repo: req.Repo, State: req.State, Kanban: req.Kanban,
+		Repo: req.Repo, State: req.State,
 		Starred: req.Starred, InvolvesMe: req.InvolvesMe, Unassigned: req.Unassigned,
-		Q: req.Text, Label: req.Label, Attributes: req.Attributes, Limit: req.Limit, Offset: req.Offset,
-	})
+		NotInvolvesMe: req.NotInvolvesMe, Assigned: req.Assigned,
+		Numbers: req.Numbers, Q: req.Text, Semantic: req.Semantic, Label: req.Label, Labels: req.Labels, ExcludeLabels: req.ExcludeLabels,
+		Attributes: req.Attributes, Limit: req.Limit, Offset: req.Offset,
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	rows := output.Body
+	for i := range rows {
+		rows[i].Workspace = nil
+		rows[i].LastWorkspaceActivityAt = ""
+	}
+	return rows, nil
+}
+
+// RowsForItems returns list-pulls rows for the named visible pull requests in
+// any state, without workspace references. Rows for repositories the list
+// hides are omitted.
+func (s *Handler) RowsForItems(
+	ctx context.Context, items []db.RepoItemNumber,
+) ([]MergeRequestResponse, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	output, err := s.listPullsRouteCore(ctx, &listPullsInput{State: "all"}, items)
 	if err != nil {
 		return nil, err
 	}
@@ -108,6 +185,8 @@ func (s *Handler) ListProviderService(
 func (s *Handler) GetService(
 	ctx context.Context, item ItemIdentity,
 ) (MergeRequestDetailResponse, error) {
+	subjects, discardSubjects := s.startWorkspaceSubjects(ctx)
+	defer discardSubjects()
 	var detail MergeRequestDetailResponse
 	var err error
 	if s.providerSource != nil {
@@ -119,7 +198,43 @@ func (s *Handler) GetService(
 		return MergeRequestDetailResponse{}, err
 	}
 	detail.Workspace = nil
-	return s.overlayLocalPullDetail(ctx, detail), nil
+	return s.overlayLocalPullDetail(detail, subjects), nil
+}
+
+// GetServices reads an ordered batch and applies this node's workspace snapshot once.
+func (s *Handler) GetServices(ctx context.Context, items []ItemIdentity) ([]MergeRequestDetailResponse, error) {
+	if len(items) == 0 {
+		return []MergeRequestDetailResponse{}, nil
+	}
+	subjects, discardSubjects := s.startWorkspaceSubjects(ctx)
+	defer discardSubjects()
+	var details []MergeRequestDetailResponse
+	var err error
+	if s.providerSource != nil {
+		details, err = s.providerSource.GetPulls(ctx, items)
+	} else {
+		details, err = s.getProviderPulls(ctx, items)
+	}
+	if err != nil {
+		return nil, err
+	}
+	for i := range details {
+		details[i].Workspace = nil
+		details[i] = s.overlayLocalPullDetail(details[i], subjects)
+	}
+	return details, nil
+}
+
+func (s *Handler) getProviderPulls(ctx context.Context, items []ItemIdentity) ([]MergeRequestDetailResponse, error) {
+	details := make([]MergeRequestDetailResponse, 0, len(items))
+	for _, item := range items {
+		detail, err := s.GetProviderService(ctx, item)
+		if err != nil {
+			return nil, fmt.Errorf("PR %d context: %w", item.Number, err)
+		}
+		details = append(details, detail)
+	}
+	return details, nil
 }
 
 // GetProviderService returns hub-owned pull detail without a
@@ -136,18 +251,55 @@ func (s *Handler) GetProviderService(
 	return detail, nil
 }
 
-func (s *Handler) overlayLocalPullWorkspaces(
+// OverlayLocalWorkspaces replaces workspace references on provider rows
+// with this machine's own, since a reference from another node names a
+// workspace this machine cannot open. It returns a copy.
+func (s *Handler) OverlayLocalWorkspaces(
 	ctx context.Context, rows []MergeRequestResponse,
+) ([]MergeRequestResponse, error) {
+	subjects, discardSubjects := s.startWorkspaceSubjects(ctx)
+	defer discardSubjects()
+	return s.overlayLocalWorkspaces(rows, subjects)
+}
+
+// startWorkspaceSubjects starts reading this machine's workspace snapshot,
+// which needs nothing from the provider read it overlays. It returns wait,
+// which blocks for the result, and discard, which cancels a read that is no
+// longer needed and waits for it to exit. Callers must defer discard.
+func (s *Handler) startWorkspaceSubjects(
+	ctx context.Context,
+) (wait func() (workspaceapi.WorkspaceSubjectSnapshot, error), discard func()) {
+	if s.workspaceSubjects == nil {
+		return func() (workspaceapi.WorkspaceSubjectSnapshot, error) {
+			return workspaceapi.WorkspaceSubjectSnapshot{}, nil
+		}, func() {}
+	}
+	readCtx, cancel := context.WithCancel(ctx)
+	var read sync.WaitGroup
+	var snapshot workspaceapi.WorkspaceSubjectSnapshot
+	var err error
+	read.Go(func() { snapshot, err = s.workspaceSubjects(readCtx) })
+	return func() (workspaceapi.WorkspaceSubjectSnapshot, error) {
+			read.Wait()
+			return snapshot, err
+		}, func() {
+			cancel()
+			read.Wait()
+		}
+}
+
+func (s *Handler) overlayLocalWorkspaces(
+	rows []MergeRequestResponse, subjects func() (workspaceapi.WorkspaceSubjectSnapshot, error),
 ) ([]MergeRequestResponse, error) {
 	rows = append(make([]MergeRequestResponse, 0, len(rows)), rows...)
 	for i := range rows {
 		rows[i].Workspace = nil
 		rows[i].LastWorkspaceActivityAt = ""
 	}
+	snapshot, err := subjects()
 	if s.workspaceSubjects == nil {
 		return rows, nil
 	}
-	snapshot, err := s.workspaceSubjects(ctx)
 	if err != nil {
 		return nil, httpapi.Internal("load workspace activity failed")
 	}
@@ -168,12 +320,12 @@ func (s *Handler) overlayLocalPullWorkspaces(
 }
 
 func (s *Handler) overlayLocalPullDetail(
-	ctx context.Context, detail MergeRequestDetailResponse,
+	detail MergeRequestDetailResponse, subjects func() (workspaceapi.WorkspaceSubjectSnapshot, error),
 ) MergeRequestDetailResponse {
+	snapshot, err := subjects()
 	if s.workspaceSubjects == nil || detail.MergeRequest == nil {
 		return detail
 	}
-	snapshot, err := s.workspaceSubjects(ctx)
 	if err != nil {
 		slog.Warn("load workspace activity for pull detail failed", "err", err)
 		return detail
@@ -262,6 +414,7 @@ func (s *Handler) GetStackService(
 	stack := StackContext{
 		ID: output.Body.StackID, Name: output.Body.StackName,
 		Position: output.Body.Position, Size: output.Body.Size, Health: output.Body.Health,
+		Native: output.Body.Native, MidStackBlocker: output.Body.MidStackBlocker,
 		Members: make([]StackMember, 0, len(output.Body.Members)),
 	}
 	for _, member := range output.Body.Members {
@@ -273,8 +426,9 @@ func (s *Handler) GetStackService(
 func (stack StackContext) routeResponse() stackContextResponse {
 	response := stackContextResponse{
 		StackID: stack.ID, StackName: stack.Name, Position: stack.Position,
-		Size: stack.Size, Health: stack.Health,
-		Members: make([]stackMemberResponse, 0, len(stack.Members)),
+		Size: stack.Size, Health: stack.Health, Native: stack.Native,
+		MidStackBlocker: stack.MidStackBlocker,
+		Members:         make([]stackMemberResponse, 0, len(stack.Members)),
 	}
 	for _, member := range stack.Members {
 		response.Members = append(response.Members, stackMemberResponse(member))
@@ -287,4 +441,33 @@ func (item ItemIdentity) routeInput() *repoNumberInput {
 		Provider: item.Provider, PlatformHost: item.PlatformHost,
 		Owner: item.Owner, Name: item.Name, Number: item.Number,
 	}
+}
+
+// listPullsByMeaning applies every list filter except q, then orders the
+// matching pull requests by how closely their prose matches q before paging.
+func (s *Handler) listPullsByMeaning(
+	ctx context.Context, input *listPullsInput, items []db.RepoItemNumber,
+) (*listPullsOutput, error) {
+	if err := httpapi.SemanticSearchAvailable(input.Q, s.semantic != nil); err != nil {
+		return nil, err
+	}
+	filtered := *input
+	filtered.Q, filtered.Semantic, filtered.Limit, filtered.Offset = "", false, 0, 0
+	output, err := s.listPullsRouteCore(ctx, &filtered, items)
+	if err != nil {
+		return nil, err
+	}
+	ranked, err := semantic.Rank(ctx, s.semantic, input.Q, "pr", output.Body,
+		func(row MergeRequestResponse) db.RepoItemNumber {
+			return db.RepoItemNumber{RepoID: row.RepoID, Number: row.Number}
+		}, input.Offset, input.Limit)
+	if err != nil {
+		return nil, httpapi.SemanticSearchFailed(err)
+	}
+	rows := make([]MergeRequestResponse, 0, len(ranked))
+	for _, match := range ranked {
+		match.Row.SearchScore = &match.Score
+		rows = append(rows, match.Row)
+	}
+	return &listPullsOutput{Body: rows}, nil
 }

@@ -16,6 +16,9 @@ import { nodeUnitTestFiles } from "./vitest.node-files.ts";
 
 const require = createRequire(import.meta.url);
 const testingLibrarySvelteEntry = require.resolve("@testing-library/svelte");
+// kata-ui imports kit-ui too, but Bun links kata from its global cache with no
+// node_modules beside it. Point every kit-ui import at this app's copy.
+const kitUiEntry = require.resolve("@kenn-io/kit-ui");
 const kitUiMarkdownEntry = require.resolve("@kenn-io/kit-ui/utils/markdown");
 const kitUiTimeEntry = require.resolve("@kenn-io/kit-ui/utils/time");
 // kit-ui is consumed as source and Bun links it from its global cache, which
@@ -31,6 +34,22 @@ const devServerPort = resolveViteServerPort();
 const devServerAllowedHosts = resolveViteAllowedHosts();
 const devServerHmr = resolveViteHmr();
 const workspaceRoot = searchForWorkspaceRoot(process.cwd());
+
+const INDEX_CHARSET = '<meta charset="UTF-8" />';
+
+function holdFirstPaint(): Plugin {
+  const script = readFileSync(new URL("../website/hold-first-paint.js", import.meta.url), "utf8");
+  return {
+    name: "kenn-forge-hold-first-paint",
+    apply: "build",
+    transformIndexHtml(html) {
+      if (!html.includes(INDEX_CHARSET)) {
+        throw new Error(`index.html has no ${INDEX_CHARSET} to place the first-paint hold script after`);
+      }
+      return html.replace(INDEX_CHARSET, `${INDEX_CHARSET}\n    <script>\n${script}    </script>`);
+    },
+  };
+}
 
 function precompressAssets(): Plugin {
   return {
@@ -236,6 +255,21 @@ const browserTestProject = defineProject(async () => {
     resolve: {
       conditions: [...defaultClientConditions],
     },
+    // Vitest builds its browser server from the root `server` block, so the
+    // dev server's strictPort would pin every run to Vitest's default port and
+    // fail whenever another run holds it. Let Vite take the next free port;
+    // Vitest points the browser at the port it actually bound.
+    server: { strictPort: false },
+    plugins: [
+      {
+        // A request that stays open until the page drops it, for specs that
+        // need a load to hold (markdown-video-preview.browser.svelte.ts).
+        name: "browser-test-never-responds",
+        configureServer(server) {
+          server.middlewares.use("/__browser-test/never-responds", () => {});
+        },
+      },
+    ],
     test: {
       name: "browser",
       setupFiles: ["./src/test/browserSetup.ts"],
@@ -253,6 +287,11 @@ const browserTestProject = defineProject(async () => {
 
 const config = {
   base: "/",
+  define: {
+    __FORGE_APP_ICON__: JSON.stringify(
+      `data:image/svg+xml,${encodeURIComponent(readFileSync(new URL("./public/favicon.svg", import.meta.url), "utf8"))}`,
+    ),
+  },
   // The Go server serves this build under a configurable base_path (default
   // "/", e.g. "/kenn-forge/" behind a reverse proxy) by rewriting index.html's
   // <script src>/<link href> at request time. That rewrite only reaches HTML,
@@ -263,13 +302,16 @@ const config = {
   // relative makes them resolve against the entry chunk's own already-prefixed
   // location instead. HTML keeps default absolute URLs so the server-side
   // index.html rewrite still applies. Guarded by scripts/check-asset-base-paths.mjs.
+  // CSS-referenced assets (the terminal's extended MesloLGS NF faces) are
+  // relative to their stylesheet for the same reason.
   experimental: {
     renderBuiltUrl(_filename, { hostType }) {
-      return hostType === "js" ? { relative: true } : undefined;
+      return hostType === "js" || hostType === "css" ? { relative: true } : undefined;
     },
   },
   plugins: [
     frontendApiClient(),
+    holdFirstPaint(),
     precompressAssets(),
     healthcheckPlugin(),
     devApiUrlPlugin(apiUrl),
@@ -281,6 +323,10 @@ const config = {
       {
         find: /^@testing-library\/svelte$/,
         replacement: testingLibrarySvelteEntry,
+      },
+      {
+        find: /^@kenn-io\/kit-ui$/,
+        replacement: kitUiEntry,
       },
       {
         find: /^@kenn-io\/kit-ui\/utils\/markdown$/,
@@ -324,7 +370,31 @@ const config = {
       "@kenn-io/kit-ui > marked",
       "@kenn-io/kit-ui > shiki",
       "@kenn-io/kit-ui > dompurify",
+      "@kenn-io/kit-ui > @videojs/html/video/player",
+      "@kenn-io/kit-ui > @videojs/html/ui/container",
+      "@kenn-io/kit-ui > @videojs/html/ui/controls",
+      "@kenn-io/kit-ui > @videojs/html/ui/controls-backdrop",
+      "@kenn-io/kit-ui > @videojs/html/ui/controls-content",
+      "@kenn-io/kit-ui > @videojs/html/ui/controls-group",
+      "@kenn-io/kit-ui > @videojs/html/ui/play-button",
+      "@kenn-io/kit-ui > @videojs/html/ui/mute-button",
+      "@kenn-io/kit-ui > @videojs/html/ui/volume-slider",
+      "@kenn-io/kit-ui > @videojs/html/ui/time-slider",
+      "@kenn-io/kit-ui > @videojs/html/ui/slider-track",
+      "@kenn-io/kit-ui > @videojs/html/ui/slider-fill",
+      "@kenn-io/kit-ui > @videojs/html/ui/slider-buffer",
+      "@kenn-io/kit-ui > @videojs/html/ui/slider-thumb",
+      "@kenn-io/kit-ui > @videojs/html/ui/time",
+      "@kenn-io/kit-ui > @videojs/html/ui/time-group",
+      "@kenn-io/kit-ui > @videojs/html/ui/time-separator",
+      "@kenn-io/kit-ui > @videojs/html/ui/fullscreen-button",
+      "@kenn-io/kit-ui > @videojs/html/ui/playback-rate-button",
+      "@kenn-io/kit-ui > @videojs/html/ui/hotkey",
+      "@kenn-io/kit-ui > @videojs/html/ui/gesture",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/arrow-big-up",
       "@kenn-io/kit-ui > @lucide/svelte/icons/arrow-down",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/arrow-left",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/arrow-right",
       "@kenn-io/kit-ui > @lucide/svelte/icons/arrow-up",
       "@kenn-io/kit-ui > @lucide/svelte/icons/arrow-up-down",
       "@kenn-io/kit-ui > @lucide/svelte/icons/calendar",
@@ -332,20 +402,32 @@ const config = {
       "@kenn-io/kit-ui > @lucide/svelte/icons/chevron-down",
       "@kenn-io/kit-ui > @lucide/svelte/icons/chevron-left",
       "@kenn-io/kit-ui > @lucide/svelte/icons/chevron-right",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/chevrons-down-up",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/chevrons-up-down",
       "@kenn-io/kit-ui > @lucide/svelte/icons/chevron-up",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/command",
       "@kenn-io/kit-ui > @lucide/svelte/icons/copy",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/corner-down-left",
       "@kenn-io/kit-ui > @lucide/svelte/icons/ellipsis",
       "@kenn-io/kit-ui > @lucide/svelte/icons/funnel",
       "@kenn-io/kit-ui > @lucide/svelte/icons/key-round",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/maximize",
       "@kenn-io/kit-ui > @lucide/svelte/icons/maximize-2",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/menu",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/minimize",
       "@kenn-io/kit-ui > @lucide/svelte/icons/monitor",
       "@kenn-io/kit-ui > @lucide/svelte/icons/moon",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/option",
       "@kenn-io/kit-ui > @lucide/svelte/icons/panel-left-close",
       "@kenn-io/kit-ui > @lucide/svelte/icons/panel-left-open",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/pause",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/play",
       "@kenn-io/kit-ui > @lucide/svelte/icons/refresh-cw",
       "@kenn-io/kit-ui > @lucide/svelte/icons/rotate-ccw",
       "@kenn-io/kit-ui > @lucide/svelte/icons/search",
       "@kenn-io/kit-ui > @lucide/svelte/icons/sun",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/volume-2",
+      "@kenn-io/kit-ui > @lucide/svelte/icons/volume-x",
       "@kenn-io/kit-ui > @lucide/svelte/icons/wrap-text",
       "@kenn-io/kit-ui > @lucide/svelte/icons/x",
       // Frontend-resolvable deps the barrel also pulls in.
@@ -395,6 +477,7 @@ const config = {
       "@lucide/svelte/icons/circle-dashed",
       "@lucide/svelte/icons/circle-dot",
       "@lucide/svelte/icons/circle-help",
+      "@lucide/svelte/icons/circle-x",
       "@lucide/svelte/icons/clock",
       "@lucide/svelte/icons/clock-3",
       "@lucide/svelte/icons/command",
@@ -407,6 +490,7 @@ const config = {
       "@lucide/svelte/icons/eraser",
       "@lucide/svelte/icons/eye-off",
       "@lucide/svelte/icons/external-link",
+      "@lucide/svelte/icons/file-pen",
       "@lucide/svelte/icons/file-search",
       "@lucide/svelte/icons/file-text",
       "@lucide/svelte/icons/flag",
@@ -420,6 +504,7 @@ const config = {
       "@lucide/svelte/icons/git-commit-horizontal",
       "@lucide/svelte/icons/git-merge",
       "@lucide/svelte/icons/git-pull-request",
+      "@lucide/svelte/icons/git-pull-request-closed",
       "@lucide/svelte/icons/globe",
       "@lucide/svelte/icons/history",
       "@lucide/svelte/icons/house",
@@ -435,11 +520,14 @@ const config = {
       "@lucide/svelte/icons/list-checks",
       "@lucide/svelte/icons/list-chevrons-down-up",
       "@lucide/svelte/icons/list-chevrons-up-down",
+      "@lucide/svelte/icons/list-ordered",
       "@lucide/svelte/icons/list-plus",
       "@lucide/svelte/icons/list-todo",
       "@lucide/svelte/icons/loader-circle",
+      "@lucide/svelte/icons/lock",
       "@lucide/svelte/icons/menu",
       "@lucide/svelte/icons/message-square",
+      "@lucide/svelte/icons/message-square-plus",
       "@lucide/svelte/icons/message-square-reply",
       "@lucide/svelte/icons/messages-square",
       "@lucide/svelte/icons/minus",
@@ -450,6 +538,7 @@ const config = {
       "@lucide/svelte/icons/move",
       "@lucide/svelte/icons/music",
       "@lucide/svelte/icons/network",
+      "@lucide/svelte/icons/octagon-alert",
       "@lucide/svelte/icons/octagon-x",
       "@lucide/svelte/icons/package-plus",
       "@lucide/svelte/icons/panel-bottom",
@@ -462,6 +551,7 @@ const config = {
       "@lucide/svelte/icons/paperclip",
       "@lucide/svelte/icons/pencil",
       "@lucide/svelte/icons/pin",
+      "@lucide/svelte/icons/pin-off",
       "@lucide/svelte/icons/play",
       "@lucide/svelte/icons/plus",
       "@lucide/svelte/icons/refresh-ccw",
@@ -476,6 +566,7 @@ const config = {
       "@lucide/svelte/icons/space",
       "@lucide/svelte/icons/settings",
       "@lucide/svelte/icons/shield-alert",
+      "@lucide/svelte/icons/shield-check",
       "@lucide/svelte/icons/sparkles",
       "@lucide/svelte/icons/square",
       "@lucide/svelte/icons/star",
@@ -490,6 +581,7 @@ const config = {
       "@lucide/svelte/icons/user-check",
       "@lucide/svelte/icons/user-round",
       "@lucide/svelte/icons/users",
+      "@lucide/svelte/icons/video",
       "@lucide/svelte/icons/workflow",
       "@lucide/svelte/icons/wrench",
       "@lucide/svelte/icons/x",
@@ -545,6 +637,11 @@ const config = {
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    // Inline bundled woff2 fonts into the stylesheet so they work under any
+    // base_path and decode before first paint with holdFirstPaint(). The
+    // terminal's extended MesloLGS NF faces (about 1 MB each) stay separate
+    // files so the browser fetches only the faces a terminal draws.
+    assetsInlineLimit: (file) => (file.endsWith(".woff2") ? !file.endsWith("-Extended.woff2") : undefined),
     chunkSizeWarningLimit: 1500,
   },
 } satisfies UserConfig & { test: InlineConfig };

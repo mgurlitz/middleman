@@ -14,6 +14,21 @@ import type { SettingsResponse as GeneratedSettingsResponse } from "../lib/api/g
 
 type SettingsResponse = GeneratedSettingsResponse;
 
+export function mockLaunchTargets(claudeAvailable: boolean) {
+  return [
+    {
+      key: "claude",
+      label: "Claude",
+      kind: "agent",
+      source: "builtin",
+      command: ["claude"],
+      available: claudeAvailable,
+      ...(claudeAvailable ? {} : { disabled_reason: "claude not found on PATH" }),
+    },
+    { key: "plain_shell", label: "Shell", kind: "plain_shell", source: "system", available: true },
+  ];
+}
+
 const defaultProviderCapabilities = {
   read_repositories: true,
   read_merge_requests: true,
@@ -27,6 +42,7 @@ const defaultProviderCapabilities = {
   workflow_dispatch: true,
   read_labels: true,
   read_markdown_images: true,
+  read_markdown_media: true,
   read_authenticated_user: true,
   comment_mutation: true,
   state_mutation: true,
@@ -103,7 +119,6 @@ const pulls = [
     LastActivityAt: "2026-03-30T14:00:00Z",
     MergedAt: null,
     ClosedAt: null,
-    KanbanStatus: "reviewing",
     Starred: false,
     repo_owner: "acme",
     repo_name: "widgets",
@@ -136,7 +151,6 @@ const pulls = [
     LastActivityAt: "2026-03-30T14:00:00Z",
     MergedAt: null,
     ClosedAt: null,
-    KanbanStatus: "new",
     Starred: false,
     repo_owner: "acme",
     repo_name: "widgets",
@@ -169,7 +183,6 @@ const pulls = [
     LastActivityAt: "2026-03-30T14:00:00Z",
     MergedAt: null,
     ClosedAt: null,
-    KanbanStatus: "new",
     Starred: false,
     repo_owner: "acme",
     repo_name: "widgets",
@@ -209,6 +222,18 @@ const issues = [
     repo: repoRef("acme", "widgets", "github.com"),
   },
 ];
+
+export function mockPullFixture(number: number): (typeof pulls)[number] {
+  const pull = pulls.find((candidate) => candidate.Number === number);
+  if (!pull) throw new Error(`no mock pull #${number}`);
+  return JSON.parse(JSON.stringify(pull));
+}
+
+export function mockIssueFixture(number: number): (typeof issues)[number] {
+  const issue = issues.find((candidate) => candidate.Number === number);
+  if (!issue) throw new Error(`no mock issue #${number}`);
+  return JSON.parse(JSON.stringify(issue));
+}
 
 const repos = [
   {
@@ -297,6 +322,8 @@ export const mockSettings = {
     time_range: "7d",
     hide_closed: false,
     hide_bots: false,
+    hide_drafts: false,
+    hide_merge_queued: false,
   },
   detail: {
     initial_timeline_entry_limit: 50,
@@ -314,6 +341,7 @@ export const mockSettings = {
   workspaces: {
     auto_assign_on_create: false,
     default_sidebar_view: "diff",
+    detail_session_placement: "bottom",
     show_agent_status_in_lists: false,
   },
   modes: {
@@ -752,8 +780,12 @@ export function createMockApiHandler(overrides: MockRouteOverride[] = []): MockA
       return jsonResponse(syncStatus);
     }
 
-    if (method === "GET" && pathname === "/api/v1/settings") {
+    if (method === "GET" && (pathname === "/api/v1/settings" || pathname === "/api/v1/settings/local")) {
       return jsonResponse(mockSettings);
+    }
+
+    if (method === "GET" && pathname === "/api/v1/worklists") {
+      return jsonResponse({ worklists: [] });
     }
 
     if (method === "GET" && pathname === "/api/v1/rate-limits") {

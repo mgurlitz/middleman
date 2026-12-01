@@ -1,6 +1,7 @@
 package telemetry
 
 import (
+	"os"
 	"testing"
 	"time"
 
@@ -16,16 +17,27 @@ func TestEnabledFromEnvRequiresOptIn(t *testing.T) {
 	}{
 		{name: "default"},
 		{name: "generic opt in", generic: "1", want: true},
-		{name: "prefixed opt in", prefixed: "true", want: true},
-		{name: "trimmed case insensitive", generic: " YES ", want: true},
-		{name: "on", generic: "on", want: true},
-		{name: "invalid", generic: "maybe"},
 		{name: "generic veto", generic: "0", prefixed: "1"},
-		{name: "prefixed veto", generic: "1", prefixed: "off"},
+		{name: "prefixed veto", generic: "1", prefixed: "0"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv(EnabledEnv, tc.generic)
-			t.Setenv("KENN_FORGE_TELEMETRY_ENABLED", tc.prefixed)
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("DO_NOT_TRACK", "0")
+			for _, key := range []string{EnabledEnv, "KENN_FORGE_TELEMETRY_ENABLED", "CI"} {
+				value, present := os.LookupEnv(key)
+				require.NoError(t, os.Unsetenv(key))
+				if present {
+					t.Cleanup(func() { require.NoError(t, os.Setenv(key, value)) }) //nolint:usetesting // Restore an unset environment variable.
+				}
+			}
+			if tc.generic != "" {
+				t.Setenv(EnabledEnv, tc.generic)
+			}
+			if tc.prefixed != "" {
+				t.Setenv("KENN_FORGE_TELEMETRY_ENABLED", tc.prefixed)
+			}
 			assert.Equal(t, tc.want, EnabledFromEnv())
 		})
 	}

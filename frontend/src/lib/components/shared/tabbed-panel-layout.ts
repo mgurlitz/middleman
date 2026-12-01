@@ -97,6 +97,60 @@ export function firstTabbedPanelLeaf(node: TabbedPanelNode | null): TabbedPanelL
   return firstTabbedPanelLeaf(node.first) ?? firstTabbedPanelLeaf(node.second);
 }
 
+/**
+ * The leaf that shares the given edge of a leaf, or null when that edge is the
+ * tree's own border. Where several leaves line that edge, the first (top or
+ * left) one that overlaps the leaf's own stretch of it wins.
+ */
+export function adjacentTabbedPanelLeaf(
+  node: TabbedPanelNode | null,
+  leafID: string,
+  edge: TabbedPanelSplitEdge,
+): TabbedPanelLeaf | null {
+  const { direction, placement } = tabbedPanelSplitPlacementForEdge(edge);
+  const path = pathToTabbedPanelLeaf(node, leafID);
+  if (path === null) return null;
+  // Walk up from the leaf: the closest split along the edge's axis with the leaf
+  // on the near side is the one whose other half borders it.
+  for (let index = path.length - 1; index >= 0; index--) {
+    const { split, inFirst } = path[index]!;
+    if (split.direction !== direction || inFirst !== (placement === "after")) continue;
+    // The stretch of the shared edge the leaf covers, as fractions of the split:
+    // only a leaf overlapping it actually borders the leaf.
+    let [low, high] = [0, 1];
+    for (const step of path.slice(index + 1)) {
+      if (step.split.direction === direction) continue;
+      const cut = low + step.split.ratio * (high - low);
+      [low, high] = step.inFirst ? [low, cut] : [cut, high];
+    }
+    let current: TabbedPanelNode = inFirst ? split.second : split.first;
+    let [start, end] = [0, 1];
+    while (current.type === "split") {
+      if (current.direction === direction) {
+        current = placement === "before" ? current.second : current.first;
+        continue;
+      }
+      const cut = start + current.ratio * (end - start);
+      if (low < cut) [current, end] = [current.first, cut];
+      else [current, start] = [current.second, cut];
+    }
+    return current;
+  }
+  return null;
+}
+
+function pathToTabbedPanelLeaf(
+  node: TabbedPanelNode | null,
+  leafID: string,
+): { split: TabbedPanelSplit; inFirst: boolean }[] | null {
+  if (!node) return null;
+  if (node.type === "leaf") return node.id === leafID ? [] : null;
+  const first = pathToTabbedPanelLeaf(node.first, leafID);
+  if (first !== null) return [{ split: node, inFirst: true }, ...first];
+  const second = pathToTabbedPanelLeaf(node.second, leafID);
+  return second === null ? null : [{ split: node, inFirst: false }, ...second];
+}
+
 export function findTabbedPanelLeafByTab(node: TabbedPanelNode | null, tabKey: string): TabbedPanelLeaf | null {
   if (!node) return null;
   if (node.type === "leaf") {
@@ -364,6 +418,46 @@ export function pruneTabbedPanelTreeToAvailable(
   availableTabs: readonly string[],
 ): TabbedPanelNode | null {
   return pruneTabbedPanelNode(node, new Set(availableTabs));
+}
+
+/**
+ * The tree a renderer draws for a set of available tabs, in the stored shape.
+ *
+ * Pruning collapses a split whose side emptied into its surviving child, which
+ * moves that child to another place in the rendered tree and remounts every pane
+ * in it. Here a leaf with no available tab keeps its place with no tabs, and the
+ * renderer hides it. Null when no tab is available at all.
+ */
+export function maskTabbedPanelTreeToAvailable(
+  node: TabbedPanelNode,
+  availableTabs: readonly string[],
+): TabbedPanelNode | null {
+  const masked = maskTabbedPanelNode(node, new Set(availableTabs));
+  return tabbedPanelNodeHasTabs(masked) ? masked : null;
+}
+
+/** Whether any leaf under this node still holds a tab. */
+export function tabbedPanelNodeHasTabs(node: TabbedPanelNode): boolean {
+  return node.type === "leaf"
+    ? node.tabs.length > 0
+    : tabbedPanelNodeHasTabs(node.first) || tabbedPanelNodeHasTabs(node.second);
+}
+
+function maskTabbedPanelNode(node: TabbedPanelNode, validTabs: ReadonlySet<string>): TabbedPanelNode {
+  if (node.type === "leaf") {
+    const tabs = uniqueTabbedPanelTabs(node.tabs.filter((tab) => validTabs.has(tab)));
+    return {
+      ...node,
+      tabs,
+      activeTabKey: tabs.includes(node.activeTabKey) ? node.activeTabKey : (tabs[0] ?? node.activeTabKey),
+    };
+  }
+  return {
+    ...node,
+    ratio: clampTabbedPanelRatio(node.ratio),
+    first: maskTabbedPanelNode(node.first, validTabs),
+    second: maskTabbedPanelNode(node.second, validTabs),
+  };
 }
 
 export function parseTabbedPanelLayout(

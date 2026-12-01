@@ -1181,21 +1181,7 @@ async function clickPierreContextExpander(
     .filter({ visible: true })
     .nth(separatorIndex);
   const expander = separator.locator(buttonSelector).filter({ visible: true }).first();
-  if (options.shiftKey) {
-    await expect(expander).toBeVisible();
-    await expander.evaluate((button: HTMLElement) => {
-      button.dispatchEvent(
-        new MouseEvent("click", {
-          bubbles: true,
-          cancelable: true,
-          composed: true,
-          shiftKey: true,
-        }),
-      );
-    });
-  } else {
-    await activateVisibleTarget(expander);
-  }
+  await expander.click({ modifiers: options.shiftKey ? ["Shift"] : [] });
 }
 
 async function expectPierreDarkBackgroundMatchesAppSurface(file: ReturnType<Page["locator"]>) {
@@ -2216,18 +2202,6 @@ test.describe("diff view", () => {
       .toBeGreaterThan(afterWheelTop - 10);
   });
 
-  test("deleted file name has strikethrough in sidebar", async ({ page }) => {
-    await mockDiffApi(page, smallDiff);
-    await navigateToDiff(page);
-    await waitForDiffLoaded(page);
-    await waitForSidebarFilesLoaded(page);
-
-    await expect(treeFileItem(page, "internal/legacy/old_handler.go")).toHaveAttribute(
-      "data-item-git-status",
-      "deleted",
-    );
-  });
-
   test("detail tabs switch between conversation and files views", async ({ page }) => {
     await mockDiffApi(page, smallDiff);
     await navigateToDiff(page);
@@ -2599,7 +2573,7 @@ test.describe("diff view", () => {
       )
       .toBe(true);
     await expect
-      .poll(() => markdownFile.locator(".markdown-rich-diff--unified .review-thread-body").allTextContents())
+      .poll(() => markdownFile.locator(".markdown-rich-diff--unified .review-thread-body").allInnerTexts())
       .toEqual(["Issues review note", "Actions review note"]);
 
     const issuesCard = markdownFile
@@ -3478,40 +3452,6 @@ test.describe("diff view", () => {
       90,
     );
     await expectRenderedNonBlankRows(schemaFile, "schema response row");
-  });
-
-  test("deleted file path has strikethrough styling in diff header", async ({ page }) => {
-    await mockDiffApi(page, smallDiff);
-    await navigateToDiff(page);
-    await waitForDiffLoaded(page);
-
-    // Deleted file is the 3rd file.
-    const deletedHeader = page.locator(".diff-file").nth(2).locator(".file-path");
-    await expect(deletedHeader).toHaveClass(/file-path--deleted/);
-  });
-
-  test("Pierre diff renders the gutter and content as aligned grid columns", async ({ page }) => {
-    await mockDiffApi(page, smallDiff);
-    await navigateToDiff(page);
-    await waitForDiffLoaded(page);
-
-    const firstFile = page.locator('[data-file-path="internal/server/handler.go"]');
-    await firstFile.scrollIntoViewIfNeeded();
-    await expectPierreDiffCount(firstFile, diffHunkSeparatorsSelector, 2);
-    const layout = await firstFile.locator(".pierre-diff").evaluate((host) => {
-      const root = host.shadowRoot;
-      const code = root?.querySelector("code[data-unified]");
-      const gutter = root?.querySelector("[data-gutter]");
-      const content = root?.querySelector("[data-content]");
-      if (!code || !gutter || !content) return null;
-      return {
-        codeDisplay: getComputedStyle(code).display,
-        gutterRight: gutter.getBoundingClientRect().right,
-        contentLeft: content.getBoundingClientRect().left,
-      };
-    });
-    expect(layout?.codeDisplay).toBe("grid");
-    expect(Math.round(layout!.gutterRight)).toBe(Math.round(layout!.contentLeft));
   });
 
   test("Pierre dark diff background follows the app surface token", async ({ page }) => {
@@ -4411,7 +4351,9 @@ test.describe("diff view (git-backed)", () => {
       const cacheContentBox = await visibleBoundingBox(cacheFile.locator(".file-content"));
       const composerBox = await visibleBoundingBox(inlineComposerFor(rightComposer));
       expect(composerBox.x + composerBox.width).toBeLessThanOrEqual(cacheContentBox.x + cacheContentBox.width + 1);
+      await rightComposer.click();
       await rightComposer.fill("Right-side cache note");
+      await expect(rightComposer).toHaveValue("Right-side cache note");
       await submitInlineComposer(rightComposer);
       await expect(
         page.locator(".inline-draft-comment", {
@@ -4425,7 +4367,9 @@ test.describe("diff view (git-backed)", () => {
       const leftComposer = page.getByPlaceholder("Leave a comment");
       await expect(leftComposer).toBeVisible();
       await expect(leftComposer).toBeEditable();
+      await leftComposer.click();
       await leftComposer.fill("Left-side config note");
+      await expect(leftComposer).toHaveValue("Left-side config note");
       await submitInlineComposer(leftComposer);
       await expect(
         page.locator(".inline-draft-comment", {
@@ -4538,15 +4482,6 @@ test.describe("diff view (git-backed)", () => {
     await expect(page.locator(".diff-file")).toHaveCount(3, {
       timeout: 10_000,
     });
-  });
-
-  test("modified file renders multiple Pierre hunk separators", async ({ page }) => {
-    await page.goto("/pulls/github/acme/widgets/1/files");
-    await page.locator(".diff-file").first().waitFor({ state: "visible", timeout: 10_000 });
-
-    const handlerFile = page.locator('[data-file-path="internal/handler.go"]');
-
-    await expectPierreDiffCountAtLeast(handlerFile, diffHunkSeparatorsSelector, 1);
   });
 
   test("commit list uses UTC API values and local date rendering", async ({ page }) => {

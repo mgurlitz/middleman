@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,7 +20,8 @@ import (
 	"testing/synctest"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	"github.com/cenkalti/backoff/v7"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -28,30 +30,49 @@ import (
 	"go.kenn.io/forge/internal/db"
 	"go.kenn.io/forge/internal/gitclone"
 	ghclient "go.kenn.io/forge/internal/github"
+	"go.kenn.io/forge/internal/ptyowner"
 	"go.kenn.io/forge/internal/server"
 	"go.kenn.io/forge/internal/server/hostapi"
 	"go.kenn.io/forge/internal/testutil"
 	"go.kenn.io/forge/internal/testutil/dbtest"
+	"go.kenn.io/forge/internal/testutil/gitsafe"
 	"go.kenn.io/forge/internal/testutil/reposeed"
+	"go.kenn.io/forge/internal/testutil/testtmux"
 	"go.kenn.io/forge/internal/tokenauth"
 	"go.kenn.io/forge/platform"
 )
 
 func TestMain(m *testing.M) {
-	if os.Getenv("TELEMETRY_ENABLED") == "" {
-		if err := os.Setenv("TELEMETRY_ENABLED", "0"); err != nil {
-			panic(err)
-		}
+	if code, ok := testtmux.CommandWrapperExitCode(); ok {
+		os.Exit(code)
+	}
+	if err := gitsafe.PinGoDirectories(); err != nil {
+		panic(err)
 	}
 	runtimeDir, err := os.MkdirTemp("", "kenn-forge-test-home-")
 	if err != nil {
 		panic(err)
 	}
-	if err := os.Setenv("KENN_FORGE_HOME", runtimeDir); err != nil {
+	for _, name := range []string{"HOME", "USERPROFILE", "KENN_FORGE_HOME"} {
+		if err := os.Setenv(name, runtimeDir); err != nil {
+			panic(err)
+		}
+	}
+	forgeBuildDir = filepath.Join(runtimeDir, "binaries")
+	if err := os.Mkdir(forgeBuildDir, 0o700); err != nil {
 		panic(err)
 	}
-	code := m.Run()
-	if err := os.RemoveAll(runtimeDir); err != nil {
+	code := gitsafe.RunIsolatedMain(m)
+	// Windows can briefly keep daemon executables locked after process exit,
+	// failing with either an access denied or a sharing violation.
+	_, err = backoff.Retry(context.Background(), func() (struct{}, error) {
+		err := os.RemoveAll(runtimeDir)
+		if err != nil && runtime.GOOS != "windows" {
+			return struct{}{}, backoff.Permanent(err)
+		}
+		return struct{}{}, err
+	}, backoff.WithBackOff(backoff.NewConstantBackOff(10*time.Millisecond)), backoff.WithMaxElapsedTime(2*time.Second))
+	if err != nil {
 		panic(err)
 	}
 	os.Exit(code)
@@ -278,9 +299,9 @@ func TestMCPStartupHandlerStaysUnavailableUntilFullServerSwap(t *testing.T) {
 }
 
 func TestBindDaemonListenersOwnsOptionalMCPPortAndClosesPrimaryOnFailure(t *testing.T) {
-	primaryPort, defaultMCPPort := reserveAdjacentPorts(t)
+	primaryPort := reserveFreePort(t)
 	explicitMCPPort := reserveFreePort(t)
-	for explicitMCPPort == primaryPort || explicitMCPPort == defaultMCPPort {
+	for explicitMCPPort == primaryPort {
 		explicitMCPPort = reserveFreePort(t)
 	}
 
@@ -291,21 +312,19 @@ func TestBindDaemonListenersOwnsOptionalMCPPortAndClosesPrimaryOnFailure(t *test
 		wantMCPPort int
 		wantErr     string
 	}{
-		{name: "disabled"},
+		{name: "disabled", mcp: config.MCP{Enabled: new(false)}},
+		// A blank port shares the main listener rather than binding another.
+		{name: "default port", mcp: config.MCP{Enabled: new(true)}},
 		{
-			name: "default next port", mcp: config.MCP{Enabled: true},
-			wantMCPPort: defaultMCPPort,
-		},
-		{
-			name: "explicit port", mcp: config.MCP{Enabled: true, Port: explicitMCPPort},
+			name: "explicit port", mcp: config.MCP{Enabled: new(true), Port: explicitMCPPort},
 			wantMCPPort: explicitMCPPort,
 		},
 		{
-			name: "occupied port", mcp: config.MCP{Enabled: true, Port: explicitMCPPort},
+			name: "occupied port", mcp: config.MCP{Enabled: new(true), Port: explicitMCPPort},
 			occupiedMCP: true, wantErr: "MCP",
 		},
 		// The main listener serves /mcp itself instead of a colliding bind.
-		{name: "backend port", mcp: config.MCP{Enabled: true, Port: primaryPort}},
+		{name: "backend port", mcp: config.MCP{Enabled: new(true), Port: primaryPort}},
 	}
 
 	for _, tt := range tests {
@@ -739,14 +758,6 @@ func TestResolveProviderReposUsesProviderRegistryForGitLab(t *testing.T) {
 	}}, repos)
 }
 
-func TestDefaultProviderFactoriesRegisterForgejoAndGitea(t *testing.T) {
-	factories := defaultProviderFactories()
-
-	assert := assert.New(t)
-	assert.Contains(factories, string(platform.KindForgejo))
-	assert.Contains(factories, string(platform.KindGitea))
-}
-
 func TestConfigureCloneTransportPolicyUsesExactProviderIdentity(t *testing.T) {
 	clones := gitclone.New(t.TempDir(), nil)
 	configureCloneTransportPolicy(clones, &config.Config{
@@ -883,7 +894,7 @@ func TestBuildProviderControlPlaneOrDegradedKeepsHealthyProviderWhenFactoryFails
 	require := require.New(t)
 
 	set := tokenauth.NewSourceSet(tokenauth.Options{})
-	startup, err := buildProviderControlPlaneOrDegraded(
+	startup, _, err := buildProviderControlPlaneOrDegraded(
 		t.Context(), dbtest.Open(t), &config.Config{}, set,
 		map[string]tokenauth.Source{
 			providerHostKey(string(platform.KindForgejo), "forge.example.com"): mainTestTokenSource(
@@ -915,7 +926,7 @@ func TestBuildProviderControlPlaneForServeReturnsFactoryErrorWhenSyncDisabled(t 
 	require := require.New(t)
 
 	set := tokenauth.NewSourceSet(tokenauth.Options{})
-	_, err := buildProviderControlPlaneForServe(
+	_, _, err := buildProviderControlPlaneForServe(
 		t.Context(), dbtest.Open(t), &config.Config{}, set,
 		map[string]tokenauth.Source{
 			providerHostKey(string(platform.KindForgejo), "forge.example.com"): mainTestTokenSource(
@@ -1222,12 +1233,13 @@ func TestRootHelpListsEveryPublicCommandWithoutStartingServer(t *testing.T) {
 
 	for _, name := range []string{
 		"activity", "agent-hook", "api", "archive", "config", "docs",
-		"daemon", "issues", "mcp", "pulls", "quickstart", "rate-limits", "repo-summaries",
+		"daemon", "github-app", "issues", "mcp", "pulls", "quickstart", "rate-limits",
 		"repos", "serve", "stacks", "sync", "version", "workspaces",
 	} {
 		assert.Contains(stdout.String(), name)
 	}
 	assert.NotContains(stdout.String(), "pty-owner")
+	assert.NotContains(stdout.String(), "repo-summaries")
 	assert.NotContains(stdout.String(), "completion")
 	assert.False(started)
 }
@@ -1252,6 +1264,20 @@ func TestRootUnknownCommandDoesNotStartServer(t *testing.T) {
 	require.False(started)
 }
 
+func TestRootGitHubAppRejectsUnknownSubcommand(t *testing.T) {
+	cmd := newRootCommand(cliOptions{
+		Stdin:     strings.NewReader(""),
+		Stdout:    io.Discard,
+		Stderr:    io.Discard,
+		RunServer: func(serve.Options) error { return errors.New("serve should not start") },
+	})
+	cmd.SetArgs([]string{"github-app", "creat"})
+
+	err := cmd.Execute()
+
+	require.ErrorContains(t, err, `unknown command "creat"`)
+}
+
 func TestRootNestedHelpExposesCommandFlags(t *testing.T) {
 	tests := []struct {
 		name string
@@ -1263,12 +1289,14 @@ func TestRootNestedHelpExposesCommandFlags(t *testing.T) {
 		{name: "docs add", args: []string{"docs", "add-folder", "--help"}, want: []string{"--config", "--id", "--name", "--daemon"}},
 		{name: "archive report", args: []string{"archive", "report", "--help"}, want: []string{"--days", "--start", "--end", "--format", "--repo"}},
 		{name: "agent hook run", args: []string{"agent-hook", "run", "--help"}, want: []string{"--agent", "--config", "--source"}},
-		{name: "daemon start", args: []string{"daemon", "start", "--help"}, want: []string{"--config"}},
+		{name: "daemon start", args: []string{"daemon", "start", "--help"}, want: []string{"--config", "background", "kenn-forge serve"}},
 		{name: "daemon status", args: []string{"daemon", "status", "--help"}, want: []string{"--config", "--json"}},
 		{name: "daemon stop", args: []string{"daemon", "stop", "--help"}, want: []string{"--config"}},
 		{name: "daemon restart", args: []string{"daemon", "restart", "--help"}, want: []string{"--config"}},
-		{name: "mcp quickstart", args: []string{"mcp", "quickstart", "--help"}, want: []string{"--config", "--json", "--timeout"}},
-		{name: "serve", args: []string{"serve", "--help"}, want: []string{"--config", "--pprof-addr"}},
+		{name: "quickstart", args: []string{"quickstart", "--help"}, want: []string{"API request examples", "kenn-forge mcp quickstart"}},
+		{name: "mcp quickstart", args: []string{"mcp", "quickstart", "--help"}, want: []string{"--config", "--json", "--timeout", "MCP connectivity", "kenn-forge quickstart"}},
+		{name: "serve", args: []string{"serve", "--help"}, want: []string{"--config", "--pprof-addr", "foreground", "kenn-forge daemon start"}},
+		{name: "repos", args: []string{"repos", "--help"}, want: []string{"summaries"}},
 		{name: "api", args: []string{"api", "--help"}, want: []string{"list", "--config", "-d", "-i", "--timeout"}},
 	}
 	for _, tt := range tests {
@@ -1396,6 +1424,7 @@ func TestRootRejectsControlFlagsForNonControlCommands(t *testing.T) {
 		{name: "bare server", args: []string{"--server", "http://forge.test"}, wantFlag: "--server"},
 		{name: "version output", args: []string{"--output", "yaml", "version"}, wantFlag: "--output"},
 		{name: "version timeout", args: []string{"--timeout", "1s", "version"}, wantFlag: "--timeout"},
+		{name: "github-app output", args: []string{"github-app", "list", "--output", "yaml"}, wantFlag: "--output"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -1585,6 +1614,31 @@ func TestRunCLIPtyOwnerRejectsMissingRequiredFlags(t *testing.T) {
 	require.Contains(t, err.Error(), "session")
 }
 
+// A configured credential reaches a detached owner's command: the owner keeps
+// the names it is given after it strips credentials.
+func TestRunCLIPtyOwnerKeepsConfiguredVariables(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "configured")
+	root := t.TempDir()
+	out := filepath.Join(t.TempDir(), "token")
+	command, err := json.Marshal([]string{"sh", "-c", `printf %s "$GITHUB_TOKEN" > "$0"`, out})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = (&ptyowner.Client{Root: root}).Stop(context.WithoutCancel(t.Context()), "keep-env") })
+	go func() {
+		_ = runCLI([]string{
+			"pty-owner",
+			"-root", root,
+			"-session", "keep-env",
+			"-cwd", t.TempDir(),
+			"-command-json", string(command),
+			"-keep-env", "GITHUB_TOKEN",
+		}, &bytes.Buffer{})
+	}()
+	require.Eventually(t, func() bool {
+		data, err := os.ReadFile(out)
+		return err == nil && string(data) == "configured"
+	}, 10*time.Second, 20*time.Millisecond)
+}
+
 func TestRunCLIPtyOwnerParsesBeforeServerStartup(t *testing.T) {
 	t.Setenv("KENN_FORGE_GITHUB_TOKEN", "")
 	var stdout bytes.Buffer
@@ -1635,3 +1689,8 @@ func TestResolveStartupReposPreservesProviderIdentities(t *testing.T) {
 		})
 	}
 }
+
+var (
+	_ platform.RepositoryReader = (*archiveContextRepositoryReader)(nil)
+	_ platform.RepositoryReader = (*mainTestRepositoryReader)(nil)
+)

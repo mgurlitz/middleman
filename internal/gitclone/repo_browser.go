@@ -25,6 +25,7 @@ import (
 	providerplatform "go.kenn.io/forge/platform"
 
 	"go.kenn.io/forge/internal/procutil"
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -537,20 +538,41 @@ func (m *Manager) RepoBrowserLastChanged(
 	if err != nil {
 		return nil, err
 	}
+	// Paths the bounded log did not reach each need their own history walk.
+	// The walks are independent reads of the pinned commit, so run a few at
+	// once instead of one after another.
+	// Collect the misses before starting workers, which write to changed.
+	var missing []string
 	for _, cleanPath := range cleanPaths {
-		if _, ok := changed[cleanPath]; ok {
-			continue
+		if _, ok := changed[cleanPath]; !ok {
+			missing = append(missing, cleanPath)
 		}
-		commit, ok, err := m.repoBrowserLastChangedForPath(ctx, dir, sha, cleanPath)
-		if err != nil {
-			return nil, err
-		}
-		if ok {
+	}
+	var mu sync.Mutex
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(repoBrowserLastChangedFallbackConcurrency)
+	for _, cleanPath := range missing {
+		group.Go(func() error {
+			commit, ok, err := m.repoBrowserLastChangedForPath(groupCtx, dir, sha, cleanPath)
+			if err != nil || !ok {
+				return err
+			}
+			mu.Lock()
 			changed[cleanPath] = commit
-		}
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 	return changed, nil
 }
+
+// repoBrowserLastChangedFallbackConcurrency bounds the per-path history walks
+// one last-changed request runs at once, leaving most of the shared
+// subprocess limiter to other work.
+const repoBrowserLastChangedFallbackConcurrency = 8
 
 func parseRepoBrowserLastChanged(out []byte, wanted map[string]bool) (map[string]RepoBrowserCommit, error) {
 	changed := make(map[string]RepoBrowserCommit, len(wanted))
@@ -670,7 +692,7 @@ func (m *Manager) RepoBrowserCommitDetail(
 	if err != nil {
 		return RepoBrowserCommit{}, err
 	}
-	if !isFullHexSHA(sha) {
+	if !IsFullHexSHA(sha) {
 		return RepoBrowserCommit{}, fmt.Errorf("%w: %s", ErrNotFound, sha)
 	}
 	dir, rootSHA, _, err := m.resolveRepoBrowserRef(ctx, repo, root)
@@ -849,7 +871,7 @@ func (m *Manager) resolveRepoBrowserRef(
 		}
 		sha, err = m.resolveExactRefInDir(ctx, dir, "refs/tags/"+ref.Name)
 	case RepoBrowserRefCommit:
-		if !isFullHexSHA(ref.SHA) {
+		if !IsFullHexSHA(ref.SHA) {
 			return "", "", false, fmt.Errorf("%w: %s", ErrNotFound, ref.SHA)
 		}
 		sha, err = m.resolveRefInDir(ctx, dir, ref.SHA)
@@ -958,7 +980,7 @@ func (m *Manager) refreshRepoBrowserClone(
 		if !seeded {
 			err = m.cloneBare(
 				opCtx, repo.Provider, repo.Host, repo.Owner, repo.Name,
-				staging, repo.RemoteURL,
+				staging, repo.RemoteURL, nil,
 			)
 		} else {
 			err = m.fetch(
@@ -1223,10 +1245,12 @@ func (m *Manager) fetchRepoBrowserTags(
 	// deliberately fetch with --no-tags so sync/diff hot paths are not coupled
 	// to tag namespace size or moved-tag failures.
 	_, err := retryTransient(ctx, "git fetch repo browser tags", func() ([]byte, error) {
-		return m.gitNetworked(
-			ctx, m.readSourceForRepo(platform, host, owner, name), platform, host, clonePath, nil,
-			"fetch", "origin", "+refs/tags/*:refs/tags/*",
-		)
+		return withCloneWorktreeLock(ctx, clonePath, func() ([]byte, error) {
+			return m.gitNetworked(
+				ctx, m.readSourceForRepo(platform, host, owner, name), platform, host, clonePath, nil,
+				"fetch", "origin", "+refs/tags/*:refs/tags/*",
+			)
+		})
 	})
 	if err != nil {
 		return fmt.Errorf("git fetch repo browser tags: %w", err)
@@ -1375,8 +1399,10 @@ func repoBrowserAssetMediaTypeAllowed(mediaType string) bool {
 	}
 }
 
-func isFullHexSHA(sha string) bool {
-	if len(sha) != 40 {
+// IsFullHexSHA reports whether sha is a full object ID: 40 hex characters
+// for SHA-1 repositories or 64 for SHA-256 repositories.
+func IsFullHexSHA(sha string) bool {
+	if len(sha) != 40 && len(sha) != 64 {
 		return false
 	}
 	for _, r := range sha {

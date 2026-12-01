@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"uuid"
 
@@ -68,6 +69,7 @@ type createAdHocWorkspaceInput struct {
 		PlatformRepoID          int64     `json:"platform_repo_id,omitempty" doc:"Expected stable repository ID from the catalog"`
 		BitbucketRepositoryUUID uuid.UUID `json:"bitbucket_repository_uuid,omitzero" doc:"Bitbucket Cloud repository UUID; set instead of platform_repo_id for Bitbucket Cloud"`
 		Branch                  *string   `json:"branch,omitempty" doc:"Branch for the new worktree; generated when empty"`
+		SourceRevision          string    `json:"source_revision,omitempty" pattern:"^([0-9a-f]{40})?$" doc:"Full commit ID for a reproducible new workspace"`
 		ReuseExistingBranch     bool      `json:"reuse_existing_branch,omitempty"`
 	}
 }
@@ -134,6 +136,9 @@ type refreshWorkspaceInput struct {
 
 type getWorkspaceRuntimeInput struct {
 	ID string `path:"id"`
+	// Viewing marks a read from the workspace view while it shows; only such
+	// reads count as a viewer for idle stop and resume idle-stopped agents.
+	Viewing bool `query:"viewing" doc:"Set to true when the workspace view is showing."`
 }
 
 type launchWorkspaceRuntimeSessionInput struct {
@@ -141,6 +146,7 @@ type launchWorkspaceRuntimeSessionInput struct {
 	Body struct {
 		TargetKey     string `json:"target_key"`
 		DisplayRegion string `json:"display_region,omitempty"`
+		ACPSessionID  string `json:"acp_session_id,omitempty" doc:"An ACP agent session to resume in the new chat, from list-workspace-acp-sessions. Only ACP targets accept it."`
 	}
 }
 
@@ -855,6 +861,7 @@ func (s *Handler) createAdHocWorkspace(
 	result, err := s.CreateAdHocWorkspaceService(ctx, CreateAdHocWorkspaceRequest{
 		Provider: input.Provider, PlatformHost: input.PlatformHost,
 		Owner: input.Owner, Name: input.Name, Branch: input.Body.Branch,
+		SourceRevision:      input.Body.SourceRevision,
 		RepoKey:             repoKey,
 		ReuseExistingBranch: input.Body.ReuseExistingBranch,
 	})
@@ -878,6 +885,7 @@ func (s *Handler) CreateAdHocWorkspaceService(
 		Owner: req.Owner, Name: req.Name,
 	}
 	input.Body.Branch = req.Branch
+	input.Body.SourceRevision = req.SourceRevision
 	input.Body.PlatformRepoID, input.Body.BitbucketRepositoryUUID = req.RepoKey.Wire()
 	input.Body.ReuseExistingBranch = req.ReuseExistingBranch
 	output, err := s.createAdHocWorkspaceRouteCore(ctx, input)
@@ -892,6 +900,9 @@ func (s *Handler) createAdHocWorkspaceRouteCore(
 ) (*createWorkspaceOutput, error) {
 	if s.workspaces == nil {
 		return nil, httpapi.ServiceUnavailable("workspace manager not configured")
+	}
+	if input.Body.SourceRevision != "" && input.Body.ReuseExistingBranch {
+		return nil, httpapi.Validation("body.source_revision", "source_revision requires a new branch")
 	}
 	repoKey, err := httpapi.RequestRepositoryKey(
 		"body.platform_repo_id", input.Body.PlatformRepoID, input.Body.BitbucketRepositoryUUID,
@@ -929,7 +940,7 @@ func (s *Handler) createAdHocWorkspaceRouteCore(
 	branch := strings.TrimSpace(derefString(input.Body.Branch))
 	itemKey := db.AdHocWorkspaceItemKey(branch)
 	if itemKey != "" {
-		existing, err := s.adHocWorkspaceForBranch(ctx, repo, itemKey)
+		existing, err := s.adHocWorkspaceForBranch(ctx, repo, itemKey, input.Body.SourceRevision)
 		if err != nil {
 			return nil, err
 		}
@@ -945,13 +956,14 @@ func (s *Handler) createAdHocWorkspaceRouteCore(
 		repo.Owner,
 		repo.Name,
 		workspace.CreateAdHocOptions{
+			SourceRevision:      input.Body.SourceRevision,
 			RepoKey:             repo.Key,
 			BranchName:          branch,
 			ReuseExistingBranch: input.Body.ReuseExistingBranch,
 		},
 	)
 	if err != nil {
-		return s.adHocWorkspaceCreateError(ctx, repo, itemKey, err)
+		return s.adHocWorkspaceCreateError(ctx, repo, itemKey, input.Body.SourceRevision, err)
 	}
 
 	createdBranch := ws.WorkspaceBranch != ""
@@ -975,7 +987,7 @@ func (s *Handler) createAdHocWorkspaceRouteCore(
 // adHocWorkspaceForBranch returns the accepted response for an ad-hoc
 // workspace that already owns the requested branch, or nil when none exists.
 func (s *Handler) adHocWorkspaceForBranch(
-	ctx context.Context, repo *db.Repo, itemKey string,
+	ctx context.Context, repo *db.Repo, itemKey, sourceRevision string,
 ) (*createWorkspaceOutput, error) {
 	existing, err := s.workspaces.GetByItemKeyForProvider(
 		ctx,
@@ -991,6 +1003,17 @@ func (s *Handler) adHocWorkspaceForBranch(
 	}
 	if existing == nil {
 		return nil, nil
+	}
+	spec, err := s.db.GetWorkspaceLaunchSpec(ctx, existing.ID)
+	if err != nil {
+		return nil, httpapi.Internal("read workspace source revision")
+	}
+	savedRevision := ""
+	if spec != nil {
+		savedRevision = spec.SourceRevision
+	}
+	if savedRevision != sourceRevision {
+		return nil, httpapi.Validation("source_revision", "branch already has a different source revision")
 	}
 	summary, err := s.workspaces.GetSummary(ctx, existing.ID)
 	if err != nil {
@@ -1018,7 +1041,7 @@ func repositoryRouteFenceProblem(err error) error {
 }
 
 func (s *Handler) adHocWorkspaceCreateError(
-	ctx context.Context, repo *db.Repo, itemKey string, err error,
+	ctx context.Context, repo *db.Repo, itemKey, sourceRevision string, err error,
 ) (*createWorkspaceOutput, error) {
 	if problem := repositoryRouteFenceProblem(err); problem != nil {
 		return nil, problem
@@ -1048,7 +1071,7 @@ func (s *Handler) adHocWorkspaceCreateError(
 	// index; hand back the winner instead of a conflict the caller cannot
 	// act on.
 	if itemKey != "" && errors.Is(err, workspace.ErrWorkspaceDuplicate) {
-		existing, existingErr := s.adHocWorkspaceForBranch(ctx, repo, itemKey)
+		existing, existingErr := s.adHocWorkspaceForBranch(ctx, repo, itemKey, sourceRevision)
 		if existingErr == nil && existing != nil {
 			return existing, nil
 		}
@@ -1089,7 +1112,7 @@ func (s *Handler) listWorkspaces(
 
 	list := make([]workspaceResponse, len(summaries))
 	for i := range summaries {
-		list[i] = s.toCachedWorkspaceResponse(&summaries[i])
+		list[i] = s.toCachedWorkspaceResponse(ctx, &summaries[i])
 	}
 
 	out := &listWorkspacesOutput{}
@@ -1131,7 +1154,7 @@ func (s *Handler) GetWorkspaceService(ctx context.Context, id string) (Workspace
 			httpapi.CodeWorkspaceNotFound, "workspace not found", nil,
 		)
 	}
-	response := s.toCachedWorkspaceResponse(summary)
+	response := s.toCachedWorkspaceResponse(ctx, summary)
 	response.PushState = s.workspaces.ExecutionPushState(ctx, summary)
 	return WorkspaceResult{Workspace: response}, nil
 }
@@ -1379,6 +1402,28 @@ func (s *Handler) getWorkspaceCommits(
 		return nil, err
 	}
 
+	// Annotate each commit with whether it has reached the branch's upstream so
+	// the UI can flag local-only commits. The probe reads only the worktree, not
+	// the commit list, so it runs alongside the listing. Push status is an
+	// enhancement over the commit list, so a probe failure degrades to omitting
+	// the flag rather than failing the request. When the branch has no upstream
+	// we cannot tell pushed from unpushed (a fork PR head has no upstream yet
+	// already exists on its remote), so the flag is omitted rather than guessed.
+	var (
+		unpushed    map[string]struct{}
+		hasUpstream bool
+		pushErr     error
+		pushWG      sync.WaitGroup
+	)
+	pushCtx, cancelPush := context.WithCancel(ctx)
+	defer pushWG.Wait()
+	defer cancelPush()
+	pushWG.Go(func() {
+		unpushed, hasUpstream, pushErr = workspace.WorktreeUnpushedSHAs(
+			pushCtx, req.Summary.WorktreePath,
+		)
+	})
+
 	commits, ok, err := s.workspaceCommits(ctx, req)
 	if err != nil {
 		if problem, ok := errors.AsType[*httpapi.ProblemError](err); ok {
@@ -1396,26 +1441,18 @@ func (s *Handler) getWorkspaceCommits(
 			"commits not available for this workspace", nil)
 	}
 
-	// Annotate each commit with whether it has reached the branch's upstream so
-	// the UI can flag local-only commits. Push status is an enhancement over the
-	// commit list, so a probe failure degrades to omitting the flag rather than
-	// failing the request. When the branch has no upstream we cannot tell pushed
-	// from unpushed (a fork PR head has no upstream yet already exists on its
-	// remote), so the flag is omitted rather than guessed.
-	unpushed, hasUpstream, pushErr := workspace.WorktreeUnpushedSHAs(
-		ctx, req.Summary.WorktreePath,
-	)
+	stats, statsErr := gitclone.ReadCommitStats(ctx, req.Summary.WorktreePath, commits)
+	if statsErr != nil {
+		slog.Warn("failed to read workspace commit stats", "workspace_id", input.ID, "err", statsErr)
+	}
+
+	pushWG.Wait()
 	if pushErr != nil {
 		slog.Warn(
 			"failed to determine unpushed workspace commits",
 			"workspace_id", input.ID,
 			"err", pushErr,
 		)
-	}
-
-	stats, statsErr := gitclone.ReadCommitStats(ctx, req.Summary.WorktreePath, commits)
-	if statsErr != nil {
-		slog.Warn("failed to read workspace commit stats", "workspace_id", input.ID, "err", statsErr)
 	}
 
 	resp := commitsResponse{Commits: make([]commitResponse, len(commits))}
@@ -1921,6 +1958,19 @@ func (s *Handler) workspaceMergeTargetBranch(
 		}
 		return "", false, workspace.ErrLaunchSpecRefreshRequired
 	}
+	if s.syncer == nil && s.launchSpecResolver != nil && summary.ItemType == db.WorkspaceItemTypePullRequest {
+		// Spokes keep hub-issued launch facts, not a local provider item cache.
+		ws := summary.Workspace
+		spec, err := s.workspaces.RequireWorkspaceLaunchSpec(ctx, &ws)
+		if err != nil {
+			return "", false, workspaceLaunchSpecProblem(err)
+		}
+		if spec == nil || spec.Pull == nil {
+			return "", false, nil
+		}
+		branch := strings.TrimSpace(spec.Pull.BaseBranch)
+		return branch, branch != "", nil
+	}
 	prNumber := summary.ItemNumber
 	if summary.ItemType != db.WorkspaceItemTypePullRequest {
 		if summary.AssociatedPRNumber == nil {
@@ -1983,9 +2033,6 @@ func (s *Handler) retryWorkspace(
 		if errors.Is(err, workspace.ErrWorkspaceInvalidState) {
 			return nil, httpapi.Conflict(httpapi.CodeConflict, err.Error(), nil)
 		}
-		if errors.Is(err, workspace.ErrWorkspaceOwnershipUnproven) {
-			return nil, httpapi.Conflict(httpapi.CodeConflict, err.Error(), nil)
-		}
 		return nil, httpapi.Internal("retry workspace: " + err.Error())
 	}
 	s.invalidateWorkspaceEnrichment(ws.ID)
@@ -2017,11 +2064,12 @@ func (s *Handler) toWorkspaceResponse(
 	summary *db.WorkspaceSummary,
 ) workspaceResponse {
 	resp := s.workspaceResponseWithEnrichment(ctx, summary).response
-	s.applyAgentActivity(&resp, summary)
+	s.applyAgentActivity(ctx, &resp, summary)
 	return resp
 }
 
 func (s *Handler) applyAgentActivity(
+	ctx context.Context,
 	resp *workspaceResponse,
 	summary *db.WorkspaceSummary,
 ) {
@@ -2029,7 +2077,7 @@ func (s *Handler) applyAgentActivity(
 		return
 	}
 	snapshot, ok := s.agentActivity.SnapshotForWorkspace(
-		summary.WorktreePath, s.liveAgentSessionKeys(summary.ID),
+		summary.WorktreePath, s.liveAgentSessionKeys(ctx, summary.ID),
 	)
 	if !ok {
 		return
@@ -2130,7 +2178,7 @@ func (s *Handler) probeWorkspaceEnrichment(
 	resp := toWorkspaceResponse(summary)
 	resp.Repo = s.repoRefFromParts(
 		summary.Platform, summary.PlatformHost, summary.RepoOwner, summary.RepoName,
-		summary.RepoKey,
+		summary.RepoKey, summary.RepoPrivate,
 	)
 	if s.workspaces == nil ||
 		summary.Status != "ready" {
@@ -2142,18 +2190,30 @@ func (s *Handler) probeWorkspaceEnrichment(
 		divergenceUnchanged: !plan.git,
 		tmuxSkipped:         !plan.tmux,
 	}
+	// The divergence, dirty-state, and tmux probes are independent and write
+	// disjoint response fields, so run them together: the probe then costs
+	// the slowest one instead of their sum.
+	var (
+		divergenceErr, dirtyErr, tmuxErr error
+		wg                               sync.WaitGroup
+	)
+	if plan.git {
+		wg.Go(func() { divergenceErr = applyWorktreeDivergence(ctx, &resp, summary) })
+		wg.Go(func() { dirtyErr = applyWorktreeDirty(ctx, &resp, summary.WorktreePath) })
+	}
+	if plan.tmux {
+		wg.Go(func() {
+			result.tmuxComplete, tmuxErr = s.applyWorkspaceTmuxEnrichment(ctx, summary, &resp)
+		})
+	}
+	wg.Wait()
 	var gitStateErr error
 	if plan.git {
-		divergenceErr := applyWorktreeDivergence(ctx, &resp, summary)
-		dirtyErr := applyWorktreeDirty(ctx, &resp, summary.WorktreePath)
 		gitStateErr = errors.Join(divergenceErr, dirtyErr)
 		result.divergenceComplete = gitStateErr == nil
 		result.divergenceErr = gitStateErr
 	}
-	var tmuxErr error
 	if plan.tmux {
-		tmuxErr = s.applyWorkspaceTmuxEnrichment(ctx, summary, &resp)
-		result.tmuxComplete = tmuxErr == nil
 		result.tmuxErr = tmuxErr
 	}
 	err := errors.Join(gitStateErr, tmuxErr)
@@ -2179,14 +2239,14 @@ func (s *Handler) workspaceResponseWithTmuxEnrichment(
 	resp := toWorkspaceResponse(summary)
 	resp.Repo = s.repoRefFromParts(
 		summary.Platform, summary.PlatformHost, summary.RepoOwner, summary.RepoName,
-		summary.RepoKey,
+		summary.RepoKey, summary.RepoPrivate,
 	)
 	if s.workspaces == nil || summary.Status != "ready" {
 		return workspaceEnrichmentProbeResult{response: resp, kind: workspaceEnrichmentTmux}
 	}
-	err := s.applyWorkspaceTmuxEnrichment(ctx, summary, &resp)
+	complete, err := s.applyWorkspaceTmuxEnrichment(ctx, summary, &resp)
 	return workspaceEnrichmentProbeResult{
-		response: resp, tmuxComplete: err == nil, tmuxErr: err, err: err,
+		response: resp, tmuxComplete: complete, tmuxErr: err, err: err,
 		kind: workspaceEnrichmentTmux,
 	}
 }
@@ -2198,22 +2258,31 @@ func (s *Handler) workspaceResponseWithTmuxEnrichment(
 // tmux spawns to second-guess them. Such a workspace counts as a complete
 // tmux sample whose last-activity time is the hook report's own timestamp, so
 // subject activity feeds still see hook-driven work move.
+//
+// The returned bool reports whether resp is a sample worth caching. A probe
+// that failed for some sessions still counts when a session that answered
+// shows the agent working: a missing session cannot make that signal wrong.
+// A partial idle result does not count, because the failed session may be
+// the one that is working.
 func (s *Handler) applyWorkspaceTmuxEnrichment(
 	ctx context.Context,
 	summary *db.WorkspaceSummary,
 	resp *workspaceResponse,
-) error {
-	if latest, ok := s.latestHookReportForWorkspace(summary); ok {
+) (bool, error) {
+	if latest, ok := s.latestHookReportForWorkspace(ctx, summary); ok {
 		activityAt := latest.UpdatedAt.UTC().Format(time.RFC3339)
 		resp.TmuxLastOutputAt = &activityAt
-		return nil
+		return true, nil
 	}
 	sessions, sessionsErr := s.workspaceTmuxActivitySessions(ctx, summary)
-	activity, hasActivity, activityErr := s.probeWorkspaceTmuxActivity(ctx, summary, sessions)
+	activity, hasActivity, answeredWorking, activityErr := s.probeWorkspaceTmuxActivity(
+		ctx, summary, sessions,
+	)
 	if hasActivity {
 		applyTmuxActivity(resp, activity)
 	}
-	return errors.Join(sessionsErr, activityErr)
+	err := errors.Join(sessionsErr, activityErr)
+	return err == nil || answeredWorking, err
 }
 
 // latestHookReportForWorkspace returns the most recent hook report among the
@@ -2222,13 +2291,14 @@ func (s *Handler) applyWorkspaceTmuxEnrichment(
 // two live agents an older approval must not hide a newer event when the
 // workspace's last activity is derived.
 func (s *Handler) latestHookReportForWorkspace(
+	ctx context.Context,
 	summary *db.WorkspaceSummary,
 ) (agentactivity.Report, bool) {
 	if s.agentActivity == nil || s.runtime == nil || summary == nil {
 		return agentactivity.Report{}, false
 	}
 	reports := s.agentActivity.LiveReportsForWorkspace(
-		summary.WorktreePath, s.liveAgentSessionKeys(summary.ID),
+		summary.WorktreePath, s.liveAgentSessionKeys(ctx, summary.ID),
 	)
 	if len(reports) == 0 {
 		return agentactivity.Report{}, false
@@ -2237,14 +2307,23 @@ func (s *Handler) latestHookReportForWorkspace(
 }
 
 // liveAgentSessionKeys lists the runtime session keys of the workspace's
-// running or starting agent sessions, the only sessions whose hook reports
-// count.
-func (s *Handler) liveAgentSessionKeys(workspaceID string) []string {
+// running, starting, or parked agent sessions, the only sessions whose
+// activity reports count. It reads the same inventory as the runtime read, so
+// a chat parked or left running while no daemon was attached keeps its last
+// report, such as an unread Done, after a daemon restart and before anyone
+// opens its workspace.
+func (s *Handler) liveAgentSessionKeys(ctx context.Context, workspaceID string) []string {
+	sessions, err := s.workspaceRuntimeSessions(ctx, workspaceID)
+	if err != nil {
+		slog.Debug("list runtime sessions for agent activity", "workspace_id", workspaceID, "err", err)
+		sessions = s.runtime.ListSessions(workspaceID)
+	}
 	liveSessionKeys := make([]string, 0)
-	for _, session := range s.runtime.ListSessions(workspaceID) {
+	for _, session := range sessions {
 		if session.Kind.IsAgent() &&
 			(session.Status == localruntime.SessionStatusRunning ||
-				session.Status == localruntime.SessionStatusStarting) {
+				session.Status == localruntime.SessionStatusStarting ||
+				session.Status == localruntime.SessionStatusParked) {
 			liveSessionKeys = append(liveSessionKeys, session.Key)
 		}
 	}
@@ -2296,13 +2375,16 @@ func (s *Handler) workspaceTmuxActivitySessions(
 	return sessions, listErr
 }
 
+// probeWorkspaceTmuxActivity merges the activity of every session. The
+// second bool reports whether a session whose probe succeeded shows the
+// agent working; a failed session's fallback sample never counts.
 func (s *Handler) probeWorkspaceTmuxActivity(
 	ctx context.Context,
 	summary *db.WorkspaceSummary,
 	sessions []string,
-) (tmuxActivityResult, bool, error) {
+) (tmuxActivityResult, bool, bool, error) {
 	if len(sessions) == 0 {
-		return tmuxActivityResult{}, false, nil
+		return tmuxActivityResult{}, false, false, nil
 	}
 	tracker := s.tmuxActivity
 	if tracker == nil {
@@ -2311,27 +2393,41 @@ func (s *Handler) probeWorkspaceTmuxActivity(
 	probeCtx, cancelProbe := context.WithTimeout(ctx, tmuxActivityProbeTimeout)
 	defer cancelProbe()
 
-	results := make([]tmuxActivityResult, 0, len(sessions))
-	var probeErrs []error
-	for _, session := range sessions {
-		if s.tmuxActivity != nil {
-			if result, ok := tracker.Cached(session); ok {
-				results = append(results, result)
-				continue
+	// One slow session must not spend the shared budget before healthy
+	// siblings can start. Every session waits for the tracker's probe slots,
+	// so the next free slot goes to whichever session is still waiting.
+	results := make([]tmuxActivityResult, len(sessions))
+	probeErrs := make([]error, len(sessions))
+	var probes sync.WaitGroup
+	for i, session := range sessions {
+		probes.Go(func() {
+			if s.tmuxActivity != nil {
+				if result, ok := tracker.Cached(session); ok {
+					results[i] = result
+					return
+				}
 			}
-		}
-		result, ok, err := s.probeOneTmuxSession(
-			probeCtx, tracker, summary, session,
-		)
-		if ok {
-			results = append(results, result)
-		}
-		if err != nil {
-			probeErrs = append(probeErrs, err)
+			result, ok, err := s.probeOneTmuxSession(
+				probeCtx, tracker, summary, session,
+			)
+			if ok {
+				results[i] = result
+			}
+			if err != nil {
+				probeErrs[i] = fmt.Errorf("tmux session %q: %w", session, err)
+			}
+		})
+	}
+	probes.Wait()
+	answeredWorking := false
+	for i := range results {
+		if probeErrs[i] == nil && results[i].Working {
+			answeredWorking = true
 		}
 	}
+	// Preserve session order for ties regardless of probe completion order.
 	result, ok := mergeTmuxActivityResults(results)
-	return result, ok, errors.Join(probeErrs...)
+	return result, ok, answeredWorking, errors.Join(probeErrs...)
 }
 
 func (s *Handler) probeOneTmuxSession(
@@ -2562,24 +2658,37 @@ func (s *Handler) getWorkspaceRuntime(
 	ctx context.Context,
 	input *getWorkspaceRuntimeInput,
 ) (*getWorkspaceRuntimeOutput, error) {
-	result, err := s.GetWorkspaceRuntimeService(ctx, input.ID)
+	result, err := s.GetWorkspaceRuntimeService(ctx, input.ID, input.Viewing)
 	if err != nil {
 		return nil, err
 	}
 	return &getWorkspaceRuntimeOutput{Body: workspaceRuntimeResponse(result)}, nil
 }
 
+// GetWorkspaceRuntimeService lists a workspace's runtimes. viewing reports a
+// page view, which starts resuming agents idle stop stopped in the
+// background; only the showing workspace page sets it. Stopped shells wait
+// for a showing pane to open them, and chats with no running agent for a
+// command that needs it.
 func (s *Handler) GetWorkspaceRuntimeService(
-	ctx context.Context, workspaceID string,
+	ctx context.Context, workspaceID string, viewing bool,
 ) (WorkspaceRuntimeResult, error) {
 	summary, err := s.getRuntimeWorkspace(ctx, workspaceID)
 	if err != nil {
 		return WorkspaceRuntimeResult{}, err
 	}
-	s.restoreWorkspaceACP(ctx, summary.ID, summary.WorktreePath)
+	if viewing {
+		s.idle.Load().Viewed(&summary.Workspace)
+	}
+	s.attachWorkspaceACP(ctx, summary.ID, summary.WorktreePath)
 	sessions, err := s.workspaceRuntimeSessions(ctx, summary.ID)
 	if err != nil {
 		return WorkspaceRuntimeResult{}, httpapi.Internal("list runtime sessions: " + err.Error())
+	}
+	if viewing && slices.ContainsFunc(sessions, func(session localruntime.SessionInfo) bool {
+		return session.Status == localruntime.SessionStatusParked && session.Kind == localruntime.LaunchTargetAgent
+	}) {
+		s.idle.Load().ResumeStopped(summary.Workspace)
 	}
 	return WorkspaceRuntimeResult{
 		LaunchTargets: s.runtime.LaunchTargets(), Sessions: sessions,
@@ -2598,11 +2707,31 @@ func (s *Handler) workspaceRuntimeSessions(
 	if err != nil {
 		return nil, err
 	}
-	// A session that exited is gone even before its record is forgotten.
+	// A session that exited is gone even before its record is forgotten,
+	// unless it was kept for recovery: it then shows as unavailable, and Stop
+	// forgets it.
+	s.runtimeRecoveryMu.Lock()
 	stored = slices.DeleteFunc(stored, func(session db.WorkspaceRuntimeSession) bool {
-		return s.runtime.Exited(session.SessionKey)
+		return s.runtime.Exited(session.SessionKey) && !s.runtimeRecoveryPending[session.SessionKey]
 	})
-	return mergeStoredRuntimeSessions(sessions, stored), nil
+	s.runtimeRecoveryMu.Unlock()
+	merged := mergeStoredRuntimeSessions(sessions, stored)
+	idle := s.idle.Load()
+	for i := range merged {
+		if merged[i].Status != localruntime.SessionStatusError {
+			continue
+		}
+		// A chat with no running agent starts on its next command, unless
+		// this daemon saw it exit or its agent refused to reload it.
+		if merged[i].Kind == localruntime.LaunchTargetACP && !s.runtime.Exited(merged[i].Key) && !s.chatCannotReload(merged[i].Key) {
+			merged[i].Status = localruntime.SessionStatusParked
+			continue
+		}
+		if j := slices.IndexFunc(stored, func(session db.WorkspaceRuntimeSession) bool { return session.SessionKey == merged[i].Key }); j >= 0 && idle.Stopped(ctx, stored[j]) {
+			merged[i].Status = localruntime.SessionStatusParked
+		}
+	}
+	return merged, nil
 }
 
 func mergeStoredRuntimeSessions(
@@ -2684,7 +2813,7 @@ func (s *Handler) launchWorkspaceRuntimeSession(
 	input *launchWorkspaceRuntimeSessionInput,
 ) (*workspaceRuntimeSessionOutput, error) {
 	session, err := s.launchWorkspaceRuntimeService(
-		ctx, input.ID, input.Body.TargetKey, input.Body.DisplayRegion, "",
+		ctx, input.ID, input.Body.TargetKey, input.Body.DisplayRegion, "", nil, strings.TrimSpace(input.Body.ACPSessionID),
 	)
 	if err != nil {
 		return nil, err
@@ -2702,7 +2831,7 @@ func (s *Handler) LaunchWorkspaceRuntimeService(
 		}
 		initialMessage = message
 	}
-	return s.launchWorkspaceRuntimeService(ctx, workspaceID, targetKey, "", initialMessage)
+	return s.launchWorkspaceRuntimeService(ctx, workspaceID, targetKey, "", initialMessage, nil, "")
 }
 
 func (s *Handler) PreferredWorkspaceAgentTargetService(
@@ -2711,8 +2840,10 @@ func (s *Handler) PreferredWorkspaceAgentTargetService(
 	return s.workspaces.PreferredWorkspaceAgentTarget(ctx, since, targetKeys)
 }
 
+// launchWorkspaceRuntimeService launches targetKey in the workspace. A
+// non-empty acpSessionID resumes that agent session in the new chat.
 func (s *Handler) launchWorkspaceRuntimeService(
-	ctx context.Context, workspaceID, targetKey, displayRegion, initialMessage string,
+	ctx context.Context, workspaceID, targetKey, displayRegion, initialMessage string, acpOptions map[string]string, acpSessionID string,
 ) (session localruntime.SessionInfo, err error) {
 	started := time.Now()
 	defer func() {
@@ -2728,7 +2859,15 @@ func (s *Handler) launchWorkspaceRuntimeService(
 	if targetKey == "" {
 		return localruntime.SessionInfo{}, httpapi.Validation("body.target_key", "target_key is required")
 	}
-	if workspaceRuntimeTargetIsAgent(s.runtime, targetKey) {
+	target, found := workspaceRuntimeTarget(s.runtime, targetKey)
+	if found && !target.Available {
+		reason := target.DisabledReason
+		if reason == "" {
+			reason = "target not available"
+		}
+		return localruntime.SessionInfo{}, httpapi.BadRequest(httpapi.CodeBadRequest, fmt.Sprintf("target %q not available: %s", targetKey, reason), nil)
+	}
+	if found && target.Kind.IsAgent() {
 		if err := s.workspaces.ValidateExecutionIdentity(ctx, summary.WorktreePath); err != nil {
 			return localruntime.SessionInfo{}, httpapi.Validation("identity", err.Error())
 		}
@@ -2745,7 +2884,21 @@ func (s *Handler) launchWorkspaceRuntimeService(
 			return localruntime.SessionInfo{}, httpapi.Internal("prepare agent context: " + err.Error())
 		}
 	}
-	session, err = s.runtime.LaunchWithInitialMessage(ctx, summary.ID, summary.WorktreePath, targetKey, initialMessage)
+	if acpSessionID != "" {
+		var chats localruntime.ACPWorkspaceChats
+		if chats, err = s.workspaceChats(ctx, summary.ID); err != nil {
+			return localruntime.SessionInfo{}, err
+		}
+		session, err = s.runtime.ResumeACPSession(ctx, summary.ID, summary.WorktreePath, targetKey, acpSessionID, chats, acpOptions)
+	} else {
+		var launchOpts []localruntime.LaunchOption
+		if kind := mrHeadRepoKind(summary.ItemType, summary.MRHeadRepo); kind != mrHeadRepoKindFork && kind != mrHeadRepoKindUnknown {
+			launchOpts = append(launchOpts, localruntime.WithSiblingTrustReuse())
+		}
+		session, err = s.runtime.LaunchWithInitialMessage(
+			ctx, summary.ID, summary.WorktreePath, targetKey, initialMessage, acpOptions, launchOpts...,
+		)
+	}
 	if err != nil {
 		return localruntime.SessionInfo{}, workspaceRuntimeLaunchError(err)
 	}
@@ -2780,30 +2933,25 @@ func (s *Handler) LaunchWorkspaceRuntimeSession(
 	return s.launchWorkspaceRuntimeSession(ctx, input)
 }
 
-// workspaceRuntimeTargetKind is the kind of a configured launch target, or
-// empty when there is none.
-func workspaceRuntimeTargetKind(runtime *localruntime.Manager, targetKey string) localruntime.LaunchTargetKind {
-	if runtime == nil {
-		return ""
-	}
-	for _, target := range runtime.LaunchTargets() {
-		if target.Key == targetKey {
-			return target.Kind
+func workspaceRuntimeTarget(runtime *localruntime.Manager, targetKey string) (localruntime.LaunchTarget, bool) {
+	if runtime != nil {
+		for _, target := range runtime.LaunchTargets() {
+			if target.Key == targetKey {
+				return target, true
+			}
 		}
 	}
-	return ""
+	return localruntime.LaunchTarget{}, false
+}
+
+func workspaceRuntimeTargetKind(runtime *localruntime.Manager, targetKey string) localruntime.LaunchTargetKind {
+	target, _ := workspaceRuntimeTarget(runtime, targetKey)
+	return target.Kind
 }
 
 func workspaceRuntimeTargetIsAgent(runtime *localruntime.Manager, targetKey string) bool {
-	if runtime == nil {
-		return false
-	}
-	for _, target := range runtime.LaunchTargets() {
-		if target.Key == targetKey {
-			return target.Kind.IsAgent() && target.Available
-		}
-	}
-	return false
+	target, found := workspaceRuntimeTarget(runtime, targetKey)
+	return found && target.Kind.IsAgent() && target.Available
 }
 
 func (s *Handler) forgetRecordedRuntimeSessionIfExited(
@@ -2818,17 +2966,26 @@ func (s *Handler) forgetRecordedRuntimeSessionIfExited(
 			return
 		}
 	}
-	cleanupCtx, cancel := context.WithTimeout(
-		context.WithoutCancel(ctx), runtimeSessionCleanupTimeout,
-	)
-	defer cancel()
-	if _, err := s.workspaces.ForgetRuntimeSessionAfterExit(
-		cleanupCtx,
+	// The exit can land before this record does. Keep a lost agent as the exit
+	// handler would, whether or not that handler has run yet.
+	s.runtimeRecoveryMu.Lock()
+	pending := s.runtimeRecoveryPending[session.Key]
+	s.runtimeRecoveryMu.Unlock()
+	if pending {
+		return
+	}
+	if exited, ok := s.runtime.ExitedSession(session.Key); ok && s.keepAgentAfterTmuxServerLoss(exited) {
+		s.invalidateWorkspaceEnrichment(session.WorkspaceID)
+		return
+	}
+	forgotten, err := s.workspaces.ForgetRuntimeSessionAfterExit(
+		context.WithoutCancel(ctx),
 		session.WorkspaceID,
 		session.Key,
 		session.CreatedAt,
 		session.TmuxSession,
-	); err != nil {
+	)
+	if err != nil {
 		slog.Warn(
 			"forget runtime session that exited before record completed",
 			"workspace_id", session.WorkspaceID,
@@ -2836,6 +2993,9 @@ func (s *Handler) forgetRecordedRuntimeSessionIfExited(
 			"err", err,
 		)
 		return
+	}
+	if forgotten {
+		s.runtime.ForgetAgentExit(session.TmuxSession)
 	}
 	s.invalidateWorkspaceEnrichment(session.WorkspaceID)
 }
@@ -2865,7 +3025,46 @@ func (s *Handler) recordRuntimeSession(
 	); err != nil {
 		return httpapi.Internal("record runtime session: " + err.Error())
 	}
+	if session.Kind == localruntime.LaunchTargetAgent {
+		s.noteTmuxServer(ctx, session.Key, session.TmuxSession)
+		s.importEarlyConversation(ctx, workspaceID, session.Key)
+	}
 	return nil
+}
+
+// importEarlyConversation saves a conversation the agent reported before its
+// row existed: its first hook can beat the record, and SessionEnd may delete
+// the report before another hook arrives.
+func (s *Handler) importEarlyConversation(ctx context.Context, workspaceID, sessionKey string) {
+	if s.db == nil || s.agentActivity == nil {
+		return
+	}
+	ws, err := s.db.GetWorkspace(ctx, workspaceID)
+	if err != nil || ws == nil {
+		return
+	}
+	reports := s.agentActivity.LiveReportsForWorkspace(ws.WorktreePath, []string{sessionKey})
+	// Several conversations mean a nested agent reported too, and nothing
+	// tells which is the terminal's own; the next hook decides instead.
+	if len(reports) == 0 || !singleConversation(reports) {
+		return
+	}
+	// A row that already saves a conversation, as a resumed agent's does,
+	// keeps it: the newest report may be a nested agent's.
+	if _, err := s.db.ImportWorkspaceRuntimeConversation(
+		ctx, sessionKey, reports[0].Agent, reports[0].SessionID,
+	); err != nil {
+		slog.Warn("import early agent conversation", "session_key", sessionKey, "err", err)
+	}
+}
+
+func singleConversation(reports []agentactivity.Report) bool {
+	for _, report := range reports[1:] {
+		if report.Agent != reports[0].Agent || report.SessionID != reports[0].SessionID {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeRuntimeDisplayRegion(
@@ -2889,12 +3088,13 @@ func (s *Handler) stopWorkspaceRuntimeSession(
 	ctx context.Context,
 	input *stopWorkspaceRuntimeSessionInput,
 ) (*struct{}, error) {
-	s.runtimeRestoreMu.Lock()
-	defer s.runtimeRestoreMu.Unlock()
 	summary, err := s.getRuntimeWorkspace(ctx, input.ID)
 	if err != nil {
 		return nil, err
 	}
+	// Recovery reads the row again under this lock, so a stopped runtime
+	// stays stopped.
+	defer s.workspaceRuntimeLocks.Lock(summary.ID)()
 	if err := s.runtime.Stop(
 		ctx, summary.ID, input.SessionKey,
 	); err != nil {
@@ -2912,7 +3112,11 @@ func (s *Handler) stopWorkspaceRuntimeSession(
 			}
 			if stopped {
 				s.setRuntimeRecoveryPending(input.SessionKey, false)
+				s.setChatCannotReload(input.SessionKey, false)
 				s.removeAgentActivityRuntimeSession(input.SessionKey)
+				if err := s.runtime.ClearStopMark(input.SessionKey); err != nil {
+					slog.Warn("remove stop mark of stopped runtime", "session_key", input.SessionKey, "err", err)
+				}
 				s.invalidateWorkspaceEnrichment(summary.ID)
 				return nil, nil
 			}
@@ -2926,6 +3130,7 @@ func (s *Handler) stopWorkspaceRuntimeSession(
 		return nil, httpapi.Internal("forget runtime session: " + err.Error())
 	}
 	s.setRuntimeRecoveryPending(input.SessionKey, false)
+	s.setChatCannotReload(input.SessionKey, false)
 	s.removeAgentActivityRuntimeSession(input.SessionKey)
 	s.invalidateWorkspaceEnrichment(summary.ID)
 	return nil, nil
@@ -3063,13 +3268,13 @@ func (s *Handler) renameStoredRuntimeSession(
 	if err != nil || !updated {
 		return localruntime.SessionInfo{}, false, err
 	}
-	stored, err := s.workspaces.RuntimeSessionsForWorkspace(ctx, workspaceID)
+	sessions, err := s.workspaceRuntimeSessions(ctx, workspaceID)
 	if err != nil {
 		return localruntime.SessionInfo{}, false, err
 	}
-	for _, session := range stored {
-		if session.SessionKey == sessionKey {
-			return storedRuntimeSessionInfo(session), true, nil
+	for _, session := range sessions {
+		if session.Key == sessionKey {
+			return session, true, nil
 		}
 	}
 	return localruntime.SessionInfo{}, false, nil
@@ -3111,6 +3316,12 @@ func (s *Handler) getReadyRuntimeWorkspace(
 func workspaceRuntimeLaunchError(err error) error {
 	msg := err.Error()
 	if errors.Is(err, tokenauth.ErrMissingToken) || errors.Is(err, ptyowner.ErrCommandLineTooLong) {
+		return httpapi.BadRequest(httpapi.CodeBadRequest, msg, nil)
+	}
+	if errors.Is(err, localruntime.ErrACPSessionInUse) {
+		return httpapi.Conflict(httpapi.CodeConflict, msg, nil)
+	}
+	if strings.Contains(msg, "is not an ACP agent") {
 		return httpapi.BadRequest(httpapi.CodeBadRequest, msg, nil)
 	}
 	if strings.Contains(msg, "target not found") {
@@ -3169,7 +3380,7 @@ func (s *Handler) DeleteWorkspace(
 	})
 	if err != nil {
 		if admitted {
-			s.persistWorkspaceDeletionFailure(input.ID, err.Error())
+			s.persistWorkspaceDeletionFailure(ctx, input.ID, err.Error())
 		}
 		if _, ok := errors.AsType[*workspaceDirtyDeletionError](err); ok {
 			current, getErr := s.db.GetWorkspace(ctx, input.ID)
@@ -3192,9 +3403,6 @@ func (s *Handler) DeleteWorkspace(
 		}
 		if errors.Is(err, workspace.ErrWorkspaceNotFound) {
 			return nil, httpapi.NotFound(httpapi.CodeWorkspaceNotFound, err.Error(), nil)
-		}
-		if errors.Is(err, workspace.ErrWorkspaceOwnershipUnproven) {
-			return nil, httpapi.Conflict(httpapi.CodeConflict, err.Error(), nil)
 		}
 		return nil, httpapi.Internal("delete workspace: " + err.Error())
 	}

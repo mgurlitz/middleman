@@ -1,15 +1,15 @@
 import { initMarkdownImageViewer } from "@kenn-io/kit-ui";
-import { startAppOpenedReporting } from "@kenn-io/kit-ui/utils/app-opened";
 import { initMarkdownMermaidRendering } from "@kenn-io/kit-ui/utils/markdown-mermaid";
 import { Cause, Effect, Exit, Fiber } from "effect";
 import type { Cause as CauseType } from "effect/Cause";
 import { mount, unmount } from "svelte";
 import App from "../../App.svelte";
-import { getCaptureTelemetryEventUrl } from "../api/generated/system/system.js";
-import { orvalRequest } from "../api/runtime.js";
 import { pushModalFrame } from "../stores/keyboard/modal-stack.svelte.js";
+import { initMarkdownVideoPlayers } from "../utils/markdown-video-player.svelte.js";
+import { observeMarkdownVideoPreviews } from "../utils/markdown-video-preview.js";
 import type { OwnedAppRuntime } from "./runtime.js";
 import { startSessionDurationReporting } from "./session-duration.js";
+import { startRuntimeTelemetry } from "./telemetry.js";
 
 function renderApplicationFailure(target: HTMLElement): void {
   const alert = target.ownerDocument.createElement("section");
@@ -30,8 +30,8 @@ export const appProgram = (target: HTMLElement, runtime: OwnedAppRuntime) =>
     (application) => Effect.promise(() => unmount(application)),
   ).pipe(Effect.andThen(Effect.never));
 
-// Markdown images and Mermaid diagrams expand into kit-ui's MediaViewer,
-// which pages through every displayed image and diagram on the page.
+// Markdown images, Mermaid diagrams, and videos expand into kit-ui's
+// MediaViewer, which pages through every displayed one on the page.
 const openMediaViewerFrame = () => pushModalFrame("media-viewer", []);
 
 const observeMarkdownImageExpansion = (target: HTMLElement) =>
@@ -45,40 +45,42 @@ const observeMarkdownImageExpansion = (target: HTMLElement) =>
     (controller) => Effect.sync(() => controller.disconnect()),
   ).pipe(Effect.andThen(Effect.never));
 
+const observeMarkdownVideoPlayers = (target: HTMLElement) =>
+  Effect.acquireRelease(
+    Effect.sync(() => initMarkdownVideoPlayers(target, { onViewerOpen: openMediaViewerFrame })),
+    (controller) => Effect.sync(() => controller.disconnect()),
+  ).pipe(Effect.andThen(Effect.never));
+
 const observeMarkdownMermaidRendering = (target: HTMLElement) =>
   Effect.acquireRelease(
     Effect.sync(() => initMarkdownMermaidRendering(target, { onViewerOpen: openMediaViewerFrame })),
     (controller) => Effect.sync(() => controller.disconnect()),
   ).pipe(Effect.andThen(Effect.never));
 
-const reportAppOpens = Effect.acquireRelease(
-  Effect.sync(() => {
-    const stopOpens = startAppOpenedReporting({
-      route: getCaptureTelemetryEventUrl(),
-      surface: "web",
-      storageKey: "kit-ui.app-opened.web",
-      post: (route, event) =>
-        orvalRequest(route, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(event),
-        }),
-    });
-    const stopSessions = startSessionDurationReporting((duration) => {
-      void orvalRequest(getCaptureTelemetryEventUrl(), {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ event: "session_ended", properties: { surface: "web", duration_bucket: duration } }),
-        keepalive: true,
-      }).catch(() => undefined);
-    });
-    return () => {
-      stopOpens();
-      stopSessions();
-    };
-  }),
-  (stop) => Effect.sync(stop),
-).pipe(Effect.andThen(Effect.never));
+const reportAppOpens = (runtime: OwnedAppRuntime) =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      const reporter = startRuntimeTelemetry(runtime);
+      let sessions: ReturnType<typeof startSessionDurationReporting> | undefined;
+      const unsubscribe = reporter.onQuietChange((quiet) => {
+        if (quiet) sessions?.pause();
+        else if (sessions) sessions.resume();
+        else
+          sessions = startSessionDurationReporting((duration) => {
+            reporter.reportVisit(
+              { event: "session_ended", properties: { surface: "web", duration_bucket: duration } },
+              { keepalive: true },
+            );
+          });
+      });
+      return () => {
+        reporter.stop();
+        unsubscribe();
+        sessions?.stop();
+      };
+    }),
+    (stop) => Effect.sync(stop),
+  ).pipe(Effect.andThen(Effect.never));
 
 export function mountApplication(
   target: HTMLElement,
@@ -90,19 +92,31 @@ export function mountApplication(
     safeContext: {},
     onFailure: () => {},
   });
+  const videoPlayers = runtime.runCommand(Effect.scoped(observeMarkdownVideoPlayers(target)), {
+    operation: "observe markdown videos",
+    safeContext: {},
+    onFailure: () => {},
+  });
   const mermaidRendering = runtime.runCommand(Effect.scoped(observeMarkdownMermaidRendering(target)), {
     operation: "observe markdown diagrams",
     safeContext: {},
     onFailure: () => {},
   });
-  const appOpens = runtime.runCommand(Effect.scoped(reportAppOpens), {
+  const videoPreviews = runtime.runCommand(Effect.scoped(observeMarkdownVideoPreviews(target)), {
+    operation: "preview markdown videos",
+    safeContext: {},
+    onFailure: () => {},
+  });
+  const appOpens = runtime.runCommand(Effect.scoped(reportAppOpens(runtime)), {
     operation: "report app opens",
     safeContext: {},
     onFailure: () => {},
   });
   const root = Effect.scoped(appProgram(target, runtime)).pipe(
     Effect.ensuring(Effect.sync(imageExpansion.interrupt)),
+    Effect.ensuring(Effect.sync(videoPlayers.interrupt)),
     Effect.ensuring(Effect.sync(mermaidRendering.interrupt)),
+    Effect.ensuring(Effect.sync(videoPreviews.interrupt)),
     Effect.ensuring(Effect.sync(appOpens.interrupt)),
     Effect.ensuring(runtime.disposeEffect),
   );

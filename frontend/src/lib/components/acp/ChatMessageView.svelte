@@ -4,19 +4,34 @@
     createMarkdownRenderer,
     type MarkdownRenderer,
   } from "@kenn-io/kit-ui/utils/markdown"
+  import {
+    buildItemReferenceLink,
+    parseKnownProviderItemURL,
+    type ProviderContext,
+  } from "../../utils/item-reference.js"
 
   const markdown = createMarkdownRenderer()
-  const chatMarkdown: MarkdownRenderer = {
-    render: async (source) => decorate(await markdown.render(source)),
-    renderSync: (source) => decorate(markdown.renderSync(source)),
-  }
-  const streamingChatMarkdown: MarkdownRenderer = {
-    render: async (source) => chatMarkdown.renderSync(source),
-    renderSync: (source) => chatMarkdown.renderSync(source),
+  function chatRenderers(contexts: readonly ProviderContext[]): {
+    complete: MarkdownRenderer
+    streaming: MarkdownRenderer
+  } {
+    const complete: MarkdownRenderer = {
+      render: async (source) => decorate(await markdown.render(source), contexts),
+      renderSync: (source) => decorate(markdown.renderSync(source), contexts),
+    }
+    return {
+      complete,
+      streaming: {
+        render: async (source) => complete.renderSync(source),
+        renderSync: (source) => complete.renderSync(source),
+      },
+    }
   }
   // Kit owns parsing, sanitization and prose styling. Add link destinations
-  // on hover and focusable table scrolling for narrow layouts.
-  function decorate(html: string): string {
+  // on hover and focusable table scrolling for narrow layouts. Pull request
+  // and issue links become item references that open in Forge; other links
+  // open a browser tab.
+  function decorate(html: string, contexts: readonly ProviderContext[]): string {
     const container = document.createElement("template")
     container.innerHTML = html
     const fragment = container.content
@@ -30,7 +45,18 @@
       scroll.append(table)
     }
     for (const link of fragment.querySelectorAll("a[href]")) {
-      link.setAttribute("title", link.getAttribute("href") ?? "")
+      const destination = link.getAttribute("href") ?? ""
+      link.setAttribute("title", destination)
+      const ref = parseKnownProviderItemURL(destination, contexts)
+      if (ref) {
+        const { href, dataAttributes } = buildItemReferenceLink(ref)
+        link.classList.add("item-ref")
+        link.setAttribute("href", href)
+        for (const [name, value] of Object.entries(dataAttributes)) {
+          if (value !== undefined) link.setAttribute(name, value)
+        }
+        continue
+      }
       link.setAttribute("target", "_blank")
       link.setAttribute("rel", "noopener noreferrer")
     }
@@ -46,20 +72,37 @@
   import Brain from "@lucide/svelte/icons/brain"
   import ChevronDown from "@lucide/svelte/icons/chevron-down"
   import ChatContentBlock from "./ChatContentBlock.svelte"
-  import type { ChatMessage } from "./chat-types.js"
+  import { senderLabel, type ChatMessage } from "./chat-types.js"
+  import { getStores } from "../../context.js"
+  import { localChatTimestamp } from "../../utils/time.js"
 
-  let { message, streaming = false }: { message: ChatMessage; streaming?: boolean } =
+  // A person's prompt not in the transcript yet: on its way to the host,
+  // accepted to steer the reply, or refused before the host took it.
+  type Delivery = "sending" | "steering" | "refused"
+  let { message, thoughtOpen, onThoughtToggle, streaming = false, delivery }: { message: ChatMessage; thoughtOpen: boolean; onThoughtToggle: () => void; streaming?: boolean; delivery?: Delivery } =
     $props()
+  const deliveryLabel: Record<Delivery, string> = { sending: "Sending…", steering: "Steering the reply…", refused: "Not sent" }
   const user = $derived(message.role === "user")
+  // A coordinator's prompt reads as the coordinator's, not the person's.
+  const coordinator = $derived(user && message.sender?.kind === "coordinator")
   const thought = $derived(message.role === "thought")
   const id = $props.id()
-  let thoughtOpen = $state(false)
+  const { settings } = getStores()
+  const renderers = $derived(
+    chatRenderers(
+      settings.getConfiguredRepos().map((repo) => ({
+        provider: repo.provider,
+        platformHost: repo.platform_host,
+      })),
+    ),
+  )
   let copied = $state(false)
   let copyError = $state("")
   let resetCopy: ReturnType<typeof setTimeout> | undefined
   const timestamp = $derived(
     message.createdAt ? new Date(message.createdAt) : null,
   )
+  const stamp = $derived(timestamp ? localChatTimestamp(timestamp) : null)
   onDestroy(() => clearTimeout(resetCopy))
   async function copy(): Promise<void> {
     copyError = ""
@@ -77,7 +120,7 @@
   {#if message.text}
     <Markdown
       source={message.text}
-      renderer={streaming ? streamingChatMarkdown : chatMarkdown}
+      renderer={streaming ? renderers.streaming : renderers.complete}
       class="markdown"
     />
   {/if}
@@ -97,15 +140,18 @@
 {/snippet}
 
 <article
+  data-message-id={message.id}
   class:user
-  aria-label={user ? "You" : thought ? "Assistant thinking" : "Assistant"}
+  aria-label={user ? senderLabel(message.sender) : thought ? "Assistant thinking" : "Assistant"}
 >
   <div class="cell">
     {#if user}
-      {#if message.text}<p class="message-body bubble" data-kit-tone="info">{message.text}</p>{/if}
+      {#if coordinator}<span class="sender">{senderLabel(message.sender)}</span>{/if}
+      {#if message.text}<p class="message-body bubble" class:coordinator class:pending={!!delivery} data-kit-tone="info">{message.text}</p>{/if}
       {#each message.images ?? [] as image}
         <ChatContentBlock content={image} />
       {/each}
+      {#if delivery}<span class="delivery" class:refused={delivery === "refused"}>{deliveryLabel[delivery]}</span>{/if}
     {:else if thought}
       <div class="thought">
         <button
@@ -113,7 +159,7 @@
           class="thought-toggle"
           aria-expanded={thoughtOpen}
           aria-controls={`${id}-thought`}
-          onclick={() => (thoughtOpen = !thoughtOpen)}
+          onclick={onThoughtToggle}
         >
           <Brain size={13} aria-hidden="true" />Thinking<ChevronDown
             size={12}
@@ -138,12 +184,9 @@
          too narrow for the gutter show them as a quiet line below the message. -->
     {#if timestamp || (!thought && ((!streaming && message.text) || copyError))}
     <div class="gutter" class:pinned={!!copyError || copied}>
-    {#if timestamp}
+    {#if timestamp && stamp}
       <time datetime={message.createdAt} title={timestamp.toLocaleString()}
-        >{timestamp.toLocaleTimeString([], {
-          hour: "numeric",
-          minute: "2-digit",
-        })}</time
+        >{#if stamp.date}<span class="date">{stamp.date}</span>{" "}{/if}<span>{stamp.time}</span></time
       >
     {/if}
     {#if !thought && !streaming && message.text}{@render copyAction()}{/if}
@@ -181,6 +224,35 @@
     line-height: 1.55;
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+  /* A coordinator's prompt sits on a neutral surface so it never reads as
+     something the person typed. */
+  .bubble.coordinator {
+    background: var(--bg-inset);
+    border-color: var(--border-default);
+    color: var(--text-primary);
+  }
+  /* Not in the transcript yet: the dashed edge marks text the agent has not
+     received, without hiding it. */
+  .bubble.pending {
+    border-style: dashed;
+  }
+  .delivery {
+    display: block;
+    margin-block-start: var(--space-1);
+    font-size: var(--font-size-xs);
+    color: var(--text-muted);
+    text-align: end;
+  }
+  .delivery.refused {
+    color: var(--accent-red);
+  }
+  .sender {
+    display: block;
+    margin-block-end: var(--space-1);
+    font-size: var(--font-size-xs);
+    color: var(--text-secondary);
+    text-align: end;
   }
   .message-body:not(.bubble) {
     min-width: 0;
@@ -251,6 +323,11 @@
   .user .gutter {
     justify-content: flex-end;
   }
+  .gutter time {
+    display: inline-flex;
+    flex-wrap: wrap;
+    column-gap: 0.35em;
+  }
   /* Wide panes: the conversation reserves --acp-gutter to the left of every
      cell (ACPWorkspace.svelte .messages) and the gutter sits there, revealed on
      hover or focus. */
@@ -266,10 +343,25 @@
       opacity: 0;
       transition: opacity var(--transition-fast) ease-out;
     }
+    /* A past-day date takes its own row so the time and copy keep theirs. */
+    .gutter time {
+      display: contents;
+    }
+    .gutter .date {
+      flex-basis: 100%;
+      text-align: right;
+    }
+    /* A dated gutter can reach into the next message's gutter; the revealed
+       one stays on top so its copy button gets the click, and the hovered one
+       beats one left open by focus. */
     .cell:hover .gutter,
     .cell:focus-within .gutter,
     .gutter.pinned {
+      z-index: 1;
       opacity: 1;
+    }
+    .cell:hover .gutter {
+      z-index: 2;
     }
   }
   .copy-error {

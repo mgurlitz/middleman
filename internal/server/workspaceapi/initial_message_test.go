@@ -23,7 +23,7 @@ import (
 	"go.kenn.io/forge/internal/ptysize"
 	"go.kenn.io/forge/internal/server/httpapi"
 	"go.kenn.io/forge/internal/testutil/dbtest"
-	"go.kenn.io/forge/internal/workspace"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace/localruntime"
 )
 
@@ -58,6 +58,7 @@ func TestNormalizeAgentMessage(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			assert := assert.New(t)
 			require := require.New(t)
 			normalized, messageBytes, err := normalizeAgentMessage(tc.message, tc.kind)
@@ -162,7 +163,7 @@ func TestSubmitInitialMessageServiceReturnsDeliveredStateAndRoutesShareAttempt(t
 	}, session.Key))
 
 	handler := New(Deps{
-		DB: database, Workspaces: workspace.NewManager(database, t.TempDir()),
+		DB: database, Workspaces: workspacetest.NewManager(t, database, t.TempDir()),
 		Runtime: runtime, AgentActivity: activity,
 	})
 	mux := http.NewServeMux()
@@ -343,6 +344,8 @@ func newInitialMessagePTYOwner() *initialMessagePTYOwner {
 		ptys: make(map[string]*initialMessagePTY), emitBracketedPaste: true,
 	}
 }
+
+func (*initialMessagePTYOwner) Gone(context.Context, string) bool { return false }
 
 func (o *initialMessagePTYOwner) Attach(
 	_ context.Context,

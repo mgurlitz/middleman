@@ -12,6 +12,7 @@
   import { loadSnapshotHosts } from "../../api/fleet-snapshot.js";
   import type { Connection, Discovery, HostSummary } from "../../api/generated/models/index.js";
   import { saveWorkspaceSettings } from "../../stores/workspace-settings-persistence.js";
+  import { findDefaultTargetHost } from "../../stores/workspace-target.svelte.js";
 
   const { settings } = getStores();
   const runtime = getAppRuntime();
@@ -34,10 +35,26 @@
       && connection.host_id === assignment.host_id && connection.github_user_id === assignment.github_user_id),
   ));
   const preferred = $derived(settings.getWorkspaceSettings().default_execution_target ?? "");
-  const preferredMissing = $derived(preferred !== "" && !connections.some((connection) => `devbox:${connection.id}` === preferred));
+  // Other fleet members, chosen by their origin. Config may name one by node ID instead.
+  const members = $derived((hosts ?? []).filter((host) => host.kind === "remote" && host.baseURL));
+  const preferredHost = $derived(findDefaultTargetHost(preferred, hosts ?? []));
+  const preferredMissing = $derived(
+    preferred.startsWith("devbox:")
+      ? !connections.some((connection) => `devbox:${connection.id}` === preferred)
+      : preferred !== "" && hosts !== null && !checkingHosts && !preferredHost,
+  );
   // Writable derived: the radio group edits it locally, and a saved or hydrated preference re-derives it.
-  let choice = $derived(preferred);
+  let choice = $derived(
+    preferredHost?.kind === "self" ? "" : preferredHost?.kind === "remote" ? (preferredHost.baseURL ?? preferred) : preferred,
+  );
   const selfHost = $derived(hosts?.find((host) => host.kind === "self") ?? null);
+
+  function memberStatus(host: HostSummary): { label: string; detail: string; offline: boolean } {
+    if (checkingHosts) return { label: "Checking…", detail: "", offline: false };
+    const write = host.operationAvailability.workspaceWrite;
+    if (write?.available) return { label: "Online", detail: "", offline: false };
+    return { label: "Unavailable", detail: write?.unavailableReason ?? host.error ?? "", offline: true };
+  }
 
   function status(connection: Connection): { label: string; detail: string; offline: boolean } {
     if (pending === `reconnect:${connection.id}`) return { label: "Reconnecting…", detail: "", offline: false };
@@ -80,16 +97,17 @@
     discoveryError = "";
     const requestedRegistry = registry.trim();
     return runtime.runCommand(
-      load().pipe(
-        Effect.andThen(() => executeGeneratedApiRequest("discover devboxes", (client, signal) => client.DevboxesService.discoverDevboxes({ registry: requestedRegistry }, { signal })).pipe(
+      Effect.all([
+        load(),
+        executeGeneratedApiRequest("discover devboxes", (client, signal) => client.DevboxesService.discoverDevboxes({ registry: requestedRegistry }, { signal })).pipe(
           Effect.tap((result) => Effect.sync(() => { discovery = result; discoveredRegistry = requestedRegistry; registryOpen = false; })),
           Effect.catch((failure) => Effect.sync(() => {
             discovery = null;
             discoveryError = failure._tag === "ApiProblemError" ? (failure.problem.detail ?? failure.problem.title ?? "Discovery failed.") : failure.message;
             registryOpen = true;
           })),
-        )),
-        Effect.asVoid,
+        ),
+      ], { concurrency: "unbounded", discard: true }).pipe(
         Effect.ensuring(Effect.sync(() => { discovering = false; })),
       ),
       { operation: "discover devboxes", safeContext: {}, onFailure: (failure) => { error = failure._tag === "ApiProblemError" ? (failure.problem.detail ?? failure.problem.title ?? "Could not load saved devboxes.") : failure.message; } },
@@ -171,6 +189,7 @@
 
   <ul class="machine-list" aria-label="Workspace machines">
     <li class="machine-row">
+      <!-- kit-ui-check-ignore: a machine row shows an icon, status, and actions, which RadioGroup cannot -->
       <input type="radio" name="workspace-machine" value="" bind:group={choice} disabled={mutating} aria-label="Run new workspaces on this Forge machine" onchange={() => select("")} />
       <MonitorIcon size={18} aria-hidden="true" />
       <div class="copy machine">
@@ -178,9 +197,25 @@
         <p>Files, agents and tests run where Forge is running.</p>
       </div>
     </li>
+    {#each members as host (host.configKey)}
+      {@const current = memberStatus(host)}
+      <li class="machine-row">
+        <!-- kit-ui-check-ignore: a machine row shows an icon, status, and actions, which RadioGroup cannot -->
+        <input type="radio" name="workspace-machine" value={host.baseURL} bind:group={choice} disabled={mutating} aria-label={`Run new workspaces on ${host.name.trim() || host.baseURL}`} onchange={() => select(host.baseURL ?? "")} />
+        <ServerIcon size={18} aria-hidden="true" />
+        <div class="copy machine">
+          <div class="machine-heading">
+            <strong>{host.name.trim() || host.hostname?.trim() || host.baseURL}</strong>
+            <span class={["state", current.offline && "offline", current.label === "Online" && "online"]}>{current.label}</span>
+          </div>
+          <p>Fleet {host.federationRole === "hub" ? "hub" : "spoke"} · {host.baseURL}{current.detail ? ` · ${current.detail}` : ""}</p>
+        </div>
+      </li>
+    {/each}
     {#each connections as connection (connection.id)}
       {@const current = status(connection)}
       <li class="machine-row">
+        <!-- kit-ui-check-ignore: a machine row shows an icon, status, and actions, which RadioGroup cannot -->
         <input type="radio" name="workspace-machine" value={`devbox:${connection.id}`} bind:group={choice} disabled={mutating || connection.maintenance} aria-label={`Run new workspaces on ${connection.name}`} onchange={() => select(`devbox:${connection.id}`)} />
         <ServerIcon size={18} aria-hidden="true" />
         <div class="copy machine">
@@ -206,6 +241,7 @@
     {/each}
     {#each available as assignment (assignment.host_id)}
       <li class="machine-row">
+        <!-- kit-ui-check-ignore: a machine row shows an icon, status, and actions, which RadioGroup cannot -->
         <input type="radio" name="workspace-machine" value={`assignment:${assignment.host_id}`} bind:group={choice} disabled aria-label={`Run new workspaces on ${assignment.name}`} title="Connect this devbox first" />
         <ServerIcon size={18} aria-hidden="true" />
         <div class="copy machine">
@@ -255,7 +291,9 @@
   .machine-list { list-style: none; margin: 0; padding: 0; border: 1px solid var(--border-muted); border-radius: var(--radius-md); overflow: hidden; }
   .machine-row { padding: var(--space-4) var(--space-5); color: var(--text-muted); }
   .machine-row + .machine-row { border-top: 1px solid var(--border-muted); }
+  /* kit-ui-check-ignore: a machine row shows an icon, status, and actions, which RadioGroup cannot */
   input[type="radio"] { margin: 0; width: 16px; height: 16px; flex: none; accent-color: var(--accent-blue); cursor: pointer; }
+  /* kit-ui-check-ignore: a machine row shows an icon, status, and actions, which RadioGroup cannot */
   input[type="radio"]:disabled { cursor: not-allowed; }
   .machine { flex: 1; }
   .machine-heading { flex-wrap: wrap; }

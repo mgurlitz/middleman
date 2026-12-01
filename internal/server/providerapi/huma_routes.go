@@ -29,6 +29,10 @@ func (s *Handlers) RegisterProviderRepoAPI(api huma.API) {
 		httpapi.DocumentOperation("get-repo", "Get repository", "Repositories"))
 	huma.Get(api, hostRepoPath, s.getRepoOnHost,
 		httpapi.DocumentOperation("get-repo-on-host", "Get repository", "Repositories"))
+	huma.Get(api, repoPath+"/web-url", s.repositoryWebURL,
+		httpapi.DocumentOperation("get-repo-web-url", "Get repository web URL", "Repositories"))
+	huma.Get(api, hostRepoPath+"/web-url", s.repositoryWebURLOnHost,
+		httpapi.DocumentOperation("get-repo-web-url-on-host", "Get repository web URL", "Repositories"))
 	huma.Register(api, huma.Operation{
 		OperationID: "get-markdown-image", Method: http.MethodGet, Path: repoPath + "/markdown-image",
 		DefaultStatus: http.StatusOK, Summary: "Get markdown image", Tags: []string{"Repositories"},
@@ -39,12 +43,24 @@ func (s *Handlers) RegisterProviderRepoAPI(api huma.API) {
 		DefaultStatus: http.StatusOK, Summary: "Get markdown image", Tags: []string{"Repositories"},
 		Responses: markdownImageResponses(),
 	}, s.getMarkdownImageOnHost)
+	huma.Register(api, huma.Operation{
+		OperationID: "get-markdown-media", Method: http.MethodGet, Path: repoPath + "/markdown-media",
+		DefaultStatus: http.StatusOK, Summary: "Get markdown media", Tags: []string{"Repositories"},
+		Responses: markdownMediaResponses(),
+	}, s.getMarkdownMedia)
+	huma.Register(api, huma.Operation{
+		OperationID: "get-markdown-media-on-host", Method: http.MethodGet, Path: hostRepoPath + "/markdown-media",
+		DefaultStatus: http.StatusOK, Summary: "Get markdown media", Tags: []string{"Repositories"},
+		Responses: markdownMediaResponses(),
+	}, s.getMarkdownMediaOnHost)
 	huma.Get(api, repoPath+"/commits/{sha}/diff", s.GetRepoCommitDiff,
 		httpapi.DocumentOperation("get-repo-commit-diff", "Get repository commit diff", "Repositories"))
 	huma.Get(api, hostRepoPath+"/commits/{sha}/diff", s.GetRepoCommitDiffOnHost,
 		httpapi.DocumentOperation("get-repo-commit-diff-on-host", "Get repository commit diff", "Repositories"))
 	huma.Register(api, huma.Operation{OperationID: "list-repo-labels", Method: http.MethodGet, Path: repoPath + "/labels", DefaultStatus: http.StatusOK, Summary: "List repository labels", Tags: []string{"Repositories"}}, s.ListRepoLabels)
 	huma.Register(api, huma.Operation{OperationID: "list-repo-labels-on-host", Method: http.MethodGet, Path: hostRepoPath + "/labels", DefaultStatus: http.StatusOK, Summary: "List repository labels", Tags: []string{"Repositories"}}, s.listRepoLabelsOnHost)
+	huma.Register(api, huma.Operation{OperationID: "list-repo-security-alerts", Method: http.MethodGet, Path: repoPath + "/security-alerts", DefaultStatus: http.StatusOK, Summary: "List repository security alerts", Tags: []string{"Repositories"}}, s.ListRepoSecurityAlerts)
+	huma.Register(api, huma.Operation{OperationID: "list-repo-security-alerts-on-host", Method: http.MethodGet, Path: hostRepoPath + "/security-alerts", DefaultStatus: http.StatusOK, Summary: "List repository security alerts", Tags: []string{"Repositories"}}, s.listRepoSecurityAlertsOnHost)
 	huma.Get(api, repoPath+"/comment-autocomplete", s.GetCommentAutocomplete,
 		httpapi.DocumentOperation("get-comment-autocomplete", "Get comment autocomplete", "Repositories"))
 	huma.Get(api, hostRepoPath+"/comment-autocomplete", s.getCommentAutocompleteOnHost,

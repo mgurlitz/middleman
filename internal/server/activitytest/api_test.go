@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/apiclient/generated"
@@ -481,7 +481,7 @@ func TestGitLabSyncCoversRepositoryItemsEventsOverviewAndCI(t *testing.T) {
 	providerName := "gitlab"
 	providerHost := "gitlab.example.com:8443"
 	mrNumber := int64(7)
-	pullResp, err := client.HTTP.GetPullOnHostWithResponse(ctx, &generated.GetPullOnHostRequestOptions{PathParams: &generated.GetPullOnHostPath{PlatformHost: providerHost, Provider: providerName, Owner: "Group/SubGroup", Name: "Project.Special", Number: int64(mrNumber)}})
+	pullResp, err := client.HTTP.GetPullOnHostWithResponse(ctx, &generated.GetPullOnHostRequestOptions{PathParams: &generated.GetPullOnHostPath{PlatformHost: providerHost, Provider: providerName, Owner: "Group/SubGroup", Name: "Project.Special", Number: mrNumber}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, pullResp.StatusCode)
 	require.NotNil(pullResp.JSON200)
@@ -492,7 +492,7 @@ func TestGitLabSyncCoversRepositoryItemsEventsOverviewAndCI(t *testing.T) {
 	assert.Len(pullResp.JSON200.Events, 1)
 
 	issueNumber := int64(11)
-	issueResp, err := client.HTTP.GetIssueOnHostWithResponse(ctx, &generated.GetIssueOnHostRequestOptions{PathParams: &generated.GetIssueOnHostPath{PlatformHost: providerHost, Provider: providerName, Owner: "Group/SubGroup", Name: "Project.Special", Number: int64(issueNumber)}})
+	issueResp, err := client.HTTP.GetIssueOnHostWithResponse(ctx, &generated.GetIssueOnHostRequestOptions{PathParams: &generated.GetIssueOnHostPath{PlatformHost: providerHost, Provider: providerName, Owner: "Group/SubGroup", Name: "Project.Special", Number: issueNumber}})
 	require.NoError(err)
 	require.Equal(http.StatusOK, issueResp.StatusCode)
 	require.NotNil(issueResp.JSON200)
@@ -920,4 +920,24 @@ func TestAPIListActivityKeepsProviderNamedHostsProviderQualified(t *testing.T) {
 		assert.Equal("acme/team", item.RepoOwner)
 		assert.Equal("widget", item.RepoName)
 	}
+}
+
+func TestAPIActivitySeparatesCommitAuthorFromActor(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	srv, database := servertest.SetupTestServer(t)
+	mrID := serverfake.SeedPR(t, database, "acme", "widget", 1)
+	require.NoError(t, database.UpsertMREvents(t.Context(), []db.MREvent{{
+		MergeRequestID: mrID, EventType: "commit", Author: "integrator",
+		MetadataJSON: `{"commit_author":"alice"}`, Summary: "1234567890abcdef1234567890abcdef12345678",
+		CreatedAt: time.Now().UTC(), DedupeKey: "commit-identity",
+	}}))
+	rr := testutil.DoJSON(t, srv, http.MethodGet, "/api/v1/activity?types=commit", nil)
+	require.Equal(t, http.StatusOK, rr.Code)
+	var body struct {
+		Items []map[string]any `json:"items"`
+	}
+	require.NoError(t, json.NewDecoder(rr.Body).Decode(&body))
+	require.Len(t, body.Items, 1)
+	assert.Equal(t, "integrator", body.Items[0]["author"])
+	assert.Equal(t, "alice", body.Items[0]["commit_author"])
 }

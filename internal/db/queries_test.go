@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -140,6 +141,57 @@ func verifiedTestRepoIdentity(provider, host, owner, name string) RepoIdentity {
 	}
 	identity.Key = platform.RepositoryIDKey(syntheticTestRepoID(identity))
 	return identity
+}
+
+func TestListMergeRequestsProviderStateBranchesAndCreatedOrder(t *testing.T) {
+	d := openTestDB(t)
+	repoID := insertTestRepo(t, d, "acme", "widget")
+	for number := 1; number <= 5; number++ {
+		mr := testMR(repoID, number)
+		if number == 1 {
+			mr.IsLocked = true
+			mr.CreatedAt = baseTime().Add(time.Hour)
+			mr.HeadBranch = "other"
+			mr.BaseBranch = "release"
+		}
+		if number == 2 {
+			mr.State = MergeRequestStateClosed
+			mr.MergedAt = new(baseTime())
+		}
+		if number == 3 {
+			mr.LastActivityAt = baseTime().Add(time.Hour)
+		}
+		if number == 4 {
+			mr.State = MergeRequestStateMerged
+		}
+		_, err := d.UpsertMergeRequest(t.Context(), mr)
+		require.NoError(t, err)
+	}
+	for _, tc := range []struct {
+		name, state, head, base string
+		limit                   int
+		want                    []int
+	}{
+		{name: "locked open", state: "open", want: []int{1, 3, 5}},
+		{name: "merged state and stored merge time", state: "merged", want: []int{4, 2}},
+		{name: "closed includes merged", state: "closed", want: []int{4, 2}},
+		{name: "created and activity ties", state: "all", want: []int{1, 3, 5, 4, 2}},
+		{name: "head before limit", state: "open", head: "feature", limit: 1, want: []int{3}},
+		{name: "base before limit", state: "open", base: "main", limit: 1, want: []int{3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mrs, err := d.ListMergeRequests(t.Context(), ListMergeRequestsOpts{
+				RepoID: repoID, State: tc.state, ProviderState: true, ByCreated: true,
+				HeadBranch: tc.head, BaseBranch: tc.base, Limit: tc.limit,
+			})
+			require.NoError(t, err)
+			var numbers []int
+			for _, mr := range mrs {
+				numbers = append(numbers, mr.Number)
+			}
+			assert.Equal(t, tc.want, numbers)
+		})
+	}
 }
 
 func TestPurgeOtherHosts(t *testing.T) {
@@ -314,7 +366,7 @@ func TestPurgeOtherHosts(t *testing.T) {
 }
 
 // TestCascadeDeleteRepo verifies that deleting a repo on a fresh DB
-// cascades to all dependent tables (mr_events, workflow_state, issue_events).
+// cascades to all dependent tables (mr_events, issue_events).
 func TestCascadeDeleteRepo(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -324,7 +376,7 @@ func TestCascadeDeleteRepo(t *testing.T) {
 
 	repoID := insertTestRepo(t, d, "acme", "widget")
 
-	// Create MR with events and kanban state.
+	// Create MR with events.
 	mrID := insertTestMR(t, d, repoID, 1, "test PR", base)
 	require.NoError(d.UpsertMREvents(ctx, []MREvent{
 		{
@@ -335,7 +387,6 @@ func TestCascadeDeleteRepo(t *testing.T) {
 			DedupeKey:      "cascade-mr-evt",
 		},
 	}))
-	require.NoError(d.SetKanbanState(ctx, mrID, "reviewing"))
 
 	// Create issue with events.
 	issueID := insertTestIssue(t, d, repoID, 10, "test issue", base)
@@ -370,12 +421,6 @@ func TestCascadeDeleteRepo(t *testing.T) {
 	assert.Equal(0, count)
 
 	err = d.ReadDB().QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM forge_item_workflow_state`,
-	).Scan(&count)
-	require.NoError(err)
-	assert.Equal(0, count)
-
-	err = d.ReadDB().QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM forge_issues`,
 	).Scan(&count)
 	require.NoError(err)
@@ -389,40 +434,59 @@ func TestCascadeDeleteRepo(t *testing.T) {
 }
 
 func TestUpsertMREventsUpdatesExistingEventBody(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	d := openTestDB(t)
-	ctx := t.Context()
-	base := baseTime()
+	for _, tc := range []struct {
+		name, eventType, originalMetadata, updatedMetadata, originalAuthor, updatedAuthor string
+	}{
+		{name: "edited comment", eventType: "issue_comment"},
+		{name: "upsert refreshes original author", eventType: "commit", originalMetadata: `{"commit_author":"original-login"}`, updatedMetadata: `{"commit_author":"updated-login"}`, originalAuthor: "original-login", updatedAuthor: "updated-login"},
+		// Guard against commit metadata being applied to a comment.
+		{name: "non-commit event", eventType: "issue_comment", originalMetadata: `{"commit_author":"original-login"}`, updatedMetadata: `{"commit_author":"updated-login"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			d := openTestDB(t)
+			ctx := t.Context()
+			base := baseTime()
 
-	repoID := insertTestRepo(t, d, "acme", "widget")
-	mrID := insertTestMR(t, d, repoID, 1, "edited comment", base)
-	platformID := int64(101)
+			repoID := insertTestRepo(t, d, "acme", "widget")
+			mrID := insertTestMR(t, d, repoID, 1, "edited comment", base)
+			platformID := int64(101)
 
-	require.NoError(d.UpsertMREvents(ctx, []MREvent{{
-		MergeRequestID: mrID,
-		PlatformID:     &platformID,
-		EventType:      "issue_comment",
-		Author:         "alice",
-		Body:           "original body",
-		CreatedAt:      base,
-		DedupeKey:      "comment-101",
-	}}))
+			require.NoError(d.UpsertMREvents(ctx, []MREvent{{
+				MergeRequestID: mrID,
+				PlatformID:     &platformID,
+				EventType:      tc.eventType,
+				Author:         "alice",
+				Body:           "original body",
+				MetadataJSON:   tc.originalMetadata,
+				CreatedAt:      base,
+				DedupeKey:      "comment-101",
+			}}))
 
-	require.NoError(d.UpsertMREvents(ctx, []MREvent{{
-		MergeRequestID: mrID,
-		PlatformID:     &platformID,
-		EventType:      "issue_comment",
-		Author:         "alice",
-		Body:           "edited body",
-		CreatedAt:      base,
-		DedupeKey:      "comment-101",
-	}}))
+			var author string
+			require.NoError(d.ReadDB().QueryRowContext(ctx, `SELECT commit_author FROM forge_mr_events WHERE merge_request_id = ? AND dedupe_key = 'comment-101'`, mrID).Scan(&author))
+			assert.Equal(tc.originalAuthor, author)
 
-	events, err := d.ListMREvents(ctx, mrID)
-	require.NoError(err)
-	require.Len(events, 1)
-	assert.Equal("edited body", events[0].Body)
+			require.NoError(d.UpsertMREvents(ctx, []MREvent{{
+				MergeRequestID: mrID,
+				PlatformID:     &platformID,
+				EventType:      tc.eventType,
+				Author:         "alice",
+				Body:           "edited body",
+				MetadataJSON:   tc.updatedMetadata,
+				CreatedAt:      base,
+				DedupeKey:      "comment-101",
+			}}))
+
+			events, err := d.ListMREvents(ctx, mrID)
+			require.NoError(err)
+			require.Len(events, 1)
+			assert.Equal("edited body", events[0].Body)
+			require.NoError(d.ReadDB().QueryRowContext(ctx, `SELECT commit_author FROM forge_mr_events WHERE merge_request_id = ? AND dedupe_key = 'comment-101'`, mrID).Scan(&author))
+			assert.Equal(tc.updatedAuthor, author)
+		})
+	}
 }
 
 func TestUpsertMREventsPreservesEnrichedMergedActor(t *testing.T) {
@@ -524,6 +588,7 @@ func TestUpsertMergedActorEventUsesCurrentParentMergedAt(t *testing.T) {
 		mr.State = MergeRequestStateMerged
 		mr.MergedAt = &initialMergedAt
 	}))
+	require.NoError(d.UpsertMREvents(ctx, []MREvent{{MergeRequestID: mrID, EventType: "merged", Author: "automation", MetadataJSON: `{"actor_account_type":"bot","source":"timeline"}`, CreatedAt: initialMergedAt, DedupeKey: "original"}}))
 	currentMergedAt := initialMergedAt.Add(time.Hour)
 	require.NoError(d.UpdateMRState(
 		ctx, repoID, 1, "merged", &currentMergedAt, &currentMergedAt,
@@ -543,6 +608,7 @@ func TestUpsertMergedActorEventUsesCurrentParentMergedAt(t *testing.T) {
 	require.NoError(err)
 	require.Len(events, 1)
 	require.Equal(currentMergedAt, events[0].CreatedAt)
+	require.JSONEq(`{"source":"timeline"}`, events[0].MetadataJSON)
 }
 
 func TestUpsertMergedActorEventAcceptsLegacyParentWithMergedAt(t *testing.T) {
@@ -1283,7 +1349,7 @@ func TestProviderCanonicalReadPathsUseLookupKeys(t *testing.T) {
 	require.Len(activity, 2)
 	assert.ElementsMatch([]int{7, 8}, []int{activity[0].ItemNumber, activity[1].ItemNumber})
 
-	stackID, err := d.UpsertStack(ctx, repoID, 7, "stack")
+	stackID, err := d.UpsertStack(ctx, repoID, 7, "stack", false)
 	require.NoError(err)
 	require.NoError(d.ReplaceStackMembers(ctx, stackID, []StackMember{{
 		MergeRequestID: mrID,
@@ -1709,7 +1775,6 @@ func TestUpsertAndGetPullRequest(t *testing.T) {
 	assert.Equal(17, *got.FilesChanged)
 	assert.Equal("abc123", got.MergeCommitSHA)
 	assert.True(got.IsLocked)
-	assert.Empty(got.KanbanStatus)
 
 	// Update via upsert — change title and additions.
 	pr.Title = "fix: something updated"
@@ -1912,6 +1977,32 @@ func TestListPullRequestsTreatsLockedAsClosed(t *testing.T) {
 	require.NoError(err)
 	require.Len(closed, 1)
 	assert.Equal(locked.Number, closed[0].Number)
+}
+
+func TestListPullRequestsSeparatesMergedFromClosedUnmerged(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	d := openTestDB(t)
+	repoID := insertTestRepo(t, d, "owner", "repo")
+	for number, state := range map[int]string{1: "open", 2: "merged", 3: "closed"} {
+		mr := testMR(repoID, number)
+		mr.State = MergeRequestState(state)
+		_, err := d.UpsertMergeRequest(t.Context(), mr)
+		require.NoError(err)
+	}
+	numbers := func(state string) []int {
+		prs, err := d.ListMergeRequests(t.Context(), ListMergeRequestsOpts{State: state})
+		require.NoError(err)
+		out := make([]int, len(prs))
+		for i, pr := range prs {
+			out[i] = pr.Number
+		}
+		return out
+	}
+
+	assert.Equal([]int{2}, numbers("merged"))
+	assert.Equal([]int{3}, numbers("closed_unmerged"))
+	assert.ElementsMatch([]int{2, 3}, numbers("closed"))
 }
 
 func TestListPullRequestsFilterByRepo(t *testing.T) {
@@ -2210,7 +2301,7 @@ func TestListPullRequestsFilterBySearchNumber(t *testing.T) {
 	require.Len(prs, 3)
 }
 
-func TestListPullRequestsSearchZeroPaddedNumber(t *testing.T) {
+func TestListPullRequestsSearchZeroPaddedNumber(t *testing.T) { //nolint:tparallel // subtests share the seeded pull-request database and filter fixture.
 	t.Parallel()
 	d := openTestDB(t)
 	repoID := insertTestRepo(t, d, "owner", "repo")
@@ -2345,36 +2436,6 @@ func TestListMergeRequestsWorkspaceActivitySupportsLargeSubjectSets(t *testing.T
 	assert.Equal(2, got[0].Number)
 }
 
-func TestListPullRequestsFilterByKanban(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	d := openTestDB(t)
-	ctx := t.Context()
-
-	repoID := insertTestRepo(t, d, "owner", "repo")
-	base := baseTime()
-
-	insertTestMR(t, d, repoID, 1, "pr 1", base)
-	id2 := insertTestMR(t, d, repoID, 2, "pr 2", base.Add(time.Hour))
-	id3 := insertTestMR(t, d, repoID, 3, "pr 3", base.Add(2*time.Hour))
-
-	// Set PR 2 to "reviewing".
-	require.NoError(d.SetKanbanState(ctx, id2, "reviewing"))
-	// Leave PR 1 without a workflow-state row; missing status defaults to "new".
-	require.NoError(d.EnsureKanbanState(ctx, id3))
-
-	prs, err := d.ListMergeRequests(ctx, ListMergeRequestsOpts{KanbanState: "reviewing"})
-	require.NoError(err)
-	require.Len(prs, 1)
-	assert.Equal(2, prs[0].Number)
-	assert.Equal(KanbanStatusReviewing, prs[0].KanbanStatus)
-
-	prs, err = d.ListMergeRequests(ctx, ListMergeRequestsOpts{KanbanState: "new"})
-	require.NoError(err)
-	require.Len(prs, 2)
-	assert.Equal([]int{3, 1}, []int{prs[0].Number, prs[1].Number})
-}
-
 func TestListMergeRequests_AttachesLabels(t *testing.T) {
 	require := require.New(t)
 	d := openTestDB(t)
@@ -2416,6 +2477,17 @@ func TestListMergeRequests_AttachesLabels(t *testing.T) {
 	require.Equal("fbca04", mrs[0].Labels[0].Color)
 	require.True(mrs[0].Labels[0].IsDefault)
 	require.True(mrs[0].Labels[0].UpdatedAt.Equal(now))
+
+	large := make([]int64, 0, 70_000)
+	for id := int64(1_000_000); id < 1_070_000; id++ {
+		large = append(large, id)
+	}
+	large = append(large, mrID)
+	labels, err := d.loadLabelsForMergeRequests(ctx, large)
+	require.NoError(err)
+	require.Len(labels, 1)
+	require.Len(labels[mrID], 1)
+	require.Equal("needs-review", labels[mrID][0].Name)
 }
 
 func TestGetMergeRequest_AttachesLabels(t *testing.T) {
@@ -2685,40 +2757,6 @@ func TestUpsertLabels_RejectsAmbiguousNameAndPlatformIDMatch(t *testing.T) {
 	require.Error(err)
 }
 
-func TestKanbanState(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-	d := openTestDB(t)
-	ctx := t.Context()
-
-	repoID := insertTestRepo(t, d, "o", "r")
-	prID := insertTestMR(t, d, repoID, 1, "pr", baseTime())
-
-	// Before EnsureKanbanState, GetKanbanState returns nil.
-	k, err := d.GetKanbanState(ctx, prID)
-	require.NoError(err)
-	assert.Nil(k)
-
-	// EnsureKanbanState creates "new".
-	require.NoError(d.EnsureKanbanState(ctx, prID))
-	k, err = d.GetKanbanState(ctx, prID)
-	require.NoError(err)
-	require.NotNil(k)
-	assert.Equal("new", k.Status)
-
-	// SetKanbanState changes the status.
-	require.NoError(d.SetKanbanState(ctx, prID, "reviewing"))
-	k, _ = d.GetKanbanState(ctx, prID)
-	require.NotNil(k)
-	assert.Equal("reviewing", k.Status)
-
-	// EnsureKanbanState does NOT overwrite an existing row.
-	require.NoError(d.EnsureKanbanState(ctx, prID))
-	k, _ = d.GetKanbanState(ctx, prID)
-	require.NotNil(k)
-	assert.Equal("reviewing", k.Status)
-}
-
 func TestPREvents(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -2872,6 +2910,54 @@ func TestReplaceCommentEventsCountsPersistedUniqueRows(t *testing.T) {
 		require.NotNil(issue)
 		require.Equal(1, issue.CommentCount)
 		require.Equal(newActivityAt, issue.LastActivityAt)
+	})
+}
+
+func TestReplaceCommentEventsBeyondSQLiteVariableLimit(t *testing.T) {
+	t.Parallel()
+	t.Run("merge request", func(t *testing.T) {
+		t.Parallel()
+		require := require.New(t)
+		d := openTestDB(t)
+		repoID := insertTestRepo(t, d, "o", "r")
+		id := insertTestMR(t, d, repoID, 1, "pr", baseTime())
+		require.NoError(d.UpsertMREvents(t.Context(), []MREvent{
+			{MergeRequestID: id, EventType: "issue_comment", CreatedAt: baseTime(), DedupeKey: "stale"},
+			{MergeRequestID: id, EventType: "issue_comment", CreatedAt: baseTime(), DedupeKey: "comment-0"},
+			{MergeRequestID: id, EventType: "review", CreatedAt: baseTime(), DedupeKey: "review"},
+		}))
+		var retainedID int64
+		require.NoError(d.ReadDB().QueryRowContext(t.Context(), `SELECT id FROM forge_mr_events WHERE merge_request_id = ? AND dedupe_key = 'comment-0'`, id).Scan(&retainedID))
+		events := make([]MREvent, 40000)
+		for i := range events {
+			events[i] = MREvent{MergeRequestID: id, EventType: "issue_comment", CreatedAt: baseTime(), DedupeKey: fmt.Sprintf("comment-%d", i)}
+		}
+		require.NoError(d.ReplaceMRCommentEvents(t.Context(), id, events))
+		var stale, reviews, comments, keptID int64
+		require.NoError(d.ReadDB().QueryRowContext(t.Context(), `SELECT SUM(dedupe_key = 'stale'), SUM(event_type = 'review'), SUM(event_type = 'issue_comment'), MAX(CASE WHEN dedupe_key = 'comment-0' THEN id END) FROM forge_mr_events WHERE merge_request_id = ?`, id).Scan(&stale, &reviews, &comments, &keptID))
+		require.Equal([4]int64{0, 1, 40000, retainedID}, [4]int64{stale, reviews, comments, keptID})
+	})
+	t.Run("issue", func(t *testing.T) {
+		t.Parallel()
+		require := require.New(t)
+		d := openTestDB(t)
+		repoID := insertTestRepo(t, d, "o", "r")
+		id := insertTestIssue(t, d, repoID, 1, "issue", baseTime())
+		require.NoError(d.UpsertIssueEvents(t.Context(), []IssueEvent{
+			{IssueID: id, EventType: "issue_comment", CreatedAt: baseTime(), DedupeKey: "stale"},
+			{IssueID: id, EventType: "issue_comment", CreatedAt: baseTime(), DedupeKey: "comment-0"},
+			{IssueID: id, EventType: "cross_referenced", CreatedAt: baseTime(), DedupeKey: "cross_referenced"},
+		}))
+		var retainedID int64
+		require.NoError(d.ReadDB().QueryRowContext(t.Context(), `SELECT id FROM forge_issue_events WHERE issue_id = ? AND dedupe_key = 'comment-0'`, id).Scan(&retainedID))
+		events := make([]IssueEvent, 40000)
+		for i := range events {
+			events[i] = IssueEvent{IssueID: id, EventType: "issue_comment", CreatedAt: baseTime(), DedupeKey: fmt.Sprintf("comment-%d", i)}
+		}
+		require.NoError(d.ReplaceIssueCommentEvents(t.Context(), id, events, nil))
+		var stale, references, comments, keptID int64
+		require.NoError(d.ReadDB().QueryRowContext(t.Context(), `SELECT SUM(dedupe_key = 'stale'), SUM(event_type = 'cross_referenced'), SUM(event_type = 'issue_comment'), MAX(CASE WHEN dedupe_key = 'comment-0' THEN id END) FROM forge_issue_events WHERE issue_id = ?`, id).Scan(&stale, &references, &comments, &keptID))
+		require.Equal([4]int64{0, 1, 40000, retainedID}, [4]int64{stale, references, comments, keptID})
 	})
 }
 
@@ -3355,6 +3441,42 @@ func TestListIssues_AttachesLabels(t *testing.T) {
 	require.Equal("d73a4a", issues[0].Labels[0].Color)
 	require.True(issues[0].Labels[0].IsDefault)
 	require.True(issues[0].Labels[0].UpdatedAt.Equal(now))
+
+	large := make([]int64, 0, 70_000)
+	for id := int64(1_000_000); id < 1_070_000; id++ {
+		large = append(large, id)
+	}
+	large = append(large, issueID)
+	labels, err := d.loadLabelsForIssues(ctx, large)
+	require.NoError(err)
+	require.Len(labels, 1)
+	require.Len(labels[issueID], 1)
+	require.Equal("bug", labels[issueID][0].Name)
+}
+
+func TestLoadLabelsForIssues_BeyondVariableLimit(t *testing.T) {
+	require := require.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+
+	repoID := insertTestRepo(t, d, "acme", "widget")
+	issueID := insertTestIssue(t, d, repoID, 3, "Bug", baseTime())
+	require.NoError(d.ReplaceIssueLabels(ctx, repoID, issueID, []Label{{
+		PlatformID: 11,
+		Name:       "bug",
+		UpdatedAt:  baseTime(),
+	}}))
+
+	large := make([]int64, 0, 70_000)
+	for id := int64(1_000_000); id < 1_070_000; id++ {
+		large = append(large, id)
+	}
+	large = append(large, issueID)
+	labels, err := d.loadLabelsForIssues(ctx, large)
+	require.NoError(err)
+	require.Len(labels, 1)
+	require.Len(labels[issueID], 1)
+	require.Equal("bug", labels[issueID][0].Name)
 }
 
 func TestGetIssue_AttachesLabels(t *testing.T) {
@@ -3796,6 +3918,44 @@ func TestGetWorktreeLinksForMR(t *testing.T) {
 	assert.Empty(forMR999)
 }
 
+func TestListCommentAutocompleteUsersUsesAuthorIndexes(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+	repoID := insertTestRepo(t, d, "acme", "widget")
+	for n := range 8 {
+		mrID := insertTestMR(t, d, repoID, n+1, "Pull", baseTime())
+		issueID := insertTestIssue(t, d, repoID, n+1, "Issue", baseTime())
+		require.NoError(d.UpsertMREvents(ctx, []MREvent{{MergeRequestID: mrID, EventType: "comment", Author: "commenter", CreatedAt: baseTime(), DedupeKey: "comment"}}))
+		require.NoError(d.UpsertIssueEvents(ctx, []IssueEvent{{IssueID: issueID, EventType: "comment", Author: "commenter", CreatedAt: baseTime(), DedupeKey: "comment"}}))
+	}
+	require.NoError(d.Optimize(ctx))
+	plan := explainQueryPlan(t, d.ReadDB(), commentAutocompleteUsersSQL,
+		"github", "github.com", "acme", "widget", "pull", int64(1), "pull", int64(1), "us", "%us%", "us", "us%", 10)
+	var searches int
+	for _, step := range plan {
+		fields := strings.Fields(step)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[1] {
+		case "forge_merge_requests", "forge_issues", "forge_mr_events", "forge_issue_events", "mr", "i", "e":
+			searches++
+			assert.Equal("SEARCH", fields[0], "plan step: %s", step)
+			// Current-item participants use the existing item and parent-event indexes.
+			bounded := strings.Contains(step, "repo_id=? AND author") ||
+				strings.Contains(step, "INTEGER PRIMARY KEY") ||
+				strings.Contains(step, "repo_id=? AND number=?") ||
+				strings.Contains(step, "(merge_request_id=?)") ||
+				strings.Contains(step, "(issue_id=?)")
+			assert.True(bounded, "unbounded author lookup: %s", step)
+		}
+	}
+	assert.Positive(searches)
+}
+
 func TestListCommentAutocompleteUsers(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
@@ -4038,6 +4198,86 @@ func TestListCommentAutocompleteReferences(t *testing.T) {
 	assert.Equal([]CommentAutocompleteReference{
 		{Kind: "pull", Number: 12, Title: "Polish mentions", State: "open"},
 	}, refs)
+}
+
+type commentReferencePlanQueryer struct {
+	queryer
+	t  *testing.T
+	ro *sql.DB
+}
+
+func (q commentReferencePlanQueryer) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	plan := strings.Join(explainQueryPlan(q.t, q.ro, query, args...), "\n")
+	assert.Contains(q.t, plan, "SEARCH mr USING INDEX idx_mr_repo_activity ")
+	assert.Contains(q.t, plan, "SEARCH i USING INDEX idx_issue_repo_activity ")
+	return q.queryer.QueryContext(ctx, query, args...)
+}
+
+func TestListCommentAutocompleteReferencesRecentOrderAndPerKindFiltering(t *testing.T) {
+	d := openTestDB(t)
+	ctx := t.Context()
+	base := baseTime()
+	repoID := insertTestRepo(t, d, "acme", "widget")
+
+	// Each kind has more than limit tied rows, inserted in descending number order.
+	// The activity indexes break ties by pull id or ascending issue number.
+	insertTestMR(t, d, repoID, 9, "Recent pull", base.Add(time.Hour))
+	insertTestMR(t, d, repoID, 7, "Tied pull", base.Add(time.Hour))
+	insertTestMR(t, d, repoID, 5, "Tied pull at cutoff", base.Add(time.Hour))
+	insertTestMR(t, d, repoID, 3, "Tied pull below cutoff", base.Add(time.Hour))
+	insertTestMR(t, d, repoID, 1, "Older pull", base)
+	insertTestIssue(t, d, repoID, 8, "Tied issue", base.Add(time.Hour))
+	insertTestIssue(t, d, repoID, 6, "Tied issue", base.Add(time.Hour))
+	insertTestIssue(t, d, repoID, 4, "Tied issue at cutoff", base.Add(time.Hour))
+	insertTestIssue(t, d, repoID, 2, "Tied issue below cutoff", base.Add(time.Hour))
+	insertTestIssue(t, d, repoID, 1, "Older issue", base)
+
+	// More than limit removed rows precede the live rows in each activity index.
+	for number := 10; number < 16; number++ {
+		insertTestMR(t, d, repoID, number, "Removed pull", base.Add(2*time.Hour))
+		insertTestIssue(t, d, repoID, number, "Removed issue", base.Add(2*time.Hour))
+		_, err := d.WriteDB().ExecContext(ctx, `
+			INSERT INTO forge_archive_items (
+				repo_id, item_type, item_number, provider_item_id,
+				provider_created_at, provider_updated_at, lifecycle_state
+			) VALUES
+				(?, 'merge_request', ?, ?, ?, ?, 'removed_upstream'),
+				(?, 'issue', ?, ?, ?, ?, 'removed_upstream')`,
+			repoID, number, fmt.Sprintf("pull-%d", number), base, base,
+			repoID, number, fmt.Sprintf("issue-%d", number), base, base,
+		)
+		require.NoError(t, err)
+	}
+
+	for _, tc := range []struct {
+		name string
+		kind string
+		want []CommentAutocompleteReference
+	}{
+		{"all", "", []CommentAutocompleteReference{
+			{Kind: "pull", Number: 9, Title: "Recent pull", State: "open"},
+			{Kind: "issue", Number: 8, Title: "Tied issue", State: "open"},
+			{Kind: "pull", Number: 7, Title: "Tied pull", State: "open"},
+		}},
+		{"pull", "pull", []CommentAutocompleteReference{
+			{Kind: "pull", Number: 9, Title: "Recent pull", State: "open"},
+			{Kind: "pull", Number: 7, Title: "Tied pull", State: "open"},
+			{Kind: "pull", Number: 5, Title: "Tied pull at cutoff", State: "open"},
+		}},
+		{"issue", "issue", []CommentAutocompleteReference{
+			{Kind: "issue", Number: 8, Title: "Tied issue", State: "open"},
+			{Kind: "issue", Number: 6, Title: "Tied issue", State: "open"},
+			{Kind: "issue", Number: 4, Title: "Tied issue at cutoff", State: "open"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require := require.New(t)
+			q := commentReferencePlanQueryer{queryer: d.roStmts, t: t, ro: d.ReadDB()}
+			refs, err := d.listCommentAutocompleteReferences(t.Context(), q, "github", "github.com", "acme", "widget", "", tc.kind, 3)
+			require.NoError(err)
+			assert.Equal(t, tc.want, refs)
+		})
+	}
 }
 
 func TestListCommentAutocompleteReferencesHidesOnlyRemovedUpstreamItems(t *testing.T) {
@@ -5270,40 +5510,6 @@ func TestGetWorkspaceLinkedToMRForProviderSelection(t *testing.T) {
 	})
 }
 
-func TestFreshWorkspaceRuntimeSessionSchemaIncludesTmuxSession(t *testing.T) {
-	assert := assert.New(t)
-	require := require.New(t)
-
-	d := openTestDB(t)
-	rows, err := d.ReadDB().QueryContext(
-		t.Context(),
-		`PRAGMA table_info(forge_workspace_runtime_sessions)`,
-	)
-	require.NoError(err)
-	defer rows.Close()
-
-	columns := make(map[string]string)
-	for rows.Next() {
-		var (
-			cid        int
-			name       string
-			columnType string
-			notNull    int
-			defaultVal sql.NullString
-			pk         int
-		)
-		require.NoError(rows.Scan(
-			&cid, &name, &columnType, &notNull, &defaultVal, &pk,
-		))
-		columns[name] = columnType
-	}
-	require.NoError(rows.Err())
-
-	assert.Equal("TEXT", columns["display_region"])
-	assert.Equal("TEXT", columns["tmux_session"])
-	assert.Equal("DATETIME", columns["created_at"])
-}
-
 func TestWorkspaceIdentifierCasefoldTriggers(t *testing.T) {
 	require := require.New(t)
 	d := openTestDB(t)
@@ -6466,4 +6672,34 @@ func TestGetMergedMRNumbersMissingMergedActorPaginatesTiedTimestamps(t *testing.
 	require.NoError(err)
 	require.Len(second, 2,
 		"the next page must retain rows tied with the previous page's timestamp")
+}
+
+func TestWorkspaceSummaryCarriesReportedRepositoryPrivacy(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+	repoID := insertTestRepo(t, d, "acme", "widget")
+	_, err := d.WriteDB().ExecContext(ctx, `
+		INSERT INTO forge_workspaces
+		    (id, platform_host, repo_owner, repo_name, repo_id,
+		     item_type, item_number, item_key, git_head_ref,
+		     worktree_path, tmux_session, status, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		"ws-private", "github.com", "acme", "widget", repoID,
+		WorkspaceItemTypePullRequest, 42, "42", "feat/workspace",
+		"/tmp/ws-private", "ws-private", "ready", baseTime(),
+	)
+	require.NoError(err)
+
+	summary, err := d.GetWorkspaceSummary(ctx, "ws-private")
+	require.NoError(err)
+	assert.Nil(summary.RepoPrivate)
+
+	require.NoError(d.UpdateRepoProviderObservation(
+		ctx, repoID, RepoProviderMetadata{Private: new(true)}, nil, nil,
+	))
+	summary, err = d.GetWorkspaceSummary(ctx, "ws-private")
+	require.NoError(err)
+	assert.Equal(new(true), summary.RepoPrivate)
 }

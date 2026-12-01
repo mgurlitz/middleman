@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/db"
@@ -55,6 +55,7 @@ func TestDailyIssueCheckRefreshesCommentsEvenWhenParentIsUnchanged(t *testing.T)
 
 	for _, fail := range []bool{false, true} {
 		t.Run(map[bool]string{false: "success", true: "failure stays overdue"}[fail], func(t *testing.T) {
+			t.Parallel()
 			require := require.New(t)
 			assert := assert.New(t)
 			ctx := t.Context()
@@ -103,6 +104,7 @@ func TestSyncChecksCommentsOncePerCycleAfterUnchangedDetail(t *testing.T) {
 		for _, listUnchanged := range []bool{false, true} {
 			listResult := map[bool]string{false: "list 200", true: "list 304"}[listUnchanged]
 			t.Run(kind+"/"+listResult, func(t *testing.T) {
+				t.Parallel()
 				require := require.New(t)
 				assert := assert.New(t)
 				ctx := t.Context()
@@ -234,7 +236,7 @@ func TestDetailDrainHydratesRecentNeverFetchedBeforeActiveWork(t *testing.T) {
 		require.NoError(err)
 	}
 	// Enough admission capacity for one PR detail, not a second.
-	budget := testBudget(20)
+	budget := testBudget(26)
 	mock := &detailTrackingClient{}
 	mock.budget = budget["github.com"]
 	mock.openPRs = prs

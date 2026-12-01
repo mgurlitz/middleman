@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -47,7 +48,6 @@ func TestOpenAndSchema(t *testing.T) {
 		"forge_merge_requests",
 		"forge_hot_merge_requests",
 		"forge_mr_events",
-		"forge_item_workflow_state",
 		"forge_labels",
 		"forge_merge_request_labels",
 		"forge_issue_labels",
@@ -408,29 +408,36 @@ func TestMigration54BackfillsWorkspaceLaunchSpecs(t *testing.T) {
 
 func TestMigration54DownDropsOnlyPreparationTables(t *testing.T) {
 	t.Parallel()
-	assert := assert.New(t)
-	require := require.New(t)
-	dbPath := filepath.Join(t.TempDir(), "node-preparation-down.db")
-	database, err := Open(dbPath)
-	require.NoError(err)
-	require.NoError(database.Close())
+	latest := testDBTemplateBytes(t)
+	for name, data := range map[string][]byte{
+		"latest": latest,
+		"v54":    testDBTemplate.versions[54],
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
+			require := require.New(t)
+			dbPath := filepath.Join(t.TempDir(), "node-preparation-down.db")
+			copyTestDBTemplate(t, data, dbPath)
 
-	raw, migrator := openMigratorForTest(t, dbPath)
-	require.NoError(migrator.Migrate(53))
-	for _, table := range []string{
-		"forge_workspace_launch_specs", "forge_spoke_preparation",
-		"forge_spoke_preparation_receipts", "forge_spoke_preparation_seals",
-		"forge_notification_ack_admissions",
-	} {
-		assert.False(tableExistsForTest(t, raw, table), table)
+			raw, migrator := openMigratorForTest(t, dbPath)
+			require.NoError(migrator.Migrate(53))
+			for _, table := range []string{
+				"forge_workspace_launch_specs", "forge_spoke_preparation",
+				"forge_spoke_preparation_receipts", "forge_spoke_preparation_seals",
+				"forge_notification_ack_admissions",
+			} {
+				assert.False(tableExistsForTest(t, raw, table), table)
+			}
+			for _, table := range []string{
+				"forge_workspaces", "forge_repos", "forge_notification_items",
+			} {
+				assert.True(tableExistsForTest(t, raw, table), table)
+			}
+			assertDatabaseIntegrityForTest(t, raw)
+			require.NoError(raw.Close())
+		})
 	}
-	for _, table := range []string{
-		"forge_workspaces", "forge_repos", "forge_notification_items",
-	} {
-		assert.True(tableExistsForTest(t, raw, table), table)
-	}
-	assertDatabaseIntegrityForTest(t, raw)
-	require.NoError(raw.Close())
 }
 
 func TestWorkspaceRepositoryIdentityMigration55BackfillsOnlyUnambiguousRoutes(
@@ -720,7 +727,7 @@ func TestKataIssueLinksMigration48IsReversible(t *testing.T) {
 	require.NoError(raw.Close())
 }
 
-func TestKataIssueLinksMigration48EnforcesIdentityConstraints(t *testing.T) {
+func TestKataIssueLinksMigration48EnforcesIdentityConstraints(t *testing.T) { //nolint:tparallel // subtests insert into the shared migrated database before the parent verifies no links were created.
 	t.Parallel()
 	assert := assert.New(t)
 
@@ -880,7 +887,7 @@ func TestOpenMigratesHistoricalActivityArchive(t *testing.T) {
 	assert.Zero(foreignKeyViolations)
 }
 
-func TestOpenMigratesKanbanRowsToItemWorkflowState(t *testing.T) {
+func TestWorkflowCutoverMigratesKanbanRows(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)
 
@@ -906,24 +913,23 @@ func TestOpenMigratesKanbanRowsToItemWorkflowState(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	d, err := Open(path)
-	require.NoError(t, err)
+	d := migrateToVersionForTest(t, path, 38)
 	t.Cleanup(func() { require.NoError(t, d.Close()) })
 
 	var itemType, status, source string
 	var number int
-	err = d.ReadDB().QueryRowContext(t.Context(), `SELECT item_type, item_number, status, updated_source
-		FROM forge_item_workflow_state`).Scan(&itemType, &number, &status, &source)
+	err := d.QueryRowContext(t.Context(), `SELECT item_type, item_number, status, updated_source
+		FROM middleman_item_workflow_state`).Scan(&itemType, &number, &status, &source)
 	require.NoError(t, err)
 	assert.Equal("pr", itemType)
 	assert.Equal(7, number)
 	assert.Equal("reviewing", status)
 	assert.Empty(source)
-	assert.False(tableExistsForTest(t, d.ReadDB(), "forge_kanban_state"))
-	assert.True(tableExistsForTest(t, d.ReadDB(), "forge_item_workflow_state"))
+	assert.False(tableExistsForTest(t, d, "middleman_kanban_state"))
+	assert.True(tableExistsForTest(t, d, "middleman_item_workflow_state"))
 }
 
-func TestOpenResyncsKanbanRowsBeforeDroppingKanbanState(t *testing.T) {
+func TestWorkflowCutoverResyncsKanbanRows(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)
 
@@ -953,19 +959,18 @@ func TestOpenResyncsKanbanRowsBeforeDroppingKanbanState(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	d, err := Open(path)
-	require.NoError(t, err)
+	d := migrateToVersionForTest(t, path, 38)
 	t.Cleanup(func() { require.NoError(t, d.Close()) })
 
 	var status string
-	err = d.ReadDB().QueryRowContext(t.Context(), `SELECT status FROM forge_item_workflow_state
+	err := d.QueryRowContext(t.Context(), `SELECT status FROM middleman_item_workflow_state
 		WHERE repo_id = 1 AND item_type = 'pr' AND item_number = 7`).Scan(&status)
 	require.NoError(t, err)
 	assert.Equal("waiting", status)
-	assert.False(tableExistsForTest(t, d.ReadDB(), "forge_kanban_state"))
+	assert.False(tableExistsForTest(t, d, "middleman_kanban_state"))
 }
 
-func TestOpenNormalizesInvalidWorkflowStatusesDuringCutover(t *testing.T) {
+func TestWorkflowCutoverNormalizesInvalidStatuses(t *testing.T) {
 	t.Parallel()
 	assert := assert.New(t)
 
@@ -995,16 +1000,15 @@ func TestOpenNormalizesInvalidWorkflowStatusesDuringCutover(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	d, err := Open(path)
-	require.NoError(t, err)
+	d := migrateToVersionForTest(t, path, 38)
 	t.Cleanup(func() { require.NoError(t, d.Close()) })
 
 	var resynced, orphaned string
-	err = d.ReadDB().QueryRowContext(t.Context(), `SELECT status FROM forge_item_workflow_state
+	err := d.QueryRowContext(t.Context(), `SELECT status FROM middleman_item_workflow_state
 		WHERE repo_id = 1 AND item_type = 'pr' AND item_number = 7`).Scan(&resynced)
 	require.NoError(t, err)
 	assert.Equal("new", resynced)
-	err = d.ReadDB().QueryRowContext(t.Context(), `SELECT status FROM forge_item_workflow_state
+	err = d.QueryRowContext(t.Context(), `SELECT status FROM middleman_item_workflow_state
 		WHERE repo_id = 1 AND item_type = 'pr' AND item_number = 9`).Scan(&orphaned)
 	require.NoError(t, err)
 	assert.Equal("new", orphaned)
@@ -1231,6 +1235,7 @@ func TestOpenMigratesLegacyDatabase(t *testing.T) {
 		{name: "schema_version_3", version: 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			require := require.New(t)
 			dir := t.TempDir()
 			path := filepath.Join(dir, "legacy.db")
@@ -1522,7 +1527,8 @@ func TestRepositoryCatalogMigrationDownRestoresRouteIdentity(t *testing.T) {
 	t.Parallel()
 	require := require.New(t)
 	dbPath := filepath.Join(t.TempDir(), "repository-catalog-v45.db")
-	database, err := Open(dbPath)
+	copyTestDBTemplate(t, testDBTemplateBytes(t), dbPath)
+	database, err := OpenPreparedForTest(dbPath)
 	require.NoError(err)
 	_, err = database.WriteDB().ExecContext(t.Context(), `
 		INSERT INTO forge_repos (
@@ -1561,11 +1567,11 @@ func TestRepositoryCatalogMigrationDownRestoresRouteIdentity(t *testing.T) {
 			platform, platform_host, platform_repo_id,
 			owner, name, repo_path, owner_key, name_key, repo_path_key
 		) VALUES (
-			'github', 'github.com', 'provider-2',
-			'org-a', 'project-a', 'org-a/project-b',
+			'github', 'github.com', 1001,
+			'org-a', 'project-b', 'org-a/project-b',
 			'org-a', 'project-b', 'org-a/project-b'
 		)`)
-	require.Error(err)
+	require.ErrorContains(err, "forge_repos.platform_repo_id")
 	assertDatabaseIntegrityForTest(t, raw)
 	require.NoError(raw.Close())
 }
@@ -1967,30 +1973,6 @@ func TestOpenCasefoldsDuplicateRepositoryRows(t *testing.T) {
 	).Scan(&duplicatePREventCount)
 	require.NoError(err)
 	require.Equal(1, duplicatePREventCount)
-
-	var kanbanStatus string
-	err = d.QueryRowContext(t.Context(), `
-		SELECT ws.status
-		FROM forge_item_workflow_state ws
-		JOIN forge_merge_requests mr
-			ON mr.repo_id = ws.repo_id AND mr.number = ws.item_number
-		WHERE ws.item_type = 'pr'
-		  AND mr.number = 2`,
-	).Scan(&kanbanStatus)
-	require.NoError(err)
-	require.Equal("reviewing", kanbanStatus)
-
-	var mergedKanbanStatus string
-	err = d.QueryRowContext(t.Context(), `
-		SELECT ws.status
-		FROM forge_item_workflow_state ws
-		JOIN forge_merge_requests mr
-			ON mr.repo_id = ws.repo_id AND mr.number = ws.item_number
-		WHERE ws.item_type = 'pr'
-		  AND mr.number = 1`,
-	).Scan(&mergedKanbanStatus)
-	require.NoError(err)
-	require.Equal("reviewing", mergedKanbanStatus)
 
 	var duplicateIssueEventCount int
 	err = d.QueryRowContext(t.Context(), `
@@ -2513,24 +2495,12 @@ type historicalArchiveStackSnapshotForTest struct {
 	Position       int
 }
 
-type historicalArchiveWorkflowSnapshotForTest struct {
-	RepoID        int64
-	ItemType      string
-	ItemNumber    int
-	Status        string
-	UpdatedAt     string
-	UpdatedSource string
-	UpdatedActor  string
-	UpdatedReason string
-}
-
 type historicalArchiveUpgradeSnapshotForTest struct {
 	Issue        historicalArchiveItemSnapshotForTest
 	MergeRequest historicalArchiveItemSnapshotForTest
 	Draft        historicalArchiveDraftSnapshotForTest
 	Worktree     historicalArchiveWorktreeSnapshotForTest
 	Stack        historicalArchiveStackSnapshotForTest
-	Workflows    []historicalArchiveWorkflowSnapshotForTest
 }
 
 func readHistoricalArchiveUpgradeSnapshotForTest(
@@ -2609,29 +2579,6 @@ func readHistoricalArchiveUpgradeSnapshotForTest(
 	)
 	require.NoError(err)
 
-	rows, err := db.QueryContext(t.Context(), fmt.Sprintf(`SELECT
-		repo_id, item_type, item_number, status, CAST(updated_at AS TEXT),
-		updated_source, updated_actor, updated_reason
-		FROM %s_item_workflow_state
-		ORDER BY item_type, item_number`, tablePrefix))
-	require.NoError(err)
-	defer rows.Close()
-	for rows.Next() {
-		var workflow historicalArchiveWorkflowSnapshotForTest
-		require.NoError(rows.Scan(
-			&workflow.RepoID,
-			&workflow.ItemType,
-			&workflow.ItemNumber,
-			&workflow.Status,
-			&workflow.UpdatedAt,
-			&workflow.UpdatedSource,
-			&workflow.UpdatedActor,
-			&workflow.UpdatedReason,
-		))
-		snapshot.Workflows = append(snapshot.Workflows, workflow)
-	}
-	require.NoError(rows.Err())
-
 	return snapshot
 }
 
@@ -2639,16 +2586,12 @@ func openAtVersionForTest(t *testing.T, dbPath string, version uint, seed func(*
 	t.Helper()
 	require := require.New(t)
 
-	raw, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)")
-	require.NoError(err)
+	testDBTemplateBytes(t)
+	if data, ok := testDBTemplate.versions[version]; ok {
+		copyTestDBTemplate(t, data, dbPath)
+	}
 
-	sourceDriver, err := iofs.New(migrationFiles, "migrations")
-	require.NoError(err)
-	databaseDriver, err := migratesqlite.WithInstance(raw, &migratesqlite.Config{
-		MigrationsTable: migrationTableName,
-	})
-	require.NoError(err)
-	m, err := migrate.NewWithInstance("iofs", sourceDriver, "sqlite", databaseDriver)
+	raw, m, err := openTestMigrator(dbPath)
 	require.NoError(err)
 	err = m.Migrate(version)
 	if err != nil && !errors.Is(err, migrate.ErrNoChange) {
@@ -2664,48 +2607,85 @@ func openAtVersionForTest(t *testing.T, dbPath string, version uint, seed func(*
 // catalog migration with foreign keys disabled.
 func migrateToVersionForTest(t *testing.T, dbPath string, version uint) *sql.DB {
 	t.Helper()
-	require := require.New(t)
-	raw, migrator := openMigratorForTest(t, dbPath)
-	raw.SetMaxOpenConns(1)
-	migrateTo := func(target uint) {
-		err := migrator.Migrate(target)
-		if !errors.Is(err, migrate.ErrNoChange) {
-			require.NoError(err)
+	raw, err := migrateTestDBToVersion(t.Context(), dbPath, version)
+	require.NoError(t, err)
+	return raw
+}
+
+func migrateTestDBToVersion(ctx context.Context, dbPath string, version uint) (database *sql.DB, err error) {
+	raw, migrator, err := openTestMigrator(dbPath)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, raw.Close())
 		}
+	}()
+	raw.SetMaxOpenConns(1)
+	migrateTo := func(target uint) error {
+		err := migrator.Migrate(target)
+		if errors.Is(err, migrate.ErrNoChange) {
+			return nil
+		}
+		return err
 	}
 	current, _, err := migrator.Version()
 	if err != nil && !errors.Is(err, migrate.ErrNilVersion) {
-		require.NoError(err)
+		return nil, err
 	}
-	if current < repositoryCatalogMigrationVersion &&
-		version >= repositoryCatalogMigrationVersion {
-		migrateTo(repositoryCatalogMigrationVersion - 1)
-		_, err := raw.ExecContext(t.Context(), `PRAGMA foreign_keys = OFF`)
-		require.NoError(err)
-		migrateTo(repositoryCatalogMigrationVersion)
-		_, err = raw.ExecContext(t.Context(), `PRAGMA foreign_keys = ON`)
-		require.NoError(err)
+	if current < repositoryCatalogMigrationVersion && version >= repositoryCatalogMigrationVersion {
+		if err := migrateTo(repositoryCatalogMigrationVersion - 1); err != nil {
+			return nil, err
+		}
+		if _, err := raw.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+			return nil, err
+		}
+		if err := migrateTo(repositoryCatalogMigrationVersion); err != nil {
+			return nil, err
+		}
+		if _, err := raw.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+			return nil, err
+		}
 	}
-	migrateTo(version)
-	return raw
+	if err := migrateTo(version); err != nil {
+		return nil, err
+	}
+	return raw, nil
 }
 
 func openMigratorForTest(t *testing.T, dbPath string) (*sql.DB, *migrate.Migrate) {
 	t.Helper()
-	require := require.New(t)
+	raw, migrator, err := openTestMigrator(dbPath)
+	require.NoError(t, err)
+	return raw, migrator
+}
+
+func openTestMigrator(dbPath string) (database *sql.DB, migrator *migrate.Migrate, err error) {
 	raw, err := sql.Open("sqlite", dbPath+"?_pragma=foreign_keys(1)")
-	require.NoError(err)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() {
+		if err != nil {
+			err = errors.Join(err, raw.Close())
+		}
+	}()
 	sourceDriver, err := iofs.New(migrationFiles, "migrations")
-	require.NoError(err)
+	if err != nil {
+		return nil, nil, err
+	}
 	databaseDriver, err := migratesqlite.WithInstance(raw, &migratesqlite.Config{
 		MigrationsTable: migrationTableName,
 	})
-	require.NoError(err)
-	migrator, err := migrate.NewWithInstance(
-		"iofs", sourceDriver, "sqlite", databaseDriver,
-	)
-	require.NoError(err)
-	return raw, migrator
+	if err != nil {
+		return nil, nil, err
+	}
+	migrator, err = migrate.NewWithInstance("iofs", sourceDriver, "sqlite", databaseDriver)
+	if err != nil {
+		return nil, nil, err
+	}
+	return raw, migrator, nil
 }
 
 func assertDatabaseIntegrityForTest(t *testing.T, raw *sql.DB) {
@@ -2774,4 +2754,86 @@ func seedLegacyIssueForTest(
 		labelsJSON,
 	)
 	require.NoError(t, err)
+}
+
+func TestMigration92ActivitySignalRoundTrip(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	path := filepath.Join(t.TempDir(), "signal.db")
+	raw := migrateToVersionForTest(t, path, 91)
+	ctx := t.Context()
+	// Populate the previous schema before applying the activity signal migration.
+	require.NoError(raw.Close())
+	d, err := OpenPreparedForTest(path)
+	require.NoError(err)
+	repoID := insertTestRepo(t, d, "example", "widget")
+	old, recent := baseTime(), baseTime().Add(24*time.Hour)
+	for number, signal := range []string{"opening", "merge", "close", "event", "notification", "legacy", "author"} {
+		number++
+		mr := testMR(repoID, number, withMRActivity(old))
+		issue := testIssue(repoID, number, withIssueActivity(old))
+		switch signal {
+		case "opening":
+			mr.CreatedAt, issue.CreatedAt = recent, recent
+		case "merge":
+			mr.MergedAt = &recent
+		case "close":
+			mr.ClosedAt, issue.ClosedAt = &recent, &recent
+		}
+		mrID := insertTestMRBeforeAuthorType(t, d, mr)
+		issueID := insertTestIssueWithOptions(t, d, issue)
+		if signal == "event" {
+			require.NoError(d.UpsertMREvents(ctx, []MREvent{{MergeRequestID: mrID, EventType: "assigned", CreatedAt: recent, DedupeKey: "migration"}}))
+			require.NoError(d.UpsertIssueEvents(ctx, []IssueEvent{{IssueID: issueID, EventType: "assigned", CreatedAt: recent, DedupeKey: "migration"}}))
+		}
+		if signal == "notification" || signal == "legacy" || signal == "author" {
+			for _, kind := range []string{"pr", "issue"} {
+				reason := "mention"
+				if signal == "author" {
+					reason = "author"
+				}
+				require.NoError(d.UpsertNotifications(ctx, []Notification{{
+					Platform: "github", PlatformHost: "github.com", PlatformNotificationID: fmt.Sprintf("%s-%d", kind, number),
+					RepoOwner: "example", RepoName: "widget", ItemNumber: &number, ItemType: kind,
+					Reason: reason, SourceUpdatedAt: recent, SyncedAt: recent,
+				}}))
+			}
+			if signal == "legacy" {
+				_, err := d.rwExecContext(ctx, "UPDATE forge_notification_items SET repo_id = NULL WHERE item_number = ?", number)
+				require.NoError(err)
+			}
+		}
+	}
+	require.NoError(d.Close())
+	raw = migrateToVersionForTest(t, path, 92)
+	for _, table := range []string{"forge_merge_requests", "forge_issues"} {
+		for number := 1; number <= 7; number++ {
+			var bound time.Time
+			require.NoError(raw.QueryRowContext(ctx, "SELECT activity_signal_at FROM "+table+" WHERE number = ?", number).Scan(&bound))
+			expected := recent
+			if number == 7 || (table == "forge_issues" && number == 2) {
+				expected = old
+			}
+			assert.Equal(expected, bound)
+		}
+	}
+	assertIndexForTest(t, raw, "forge_merge_requests", "idx_mr_repo_signal", []string{"repo_id", "activity_signal_at"}, true)
+	assertIndexForTest(t, raw, "forge_issues", "idx_issues_repo_signal", []string{"repo_id", "activity_signal_at"}, true)
+	assertDatabaseIntegrityForTest(t, raw)
+	require.NoError(raw.Close())
+	raw = migrateToVersionForTest(t, path, 91)
+	for _, table := range []string{"forge_merge_requests", "forge_issues"} {
+		var count int
+		require.NoError(raw.QueryRowContext(ctx, "SELECT COUNT(*) FROM pragma_table_info(?) WHERE name = 'activity_signal_at'", table).Scan(&count))
+		assert.Zero(count)
+	}
+	var count int
+	require.NoError(raw.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE (type = 'trigger' AND name LIKE '%signal_%') OR name IN ('idx_mr_repo_signal', 'idx_issues_repo_signal')").Scan(&count))
+	assert.Zero(count)
+	assertDatabaseIntegrityForTest(t, raw)
+	require.NoError(raw.Close())
+	// Reapplying also catches schema objects left behind under unexpected names.
+	raw = migrateToVersionForTest(t, path, 92)
+	require.NoError(raw.Close())
 }

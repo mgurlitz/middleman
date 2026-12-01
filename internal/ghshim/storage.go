@@ -2,8 +2,7 @@ package ghshim
 
 import (
 	"context"
-	"fmt"
-	"slices"
+	"errors"
 
 	"go.kenn.io/forge/internal/db"
 )
@@ -19,12 +18,12 @@ func Read(ctx context.Context, database *db.DB, repo db.Repo, q Query) ([]byte, 
 			return nil, err
 		}
 		if pr == nil {
-			return nil, fmt.Errorf("pull request is not stored")
+			return nil, errors.New("pull request is not stored")
 		}
 		pulls = []db.MergeRequest{*pr}
 	} else {
 		if repo.LastSyncCompletedAt == nil || repo.LastSyncError != "" {
-			return nil, fmt.Errorf("repository inventory is unavailable")
+			return nil, errors.New("repository inventory is unavailable")
 		}
 		if q.State != "open" {
 			states, err := database.ListArchiveRepoStates(ctx, []int64{repo.ID})
@@ -36,30 +35,18 @@ func Read(ctx context.Context, database *db.DB, repo db.Repo, q Query) ([]byte, 
 			// point where every discovered pull request has a stored row.
 			if len(states) != 1 || states[0].CollectionMode != db.ArchiveCollectionModeFull ||
 				states[0].InitialCompletedAt == nil {
-				return nil, fmt.Errorf("historical inventory is incomplete")
+				return nil, errors.New("historical inventory is incomplete")
 			}
 		}
-		// Read all states: the dashboard's open/closed filters also classify locked
-		// PRs as closed. gh filters the provider state independently of locking.
-		stored, err := database.ListMergeRequests(ctx, db.ListMergeRequestsOpts{RepoID: repo.ID, State: "all"})
+		// ProviderState follows gh: merge times mean merged, and locking leaves state unchanged.
+		stored, err := database.ListMergeRequests(ctx, db.ListMergeRequestsOpts{
+			RepoID: repo.ID, State: q.State, ProviderState: true,
+			HeadBranch: q.Head, BaseBranch: q.Base, ByCreated: true, Limit: q.Limit,
+		})
 		if err != nil {
 			return nil, err
 		}
-		for _, pr := range stored {
-			state := pullState(pr)
-			matchesState := q.State == "all" || string(state) == q.State || (q.State == "closed" && state == db.MergeRequestStateMerged)
-			if !matchesState {
-				continue
-			}
-			if (q.Head != "" && pr.HeadBranch != q.Head) || (q.Base != "" && pr.BaseBranch != q.Base) {
-				continue
-			}
-			pulls = append(pulls, pr)
-		}
-		slices.SortStableFunc(pulls, func(a, b db.MergeRequest) int { return b.CreatedAt.Compare(a.CreatedAt) })
-		if len(pulls) > q.Limit {
-			pulls = pulls[:q.Limit]
-		}
+		pulls = stored
 	}
 	return Encode(q, pulls)
 }

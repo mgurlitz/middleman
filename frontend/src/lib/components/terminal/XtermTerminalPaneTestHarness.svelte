@@ -11,8 +11,18 @@
   setAppRuntime(untrack(() => runtime));
   let pane = $state<XtermTerminalPane | null>(null);
 
+  export function focus(opts?: { soft?: boolean }): boolean {
+    if (!pane) return false;
+    pane.focus(opts);
+    return true;
+  }
+
   export function sendKey(key: TerminalKey): boolean {
     return pane?.sendKey(key) ?? false;
+  }
+
+  export function appearanceOptions() {
+    return pane?.appearanceOptions() ?? null;
   }
 </script>
 

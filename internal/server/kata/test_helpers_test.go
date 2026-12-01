@@ -25,6 +25,7 @@ import (
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/internal/testutil/dbtest"
 	"go.kenn.io/forge/internal/testutil/gitsafe"
+	"go.kenn.io/forge/internal/testutil/workspacetest"
 	"go.kenn.io/forge/internal/workspace"
 )
 
@@ -63,21 +64,6 @@ type Server struct {
 	workspaceAPI *workspaceapi.Handler
 }
 
-func TestKataTestServerCleanupStopsWorkspaceSetupBeforeDeleting(t *testing.T) {
-	var steps []string
-	runKataTestServerCleanup(
-		func() { steps = append(steps, "stop workspace setup") },
-		func() { steps = append(steps, "delete workspaces") },
-		func() { steps = append(steps, "stop Kata handler") },
-	)
-
-	assert.Equal(t, []string{
-		"stop workspace setup",
-		"delete workspaces",
-		"stop Kata handler",
-	}, steps)
-}
-
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	s.http.ServeHTTP(w, r)
 }
@@ -103,12 +89,16 @@ func setupTestServerWithConfigContent(
 	cfgContent string,
 	_ *mockGH,
 ) (*Server, *db.DB, string) {
+	t.Helper()
+
 	return setupTestServerWithConfigContentAndOptions(
 		t, cfgContent, nil, ServerOptions{},
 	)
 }
 
 func setupTestServerWithConfig(t *testing.T) (*Server, *db.DB, string) {
+	t.Helper()
+
 	return setupTestServerWithConfigContent(t, `
 sync_interval = "5m"
 github_token_env = "KENN_FORGE_GITHUB_TOKEN"
@@ -146,7 +136,7 @@ func newKataTestServer(
 	resolver := httpapi.NewRepositoryResolver(httpapi.RepositoryResolverDeps{DB: database})
 	var workspaces *workspace.Manager
 	if options.WorktreeDir != "" {
-		workspaces = workspace.NewManager(database, options.WorktreeDir)
+		workspaces = workspacetest.NewManager(t, database, options.WorktreeDir)
 		workspaces.SetTmuxCommand(kataAPITestTmuxCommand)
 	}
 	workspaceHandler := workspaceapi.New(workspaceapi.Deps{
@@ -174,16 +164,16 @@ func newKataTestServer(
 		assert := assert.New(t)
 		runKataTestServerCleanup(
 			func() {
-				assert.NoError(workspaceHandler.Shutdown(context.Background()))
+				assert.NoError(workspaceHandler.Shutdown(context.WithoutCancel(t.Context())))
 			},
 			func() {
 				if workspaces == nil {
 					return
 				}
-				stored, err := database.ListWorkspaces(context.Background())
+				stored, err := database.ListWorkspaces(context.WithoutCancel(t.Context()))
 				if assert.NoError(err) {
 					for _, ws := range stored {
-						_, err := workspaces.Delete(context.Background(), ws.ID, true, nil)
+						_, err := workspaces.Delete(context.WithoutCancel(t.Context()), ws.ID, true, nil)
 						assert.NoError(err)
 					}
 				}

@@ -1,6 +1,7 @@
 package spokeapi
 
 import (
+	"maps"
 	"slices"
 	"strings"
 
@@ -88,6 +89,7 @@ type WorkspaceSettingsUpdate struct {
 	ShowAgentStatusInLists *bool   `json:"show_agent_status_in_lists,omitempty"`
 	AutoAssignOnCreate     *bool   `json:"auto_assign_on_create,omitempty"`
 	DefaultSidebarView     *string `json:"default_sidebar_view,omitempty" enum:"diff,item"`
+	DetailSessionPlacement *string `json:"detail_session_placement,omitempty" enum:"bottom,right,left,top,tab"`
 }
 
 type SyncSettingsUpdate struct {
@@ -221,6 +223,7 @@ func CloneConfigAgents(agents []config.Agent) []config.Agent {
 	for i, agent := range agents {
 		cloned[i] = agent
 		cloned[i].Command = slices.Clone(agent.Command)
+		cloned[i].Env = maps.Clone(agent.Env)
 	}
 	return cloned
 }

@@ -1,15 +1,12 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "extends": ["config:recommended"],
-  "dependencyDashboard": true,
+  "addLabels": ["dependencies"],
+  "extends": ["config:recommended", "schedule:weekly", "github>kenn-io/actions//renovate/release-age"],
+  "timezone": "America/New_York",
   "osvVulnerabilityAlerts": true,
-  "minimumReleaseAge": "7 days",
-  "minimumReleaseAgeBehaviour": "timestamp-required",
   "prCreation": "not-pending",
-  "internalChecksFilter": "strict",
-  "vulnerabilityAlerts": {
-    "minimumReleaseAge": null,
-    "prCreation": "immediate"
+  "constraints": {
+    "ghActionsLock": "v0.5.1"
   },
   "packageRules": [
     {
@@ -35,6 +32,7 @@
       "matchManagers": ["bun"],
       "matchPackageNames": [
         "vite",
+        "@voidzero-dev/vite-plus-core",
         "rolldown",
         "tsdown",
         "vitest",
@@ -55,6 +53,32 @@
       "groupSlug": "vite-plus-toolchain"
     },
     {
+      "description": [
+        "Kit UI refuses to render diagrams with any Mermaid version except its exact pin. Move this pin only when Kit UI moves its own."
+      ],
+      "matchManagers": ["bun"],
+      "matchPackageNames": ["mermaid"],
+      "enabled": false
+    },
+    {
+      "description": [
+        "Mobile runtime dependencies use tilde ranges for Expo compatibility. Bump ranges so Renovate delivers aged patch updates along with minor updates."
+      ],
+      "matchManagers": ["bun"],
+      "matchFileNames": ["mobile/package.json"],
+      "matchDepTypes": ["dependencies"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": [
+        "Expo selects the mobile React version. Update React and its test renderer together with Expo compatibility checks."
+      ],
+      "matchManagers": ["bun"],
+      "matchFileNames": ["mobile/package.json"],
+      "matchPackageNames": ["react", "react-test-renderer"],
+      "enabled": false
+    },
+    {
       "matchPackageNames": ["typescript"],
       "allowedVersions": "!/^(7\\.0\\.)/"
     },
@@ -62,6 +86,13 @@
       "matchManagers": ["github-actions"],
       "groupName": "GitHub Actions",
       "groupSlug": "github-actions"
+    },
+    {
+      "description": ["Keep CI on macOS 15, the minimum supported macOS version."],
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["github-runner"],
+      "matchPackageNames": ["macos"],
+      "enabled": false
     },
     {
       "matchManagers": ["docker-compose", "dockerfile"],
@@ -83,6 +114,12 @@
       "matchDepNames": ["golangci-lint", "golangci/golangci-lint"],
       "groupName": "golangci-lint",
       "groupSlug": "golangci-lint"
+    },
+    {
+      "description": ["Group kenn-io releases. The shared release-age preset lets them skip the wait and the weekly window."],
+      "matchPackageNames": ["kenn-io/**", "github.com/kenn-io/**", "go.kenn.io/**", "@kenn-io/**"],
+      "groupName": "kenn-io dependencies",
+      "groupSlug": "kenn-io-dependencies"
     }
   ],
   "customManagers": [

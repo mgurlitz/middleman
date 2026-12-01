@@ -299,6 +299,8 @@ func SetupTestServerWithClonesAndServer(t *testing.T) (
 func SetupTestServerWithConfig(
 	t *testing.T,
 ) (*server.Server, *db.DB, string, *ghclient.Syncer) {
+	t.Helper()
+
 	return SetupTestServerWithConfigContent(t, serverfake.DefaultTestConfigContent, &serverfake.MockGH{})
 }
 
@@ -307,6 +309,8 @@ func SetupTestServerWithConfigContent(
 	cfgContent string,
 	mock *serverfake.MockGH,
 ) (*server.Server, *db.DB, string, *ghclient.Syncer) {
+	t.Helper()
+
 	return SetupTestServerWithConfigContentAndOptions(
 		t, cfgContent, mock, server.ServerOptions{HostCheckAllowLoopbackAnyPort: true},
 	)
@@ -354,11 +358,30 @@ func SetupTestServerWithMock(t *testing.T, mock *serverfake.MockGH) (*server.Ser
 func SetupTestServerWithRepos(
 	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef,
 ) (*server.Server, *db.DB) {
+	t.Helper()
+
 	return SetupTestServerWithReposAndOptions(t, mock, repos, server.ServerOptions{})
 }
 
 func SetupTestServerWithReposAndOptions(
 	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef, options server.ServerOptions,
+) (*server.Server, *db.DB) {
+	t.Helper()
+	return setupTestServerWithSyncer(t, mock, repos, options, nil)
+}
+
+// SetupTestServerWithMockAndSyncer builds a mock-backed server and lets the
+// test configure its syncer, such as its GraphQL fetchers, before it serves.
+func SetupTestServerWithMockAndSyncer(
+	t *testing.T, mock *serverfake.MockGH, configure func(*ghclient.Syncer),
+) (*server.Server, *db.DB) {
+	t.Helper()
+	return setupTestServerWithSyncer(t, mock, serverfake.DefaultTestRepos, server.ServerOptions{}, configure)
+}
+
+func setupTestServerWithSyncer(
+	t *testing.T, mock *serverfake.MockGH, repos []ghclient.RepoRef, options server.ServerOptions,
+	configure func(*ghclient.Syncer),
 ) (*server.Server, *db.DB) {
 	t.Helper()
 
@@ -401,6 +424,9 @@ func SetupTestServerWithReposAndOptions(
 	// cleanup so LIFO ordering runs Stop first: without this, a
 	// leaked goroutine from one test's handler can outlive its DB.
 	t.Cleanup(syncer.Stop)
+	if configure != nil {
+		configure(syncer)
+	}
 	var cfg *config.Config
 	if options.WorktreeDir != "" {
 		cfg = &config.Config{Tmux: config.Tmux{

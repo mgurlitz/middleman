@@ -36,15 +36,29 @@ export type WorkspaceListItem = Pick<
     readonly commits_behind?: number | null;
     readonly commits_vs_pr_head?: boolean;
     readonly error_message?: GeneratedWorkspace["error_message"] | null;
+    readonly item_author?: string | null;
     readonly item_last_activity_at?: string | null;
     readonly mr_additions?: number | null;
+    readonly mr_checks?: readonly Readonly<NonNullable<GeneratedWorkspace["mr_checks"]>[number]>[];
+    readonly mr_comment_count?: number | null;
+    readonly mr_deferred_merge_pending?: boolean;
     readonly mr_deletions?: number | null;
     readonly mr_is_draft?: boolean | null;
+    readonly mr_merge_queued?: boolean;
+    readonly mr_mergeable_state?: string | null;
+    readonly mr_review_decision?: string | null;
     readonly mr_state?: string | null;
     readonly mr_title?: string | null;
     readonly repo?: Pick<
       GeneratedRepo,
-      "bitbucket_repository_uuid" | "name" | "owner" | "platform_host" | "platform_repo_id" | "provider" | "repo_path"
+      | "bitbucket_repository_uuid"
+      | "name"
+      | "owner"
+      | "platform_host"
+      | "platform_repo_id"
+      | "private"
+      | "provider"
+      | "repo_path"
     >;
     readonly tmux_pane_title?: string | null;
     readonly fleet_host_key?: string;
@@ -58,6 +72,7 @@ const Repo = Schema.Struct({
   platform_host: Schema.String,
   platform_repo_id: Schema.optionalKey(Schema.Number),
   bitbucket_repository_uuid: Schema.optionalKey(Schema.String),
+  private: Schema.optionalKey(Schema.Boolean),
   provider: Schema.String,
   repo_path: Schema.String,
 });
@@ -70,6 +85,13 @@ const Kata = Schema.Struct({
   qualified_id: Schema.optionalKey(Schema.String),
   short_id: Schema.optionalKey(Schema.String),
   title: Schema.optionalKey(Schema.String),
+});
+
+const Check = Schema.Struct({
+  conclusion: Schema.optionalKey(Schema.String),
+  name: Schema.String,
+  status: Schema.String,
+  url: Schema.optionalKey(Schema.String),
 });
 
 const Workspace = Schema.Struct({
@@ -87,13 +109,20 @@ const Workspace = Schema.Struct({
   git_head_ref: Schema.String,
   id: Schema.String,
   item_key: Schema.optionalKey(Schema.String),
+  item_author: Schema.optionalKey(Schema.NullOr(Schema.String)),
   item_last_activity_at: Schema.optionalKey(Schema.NullOr(Schema.String)),
   item_number: Schema.Number,
   item_type: Schema.String,
   kata: Schema.optionalKey(Kata),
   mr_additions: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  mr_checks: Schema.optionalKey(Schema.Array(Check)),
+  mr_comment_count: Schema.optionalKey(Schema.NullOr(Schema.Number)),
+  mr_deferred_merge_pending: Schema.optionalKey(Schema.Boolean),
   mr_deletions: Schema.optionalKey(Schema.NullOr(Schema.Number)),
   mr_is_draft: Schema.optionalKey(Schema.NullOr(Schema.Boolean)),
+  mr_merge_queued: Schema.optionalKey(Schema.Boolean),
+  mr_mergeable_state: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  mr_review_decision: Schema.optionalKey(Schema.NullOr(Schema.String)),
   mr_state: Schema.optionalKey(Schema.NullOr(Schema.String)),
   mr_title: Schema.optionalKey(Schema.NullOr(Schema.String)),
   platform_host: Schema.String,

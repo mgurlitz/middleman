@@ -43,6 +43,72 @@ describe("CIStatus", () => {
     vi.restoreAllMocks();
   });
 
+  it("lists a required check that never reported as pending, without a spinner", () => {
+    render(CIStatus, {
+      props: {
+        ...chipBaseProps,
+        status: "pending",
+        checksJSON: JSON.stringify([
+          mkCheck({ name: "build" }),
+          {
+            ...mkCheck({ name: "deploy-gate", status: "expected", conclusion: "" }),
+            required: true,
+            origin: "required_rule",
+          },
+        ]),
+        expanded: true,
+      },
+    });
+
+    const row = document.querySelector("[data-testid='ci-section-pending'] .ci-row");
+    expect(row?.textContent).toContain("deploy-gate");
+    expect(row?.textContent).toContain("Not reported");
+    expect(row?.textContent).toContain("Required");
+    expect(row?.querySelector(".spin")).toBeNull();
+    expect(screen.getByTestId("ci-chip").getAttribute("aria-label")).toBe("CI: 1 pending check, 1 passed check");
+  });
+
+  it("lists a run that failed before creating a check as failed, linked to the run", () => {
+    render(CIStatus, {
+      props: {
+        ...chipBaseProps,
+        status: "failure",
+        checksJSON: JSON.stringify([
+          mkCheck({ name: "build" }),
+          {
+            ...mkCheck({
+              name: "Gate",
+              conclusion: "startup_failure",
+              url: "https://example.com/runs/1",
+              app: "GitHub Actions",
+            }),
+            origin: "workflow_run",
+          },
+        ]),
+        expanded: true,
+      },
+    });
+
+    const row = document.querySelector<HTMLAnchorElement>("[data-testid='ci-section-failed'] a.ci-row");
+    expect(row?.textContent).toContain("Gate");
+    expect(row?.textContent).toContain("No jobs ran");
+    expect(row?.href).toBe("https://example.com/runs/1");
+    expect(screen.getByTestId("ci-chip").getAttribute("aria-label")).toBe("CI: 1 failed check, 1 passed check");
+  });
+
+  it("adds no blocking notes to an ordinary passing check", () => {
+    render(CIStatus, {
+      props: {
+        ...chipBaseProps,
+        status: "success",
+        checksJSON: JSON.stringify([mkCheck({ name: "build" })]),
+        expanded: true,
+      },
+    });
+
+    expect(document.querySelector(".ci-note")).toBeNull();
+  });
+
   it("renders animated pending row icon while syncing", () => {
     render(CIStatus, {
       props: {
@@ -307,19 +373,6 @@ describe("CIStatus", () => {
     expect(document.querySelectorAll(".ci-row")).toHaveLength(9);
     expect(screen.queryByRole("button", { name: /Show \d+ more passed/i })).toBeNull();
     expect(screen.queryByRole("button", { name: /Show fewer passed/i })).toBeNull();
-  });
-
-  it("dropdown row uses bucket Lucide icon (not ASCII glyph)", () => {
-    render(CIStatus, {
-      props: {
-        ...chipBaseProps,
-        expanded: true,
-        checksJSON: JSON.stringify([mkCheck({ conclusion: "failure" })]),
-      },
-    });
-    const row = document.querySelector(".ci-row")!;
-    expect(row.querySelector("svg")).not.toBeNull();
-    expect(row.textContent).not.toContain("✗");
   });
 
   it("keeps every passed check visible when prKey changes", async () => {

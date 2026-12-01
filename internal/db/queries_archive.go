@@ -86,7 +86,8 @@ func (d *DB) ReconcileDiscoveryArchives(ctx context.Context, repoIDs []int64, no
 				last_error_detail = 'repository is no longer configured',
 				next_retry_at = NULL, updated_at = ?
 			WHERE operator_state = 'active'
-			  AND (last_error_code <> ? OR last_error_code IS NULL)`
+			  AND (last_error_code <> ? OR last_error_code IS NULL)
+			  AND repo_id NOT IN (SELECT id FROM forge_repos WHERE platform = 'github' AND platform_host IN (SELECT platform_host FROM forge_repos WHERE ` + pendingGitHubRepositorySQL + `))`
 		args := []any{ArchiveErrorCodeConfigurationRemoved, now, ArchiveErrorCodeConfigurationRemoved}
 		if len(repoIDs) > 0 {
 			query += " AND repo_id NOT IN (" + sqlPlaceholders(len(repoIDs)) + ")"
@@ -504,10 +505,18 @@ func recordArchiveRepositoryFailureTx(
 	if retryAt != nil {
 		retry = retryAt.UTC()
 	}
+	// A wait never replaces an authentication failure or a repository block.
+	// Items of one repository run together, and one that runs out of budget
+	// says nothing about the one the provider refused.
+	const blocked = `(?1 IN (?6, ?7) AND last_error_code IN (?8, ?9))`
 	result, err := tx.ExecContext(ctx, `
 		UPDATE forge_archive_repos
-		SET last_error_code = ?, last_error_detail = ?, next_retry_at = ?, updated_at = MAX(updated_at, ?)
-		WHERE repo_id = ?`, code, sanitizeArchiveErrorDetail(detail), retry, now.UTC(), repoID)
+		SET last_error_code = CASE WHEN `+blocked+` THEN last_error_code ELSE ?1 END,
+			last_error_detail = CASE WHEN `+blocked+` THEN last_error_detail ELSE ?2 END,
+			next_retry_at = CASE WHEN `+blocked+` THEN next_retry_at ELSE ?3 END,
+			updated_at = MAX(updated_at, ?4)
+		WHERE repo_id = ?5`, code, sanitizeArchiveErrorDetail(detail), retry, now.UTC(), repoID,
+		ArchiveErrorCodeBudgetExhausted, ArchiveErrorCodeTransient, ArchiveErrorCodeAuthentication, ArchiveErrorCodeRepoBlocked)
 	if err != nil {
 		return fmt.Errorf("record archive repository failure: %w", err)
 	}
@@ -710,7 +719,7 @@ func listArchiveRepoStates(
 ) ([]ArchiveRepoState, error) {
 	query := `
 		SELECT repo_id, collection_mode, operator_state,
-			initial_started_at, initial_completed_at,
+			initial_started_at, initial_completed_at, last_progress_at,
 			maintenance_watermark, maintenance_succeeded_at,
 			prompt_scan_started_at, prompt_since,
 			issues_coverage, merge_requests_coverage,
@@ -749,7 +758,7 @@ func listArchiveRepoStates(
 func scanArchiveRepoState(row scanner, state *ArchiveRepoState) error {
 	return row.Scan(
 		&state.RepoID, &state.CollectionMode, &state.OperatorState,
-		&state.InitialStartedAt, &state.InitialCompletedAt,
+		&state.InitialStartedAt, &state.InitialCompletedAt, &state.LastProgressAt,
 		&state.MaintenanceWatermark, &state.MaintenanceSucceededAt,
 		&state.PromptScanStartedAt, &state.PromptSince,
 		&state.IssuesCoverage, &state.MergeRequestsCoverage,
@@ -766,14 +775,35 @@ func (d *DB) ClaimArchiveItem(ctx context.Context, opts ClaimArchiveItemOpts) (*
 	return d.claimArchiveItem(ctx, opts, nil)
 }
 
+// ClaimArchiveItems returns up to limit due items, oldest first, in the order
+// ClaimArchiveItem would return them one at a time.
+func (d *DB) ClaimArchiveItems(
+	ctx context.Context, opts ClaimArchiveItemOpts, limit int,
+) ([]ArchiveItemWork, error) {
+	return d.claimArchiveItems(ctx, opts, limit, nil)
+}
+
 func (d *DB) claimArchiveItem(
 	ctx context.Context,
 	opts ClaimArchiveItemOpts,
 	inspectCandidates func([]ArchiveItemWork),
 ) (*ArchiveItemWork, error) {
+	items, err := d.claimArchiveItems(ctx, opts, 1, inspectCandidates)
+	if err != nil || len(items) == 0 {
+		return nil, err
+	}
+	return &items[0], nil
+}
+
+func (d *DB) claimArchiveItems(
+	ctx context.Context,
+	opts ClaimArchiveItemOpts,
+	limit int,
+	inspectCandidates func([]ArchiveItemWork),
+) ([]ArchiveItemWork, error) {
 	repoIDs := normalizedArchiveRepoIDs(opts.RepoIDs)
 	opts.Now = opts.Now.UTC()
-	if len(repoIDs) == 0 {
+	if len(repoIDs) == 0 || limit <= 0 {
 		return nil, nil
 	}
 	tx, err := d.ro.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -783,15 +813,13 @@ func (d *DB) claimArchiveItem(
 	defer func() { _ = tx.Rollback() }()
 	candidates := make([]ArchiveItemWork, 0, len(repoIDs))
 	for _, repoID := range repoIDs {
-		candidate, err := claimArchiveItemForRepo(
-			ctx, tx, repoID, opts.Now, excludedArchiveItemTypes(opts.ExcludedScopes, repoID),
+		due, err := claimArchiveItemsForRepo(
+			ctx, tx, repoID, opts.Now, excludedArchiveItemTypes(opts.ExcludedScopes, repoID), limit,
 		)
 		if err != nil {
 			return nil, err
 		}
-		if candidate != nil {
-			candidates = append(candidates, *candidate)
-		}
+		candidates = append(candidates, due...)
 	}
 	if inspectCandidates != nil {
 		inspectCandidates(candidates)
@@ -799,16 +827,20 @@ func (d *DB) claimArchiveItem(
 	if err := tx.Commit(); err != nil {
 		return nil, fmt.Errorf("commit archive item claim snapshot: %w", err)
 	}
-	if len(candidates) == 0 {
-		return nil, nil
-	}
-	oldest := candidates[0]
-	for i := 1; i < len(candidates); i++ {
-		if archiveItemStableLess(candidates[i], oldest) {
-			oldest = candidates[i]
+	return oldestArchiveItems(candidates, limit), nil
+}
+
+func oldestArchiveItems(items []ArchiveItemWork, limit int) []ArchiveItemWork {
+	slices.SortFunc(items, func(left, right ArchiveItemWork) int {
+		switch {
+		case archiveItemStableLess(left, right):
+			return -1
+		case archiveItemStableLess(right, left):
+			return 1
 		}
-	}
-	return &oldest, nil
+		return 0
+	})
+	return items[:min(limit, len(items))]
 }
 
 const dueArchiveItemsQuery = `
@@ -817,47 +849,70 @@ const dueArchiveItemsQuery = `
 	FROM forge_archive_dataset_progress p
 	JOIN forge_archive_items ai
 	  ON ai.repo_id = p.repo_id AND ai.item_type = p.item_type AND ai.item_number = p.item_number
-	JOIN forge_archive_repos ar ON ar.repo_id = p.repo_id
 	WHERE p.repo_id = ?
-	  AND ar.collection_mode = 'full'
-	  AND ar.operator_state = 'active'
-	  AND (ar.next_retry_at IS NULL OR ar.next_retry_at <= ?)
+	  AND EXISTS (
+		SELECT 1 FROM forge_archive_repos ar
+		WHERE ar.repo_id = ? AND ar.collection_mode = 'full'
+		  AND ar.operator_state = 'active'
+		  AND (ar.next_retry_at IS NULL OR ar.next_retry_at <= ?)
+	  )
 	  AND ai.lifecycle_state = 'active'
 	  AND p.dataset = 'lookup'
 	  AND p.status IN ('pending', 'running', 'failed')
 	  AND (p.next_retry_at IS NULL OR p.next_retry_at <= ?)`
 
-func claimArchiveItemForRepo(
+// claimArchiveItemsForRepo returns the repository's limit oldest due items.
+func claimArchiveItemsForRepo(
 	ctx context.Context,
 	queryer rowQueryer,
 	repoID int64,
 	now time.Time,
 	excludedItemTypes []ArchiveItemType,
-) (*ArchiveItemWork, error) {
-	query := dueArchiveItemsQuery
-	args := []any{repoID, now, formatDatasetProgressTime(now)}
-	if len(excludedItemTypes) > 0 {
-		query += fmt.Sprintf(" AND ai.item_type NOT IN (%s)", sqlPlaceholders(len(excludedItemTypes)))
-		for _, itemType := range excludedItemTypes {
-			args = append(args, itemType)
+	limit int,
+) ([]ArchiveItemWork, error) {
+	var due []ArchiveItemWork
+	for _, itemType := range []ArchiveItemType{ArchiveItemTypeIssue, ArchiveItemTypeMergeRequest} {
+		if slices.Contains(excludedItemTypes, itemType) {
+			continue
 		}
+		items, err := dueArchiveItemsOfType(ctx, queryer, repoID, now, itemType, limit)
+		if err != nil {
+			return nil, fmt.Errorf("claim archive item: %w", err)
+		}
+		due = append(due, items...)
 	}
-	query += ` ORDER BY ai.provider_created_at, ai.item_type, ai.item_number LIMIT 1`
-	var work ArchiveItemWork
-	err := queryer.QueryRowContext(
-		ctx, query, args...,
-	).Scan(
-		&work.RepoID, &work.ItemType, &work.ItemNumber,
-		&work.ProviderCreatedAt, &work.ScanGeneration, &work.AttemptCount,
+	return oldestArchiveItems(due, limit), nil
+}
+
+func dueArchiveItemsOfType(
+	ctx context.Context,
+	queryer rowQueryer,
+	repoID int64,
+	now time.Time,
+	itemType ArchiveItemType,
+	limit int,
+) ([]ArchiveItemWork, error) {
+	rows, err := queryer.QueryContext(
+		ctx, dueArchiveItemsQuery+` AND p.item_type = ? ORDER BY p.item_created_at, p.item_number LIMIT ?`,
+		repoID, repoID, now, formatDatasetProgressTime(now), itemType, limit,
 	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, fmt.Errorf("claim archive item: %w", err)
+		return nil, err
 	}
-	work.ProviderCreatedAt = work.ProviderCreatedAt.UTC()
-	return &work, nil
+	defer rows.Close()
+	var due []ArchiveItemWork
+	for rows.Next() {
+		var work ArchiveItemWork
+		if err := rows.Scan(
+			&work.RepoID, &work.ItemType, &work.ItemNumber,
+			&work.ProviderCreatedAt, &work.ScanGeneration, &work.AttemptCount,
+		); err != nil {
+			return nil, err
+		}
+		work.ProviderCreatedAt = work.ProviderCreatedAt.UTC()
+		due = append(due, work)
+	}
+	return due, rows.Err()
 }
 
 func excludedArchiveItemTypes(
@@ -1029,7 +1084,7 @@ func markArchiveItemTerminalTx(ctx context.Context, tx *sql.Tx, t ArchiveItemTer
 			t.RepoID, t.ItemType, t.ItemNumber,
 		)
 	}
-	if err := clearArchiveRepositoryFailureTx(ctx, tx, t.RepoID, t.At); err != nil {
+	if err := recordArchiveProgressTx(ctx, tx, t.RepoID, t.At); err != nil {
 		return err
 	}
 	return completeArchiveInitialIfReadyTx(ctx, tx, t.RepoID, t.At)
@@ -1144,11 +1199,12 @@ func loadArchiveProgressCounts(
 					AND (next_retry_at IS NULL OR next_retry_at <= ?) THEN 1 ELSE 0 END) AS due_count,
 				SUM(CASE WHEN status IN ('pending', 'running', 'failed') THEN 1 ELSE 0 END) AS open_count
 			FROM forge_archive_dataset_progress
+			WHERE repo_id IN (%[1]s)
 			GROUP BY repo_id, item_type, item_number
 		) pp ON pp.repo_id = ai.repo_id AND pp.item_type = ai.item_type AND pp.item_number = ai.item_number
-		WHERE ai.repo_id IN (%s)
+		WHERE ai.repo_id IN (%[1]s)
 		GROUP BY ai.repo_id`, sqlPlaceholders(len(repoIDs))),
-		append([]any{formatDatasetProgressTime(now)}, archiveRepoIDArgs(repoIDs)...)...)
+		slices.Concat([]any{formatDatasetProgressTime(now)}, archiveRepoIDArgs(repoIDs), archiveRepoIDArgs(repoIDs))...)
 	if err != nil {
 		return nil, fmt.Errorf("count archive progress: %w", err)
 	}
@@ -1413,7 +1469,7 @@ func (d *DB) CommitArchiveInventoryPage(ctx context.Context, commit ArchiveInven
 					return fmt.Errorf("record archive inventory coverage: %w", err)
 				}
 			}
-			if err := clearArchiveRepositoryFailureTx(ctx, tx, commit.RepoID, commit.Now); err != nil {
+			if err := recordArchiveProgressTx(ctx, tx, commit.RepoID, commit.Now); err != nil {
 				return err
 			}
 			return completeArchiveInitialIfReadyTx(ctx, tx, commit.RepoID, commit.Now)
@@ -1498,7 +1554,7 @@ func archiveInventoryItemNeedsRefreshTx(
 }
 
 // seedArchiveItemProgressTx creates the one progress row for an archive item.
-// Existing rows are not modified; rebinding handles newer observations.
+// Existing rows keep their progress and refresh their copied creation time.
 func seedArchiveItemProgressTx(
 	ctx context.Context,
 	tx *sql.Tx,
@@ -1508,10 +1564,14 @@ func seedArchiveItemProgressTx(
 ) error {
 	_, err := tx.ExecContext(ctx, `
 		INSERT INTO forge_archive_dataset_progress (
-			repo_id, item_type, item_number, dataset, scan_generation, status, updated_at
-		) VALUES (?, ?, ?, 'lookup', 2, 'pending', ?)
-		ON CONFLICT(repo_id, item_type, item_number, dataset) DO NOTHING`,
-		repoID, itemType, itemNumber, formatDatasetProgressTime(time.Now()))
+			repo_id, item_type, item_number, dataset, scan_generation, status, updated_at, item_created_at
+		)
+		SELECT repo_id, item_type, item_number, 'lookup', 2, 'pending', ?, provider_created_at
+		FROM forge_archive_items WHERE repo_id = ? AND item_type = ? AND item_number = ?
+		ON CONFLICT(repo_id, item_type, item_number, dataset) DO UPDATE SET
+			item_created_at = excluded.item_created_at
+		WHERE item_created_at IS NOT excluded.item_created_at`,
+		formatDatasetProgressTime(time.Now()), repoID, itemType, itemNumber)
 	if err != nil {
 		return fmt.Errorf("seed archive item progress: %w", err)
 	}
@@ -1612,7 +1672,11 @@ func reactivateTerminalArchiveWorkTx(
 	return nil
 }
 
-func clearArchiveRepositoryFailureTx(
+// recordArchiveProgressTx records finished work and clears a wait it has
+// outlived. An authentication failure or a repository block stays until an
+// explicit retry. Items of one repository run together, and one that succeeds
+// says nothing about the one the provider refused.
+func recordArchiveProgressTx(
 	ctx context.Context,
 	tx *sql.Tx,
 	repoID int64,
@@ -1620,11 +1684,15 @@ func clearArchiveRepositoryFailureTx(
 ) error {
 	_, err := tx.ExecContext(ctx, `
 		UPDATE forge_archive_repos
-		SET last_error_code = NULL, last_error_detail = NULL, next_retry_at = NULL,
-			updated_at = MAX(updated_at, ?)
-		WHERE repo_id = ?`, now.UTC(), repoID)
+		SET last_error_code = CASE WHEN last_error_code IN (?1, ?2) THEN last_error_code ELSE NULL END,
+			last_error_detail = CASE WHEN last_error_code IN (?1, ?2) THEN last_error_detail ELSE NULL END,
+			next_retry_at = CASE WHEN last_error_code IN (?1, ?2) THEN next_retry_at ELSE NULL END,
+			updated_at = MAX(updated_at, ?3),
+			last_progress_at = MAX(COALESCE(last_progress_at, ?3), ?3)
+		WHERE repo_id = ?4`,
+		ArchiveErrorCodeAuthentication, ArchiveErrorCodeRepoBlocked, now.UTC(), repoID)
 	if err != nil {
-		return fmt.Errorf("clear archive repository failure: %w", err)
+		return fmt.Errorf("record archive progress: %w", err)
 	}
 	return nil
 }

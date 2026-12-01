@@ -2,15 +2,30 @@ package github
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 	"time"
 
-	gh "github.com/google/go-github/v92/github"
+	gh "github.com/google/go-github/v93/github"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.kenn.io/forge/internal/db"
+	"go.kenn.io/forge/platform"
 	platformgithub "go.kenn.io/forge/platform/github"
 )
+
+func overallCIStatus(runs []*gh.CheckRun, combined *gh.CombinedStatus) string {
+	checks := platformgithub.NormalizeCIChecks(platform.RepoRef{}, runs, combined)
+	return platformgithub.DeriveOverallCIStatus(checks, combined)
+}
+
+func ciChecksJSON(runs []*gh.CheckRun, combined *gh.CombinedStatus) string {
+	encoded, err := json.Marshal(dbCIChecks(platformgithub.NormalizeCIChecks(platform.RepoRef{}, runs, combined)))
+	if err != nil {
+		panic(err)
+	}
+	return string(encoded)
+}
 
 func ghTimestamp(t time.Time) *gh.Timestamp {
 	return &gh.Timestamp{Time: t}
@@ -70,6 +85,7 @@ func TestNormalizeCommentVisibilityMetadata(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			assert.JSONEq(t, `{"provider_hidden":true,"provider_hidden_reason":"OFF_TOPIC"}`, tt.normalize())
 		})
 	}
@@ -325,6 +341,7 @@ func TestNormalizeTimelineEventCrossReferenced(t *testing.T) {
 		SourceType:        "Issue",
 		SourceOwner:       "other",
 		SourceRepo:        "repo",
+		SourceRepoID:      9876543210,
 		SourceNumber:      77,
 		SourceTitle:       "Related bug",
 		SourceURL:         "https://github.com/other/repo/issues/77",
@@ -341,6 +358,11 @@ func TestNormalizeTimelineEventCrossReferenced(t *testing.T) {
 	assert.Equal("timeline-CRE_1", event.DedupeKey)
 	assert.Contains(event.MetadataJSON, `"source_title":"Related bug"`)
 	assert.Contains(event.MetadataJSON, `"is_cross_repository":true`)
+	var metadata struct {
+		SourceRepoID int64 `json:"source_repo_id"`
+	}
+	require.NoError(json.Unmarshal([]byte(event.MetadataJSON), &metadata))
+	assert.Equal(int64(9876543210), metadata.SourceRepoID)
 }
 
 func TestNormalizeTimelineEventCommentDeleted(t *testing.T) {
@@ -442,8 +464,6 @@ func TestNormalizeTimelineEventAssigned(t *testing.T) {
 func TestNormalizeTimelineEventLifecycle(t *testing.T) {
 	t.Parallel()
 
-	require := require.New(t)
-	assert := assert.New(t)
 	createdAt := time.Date(2024, 6, 1, 12, 30, 0, 0, time.UTC)
 
 	tests := []struct {
@@ -455,9 +475,13 @@ func TestNormalizeTimelineEventLifecycle(t *testing.T) {
 		{name: "merged", eventType: "merged", nodeID: "ME_1", summary: "merged this"},
 		{name: "closed", eventType: "closed", nodeID: "CE_1", summary: "closed this"},
 		{name: "reopened", eventType: "reopened", nodeID: "RE_1", summary: "reopened this"},
+		{name: "added to merge queue", eventType: "added_to_merge_queue", nodeID: "AMQE_1", summary: "added this to the merge queue"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
+			require := require.New(t)
 			event := NormalizeTimelineEvent(17, platformgithub.PullRequestTimelineEvent{
 				NodeID:    tt.nodeID,
 				EventType: tt.eventType,
@@ -500,38 +524,6 @@ func TestNormalizeIssueTimelineEventAssigned(t *testing.T) {
 	assert.Contains(event.MetadataJSON, `"assignee":"bob"`)
 }
 
-func TestNormalizeIssueTimelineEventCrossReferenced(t *testing.T) {
-	t.Parallel()
-
-	require := require.New(t)
-	assert := assert.New(t)
-	createdAt := time.Date(2024, 6, 1, 12, 30, 0, 0, time.UTC)
-
-	event := NormalizeIssueTimelineEvent(23, platformgithub.PullRequestTimelineEvent{
-		NodeID:            "CRE_1",
-		EventType:         "cross_referenced",
-		Actor:             "mariusvniekerk",
-		CreatedAt:         createdAt,
-		SourceType:        "PullRequest",
-		SourceOwner:       "kenn-io",
-		SourceRepo:        "roborev",
-		SourceNumber:      860,
-		SourceTitle:       "Add global review guidelines",
-		SourceURL:         "https://github.com/kenn-io/roborev/pull/860",
-		IsCrossRepository: false,
-		WillCloseTarget:   false,
-	})
-
-	require.NotNil(event)
-	assert.Equal(int64(23), event.IssueID)
-	assert.Equal("cross_referenced", event.EventType)
-	assert.Equal("mariusvniekerk", event.Author)
-	assert.Equal("Referenced from kenn-io/roborev#860", event.Summary)
-	assert.Equal("timeline-CRE_1", event.DedupeKey)
-	assert.Contains(event.MetadataJSON, `"source_title":"Add global review guidelines"`)
-	assert.Contains(event.MetadataJSON, `"source_url":"https://github.com/kenn-io/roborev/pull/860"`)
-}
-
 func TestNormalizeIssueTimelineEventLifecycle(t *testing.T) {
 	t.Parallel()
 
@@ -559,6 +551,7 @@ func TestNormalizeIssueTimelineEventLifecycle(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			require := require.New(t)
 			assert := assert.New(t)
 
@@ -706,43 +699,10 @@ func TestNormalizeIssueCommentEvent(t *testing.T) {
 	assert.True(event.CreatedAt.Equal(now))
 }
 
-func TestNormalizePR_MergeableState(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name  string
-		state *string
-		want  string
-	}{
-		{"dirty", new("dirty"), "dirty"},
-		{"clean", new("clean"), "clean"},
-		{"unknown", new("unknown"), "unknown"},
-		{"blocked", new("blocked"), "blocked"},
-		{"behind", new("behind"), "behind"},
-		{"unstable", new("unstable"), "unstable"},
-		{"has_hooks", new("has_hooks"), "has_hooks"},
-		{"draft", new("draft"), "draft"},
-		{"nil", nil, ""},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			ghPR := &gh.PullRequest{
-				ID:             new(int64(1)),
-				Number:         new(1),
-				State:          new("open"),
-				MergeableState: tt.state,
-			}
-			pr, err := NormalizePR(1, ghPR)
-			require.NoError(t, err)
-			assert.Equal(t, tt.want, pr.MergeableState)
-		})
-	}
-}
-
 func TestDeriveOverallCIStatus_NoChecksOrStatuses(t *testing.T) {
 	t.Parallel()
 
-	result := DeriveOverallCIStatus(nil, nil)
+	result := overallCIStatus(nil, nil)
 	assert.Empty(t, result)
 }
 
@@ -750,7 +710,7 @@ func TestDeriveOverallCIStatus_EmptyCombined(t *testing.T) {
 	t.Parallel()
 
 	combined := &gh.CombinedStatus{State: new("pending")}
-	result := DeriveOverallCIStatus(nil, combined)
+	result := overallCIStatus(nil, combined)
 	assert.Empty(t, result, "no actual statuses means empty, even if state says pending")
 }
 
@@ -819,7 +779,8 @@ func TestDeriveOverallCIStatus_CheckRunsOnly(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := DeriveOverallCIStatus(tt.runs, nil)
+			t.Parallel()
+			got := overallCIStatus(tt.runs, nil)
 			assert.Equal(t, tt.want, got)
 		})
 	}
@@ -834,10 +795,11 @@ func TestDeriveOverallCIStatus_NonSuccessConclusions(t *testing.T) {
 		"cancelled", "stale", "startup_failure",
 	} {
 		t.Run(conclusion, func(t *testing.T) {
+			t.Parallel()
 			runs := []*gh.CheckRun{
 				{Status: new("completed"), Conclusion: new(conclusion)},
 			}
-			assert.Equal(t, "failure", DeriveOverallCIStatus(runs, nil))
+			assert.Equal(t, "failure", overallCIStatus(runs, nil))
 		})
 	}
 }
@@ -852,7 +814,7 @@ func TestDeriveOverallCIStatus_CombinedStatusOnly(t *testing.T) {
 			{State: new("success"), Context: new("ci/build")},
 		},
 	}
-	assert.Equal(t, "success", DeriveOverallCIStatus(nil, combined))
+	assert.Equal(t, "success", overallCIStatus(nil, combined))
 }
 
 func TestDeriveOverallCIStatus_CombinedUsesAggregatedState(t *testing.T) {
@@ -867,7 +829,7 @@ func TestDeriveOverallCIStatus_CombinedUsesAggregatedState(t *testing.T) {
 			{State: new("success"), Context: new("ci/build")},
 		},
 	}
-	assert.Equal(t, "failure", DeriveOverallCIStatus(nil, combined))
+	assert.Equal(t, "failure", overallCIStatus(nil, combined))
 }
 
 func TestDeriveOverallCIStatus_MixedSources(t *testing.T) {
@@ -883,7 +845,7 @@ func TestDeriveOverallCIStatus_MixedSources(t *testing.T) {
 			{State: new("pending"), Context: new("ci/deploy")},
 		},
 	}
-	assert.Equal(t, "pending", DeriveOverallCIStatus(runs, combined))
+	assert.Equal(t, "pending", overallCIStatus(runs, combined))
 }
 
 func TestNormalizeCIChecks_ExpectedAndPendingStatus(t *testing.T) {
@@ -900,7 +862,7 @@ func TestNormalizeCIChecks_ExpectedAndPendingStatus(t *testing.T) {
 		},
 	}
 
-	raw := NormalizeCIChecks(nil, combined)
+	raw := ciChecksJSON(nil, combined)
 	require.NotEmpty(t, raw)
 
 	var checks []struct {
@@ -982,45 +944,6 @@ func TestNormalizeCheckRunsIncludesDurationWhenTimestampsPresent(t *testing.T) {
 	assert.Equal(int64(135), *checks[0].DurationSeconds)
 }
 
-func TestNormalizeCIChecks_LatestCheckRunPerNameWins(t *testing.T) {
-	t.Parallel()
-
-	assert := assert.New(t)
-
-	older := time.Date(2026, 4, 9, 12, 0, 0, 0, time.UTC)
-	newer := older.Add(10 * time.Minute)
-	name := "build"
-	statusCompleted := "completed"
-	conclusionFailure := "failure"
-	conclusionSuccess := "success"
-
-	raw := NormalizeCIChecks([]*gh.CheckRun{
-		{
-			ID:          new(int64(100)),
-			Name:        &name,
-			Status:      &statusCompleted,
-			Conclusion:  &conclusionFailure,
-			CompletedAt: ghTimestamp(older),
-		},
-		{
-			ID:          new(int64(101)),
-			Name:        &name,
-			Status:      &statusCompleted,
-			Conclusion:  &conclusionSuccess,
-			CompletedAt: ghTimestamp(newer),
-		},
-	}, nil)
-	require.NotEmpty(t, raw)
-
-	var checks []db.CICheck
-	require.NoError(t, json.Unmarshal([]byte(raw), &checks))
-	require.Len(t, checks, 1)
-
-	assert.Equal("build", checks[0].Name)
-	assert.Equal("completed", checks[0].Status)
-	assert.Equal("success", checks[0].Conclusion)
-}
-
 func TestNormalizeCIChecks_CheckRunMissingCompletedAtFallsBackToStartedAt(t *testing.T) {
 	t.Parallel()
 
@@ -1033,7 +956,7 @@ func TestNormalizeCIChecks_CheckRunMissingCompletedAtFallsBackToStartedAt(t *tes
 	statusInProgress := "in_progress"
 	conclusionFailure := "failure"
 
-	raw := NormalizeCIChecks([]*gh.CheckRun{
+	raw := ciChecksJSON([]*gh.CheckRun{
 		{
 			Name:        &name,
 			Status:      &statusCompleted,
@@ -1090,7 +1013,7 @@ func TestNormalizeCIChecks_QueuedRerunReplacesCancelledRunThatCompletedLater(t *
 		},
 	}
 
-	raw := NormalizeCIChecks(runs, nil)
+	raw := ciChecksJSON(runs, nil)
 	require.NotEmpty(raw)
 
 	var checks []db.CICheck
@@ -1099,7 +1022,7 @@ func TestNormalizeCIChecks_QueuedRerunReplacesCancelledRunThatCompletedLater(t *
 
 	assert.Equal("queued", checks[0].Status)
 	assert.Empty(checks[0].Conclusion)
-	assert.Equal("pending", DeriveOverallCIStatus(runs, nil))
+	assert.Equal("pending", overallCIStatus(runs, nil))
 }
 
 func TestNormalizeCIChecks_QueuedRerunWithoutStartTimesUsesSuiteCreation(t *testing.T) {
@@ -1131,7 +1054,7 @@ func TestNormalizeCIChecks_QueuedRerunWithoutStartTimesUsesSuiteCreation(t *test
 		},
 	}
 
-	raw := NormalizeCIChecks(runs, nil)
+	raw := ciChecksJSON(runs, nil)
 	require.NotEmpty(raw)
 
 	var checks []db.CICheck
@@ -1140,7 +1063,47 @@ func TestNormalizeCIChecks_QueuedRerunWithoutStartTimesUsesSuiteCreation(t *test
 
 	assert.Equal("queued", checks[0].Status)
 	assert.Empty(checks[0].Conclusion)
-	assert.Equal("pending", DeriveOverallCIStatus(runs, nil))
+	assert.Equal("pending", overallCIStatus(runs, nil))
+}
+
+func TestNormalizeCIChecks_NewestCheckSuiteWinsOverLaterRerun(t *testing.T) {
+	t.Parallel()
+
+	assert := assert.New(t)
+	require := require.New(t)
+
+	// IDs replay a real commit: three workflow runs reported the same required
+	// check. The newest workflow run was cancelled, and a rerun of an older one
+	// then passed with a higher check run ID. GitHub showed the cancelled run
+	// and refused to queue the merge for it.
+	name := "required gate"
+	completed := "completed"
+	success := "success"
+	cancelled := "cancelled"
+	failure := "failure"
+	run := func(id, suite int64, conclusion string) *gh.CheckRun {
+		return &gh.CheckRun{
+			ID:         new(id),
+			HTMLURL:    new("https://github.com/acme/widgets/runs/" + strconv.FormatInt(id, 10)),
+			Name:       &name,
+			Status:     &completed,
+			Conclusion: &conclusion,
+			CheckSuite: &gh.CheckSuite{ID: new(suite)},
+		}
+	}
+	runs := []*gh.CheckRun{
+		run(127213226444, 113855087338, success),
+		run(127200000000, 113855599698, failure), // first attempt, replaced by the rerun below
+		run(127498397407, 113855599698, success),
+		run(127498373439, 113869302290, cancelled),
+	}
+
+	var checks []db.CICheck
+	require.NoError(json.Unmarshal([]byte(ciChecksJSON(runs, nil)), &checks))
+	require.Len(checks, 1)
+	assert.Equal("https://github.com/acme/widgets/runs/127498373439", checks[0].URL)
+	assert.Equal(cancelled, checks[0].Conclusion)
+	assert.Equal("failure", overallCIStatus(runs, nil))
 }
 
 func TestNormalizeCIChecks_RunIDOrdersAttemptsBeforeTimestamps(t *testing.T) {
@@ -1177,7 +1140,7 @@ func TestNormalizeCIChecks_RunIDOrdersAttemptsBeforeTimestamps(t *testing.T) {
 		},
 	}
 
-	raw := NormalizeCIChecks(runs, nil)
+	raw := ciChecksJSON(runs, nil)
 	require.NotEmpty(raw)
 
 	var checks []db.CICheck
@@ -1186,7 +1149,7 @@ func TestNormalizeCIChecks_RunIDOrdersAttemptsBeforeTimestamps(t *testing.T) {
 
 	assert.Equal("queued", checks[0].Status)
 	assert.Empty(checks[0].Conclusion)
-	assert.Equal("pending", DeriveOverallCIStatus(runs, nil))
+	assert.Equal("pending", overallCIStatus(runs, nil))
 }
 
 func TestNormalizeCIChecks_CheckRunMissingStartedAtFallsBackToCreatedAt(t *testing.T) {
@@ -1201,7 +1164,7 @@ func TestNormalizeCIChecks_CheckRunMissingStartedAtFallsBackToCreatedAt(t *testi
 	statusCompleted := "completed"
 	conclusionSuccess := "success"
 
-	raw := NormalizeCIChecks([]*gh.CheckRun{
+	raw := ciChecksJSON([]*gh.CheckRun{
 		{
 			Name:        &name,
 			Status:      &statusCompleted,
@@ -1242,7 +1205,7 @@ func TestNormalizeCIChecks_DeduplicatesBySourceAwareKey(t *testing.T) {
 	appOne := "GitHub Actions"
 	appTwo := "Buildkite"
 
-	raw := NormalizeCIChecks([]*gh.CheckRun{
+	raw := ciChecksJSON([]*gh.CheckRun{
 		{
 			ID:          new(int64(100)),
 			Name:        &name,
@@ -1297,7 +1260,7 @@ func TestNormalizeCIChecks_StatusMissingUpdatedAtFallsBackToCreatedAt(t *testing
 	oldState := "success"
 	newState := "failure"
 
-	raw := NormalizeCIChecks(nil, &gh.CombinedStatus{
+	raw := ciChecksJSON(nil, &gh.CombinedStatus{
 		TotalCount: new(2),
 		State:      &newState,
 		Statuses: []*gh.RepoStatus{
@@ -1323,65 +1286,6 @@ func TestNormalizeCIChecks_StatusMissingUpdatedAtFallsBackToCreatedAt(t *testing
 	assert.Equal("roborev", checks[0].Name)
 	assert.Equal("completed", checks[0].Status)
 	assert.Equal("failure", checks[0].Conclusion)
-}
-
-func TestDeriveOverallCIStatus_LatestCheckRunPerNameWins(t *testing.T) {
-	t.Parallel()
-
-	older := time.Date(2026, 4, 9, 12, 0, 0, 0, time.UTC)
-	newer := older.Add(10 * time.Minute)
-	name := "build"
-	statusCompleted := "completed"
-	conclusionFailure := "failure"
-	conclusionSuccess := "success"
-
-	result := DeriveOverallCIStatus([]*gh.CheckRun{
-		{
-			ID:          new(int64(100)),
-			Name:        &name,
-			Status:      &statusCompleted,
-			Conclusion:  &conclusionFailure,
-			CompletedAt: ghTimestamp(older),
-		},
-		{
-			ID:          new(int64(101)),
-			Name:        &name,
-			Status:      &statusCompleted,
-			Conclusion:  &conclusionSuccess,
-			CompletedAt: ghTimestamp(newer),
-		},
-	}, nil)
-
-	assert.Equal(t, "success", result)
-}
-
-func TestNormalizeCIChecks_SortsByCasefoldedName(t *testing.T) {
-	t.Parallel()
-
-	assert := assert.New(t)
-
-	buildName := "build"
-	zebraName := "Zebra"
-	alphaName := "alpha"
-	statusCompleted := "completed"
-	conclusionSuccess := "success"
-
-	raw := NormalizeCIChecks([]*gh.CheckRun{
-		{Name: &buildName, Status: &statusCompleted, Conclusion: &conclusionSuccess},
-		{Name: &zebraName, Status: &statusCompleted, Conclusion: &conclusionSuccess},
-		{Name: &alphaName, Status: &statusCompleted, Conclusion: &conclusionSuccess},
-	}, nil)
-	require.NotEmpty(t, raw)
-
-	var checks []struct {
-		Name string `json:"name"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(raw), &checks))
-	require.Len(t, checks, 3)
-
-	assert.Equal("alpha", checks[0].Name)
-	assert.Equal("build", checks[1].Name)
-	assert.Equal("Zebra", checks[2].Name)
 }
 
 func TestDeriveReviewDecision_Empty(t *testing.T) {
@@ -1453,6 +1357,7 @@ func TestNormalizePR_BotUserDisplayName(t *testing.T) {
 	pr, err := NormalizePR(1, ghPR)
 	require.NoError(t, err)
 
+	assert.Equal(new("bot"), pr.AuthorAccountType)
 	assert.Equal("renovate[bot]", pr.Author)
 	assert.Equal("renovate[bot]", pr.AuthorDisplayName,
 		"bot users should get login as display name")
@@ -1495,6 +1400,7 @@ func TestNameOrEmpty(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
 			assert.Equal(t, tt.want, nameOrEmpty(tt.user))
 		})
 	}

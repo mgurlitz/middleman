@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { SvelteMap } from "svelte/reactivity";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import FocusListView from "./FocusListViewRuntimeHarness.svelte";
@@ -20,11 +21,14 @@ import {
   setPullUnassigned,
 } from "../../test/focusListViewState.svelte.js";
 import { getGlobalRepo, setGlobalRepo } from "../stores/filter.svelte.js";
+import type { TriFilter } from "../utils/tri-filter.js";
 
 const pullSearch = vi.hoisted(() => vi.fn());
 const issueSearch = vi.hoisted(() => vi.fn());
 const loadPulls = vi.hoisted(() => vi.fn());
+const loadMorePulls = vi.hoisted(() => vi.fn());
 const loadIssues = vi.hoisted(() => vi.fn());
+const loadMoreIssues = vi.hoisted(() => vi.fn());
 const setPullsInvolvesMe = vi.hoisted(() => vi.fn());
 const setIssuesInvolvesMe = vi.hoisted(() => vi.fn());
 const setPullsUnassigned = vi.hoisted(() => vi.fn());
@@ -32,16 +36,20 @@ const setIssuesUnassigned = vi.hoisted(() => vi.fn());
 const setIssuesReferencedByPR = vi.hoisted(() => vi.fn());
 const unsubscribeSync = vi.hoisted(() => vi.fn());
 const subscribeSyncComplete = vi.hoisted(() => vi.fn(() => unsubscribeSync));
-const pullListCapped = vi.hoisted(() => ({ value: false }));
-const issueListCapped = vi.hoisted(() => ({ value: false }));
+const pullListCapped = vi.hoisted(() => ({ state: undefined as SvelteMap<string, boolean> | undefined }));
+const issueListCapped = vi.hoisted(() => ({ state: undefined as SvelteMap<string, boolean> | undefined }));
 vi.mock("../context.js", () => ({
   getActions: () => ({ importItem: vi.fn() }),
   getNavigate: () => vi.fn(),
   getStores: () => ({
+    collapsedRepos: { isCollapsed: () => false, toggle: vi.fn() },
     grouping: {
       getGroupingMode: () => "flat",
+      getGroupByRepo: () => false,
       getHideOrgName: () => false,
       setGroupingMode: vi.fn(),
+      setGroupByRepo: vi.fn(),
+      setHideOrgName: vi.fn(),
     },
     issues: {
       getInvolvesMe: getIssueInvolvesMe,
@@ -52,20 +60,29 @@ vi.mock("../context.js", () => ({
       getHideBots: () => false,
       getIssueFilterState: () => "open",
       getIssues: () => [],
+      getFilteredIssues: () => [],
+      issuesByRepo: () => new Map(),
+      getLabelFilters: () => new Map(),
+      clearLabelFilters: vi.fn(),
+      cycleLabelFilter: vi.fn(),
+      getIssueFilterStarred: () => false,
+      setIssueFilterStarred: vi.fn(),
       getIssuesError: () => null,
       isIssuesLoading: () => false,
-      isIssueListCapped: () => issueListCapped.value,
+      isIssueListCapped: () => issueListCapped.state?.get("capped") ?? false,
       loadIssues,
+      loadMoreIssues,
+      searchTextChanged: vi.fn(),
       setHideBots: vi.fn(),
-      setInvolvesMe: (value: boolean) => {
+      setInvolvesMe: (value: TriFilter) => {
         setIssuesInvolvesMe(value);
         setIssueInvolvesMe(value);
       },
-      setUnassigned: (value: boolean) => {
+      setUnassigned: (value: TriFilter) => {
         setIssuesUnassigned(value);
         setIssueUnassigned(value);
       },
-      setReferencedByPR: (value: boolean) => {
+      setReferencedByPR: (value: TriFilter) => {
         setIssuesReferencedByPR(value);
         setIssueReferencedByPR(value);
       },
@@ -82,15 +99,29 @@ vi.mock("../context.js", () => ({
       getError: () => null,
       getFilterState: () => "open",
       getPulls: () => [],
+      getFilteredPulls: () => [],
+      pullsByRepo: () => new Map(),
+      getSidebarRows: () => [],
+      getAttributeFilters: () => [],
+      getLabelFilters: () => new Map(),
+      getFilterStarred: () => false,
+      setFilterStarred: vi.fn(),
+      getStackTree: () => false,
+      setStackTree: vi.fn(),
+      cycleLabelFilter: vi.fn(),
+      cycleAttributeFilter: vi.fn(),
+      toggleAttributeFilter: vi.fn(),
       isLoading: () => false,
-      isListCapped: () => pullListCapped.value,
+      isListCapped: () => pullListCapped.state?.get("capped") ?? false,
       loadPulls,
+      loadMorePulls,
+      searchTextChanged: vi.fn(),
       setFilterState: vi.fn(),
-      setInvolvesMe: (value: boolean) => {
+      setInvolvesMe: (value: TriFilter) => {
         setPullsInvolvesMe(value);
         setPullInvolvesMe(value);
       },
-      setUnassigned: (value: boolean) => {
+      setUnassigned: (value: TriFilter) => {
         setPullsUnassigned(value);
         setPullUnassigned(value);
       },
@@ -131,7 +162,7 @@ vi.mock("../context.js", () => ({
     },
     sync: {
       getSyncState: () => ({ last_run_at: "2026-08-04T00:00:00Z", running: false }),
-      subscribeSyncComplete,
+      subscribeSyncCompleteWithoutLiveUpdates: subscribeSyncComplete,
     },
   }),
 }));
@@ -142,7 +173,9 @@ describe("FocusListView search", () => {
     pullSearch.mockClear();
     issueSearch.mockClear();
     loadPulls.mockClear();
+    loadMorePulls.mockClear();
     loadIssues.mockClear();
+    loadMoreIssues.mockClear();
     setPullsInvolvesMe.mockClear();
     setIssuesInvolvesMe.mockClear();
     setPullsUnassigned.mockClear();
@@ -151,13 +184,14 @@ describe("FocusListView search", () => {
     unsubscribeSync.mockClear();
     subscribeSyncComplete.mockClear();
     resetFocusListViewState();
-    pullListCapped.value = false;
-    issueListCapped.value = false;
+    pullListCapped.state = new SvelteMap([["capped", false]]);
+    issueListCapped.state = new SvelteMap([["capped", false]]);
     setGlobalRepo(undefined);
   });
 
   afterEach(() => {
     cleanup();
+    vi.unstubAllGlobals();
     vi.useRealTimers();
   });
 
@@ -236,9 +270,9 @@ describe("FocusListView search", () => {
   });
 
   it.each([
-    ["mrs" as const, loadPulls, pullListCapped],
-    ["issues" as const, loadIssues, issueListCapped],
-  ])("loads mobile %s results in bounded chunks and autoloads the next chunk", async (listType, loadList, capped) => {
+    ["mrs" as const, loadPulls],
+    ["issues" as const, loadIssues],
+  ])("loads mobile %s results in bounded chunks and autoloads the next chunk", async (listType, loadList) => {
     const observed = new Map<Element, IntersectionObserverCallback>();
     class IntersectionObserverStub {
       constructor(private readonly callback: IntersectionObserverCallback) {}
@@ -255,7 +289,8 @@ describe("FocusListView search", () => {
       readonly thresholds = [0];
     }
     vi.stubGlobal("IntersectionObserver", IntersectionObserverStub);
-    capped.value = true;
+    if (listType === "mrs") pullListCapped.state!.set("capped", true);
+    else issueListCapped.state!.set("capped", true);
 
     const { container } = render(FocusListView, {
       props: { listType, repo: "acme/one", chunked: true },
@@ -272,8 +307,82 @@ describe("FocusListView search", () => {
     expect(loadList).toHaveBeenLastCalledWith({ repo: "acme/one", limit: 60 });
   });
 
-  it.each(["mrs", "issues"] as const)("discloses %s filters from an icon-only control", async (listType) => {
+  it.each([
+    ["mrs" as const, pullListCapped, loadMorePulls, loadMoreIssues],
+    ["issues" as const, issueListCapped, loadMoreIssues, loadMorePulls],
+  ])(
+    "loads more non-chunked %s and removes the sentinel at the end",
+    async (listType, capped, loadMore, otherLoadMore) => {
+      let notify: IntersectionObserverCallback | undefined;
+      class IntersectionObserverStub {
+        constructor(callback: IntersectionObserverCallback) {
+          notify = callback;
+        }
+        observe(): void {}
+        disconnect(): void {}
+        unobserve(): void {}
+      }
+      vi.stubGlobal("IntersectionObserver", IntersectionObserverStub);
+      capped.state!.set("capped", true);
+      const { container } = render(FocusListView, { props: { listType, chunked: false } });
+
+      expect(container.querySelector(".focus-list-loading-sentinel")).toBeTruthy();
+      expect(notify).toBeTruthy();
+      notify!([{ isIntersecting: true } as IntersectionObserverEntry], {} as IntersectionObserver);
+      expect(loadMore).toHaveBeenCalledTimes(1);
+      expect(otherLoadMore).not.toHaveBeenCalled();
+
+      capped.state!.set("capped", false);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(container.querySelector(".focus-list-loading-sentinel")).toBeNull();
+    },
+  );
+
+  it.each([
+    ["mrs" as const, pullListCapped, "PRs"],
+    ["issues" as const, issueListCapped, "issues"],
+  ])("marks the %s count with + while the list is capped", async (listType, capped, label) => {
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe(): void {}
+        disconnect(): void {}
+        unobserve(): void {}
+      },
+    );
+    capped.state!.set("capped", true);
     const { container } = render(FocusListView, { props: { listType, repo: "acme/one" } });
+    const badge = container.querySelector(".count-badge");
+
+    expect(badge?.textContent).toBe(`0+ ${label}`);
+
+    capped.state!.set("capped", false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(badge?.textContent).toBe(`0 ${label}`);
+  });
+
+  it("withholds No issues found while a capped page has no visible issues", async () => {
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        observe(): void {}
+        disconnect(): void {}
+        unobserve(): void {}
+      },
+    );
+    issueListCapped.state!.set("capped", true);
+    const { container } = render(FocusListView, { props: { listType: "issues", repo: "acme/one" } });
+
+    expect(screen.queryByText("No issues found.")).toBeNull();
+    expect(container.querySelector(".focus-list-loading-sentinel")).toBeTruthy();
+
+    issueListCapped.state!.set("capped", false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(screen.getByText("No issues found.")).toBeTruthy();
+  });
+
+  it.each(["mrs", "issues"] as const)("discloses %s filters from an icon-only control", async (listType) => {
+    const { container } = render(FocusListView, { props: { listType, repo: "acme/one", phonePresentation: true } });
 
     const filters = screen.getByRole("button", { name: "Filters" });
     expect(filters.textContent?.trim()).toBe("");
@@ -290,7 +399,7 @@ describe("FocusListView search", () => {
     ["mrs" as const, loadPulls],
     ["issues" as const, loadIssues],
   ])("applies saved repository presets to the mobile %s query", async (listType, loadList) => {
-    render(FocusListView, { props: { listType, showRepoSelector: true } });
+    render(FocusListView, { props: { listType, showRepoSelector: true, phonePresentation: true } });
 
     expect(screen.queryByRole("button", { name: "Select repository: Global" })).toBeNull();
     await fireEvent.click(screen.getByRole("button", { name: "Filters" }));
@@ -304,47 +413,42 @@ describe("FocusListView search", () => {
   });
 
   it.each([
-    ["mrs" as const, setPullsInvolvesMe, loadPulls],
-    ["issues" as const, setIssuesInvolvesMe, loadIssues],
-  ])("uses the shared Involves me control for %s", async (listType, setInvolvesMe, loadList) => {
-    render(FocusListView, { props: { listType, repo: "acme/one" } });
+    ["mrs" as const, "Involves me", setPullsInvolvesMe, loadPulls],
+    ["issues" as const, "Involves me", setIssuesInvolvesMe, loadIssues],
+    ["mrs" as const, "Unassigned", setPullsUnassigned, loadPulls],
+    ["issues" as const, "Unassigned", setIssuesUnassigned, loadIssues],
+  ])("uses the shared %s %s control on the phone", async (listType, label, setFilter, loadList) => {
+    render(FocusListView, { props: { listType, repo: "acme/one", phonePresentation: true } });
+    await fireEvent.click(screen.getByRole("button", { name: "Filters" }));
     loadList.mockClear();
 
-    const control = screen.getByRole("button", { name: "Involves me" });
-    expect(control.getAttribute("aria-pressed")).toBe("false");
-    await fireEvent.click(control);
-
-    expect(setInvolvesMe).toHaveBeenCalledWith(true);
-    expect(loadList).toHaveBeenCalledTimes(1);
-    expect(control.getAttribute("aria-pressed")).toBe("true");
-  });
-
-  it.each([
-    ["mrs" as const, setPullsUnassigned, loadPulls],
-    ["issues" as const, setIssuesUnassigned, loadIssues],
-  ])("uses the shared Unassigned control for %s", async (listType, setUnassigned, loadList) => {
-    render(FocusListView, { props: { listType, repo: "acme/one" } });
-    loadList.mockClear();
-
-    const control = screen.getByRole("button", { name: "Unassigned" });
-    expect(control.getAttribute("aria-pressed")).toBe("false");
-    await fireEvent.click(control);
-
-    expect(setUnassigned).toHaveBeenCalledWith(true);
-    expect(loadList).toHaveBeenCalledTimes(1);
-    expect(control.getAttribute("aria-pressed")).toBe("true");
+    // A switch has no third state, so a filter with an opposite is an Any/Yes/No choice.
+    expect(screen.queryByRole("switch", { name: label })).toBeNull();
+    for (const [option, value, reads] of [
+      ["Yes", "require", 1],
+      ["No", "exclude", 2],
+      ["Any", undefined, 3],
+    ] as const) {
+      await fireEvent.click(screen.getByRole("combobox", { name: new RegExp(label) }));
+      await fireEvent.click(screen.getByRole("option", { name: option }));
+      expect(setFilter).toHaveBeenLastCalledWith(value);
+      expect(loadList).toHaveBeenCalledTimes(reads);
+    }
   });
 
   it("filters issues by pull request references", async () => {
-    render(FocusListView, { props: { listType: "issues", repo: "acme/one" } });
+    render(FocusListView, { props: { listType: "issues", repo: "acme/one", phonePresentation: true } });
+    await fireEvent.click(screen.getByRole("button", { name: "Filters" }));
     loadIssues.mockClear();
 
-    const control = screen.getByRole("button", { name: "Referenced by PR" });
-    expect(control.getAttribute("aria-pressed")).toBe("false");
-    await fireEvent.click(control);
-
-    expect(setIssuesReferencedByPR).toHaveBeenCalledWith(true);
+    await fireEvent.click(screen.getByRole("combobox", { name: /Referenced by PR/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "Yes" }));
+    expect(setIssuesReferencedByPR).toHaveBeenLastCalledWith("require");
     expect(loadIssues).toHaveBeenCalledTimes(1);
-    expect(control.getAttribute("aria-pressed")).toBe("true");
+
+    await fireEvent.click(screen.getByRole("combobox", { name: /Referenced by PR/ }));
+    await fireEvent.click(screen.getByRole("option", { name: "No" }));
+    expect(setIssuesReferencedByPR).toHaveBeenLastCalledWith("exclude");
+    expect(loadIssues).toHaveBeenCalledTimes(2);
   });
 });

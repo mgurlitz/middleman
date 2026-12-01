@@ -23,6 +23,7 @@ function makeStores(
   options: {
     readonly syncPolling?: Effect.Effect<never>;
     readonly providerEvents?: Effect.Effect<never>;
+    readonly worklistSummaries?: Effect.Effect<void>;
   } = {},
 ): StoreInstances {
   let terminalSettings = { ...DEFAULT_TERMINAL_SETTINGS };
@@ -76,6 +77,9 @@ function makeStores(
     },
     events: {
       streamEffect: options.providerEvents ?? Effect.never,
+    },
+    worklists: {
+      refreshSummariesEffect: () => options.worklistSummaries ?? Effect.void,
     },
   } as unknown as StoreInstances;
 }

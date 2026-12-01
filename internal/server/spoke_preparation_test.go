@@ -5,12 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -141,11 +143,8 @@ func TestPrepareFederationSpokeSealsAndPersistsRoleThroughDaemon(t *testing.T) {
 		RepoID: sql.NullInt64{Int64: projectRepoID, Valid: true}, DefaultBranch: "main",
 	})
 	require.NoError(err)
-	_, err = hubDB.WriteDB().ExecContext(
-		t.Context(), "DELETE FROM forge_item_workflow_state",
-	)
+	_, err = spokeDB.GetOrCreateMRReviewDraft(t.Context(), spokeMRID)
 	require.NoError(err)
-	require.NoError(spokeDB.SetKanbanState(t.Context(), spokeMRID, "reviewing"))
 	spokeConfigPath := filepath.Join(t.TempDir(), "forge.toml")
 	writeConfigToml(t, spokeConfigPath, fmt.Sprintf(`
 host = "127.0.0.1"
@@ -189,7 +188,6 @@ base_url = %q
 	require.NoError(err)
 	assert.Empty(receipts, "provider state must not be handed off while an admitted write is active")
 
-	require.NoError(spokeDB.SetKanbanState(t.Context(), spokeMRID, "waiting"))
 	releaseWrite()
 	first, status := prepareSpokeRequest(t, spokeHTTP)
 	require.Equal(http.StatusOK, status)
@@ -234,6 +232,42 @@ base_url = %q
 	role := spoke.cfg.Fleet.Role
 	spoke.cfgMu.Unlock()
 	assert.Equal(config.FleetRoleSpoke, role)
+}
+
+func TestSpokePreparationReportsDraftHandoffProblems(t *testing.T) {
+	serverfake.RunParallelServerTest(t)
+	database := dbtest.Open(t)
+	mrID := serverfake.SeedPR(t, database, "team", "project", 42)
+	_, err := database.GetOrCreateMRReviewDraft(t.Context(), mrID)
+	require.NoError(t, err)
+	records, err := database.ListProviderStateForHandoff(t.Context())
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	server := wiredServer(&Server{db: database, now: time.Now})
+
+	t.Run("conflict", func(t *testing.T) {
+		client := providerPlaneClientFunc(func(_ context.Context, scope federationauth.Scope, _ *http.Request) (*http.Response, error) {
+			assert.Equal(t, federationauth.ScopeProviderHandoff, scope)
+			body, err := json.Marshal(db.ProviderStateImportResult{Conflict: &db.ProviderStateConflict{Kind: records[0].Kind, SourceKey: records[0].SourceKey}})
+			require.NoError(t, err)
+			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(body))}, nil
+		})
+		var report spokeapi.SpokePreparationReport
+		server.spokeapi.HandoffSpokeProviderState(t.Context(), client, &report)
+		require.Len(t, report.HandoffConflicts, 1)
+		assert.Equal(t, "review draft for team/project #42 on github.com (github)", report.HandoffConflicts[0].Description)
+		assert.Equal(t, records[0].SourceKey, report.HandoffConflicts[0].SourceKey)
+	})
+	t.Run("import error", func(t *testing.T) {
+		client := providerPlaneClientFunc(func(context.Context, federationauth.Scope, *http.Request) (*http.Response, error) {
+			return nil, errors.New("hub offline")
+		})
+		var report spokeapi.SpokePreparationReport
+		server.spokeapi.HandoffSpokeProviderState(t.Context(), client, &report)
+		require.Len(t, report.HandoffErrors, 1)
+		assert.Contains(t, report.HandoffErrors[0], "review draft for team/project #42 on github.com (github)")
+		assert.Contains(t, report.HandoffErrors[0], "hub offline")
+	})
 }
 
 func TestPersistPreparedSpokeRoleKeepsSealAndMembershipGuards(t *testing.T) {
@@ -589,4 +623,27 @@ func TestSpokePreparationRefreshFollowsStableRepositoryRename(t *testing.T) { //
 	require.NotNil(workspace)
 	assert.Equal("acme-renamed", workspace.RepoOwner)
 	assert.Equal("widget-renamed", workspace.RepoName)
+}
+
+// cutOffHub answers every request with HTTP 200 and a body that breaks
+// partway, as when the hub's connection drops while a handoff reply streams.
+type cutOffHub struct{}
+
+func (cutOffHub) Do(context.Context, federationauth.Scope, *http.Request) (*http.Response, error) {
+	return &http.Response{
+		StatusCode: http.StatusOK, Header: http.Header{},
+		Body: io.NopCloser(io.MultiReader(
+			bytes.NewBufferString(`{"receipt":`), iotest.ErrReader(io.ErrUnexpectedEOF),
+		)),
+	}, nil
+}
+
+func TestHubOutageRecorderTreatsCutOffHandoffReplyAsOutage(t *testing.T) {
+	recorder := &hubOutageRecorder{Client: cutOffHub{}}
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "https://hub.example/api/v1/handoff", http.NoBody)
+	var target struct{ Receipt string }
+
+	require.Error(t, providerplane.ReadJSON(t.Context(), recorder, federationauth.ScopeProviderHandoff, request, &target))
+	require.ErrorIs(t, recorder.outage, providerplane.ErrHubUnavailable,
+		"preparation reports the pass as a hub outage, so a declared spoke retries")
 }

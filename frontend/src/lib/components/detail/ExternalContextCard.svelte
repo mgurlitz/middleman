@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Button, Card, Chip } from "@kenn-io/kit-ui";
+  import { Button, Card, Chip, Disclosure, overlayScrollbars } from "@kenn-io/kit-ui";
   import { Effect } from "effect";
   import { untrack } from "svelte";
   import type { ExternalContextAction } from "../../api/generated/models/externalContextAction.js";
@@ -47,7 +47,8 @@
   });
 
   $effect(() => {
-    const interval = context.card?.refresh_after_seconds;
+    // A failed first read has no card yet to supply a polling interval.
+    const interval = context.card?.refresh_after_seconds || (context.error ? 15 : 0);
     if (!interval || context.needsRefresh) return;
     const currentPull = pull;
     const sourceId = source.id;
@@ -112,19 +113,25 @@
         >Refresh</Button>
       </div>
       {#if context.card}
+        {#if context.card.recommendation}
+          <div class="context-recommendation" aria-label="Merge recommendation">
+            <Chip size="sm" tone={context.card.recommendation.verdict === "Merge" ? "success" : "warning"}>{context.card.recommendation.verdict}</Chip>
+            <p>{context.card.recommendation.reason}</p>
+          </div>
+        {/if}
         {#if !context.card.markdown}<p>{context.card.summary}</p>{/if}
         {#if context.card.markdown}
-          <details bind:open>
-            <summary>Details: <span>{context.card.summary}</span></summary>
+          <Disclosure variant="plain" bind:open>
+            {#snippet summary()}Details: <span>{context.card?.summary}</span>{/snippet}
             <div class="context-details">
-              <div class="markdown-body"><MarkdownHtml raw={context.card.markdown} options={{ interactiveTasks: false }} /></div>
+              <div class="markdown-body" {@attach overlayScrollbars({ axis: "both" })}><MarkdownHtml raw={context.card.markdown} options={{ interactiveTasks: false }} /></div>
               {#if bodyActions.length}
                 <div class="context-actions">
                   {#each bodyActions as action (action.id)}{@render actionControl(action)}{/each}
                 </div>
               {/if}
             </div>
-          </details>
+          </Disclosure>
         {/if}
         {#if context.card.result_head_sha && context.card.result_head_sha !== pull.headSha}
           <p class="older-result">Results are for an older commit</p>
@@ -156,6 +163,9 @@
     gap: var(--space-3);
   }
 
+  .context-recommendation { display: flex; align-items: baseline; gap: var(--space-3); }
+  .context-recommendation p { min-width: 0; overflow-wrap: anywhere; color: var(--text-primary); }
+
   .context-header strong { margin-right: auto; }
   .context-action.with-input { flex-basis: 100%; flex-direction: column; align-items: flex-start; }
   .action-input { box-sizing: border-box; width: 100%; resize: vertical; }
@@ -165,7 +175,6 @@
   .older-result { color: var(--accent-amber); }
   .context-error { color: var(--accent-red); }
   .disabled-reason { color: var(--text-muted); }
-  summary { cursor: pointer; color: var(--text-secondary); }
-  .context-details { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; margin-top: var(--space-3); }
+  .context-details { display: flex; flex-direction: column; gap: var(--space-3); min-width: 0; }
   .markdown-body { overflow: auto; }
 </style>

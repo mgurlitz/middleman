@@ -1,3 +1,4 @@
+import { startTestTelemetry } from "../../testing/telemetry.js";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { Effect } from "effect";
 import {
@@ -7,6 +8,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
 import { STORES_KEY } from "../../context.js";
 import { makeAppRuntime, type OwnedAppRuntime } from "../../app/runtime.js";
+import type { LaunchTarget } from "../../api/types.js";
 
 import NewWorkspaceDialog from "./NewWorkspaceDialog.svelte";
 
@@ -26,6 +28,7 @@ const launchTargets = [
     disabled_reason: "",
   },
 ];
+let configuredLaunchTargets: LaunchTarget[] = launchTargets;
 
 vi.mock("../../api/generated/index.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../api/generated/index.js")>();
@@ -98,7 +101,7 @@ async function renderDialog(props: Record<string, unknown> = {}) {
         {
           settings: {
             getWorkspaceSettings: () => ({ default_execution_target: preferredTarget }),
-            getLaunchTargets: () => launchTargets,
+            getLaunchTargets: () => configuredLaunchTargets,
           },
         },
       ],
@@ -127,6 +130,7 @@ describe("NewWorkspaceDialog", () => {
     resetWorkspaceCreatePendingForTest();
     localStorage.clear();
     preferredTarget = "";
+    configuredLaunchTargets = launchTargets;
     mockGet.mockReset();
     mockPost.mockReset();
     mockNavigate.mockReset();
@@ -182,6 +186,46 @@ describe("NewWorkspaceDialog", () => {
     await fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
     await waitFor(() => expect(mockPost).toHaveBeenCalled());
     expect(discardWorkspaceLaunch("ws-new", undefined)).toBeNull();
+  });
+
+  it.each([false, true])(
+    "retains the selected ACP launch when opening a created workspace (mobile callback: %s)",
+    async (mobile) => {
+      configuredLaunchTargets = [{ key: "chat", label: "Chat agent", kind: "acp", available: true }];
+      mockPost.mockResolvedValue({ data: { id: "ws-new", status: "creating" } });
+      const onCreated = mobile ? vi.fn() : undefined;
+      await renderDialog({ onCreated });
+      await waitFor(() => expect(repoPicker().textContent).toContain("acme/widget"));
+      await fireEvent.click(screen.getByRole("button", { name: "Create workspace options" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Chat agent" }));
+      if (onCreated) {
+        await waitFor(() => expect(onCreated).toHaveBeenCalledWith("ws-new", undefined));
+        expect(mockNavigate).not.toHaveBeenCalled();
+      } else {
+        await waitFor(() => expect(mockNavigate).toHaveBeenCalledWith("/terminal/ws-new"));
+      }
+      expect(discardWorkspaceLaunch("ws-new", undefined)).toBe("chat");
+    },
+  );
+
+  it.each([false, true])("counts creation failures only when an agent was requested: %s", async (launch) => {
+    mockPost.mockResolvedValue({ error: { status: 403, title: "Create denied" } });
+    await renderDialog();
+    const sent = vi.fn();
+    await startTestTelemetry(runtimeCapture.current!, sent).ready;
+    if (launch) {
+      await fireEvent.click(screen.getByRole("button", { name: "Create workspace options" }));
+      await fireEvent.click(screen.getByRole("menuitem", { name: "Codex" }));
+    } else await fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+    await screen.findByRole("alert");
+    if (launch)
+      await waitFor(() =>
+        expect(sent).toHaveBeenCalledExactlyOnceWith(
+          { event: "error_shown", properties: { surface: "web", kind: "workspace_opened" } },
+          {},
+        ),
+      );
+    else expect(sent).not.toHaveBeenCalled();
   });
 
   it("retains an agent choice through suggested-branch retry", async () => {
@@ -494,6 +538,7 @@ describe("NewWorkspaceDialog", () => {
 
       await waitFor(() => expect(repoPicker().textContent).not.toContain("Loading repositories"));
       expect((screen.getByRole("button", { name: "Create workspace" }) as HTMLButtonElement).disabled).toBe(true);
+      expect(repoPicker().textContent).toContain("Select a repository");
       expect(repoPicker().textContent).not.toContain("acme/widget");
       expect(repoPicker().textContent).not.toContain("acme/gadget");
       await fireEvent.submit(screen.getByLabelText("Branch name").closest("form")!);
@@ -638,6 +683,91 @@ describe("NewWorkspaceDialog", () => {
     });
     expect(options.body).toEqual({ platform_repo_id: 1001 });
     expect(mockNavigate).toHaveBeenCalledWith("/terminal/fleet/build-node/ws-new");
+  });
+
+  it("defaults a spoke to the fleet member its setting names by origin", async () => {
+    preferredTarget = "https://build-b.example.test";
+    mockGet.mockImplementation((path: string) => {
+      if (path === "/repos") return Promise.resolve({ data: [repoFixture("acme", "widget", 1001)] });
+      if (path === "/snapshot") {
+        return Promise.resolve({
+          data: {
+            hosts: [
+              {
+                configKey: "build-a-node",
+                federationRole: "spoke",
+                kind: "self",
+                name: "build-a",
+                baseURL: "https://build-a.example.test",
+                operationAvailability: { workspaceWrite: { available: true } },
+              },
+              {
+                configKey: "hub-node",
+                federationRole: "hub",
+                kind: "remote",
+                name: "forge-hub",
+                baseURL: "https://forge-hub.example.test",
+                operationAvailability: { workspaceWrite: { available: true } },
+              },
+              {
+                configKey: "build-b-node",
+                federationRole: "spoke",
+                kind: "remote",
+                name: "build-b",
+                baseURL: "https://build-b.example.test",
+                operationAvailability: { workspaceWrite: { available: true } },
+              },
+            ],
+          },
+        });
+      }
+      throw new Error(`unexpected GET ${path}`);
+    });
+    await renderDialog();
+
+    const machine = await screen.findByRole("combobox", { name: "Workspace machine: build-b" });
+    await fireEvent.click(machine);
+    expect(screen.getAllByRole("option").map((option) => option.textContent?.trim())).toEqual([
+      "build-a (this machine)",
+      "forge-hub",
+      "build-b",
+    ]);
+    await fireEvent.click(screen.getByRole("option", { name: "build-b" }));
+    await fireEvent.click(screen.getByRole("button", { name: "Create workspace" }));
+
+    await waitFor(() => expect(mockPost).toHaveBeenCalledTimes(1));
+    expect(mockPost.mock.calls[0][0]).toBe("/fleet/hosts/{host_key}/repo/{provider}/{owner}/{name}/workspaces");
+    expect(mockPost.mock.calls[0][1]).toMatchObject({ params: { path: { host_key: "build-b-node" } } });
+    expect(mockNavigate).toHaveBeenCalledWith("/terminal/fleet/build-b-node/ws-new");
+  });
+
+  it("states an unresolved origin default once, in the machine picker, until the fleet loads", async () => {
+    preferredTarget = "https://build-b.example.test";
+    const snapshot = Promise.withResolvers<unknown>();
+    mockGet.mockImplementation((path: string) =>
+      path === "/snapshot" ? snapshot.promise : Promise.resolve({ data: [repoFixture("acme", "widget", 1001)] }),
+    );
+    await renderDialog();
+    await screen.findByRole("combobox", { name: /Workspace machine:.*checking/i });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect((screen.getByRole("button", { name: "Create workspace" }) as HTMLButtonElement).disabled).toBe(true);
+    snapshot.reject(new Error("snapshot unavailable"));
+    await screen.findByRole("combobox", { name: /Workspace machine:.*status unavailable/i });
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect((screen.getByRole("button", { name: "Create workspace" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("explains an origin default the loaded fleet does not contain", async () => {
+    preferredTarget = "https://gone.example.test";
+    mockGet.mockImplementation((path: string) =>
+      Promise.resolve({
+        data: path === "/snapshot" ? { hosts: [] } : [repoFixture("acme", "widget", 1001)],
+      }),
+    );
+    await renderDialog();
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Your default machine, https://gone.example.test, is not in this fleet. Choose another machine.",
+    );
   });
 
   it("uses the preferred devbox and keeps its target separate from fleet peers", async () => {
@@ -1169,7 +1299,8 @@ describe("NewWorkspaceDialog", () => {
     await rerender({ open: true });
 
     await fireEvent.click(repoPicker());
-    await screen.findByRole("alert");
+    await screen.findByRole("alert", {}, { timeout: 5000 });
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
     await fireEvent.mouseDown(screen.getByRole("option", { name: /acme\/gadget/ }));
     expect(repoPicker().textContent).toContain("acme/gadget");
     expect((screen.getByRole("button", { name: "Create workspace" }) as HTMLButtonElement).disabled).toBe(false);
@@ -1186,27 +1317,63 @@ describe("NewWorkspaceDialog", () => {
     expect(mockNavigate).not.toHaveBeenCalled();
   });
 
-  it("stops loading and reports when the repository request is rejected", async () => {
-    mockGet.mockRejectedValue(new Error("network down"));
-    await renderDialog();
-
-    await waitFor(() => expect(repoPicker().textContent).toContain("No tracked repositories yet"));
-    expect((screen.getByRole("button", { name: "Create workspace" }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("cannot submit when the repository list fails to load", async () => {
-    mockGet.mockResolvedValue({ error: { detail: "repositories unavailable" } });
-    await renderDialog();
-
-    await waitFor(() => expect(repoPicker().textContent).toContain("No tracked repositories yet"));
-    expect((screen.getByRole("button", { name: "Create workspace" }) as HTMLButtonElement).disabled).toBe(true);
-  });
-
-  it("cannot submit when no repository is tracked", async () => {
+  it("opens Settings when no repository is tracked", async () => {
     mockGet.mockResolvedValue({ data: [] });
-    await renderDialog();
+    const onClose = vi.fn();
+    const { rerender } = await renderDialog({ onClose });
 
     await waitFor(() => expect(repoPicker().textContent).toContain("No tracked repositories yet"));
     expect((screen.getByRole("button", { name: "Create workspace" }) as HTMLButtonElement).disabled).toBe(true);
+    await fireEvent.click(await screen.findByRole("button", { name: "Open Settings" }));
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(mockNavigate).toHaveBeenCalledWith("/settings");
+    await rerender({ open: false });
+    mockGet.mockImplementation((path: string) =>
+      path === "/repos" ? new Promise(() => {}) : Promise.resolve({ data: { hosts: [] } }),
+    );
+    await rerender({ open: true });
+    await waitFor(() => expect(repoPicker().textContent).toContain("Loading repositories"));
+    expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
+  });
+
+  it.each(["problem", "rejection"])(
+    "retries a failed repository read without clearing the branch: %s",
+    async (failure) => {
+      if (failure === "problem")
+        mockGet.mockResolvedValue({
+          error: { code: "validationError", status: 422, detail: "repositories unavailable" },
+          response: new Response(null, { status: 422 }),
+        });
+      else mockGet.mockRejectedValue(new Error("network down"));
+      await renderDialog();
+      const retry = await screen.findByRole("button", { name: "Retry" }, { timeout: 5000 });
+      expect(repoPicker().textContent).toContain("Could not load repositories");
+      expect(mockGet.mock.calls.filter(([path]) => path === "/repos")).toHaveLength(failure === "problem" ? 1 : 3);
+      if (failure === "problem") {
+        await fireEvent.click(repoPicker());
+        expect((await screen.findByRole("alert")).textContent).toContain("repositories unavailable");
+        await fireEvent.keyDown(screen.getByRole("combobox", { name: "Filter repositories" }), { key: "Escape" });
+      }
+      expect((screen.getByRole("button", { name: "Create workspace" }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.queryByRole("button", { name: "Open Settings" })).toBeNull();
+      await fireEvent.input(screen.getByRole("textbox", { name: "Branch name" }), { target: { value: "my-branch" } });
+      mockGet.mockResolvedValue({ data: [repoFixture("acme", "widget", 1001)] });
+      await fireEvent.click(retry);
+      await waitFor(() => expect(repoPicker().textContent).toContain("acme/widget"));
+      expect((screen.getByRole("textbox", { name: "Branch name" }) as HTMLInputElement).value).toBe("my-branch");
+    },
+  );
+
+  it("recovers a repository read after a transient transport failure", async () => {
+    mockGet.mockImplementation((path: string) => {
+      if (path !== "/repos") return Promise.resolve({ data: [] });
+      const calls = mockGet.mock.calls.filter(([requested]) => requested === "/repos").length;
+      return calls === 1
+        ? Promise.reject(new Error("offline"))
+        : Promise.resolve({ data: [repoFixture("acme", "widget", 1001)] });
+    });
+    await renderDialog();
+    await waitFor(() => expect(repoPicker().textContent).toContain("acme/widget"), { timeout: 5000 });
+    expect(mockGet.mock.calls.filter(([path]) => path === "/repos")).toHaveLength(2);
   });
 });

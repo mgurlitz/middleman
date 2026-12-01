@@ -67,7 +67,6 @@ function pullDetail(
       LastActivityAt: "2026-03-30T14:00:00Z",
       MergedAt: null,
       ClosedAt: null,
-      KanbanStatus: "reviewing",
       Starred: false,
     },
     events: events ?? [
@@ -153,7 +152,6 @@ function pullListItem(capabilities = baseCapabilities, provider = "github", plat
     LastActivityAt: "2026-03-30T14:00:00Z",
     MergedAt: null,
     ClosedAt: null,
-    KanbanStatus: "reviewing",
     Starred: false,
     repo_owner: "acme",
     repo_name: "widgets",
@@ -624,7 +622,15 @@ function reviewLineControl(page: Page, line: number, side: "new" | "old" = "new"
 async function selectReviewLine(page: Page, line: number, side: "new" | "old" = "new", extend = false): Promise<void> {
   const control = reviewLineControl(page, line, side);
   await expect(control).toBeVisible();
-  await control.press(extend ? "Shift+Enter" : "Enter");
+  // A re-render can replace the focused line before Enter reaches it.
+  await expect
+    .poll(async () => {
+      await control.press(extend ? "Shift+Enter" : "Enter");
+      return control.evaluate((target) =>
+        target.closest("[data-column-number]")?.hasAttribute("data-active-review-range-line"),
+      );
+    })
+    .toBe(true);
 }
 
 async function openSelectedReviewRange(page: Page): Promise<void> {
@@ -638,6 +644,14 @@ async function openSelectedReviewRange(page: Page): Promise<void> {
 async function openReviewComposer(page: Page, line: number, side: "new" | "old" = "new"): Promise<void> {
   await selectReviewLine(page, line, side);
   await openSelectedReviewRange(page);
+}
+
+async function fillReviewComposer(page: Page, body: string): Promise<void> {
+  const composer = page.getByPlaceholder("Leave a comment");
+  // Click waits for stable layout while Pierre finishes slotting the composer.
+  await composer.click();
+  await composer.fill(body);
+  await expect(composer).toHaveValue(body);
 }
 
 test.beforeEach(async ({ page }) => {
@@ -766,7 +780,7 @@ test("adds and publishes an inline draft review comment", async ({ page }) => {
   await page.getByRole("tab", { name: "Files changed" }).click();
   await openReviewComposer(page, 2);
   const composer = page.getByPlaceholder("Leave a comment");
-  await composer.fill("Please cover this line.");
+  await fillReviewComposer(page, "Please cover this line.");
   await expect(composer).toHaveValue("Please cover this line.");
   const addCommentButton = page.getByRole("button", { name: "Add comment", exact: true });
   await expect(addCommentButton).toBeEnabled();
@@ -1108,24 +1122,27 @@ test("keeps inline composer inside the visible diff pane on long lines", async (
   const composer = page.locator(".inline-composer");
   await expect(composer).toBeVisible();
 
-  const scrollBox = await scrollPane.boundingBox();
-  const composerBox = await composer.boundingBox();
-  expect(scrollBox).not.toBeNull();
-  expect(composerBox).not.toBeNull();
-  const gutterRight = await firstDiffGutterRight(page);
-  const contentWidth = scrollBox!.x + scrollBox!.width - gutterRight;
-  expect(composerBox!.x).toBeGreaterThanOrEqual(gutterRight - 1);
-  expect(composerBox!.x + composerBox!.width).toBeLessThanOrEqual(scrollBox!.x + scrollBox!.width + 1);
-  expect(composerBox!.width).toBeGreaterThan(contentWidth * 0.85);
-  const leftEdgeHitsTextarea = await composer.locator("textarea").evaluate((textarea) => {
-    const rect = textarea.getBoundingClientRect();
-    const target = document.elementFromPoint(rect.left + 8, rect.top + 16);
-    return target === textarea || textarea.contains(target);
-  });
-  expect(leftEdgeHitsTextarea).toBe(true);
+  await expect(async () => {
+    const scrollBox = await scrollPane.boundingBox();
+    const composerBox = await composer.boundingBox();
+    expect(scrollBox).not.toBeNull();
+    expect(composerBox).not.toBeNull();
+    const gutterRight = await firstDiffGutterRight(page);
+    const contentWidth = scrollBox!.x + scrollBox!.width - gutterRight;
+    expect(composerBox!.x).toBeGreaterThanOrEqual(gutterRight - 1);
+    expect(composerBox!.x + composerBox!.width).toBeLessThanOrEqual(scrollBox!.x + scrollBox!.width + 1);
+    expect(composerBox!.width).toBeGreaterThan(contentWidth * 0.85);
+    const leftEdgeHitsTextarea = await composer.locator("textarea").evaluate((textarea) => {
+      const rect = textarea.getBoundingClientRect();
+      const target = document.elementFromPoint(rect.left + 8, rect.top + 16);
+      return target === textarea || textarea.contains(target);
+    });
+    expect(leftEdgeHitsTextarea).toBe(true);
+  }).toPass({ timeout: 5_000 });
   const textarea = composer.locator("textarea");
   const initialTextareaHeight = await textarea.evaluate((element) => element.clientHeight);
-  await textarea.fill(
+  await fillReviewComposer(
+    page,
     [
       "This comment has enough lines to grow.",
       "It should expand the editor instead of adding an internal scrollbar.",
@@ -1152,7 +1169,7 @@ test("shows saved draft comments inline and jumps from the tray", async ({ page 
   await selectReviewLine(page, 1);
   await selectReviewLine(page, 2, "new", true);
   await openSelectedReviewRange(page);
-  await page.getByPlaceholder("Leave a comment").fill("Please cover both lines.");
+  await fillReviewComposer(page, "Please cover both lines.");
   await page.getByRole("button", { name: "Add comment", exact: true }).click();
 
   const inlineDraft = page.locator(".inline-draft-comment");
@@ -1204,7 +1221,7 @@ test("drags across line numbers to create a multiline draft", async ({ page }) =
   await openSelectedReviewRange(page);
   const composer = page.getByPlaceholder("Leave a comment");
   await expect(composer).toBeVisible();
-  await composer.fill("Please cover both lines.");
+  await fillReviewComposer(page, "Please cover both lines.");
   await page.getByRole("button", { name: "Add comment", exact: true }).click();
 
   await expect(createdRangePromise).resolves.toMatchObject({
@@ -1238,7 +1255,7 @@ test("keeps remaining GitLab draft state visible after a partial publish", async
 
   await page.goto("/pulls/gitlab/acme/widgets/42/files");
   await openReviewComposer(page, 2);
-  await page.getByPlaceholder("Leave a comment").fill("Please cover this line.");
+  await fillReviewComposer(page, "Please cover this line.");
   await page.getByRole("button", { name: "Add comment", exact: true }).click();
 
   const summary = page.getByPlaceholder("Review summary");
@@ -1486,7 +1503,7 @@ test("does not create multiline draft ranges across separate PR diff hunks", asy
   await expect(selected).toHaveText("20");
 
   await openSelectedReviewRange(page);
-  await page.getByPlaceholder("Leave a comment").fill("Only the second hunk.");
+  await fillReviewComposer(page, "Only the second hunk.");
   await page.getByRole("button", { name: "Add comment", exact: true }).click();
 
   const createdRange = await createdRangePromise;

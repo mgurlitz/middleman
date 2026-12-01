@@ -14,7 +14,7 @@ import (
 	"go.kenn.io/forge/platform"
 )
 
-func TestRepoFilterInputRepositoryIdentity(t *testing.T) {
+func TestRepoFilterInputNormalize(t *testing.T) {
 	tests := []struct {
 		name    string
 		filter  repoFilterInput
@@ -29,7 +29,6 @@ func TestRepoFilterInputRepositoryIdentity(t *testing.T) {
 			},
 			want: testRepository(),
 		},
-		{name: "empty filter"},
 		{
 			name: "nested path",
 			filter: repoFilterInput{
@@ -44,13 +43,47 @@ func TestRepoFilterInputRepositoryIdentity(t *testing.T) {
 			},
 		},
 		{name: "missing provider", filter: repoFilterInput{PlatformRepoID: 1001, Owner: "acme", Name: "widget"}, wantErr: "provider"},
-		{name: "missing stable id", filter: repoFilterInput{Provider: "github", Owner: "acme", Name: "widget"}, wantErr: "platform_repo_id"},
+		{
+			name:   "missing stable id leaves the key for route resolution",
+			filter: repoFilterInput{Provider: "github", Owner: "acme", Name: "widget"},
+			want: RepositoryIdentity{
+				Provider: "github", PlatformHost: "github.com",
+				RepoPath: "acme/widget", Owner: "acme", Name: "widget",
+			},
+		},
+		{
+			name:    "bitbucket integer id needs the data center host",
+			filter:  repoFilterInput{Provider: "bitbucket", PlatformRepoID: 7, Owner: "acme", Name: "widget"},
+			wantErr: "repo.platform_host is required for Bitbucket Data Center",
+		},
+		{
+			name: "bitbucket cloud uuid defaults to bitbucket.org",
+			filter: repoFilterInput{
+				Provider: "bitbucket", BitbucketRepositoryUUID: "5f0c6a1e-2b7d-4c3a-9e8f-0a1b2c3d4e5f",
+				Owner: "acme", Name: "cloud",
+			},
+			want: RepositoryIdentity{
+				Provider: "bitbucket", PlatformHost: "bitbucket.org",
+				Key:      platform.RepositoryUUIDKey(uuid.MustParse("5f0c6a1e-2b7d-4c3a-9e8f-0a1b2c3d4e5f")),
+				RepoPath: "acme/cloud", Owner: "acme", Name: "cloud",
+			},
+		},
+		{
+			name:    "uuid outside bitbucket cloud",
+			filter:  repoFilterInput{Provider: "github", BitbucketRepositoryUUID: "5f0c6a1e-2b7d-4c3a-9e8f-0a1b2c3d4e5f", Owner: "acme", Name: "widget"},
+			wantErr: "applies only to Bitbucket Cloud",
+		},
+		{
+			name:    "repo path conflicts with name",
+			filter:  repoFilterInput{Provider: "github", RepoPath: "acme/widget", Owner: "acme", Name: "other"},
+			wantErr: "repo.repo_path conflicts",
+		},
 		{name: "negative stable id", filter: repoFilterInput{Provider: "github", PlatformRepoID: -1, Owner: "acme", Name: "widget"}, wantErr: "platform_repo_id"},
 		{name: "missing name", filter: repoFilterInput{Provider: "github", PlatformRepoID: 1001, Owner: "acme"}, wantErr: "name"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := tt.filter.repositoryIdentity()
+			got, err := tt.filter.normalize("repo.")
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
 				return
@@ -91,7 +124,7 @@ func TestSearchItemsForwardsTypedQueriesAndOrdersResults(t *testing.T) {
 			pullQuery = query
 			return []Pull{{
 				Number: 42, Title: "Retry budget", State: "open", Author: "alice",
-				URL: "https://example.test/pulls/42", WorkflowStatus: "reviewing",
+				URL:            "https://example.test/pulls/42",
 				LastActivityAt: time.Date(2026, 7, 1, 14, 0, 0, 0, time.UTC),
 				Repository:     testRepository(), Body: "must not be returned",
 			}}, nil
@@ -119,43 +152,82 @@ func TestSearchItemsForwardsTypedQueriesAndOrdersResults(t *testing.T) {
 	assert.Equal(pullQuery, issueQuery)
 	require.Len(out.Results, 2)
 	assert.Equal("issue", out.Results[0].Item.Type)
-	assert.Equal("new", out.Results[0].WorkflowStatus)
-	assert.Equal("reviewing", out.Results[1].WorkflowStatus)
 	raw, err := json.Marshal(out)
 	require.NoError(err)
 	assert.NotContains(string(raw), "must not be returned")
 }
 
-func TestSearchItemsPagesMergedPullsAndReportsCaps(t *testing.T) {
+func TestSearchItemsSemanticMergesPullsAndIssuesByScore(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
-	var offsets []int
-	backend := &fakeBackend{listPullsFn: func(_ context.Context, query ItemListQuery) ([]Pull, error) {
-		offsets = append(offsets, query.Offset)
-		assert.Equal("all", query.State)
-		assert.Equal(2, query.Limit)
-		if query.Offset == 0 {
+	var queries []ItemListQuery
+	backend := &fakeBackend{
+		listPullsFn: func(_ context.Context, query ItemListQuery) ([]Pull, error) {
+			queries = append(queries, query)
 			return []Pull{
-				{Number: 1, State: "open", Repository: testRepository()},
-				{Number: 2, State: "closed", Repository: testRepository()},
+				{
+					Number: 1, State: "open", Repository: testRepository(), SearchScore: new(float32(0.8)),
+					LastActivityAt: time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC),
+				},
+				{
+					Number: 2, State: "open", Repository: testRepository(), SearchScore: new(float32(0.2)),
+					LastActivityAt: time.Date(2026, 7, 3, 10, 0, 0, 0, time.UTC),
+				},
 			}, nil
-		}
-		return []Pull{
-			{Number: 3, State: "merged", Repository: testRepository()},
-			{Number: 4, State: "merged", Repository: testRepository()},
-		}, nil
-	}}
+		},
+		listIssuesFn: func(_ context.Context, query ItemListQuery) ([]Issue, error) {
+			queries = append(queries, query)
+			return []Issue{{
+				Number: 3, State: "open", Repository: testRepository(), SearchScore: new(float32(0.5)),
+				LastActivityAt: time.Date(2026, 7, 2, 10, 0, 0, 0, time.UTC),
+			}}, nil
+		},
+	}
 	s := newMCPTestServer(t, backend)
 
-	out, err := s.searchItems(t.Context(), searchItemsInput{
-		Query: "change", State: "merged", ItemTypes: []string{"pr"}, Limit: 1,
-	})
+	out, err := s.searchItems(t.Context(), searchItemsInput{Query: "flaky ci", Semantic: true})
 
 	require.NoError(err)
-	assert.Equal([]int{0, 2}, offsets)
-	require.Len(out.Results, 1)
-	assert.Equal(3, out.Results[0].Item.Number)
-	assert.True(out.Capped)
+	require.Len(queries, 2)
+	for _, query := range queries {
+		assert.True(query.Semantic, "the backend ranks by meaning")
+	}
+	numbers := make([]int, len(out.Results))
+	for i, result := range out.Results {
+		numbers[i] = result.Item.Number
+		require.NotNil(result.Score)
+	}
+	assert.Equal([]int{1, 3, 2}, numbers, "semantic results order by score, not recent activity")
+}
+
+func TestSearchItemsAsksForTheExactPullStateInOneRequest(t *testing.T) {
+	for state, listState := range map[string]string{"merged": "merged", "closed": "closed_unmerged"} {
+		t.Run(state, func(t *testing.T) {
+			assert := assert.New(t)
+			require := require.New(t)
+			var queries []ItemListQuery
+			backend := &fakeBackend{listPullsFn: func(_ context.Context, query ItemListQuery) ([]Pull, error) {
+				queries = append(queries, query)
+				return []Pull{
+					{Number: 3, State: state, Repository: testRepository()},
+					{Number: 4, State: state, Repository: testRepository()},
+				}, nil
+			}}
+			s := newMCPTestServer(t, backend)
+
+			out, err := s.searchItems(t.Context(), searchItemsInput{
+				Query: "flaky ci", State: state, ItemTypes: []string{"pr"}, Limit: 1, Semantic: true,
+			})
+
+			require.NoError(err)
+			require.Len(queries, 1, "the provider owner filters by state before it ranks")
+			assert.Equal(listState, queries[0].State)
+			assert.Equal(2, queries[0].Limit)
+			require.Len(out.Results, 1)
+			assert.Equal(3, out.Results[0].Item.Number)
+			assert.True(out.Capped)
+		})
+	}
 }
 
 func TestListActivityForwardsTypedFiltersAndAppliesOutputLimit(t *testing.T) {

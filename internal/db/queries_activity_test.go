@@ -2,7 +2,10 @@ package db
 
 import (
 	"context"
+	"database/sql"
+	"encoding/base64"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -12,7 +15,7 @@ import (
 	"go.kenn.io/forge/platform"
 )
 
-func TestListActivity(t *testing.T) {
+func TestListActivity(t *testing.T) { //nolint:tparallel // later subtests observe activity rows inserted into the shared database by earlier subtests.
 	t.Parallel()
 	d := openTestDB(t)
 	ctx := t.Context()
@@ -818,6 +821,7 @@ func TestListActivityVisibilityFiltersApplyBeforeLimit(t *testing.T) {
 	t.Parallel()
 
 	t.Run("hide closed merged uses notification subject state and keeps unknown state", func(t *testing.T) {
+		t.Parallel()
 		require := require.New(t)
 		assert := assert.New(t)
 		d := openTestDB(t)
@@ -881,6 +885,7 @@ func TestListActivityVisibilityFiltersApplyBeforeLimit(t *testing.T) {
 	})
 
 	t.Run("hide bots tests event actors and parent authors", func(t *testing.T) {
+		t.Parallel()
 		require := require.New(t)
 		assert := assert.New(t)
 		d := openTestDB(t)
@@ -918,6 +923,207 @@ func TestListActivityVisibilityFiltersApplyBeforeLimit(t *testing.T) {
 		assert.Equal("human-reviewer", items[0].Author)
 		assert.Equal("human-author", items[1].ItemAuthor)
 	})
+
+	t.Run("hide drafts drops draft pull request events, notifications, and subjects", func(t *testing.T) {
+		t.Parallel()
+		require := require.New(t)
+		assert := assert.New(t)
+		d := openTestDB(t)
+		ctx := t.Context()
+		base := baseTime()
+		repoID := insertTestRepo(t, d, "example", "drafts")
+
+		draftID := insertTestMRWithOptions(t, d, testMR(repoID, 1,
+			withMRDraft(),
+			withMRActivity(base.Add(3*time.Minute))))
+		insertTestMRWithOptions(t, d, testMR(repoID, 2,
+			withMRActivity(base.Add(time.Minute))))
+		insertTestIssue(t, d, repoID, 3, "Issue stays visible", base)
+		require.NoError(d.UpsertMREvents(ctx, []MREvent{{
+			MergeRequestID: draftID,
+			EventType:      "issue_comment", Author: "reviewer",
+			CreatedAt: base.Add(5 * time.Minute), DedupeKey: "draft-comment",
+		}}))
+		draftNumber := 1
+		unsyncedNumber := 4
+		require.NoError(d.UpsertNotifications(ctx, []Notification{
+			{
+				Platform: "github", PlatformHost: "github.com",
+				PlatformNotificationID: "ntf-draft",
+				RepoOwner:              "example", RepoName: "drafts",
+				SubjectType: "PullRequest", SubjectTitle: "Draft notification",
+				WebURL:     "https://github.com/example/drafts/pull/1",
+				ItemNumber: &draftNumber, ItemType: "pr", ItemAuthor: "author",
+				Reason: "mention", Unread: true,
+				SourceUpdatedAt: base.Add(4 * time.Minute), SyncedAt: base.Add(4 * time.Minute),
+			},
+			{
+				Platform: "github", PlatformHost: "github.com",
+				PlatformNotificationID: "ntf-unsynced",
+				RepoOwner:              "example", RepoName: "drafts",
+				SubjectType: "PullRequest", SubjectTitle: "Unsynced notification",
+				WebURL:     "https://github.com/example/drafts/pull/4",
+				ItemNumber: &unsyncedNumber, ItemType: "pr", ItemAuthor: "author",
+				Reason: "mention", Unread: true,
+				SourceUpdatedAt: base.Add(2 * time.Minute), SyncedAt: base.Add(2 * time.Minute),
+			},
+		}))
+
+		items, err := d.ListActivity(ctx, ListActivityOpts{HideDrafts: true, Limit: 3})
+		require.NoError(err)
+		require.Len(items, 3)
+		assert.Equal([]string{"notification", "new_pr", "new_issue"}, activityTypes(items))
+		assert.Equal([]int{4, 2, 3}, []int{items[0].ItemNumber, items[1].ItemNumber, items[2].ItemNumber})
+
+		unfiltered, err := d.ListActivity(ctx, ListActivityOpts{Limit: 3})
+		require.NoError(err)
+		assert.Equal([]string{"comment", "notification", "new_pr"}, activityTypes(unfiltered))
+
+		subjects, err := d.ListActivitySubjects(ctx, ListActivitySubjectsOpts{HideDrafts: true, Limit: 10})
+		require.NoError(err)
+		subjectNumbers := make([]int, 0, len(subjects))
+		for _, subject := range subjects {
+			subjectNumbers = append(subjectNumbers, subject.Subject.Key.ItemNumber)
+		}
+		assert.Equal([]int{2, 3}, subjectNumbers)
+	})
+}
+
+func TestActivityHideMergeQueued(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+	now := baseTime()
+	repoID := insertTestRepo(t, d, "example", "queue-filter")
+	for _, item := range []struct {
+		number int
+		state  string
+		draft  bool
+		queued bool
+	}{
+		{1, "open", false, true},
+		{2, "open", false, false},
+		{3, "open", true, false},
+		{4, "closed", false, true},
+		{5, "merged", false, true},
+	} {
+		mr := testMR(repoID, item.number, withMRActivity(now))
+		mr.State = MergeRequestState(item.state)
+		mr.IsDraft = item.draft
+		id := insertTestMRWithOptions(t, d, mr)
+		_, err := d.UpsertMergeQueueState(ctx, repoID, MergeQueueState{
+			Number: item.number, Queued: item.queued, ObservedAt: now,
+		})
+		require.NoError(err)
+		require.NoError(d.UpsertMREvents(ctx, []MREvent{{
+			MergeRequestID: id, EventType: "issue_comment", Author: "reviewer",
+			CreatedAt: now.Add(time.Duration(10-item.number) * time.Minute),
+			DedupeKey: fmt.Sprintf("queue-filter-%d", item.number),
+		}}))
+	}
+	insertTestIssue(t, d, repoID, 1, "Issue sharing the queued PR number", now)
+	number := 1
+	require.NoError(d.UpsertNotifications(ctx, []Notification{{
+		Platform: "github", PlatformHost: "github.com", PlatformNotificationID: "queue-filter-notification",
+		RepoOwner: "example", RepoName: "queue-filter", SubjectType: "PullRequest",
+		ItemNumber: &number, ItemType: "pr", Reason: "mention", Unread: true,
+		SourceUpdatedAt: now.Add(10 * time.Minute), SyncedAt: now,
+	}}))
+	// The newest rows belong to the queued PR. Exclude them before applying the limit.
+	items, err := d.ListActivity(ctx, ListActivityOpts{HideMergeQueued: true, Limit: 4})
+	require.NoError(err)
+	require.Len(items, 4)
+	for index, item := range items {
+		assert.Equal(index+2, item.ItemNumber)
+		assert.Equal("comment", item.ActivityType)
+	}
+	subjects, err := d.ListActivitySubjects(ctx, ListActivitySubjectsOpts{HideMergeQueued: true, Limit: 10})
+	require.NoError(err)
+	require.Len(subjects, 5)
+	for _, subject := range subjects {
+		assert.False(subject.Subject.Key.ItemType == "pr" && subject.Subject.Key.ItemNumber == 1)
+	}
+	metadata, err := d.ListWorkspaceSubjectMetadata(ctx, []WorkspaceSubjectKey{
+		{RepoID: repoID, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 1},
+		{RepoID: repoID, ItemType: WorkspaceItemTypeIssue, ItemNumber: 1},
+	})
+	require.NoError(err)
+	assert.True(metadata[WorkspaceSubjectKey{RepoID: repoID, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 1}].IsMergeQueued)
+	assert.False(metadata[WorkspaceSubjectKey{RepoID: repoID, ItemType: WorkspaceItemTypeIssue, ItemNumber: 1}].IsMergeQueued)
+	_, err = d.UpsertMergeQueueState(ctx, repoID, MergeQueueState{
+		Number: 1, RemovedAt: &now, RemovalReason: "checks_failed", ObservedAt: now,
+	})
+	require.NoError(err)
+	items, err = d.ListActivity(ctx, ListActivityOpts{HideMergeQueued: true, Limit: 1})
+	require.NoError(err)
+	require.Len(items, 1)
+	assert.Equal("notification", items[0].ActivityType)
+	assert.Equal(1, items[0].ItemNumber)
+}
+
+func TestActivityMergeQueuedCoversAutoMergeAndHeldMerges(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	assert := assert.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+	now := baseTime()
+	repoID := insertTestRepo(t, d, "example", "merging-filter")
+	// 1 is queued, 2 has provider auto-merge, 3 is held by this server's worker,
+	// 4 has nothing pending, and 5 is closed with auto-merge left on.
+	for number := 1; number <= 5; number++ {
+		mr := testMR(repoID, number, withMRActivity(now))
+		mr.AutoMergeEnabled = number == 2 || number == 5
+		if number == 5 {
+			mr.State = "closed"
+		}
+		id := insertTestMRWithOptions(t, d, mr)
+		_, err := d.UpsertMergeQueueState(ctx, repoID, MergeQueueState{Number: number, Queued: number == 1, ObservedAt: now})
+		require.NoError(err)
+		require.NoError(d.UpsertMREvents(ctx, []MREvent{{
+			MergeRequestID: id, EventType: "issue_comment", Author: "reviewer",
+			CreatedAt: now.Add(time.Duration(10-number) * time.Minute),
+			DedupeKey: fmt.Sprintf("merging-filter-%d", number),
+		}}))
+	}
+	held := []RepoItemNumber{{RepoID: repoID, Number: 3}}
+	itemNumbers := func(opts ListActivityOpts) []int {
+		opts.DeferredMergeItems, opts.Limit = held, 10
+		items, err := d.ListActivity(ctx, opts)
+		require.NoError(err)
+		// A pull request has more than one row; compare which ones appear.
+		numbers := []int{}
+		for _, item := range items {
+			if !slices.Contains(numbers, item.ItemNumber) {
+				numbers = append(numbers, item.ItemNumber)
+			}
+		}
+		return numbers
+	}
+	subjectNumbers := func(opts ListActivitySubjectsOpts) []int {
+		opts.DeferredMergeItems, opts.Limit = held, 10
+		subjects, err := d.ListActivitySubjects(ctx, opts)
+		require.NoError(err)
+		numbers := []int{}
+		for _, subject := range subjects {
+			numbers = append(numbers, subject.Subject.Key.ItemNumber)
+		}
+		return numbers
+	}
+	assert.ElementsMatch([]int{1, 2, 3}, itemNumbers(ListActivityOpts{OnlyMergeQueued: true}))
+	assert.ElementsMatch([]int{4, 5}, itemNumbers(ListActivityOpts{HideMergeQueued: true}))
+	assert.ElementsMatch([]int{1, 2, 3}, subjectNumbers(ListActivitySubjectsOpts{OnlyMergeQueued: true}))
+	assert.ElementsMatch([]int{4, 5}, subjectNumbers(ListActivitySubjectsOpts{HideMergeQueued: true}))
+
+	metadata, err := d.ListWorkspaceSubjectMetadata(ctx, []WorkspaceSubjectKey{
+		{RepoID: repoID, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 2},
+		{RepoID: repoID, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 5},
+	})
+	require.NoError(err)
+	assert.True(metadata[WorkspaceSubjectKey{RepoID: repoID, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 2}].IsMergeQueued)
+	assert.False(metadata[WorkspaceSubjectKey{RepoID: repoID, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 5}].IsMergeQueued)
 }
 
 func TestListCollapsedActivityProjection(t *testing.T) {
@@ -1135,6 +1341,145 @@ func TestListCollapsedActivityProjectionIncludesParentsRecentOnlyByNotification(
 	assert.Empty(withoutNotifications.DirectRows)
 	assert.Empty(withoutNotifications.Subjects,
 		"hidden notifications must not pull otherwise-old parents into the window")
+}
+
+// Each in-window parent below is recent through exactly one recency term at
+// the inclusive window edge; each excluded parent misses by a second or has
+// only activity the feed does not render. The cursor must follow the same
+// event filters as the feed.
+func TestListCollapsedActivityProjectionWindowEdgesAndCursor(t *testing.T) {
+	t.Parallel()
+
+	assert := assert.New(t)
+	require := require.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+	now := baseTime()
+	since := now.Add(-7 * 24 * time.Hour)
+	old := now.Add(-30 * 24 * time.Hour)
+	repoID := insertTestRepo(t, d, "acme", "widget")
+
+	insertTestMRWithOptions(t, d, testMR(repoID, 1, withMRAuthor("ann"), withMRActivity(since)))
+	merged := testMR(repoID, 2, withMRAuthor("bob"), withMRState(MergeRequestStateMerged), withMRActivity(old))
+	merged.MergedAt = &since
+	insertTestMRWithOptions(t, d, merged)
+	committedID := insertTestMRWithOptions(t, d, testMR(repoID, 3, withMRAuthor("cy"), withMRActivity(old)))
+	staleID := insertTestMRWithOptions(t, d, testMR(repoID, 4, withMRAuthor("dan"), withMRActivity(old)))
+	insertTestMRWithOptions(t, d, testMR(repoID, 9, withMRAuthor("ivy"), withMRActivity(old)))
+	botParentID := insertTestMRWithOptions(t, d, testMR(repoID, 10, withMRAuthor("renovate[bot]"), withMRActivity(old)))
+	require.NoError(d.UpsertMREvents(ctx, []MREvent{
+		{MergeRequestID: committedID, EventType: "commit", Author: "cy", CreatedAt: since, DedupeKey: "edge-commit"},
+		{MergeRequestID: staleID, EventType: "cross_referenced", Author: "dan", CreatedAt: now.Add(-time.Hour), DedupeKey: "unrendered-xref"},
+		{MergeRequestID: staleID, EventType: "issue_comment", Author: "dan", CreatedAt: since.Add(-time.Second), DedupeKey: "early-comment"},
+		{MergeRequestID: botParentID, EventType: "issue_comment", Author: "carol", CreatedAt: now.Add(-2 * time.Hour), DedupeKey: "human-on-bot"},
+		{MergeRequestID: botParentID, EventType: "issue_comment", Author: "renovate[bot]", CreatedAt: now.Add(-time.Hour), DedupeKey: "bot-on-bot"},
+	}))
+
+	closed := testIssue(repoID, 5, withIssueAuthor("eve"), withIssueActivity(old))
+	closed.State = "closed"
+	closed.ClosedAt = &since
+	insertTestIssueWithOptions(t, d, closed)
+	commentedID := insertTestIssueWithOptions(t, d, testIssue(repoID, 6, withIssueAuthor("fay"), withIssueActivity(old)))
+	staleIssueID := insertTestIssueWithOptions(t, d, testIssue(repoID, 7, withIssueAuthor("gil"), withIssueActivity(old)))
+	insertTestIssueWithOptions(t, d, testIssue(repoID, 8, withIssueAuthor("hal"), withIssueActivity(old)))
+	require.NoError(d.UpsertIssueEvents(ctx, []IssueEvent{
+		{IssueID: commentedID, EventType: "issue_comment", Author: "fay", CreatedAt: since, DedupeKey: "edge-issue-comment"},
+		{IssueID: staleIssueID, EventType: "issue_comment", Author: "gil", CreatedAt: since.Add(-time.Second), DedupeKey: "early-issue-comment"},
+		{IssueID: staleIssueID, EventType: "assigned", Author: "gil", CreatedAt: now.Add(-time.Hour), DedupeKey: "unrendered-assign"},
+	}))
+
+	notifiedIssue, ownPull := 8, 9
+	require.NoError(d.UpsertNotifications(ctx, []Notification{
+		{
+			Platform: "github", PlatformHost: "github.com", PlatformNotificationID: "edge-mention",
+			RepoOwner: "acme", RepoName: "widget", SubjectType: "Issue", SubjectTitle: "Issue 8",
+			WebURL: "https://github.com/acme/widget/issues/8", ItemNumber: &notifiedIssue, ItemType: "issue",
+			ItemAuthor: "hal", Reason: "mention", Unread: true, SourceUpdatedAt: since, SyncedAt: since,
+		},
+		{
+			Platform: "github", PlatformHost: "github.com", PlatformNotificationID: "own-pull",
+			RepoOwner: "acme", RepoName: "widget", SubjectType: "PullRequest", SubjectTitle: "PR 9",
+			WebURL: "https://github.com/acme/widget/pull/9", ItemNumber: &ownPull, ItemType: "pr",
+			ItemAuthor: "ivy", Reason: "author", Unread: true,
+			SourceUpdatedAt: now.Add(-time.Hour), SyncedAt: now.Add(-time.Hour),
+		},
+	}))
+
+	type subjectRow struct {
+		ItemType   string
+		Number     int
+		ActivityAt time.Time
+	}
+	subjectRows := func(projection ActivityProjection) []subjectRow {
+		rows := make([]subjectRow, 0, len(projection.Subjects))
+		for _, subject := range projection.Subjects {
+			rows = append(rows, subjectRow{
+				subject.Subject.Key.ItemType, subject.Subject.Key.ItemNumber, subject.ActivityAt,
+			})
+		}
+		return rows
+	}
+	directKeys := func(projection ActivityProjection) []string {
+		keys := make([]string, 0, len(projection.DirectRows))
+		for _, row := range projection.DirectRows {
+			keys = append(keys, fmt.Sprintf("%s:%d", row.Source, row.SourceID))
+		}
+		return keys
+	}
+	project := func(opts ListActivityOpts) ActivityProjection {
+		opts.Since = &since
+		opts.Limit = 50
+		projection, err := d.ListCollapsedActivityProjection(ctx, ListActivityProjectionOpts{
+			ListActivityOpts: opts, SubjectLimit: 50,
+		})
+		require.NoError(err)
+		return projection
+	}
+
+	all := project(ListActivityOpts{})
+	assert.Equal([]subjectRow{
+		{"pr", 10, now.Add(-time.Hour)},
+		{"pr", 3, since},
+		{"pr", 2, since},
+		{"pr", 1, since},
+		{"issue", 8, since},
+		{"issue", 6, since},
+		{"issue", 5, since},
+	}, subjectRows(all))
+	assert.Empty(directKeys(all), "every in-window event collapses into its parent")
+	assert.Equal(EncodeCursor(now.Add(-time.Hour), "pre", 5), all.EventCursor)
+
+	hideBots := project(ListActivityOpts{HideBots: true})
+	assert.Equal([]subjectRow{
+		{"pr", 3, since},
+		{"pr", 2, since},
+		{"pr", 1, since},
+		{"issue", 8, since},
+		{"issue", 6, since},
+		{"issue", 5, since},
+	}, subjectRows(hideBots))
+	assert.Equal([]string{"pre:4"}, directKeys(hideBots),
+		"a human event on a hidden bot parent stays direct")
+	assert.Equal(EncodeCursor(now.Add(-2*time.Hour), "pre", 4), hideBots.EventCursor,
+		"the cursor skips the hidden bot comment")
+
+	commits := project(ListActivityOpts{Types: []string{"commit"}})
+	assert.Equal([]subjectRow{
+		{"pr", 10, now.Add(-time.Hour)},
+		{"pr", 3, since},
+		{"pr", 2, since},
+		{"pr", 1, since},
+		{"issue", 6, since},
+		{"issue", 5, since},
+	}, subjectRows(commits), "hidden notifications do not date their parent")
+	assert.Equal(EncodeCursor(since, "pre", 1), commits.EventCursor)
+
+	none := project(ListActivityOpts{Types: []string{"force_push"}})
+	assert.Empty(none.EventCursor)
+
+	authors, err := d.ListActivityAuthors(ctx, ListActivityAuthorsOpts{Since: &since})
+	require.NoError(err)
+	assert.Equal([]string{"renovate[bot]", "ann", "bob", "cy", "eve", "fay", "hal"}, authors)
 }
 
 func TestListCollapsedActivityProjectionDetectsIssueCommentEdit(t *testing.T) {
@@ -1460,7 +1805,83 @@ func TestListActivitySubjectsUsesAuthoritativeRecencyForWindowAndLimit(t *testin
 	assert.Equal(recentActivityAt, subjects[0].ActivityAt)
 }
 
-func TestListActivitySubjectsIncludesParentsWhoseEventsMatchSearch(t *testing.T) {
+func TestListActivitySubjectsPagesEqualTimestamps(t *testing.T) {
+	t.Parallel()
+	d := openTestDB(t)
+	firstRepo := insertTestRepo(t, d, "alice", "alpha")
+	secondRepo := insertTestRepo(t, d, "alice", "beta")
+	now := baseTime().Add(123456789 * time.Nanosecond)
+	insertTestMRWithOptions(t, d, testMR(firstRepo, 1, withMRActivity(now)))
+	insertTestMRWithOptions(t, d, testMR(secondRepo, 2, withMRActivity(now)))
+	insertTestMRWithOptions(t, d, testMR(secondRepo, 3, withMRActivity(now)))
+	insertTestIssue(t, d, secondRepo, 4, "Issue", now)
+	first, err := d.ListActivitySubjects(t.Context(), ListActivitySubjectsOpts{Limit: 2})
+	require.NoError(t, err)
+	require.Len(t, first, 2)
+	assert.Equal(t, 3, first[0].Subject.Key.ItemNumber)
+	assert.Equal(t, 2, first[1].Subject.Key.ItemNumber)
+	last := first[1]
+	second, err := d.ListActivitySubjects(t.Context(), ListActivitySubjectsOpts{Limit: 2, Before: &ActivitySubjectCursor{
+		ActivityAt: last.activityAtRaw, RepoID: last.Subject.Key.RepoID, ItemType: last.Subject.Key.ItemType, ItemNumber: last.Subject.Key.ItemNumber,
+	}})
+	require.NoError(t, err)
+	require.Len(t, second, 2)
+	assert.Equal(t, "issue", second[0].Subject.Key.ItemType)
+	assert.Equal(t, 4, second[0].Subject.Key.ItemNumber)
+	assert.Equal(t, 1, second[1].Subject.Key.ItemNumber)
+	last = second[1]
+	third, err := d.ListActivitySubjects(t.Context(), ListActivitySubjectsOpts{Limit: 2, Before: &ActivitySubjectCursor{
+		ActivityAt: last.activityAtRaw, RepoID: last.Subject.Key.RepoID, ItemType: last.Subject.Key.ItemType, ItemNumber: last.Subject.Key.ItemNumber,
+	}})
+	require.NoError(t, err)
+	assert.Empty(t, third)
+}
+
+func TestListActivitySubjectsPagesStoredTimestampEncodings(t *testing.T) {
+	t.Parallel()
+	for _, stored := range []string{"2024-01-15T12:00:00Z", "2024-01-15T12:00:00.123456789Z", "2024-01-15 12:00:00 +0000 UTC"} {
+		t.Run(stored, func(t *testing.T) {
+			t.Parallel()
+			d := openTestDB(t)
+			repo := insertTestRepo(t, d, "alice", "alpha")
+			insertTestMRWithOptions(t, d, testMR(repo, 1))
+			insertTestMRWithOptions(t, d, testMR(repo, 2))
+			_, err := d.WriteDB().ExecContext(t.Context(), `UPDATE forge_merge_requests SET created_at = ? WHERE repo_id = ?`, stored, repo)
+			require.NoError(t, err)
+
+			first, err := d.ListActivitySubjects(t.Context(), ListActivitySubjectsOpts{Limit: 1})
+			require.NoError(t, err)
+			require.Len(t, first, 1)
+			assert.Equal(t, 2, first[0].Subject.Key.ItemNumber)
+			cursor, err := DecodeActivitySubjectCursor(EncodeActivitySubjectCursor(first[0]))
+			require.NoError(t, err)
+			second, err := d.ListActivitySubjects(t.Context(), ListActivitySubjectsOpts{Limit: 1, Before: &cursor})
+			require.NoError(t, err)
+			require.Len(t, second, 1)
+			assert.Equal(t, 1, second[0].Subject.Key.ItemNumber)
+		})
+	}
+}
+
+func TestActivitySubjectCursorValidation(t *testing.T) {
+	t.Parallel()
+	stamp := time.Date(2024, 1, 2, 3, 4, 5, 123456789, time.UTC)
+	subject := ActivitySubject{activityAtRaw: stamp.Format(time.RFC3339Nano), ActivityAt: stamp, Subject: WorkspaceSubjectMetadata{Key: WorkspaceSubjectKey{RepoID: 7, ItemType: "issue", ItemNumber: 9}}}
+	cursor, err := DecodeActivitySubjectCursor(EncodeActivitySubjectCursor(subject))
+	require.NoError(t, err)
+	assert.Equal(t, stamp.Format(time.RFC3339Nano), cursor.ActivityAt)
+	assert.Equal(t, int64(7), cursor.RepoID)
+	assert.Equal(t, "issue", cursor.ItemType)
+	assert.Equal(t, 9, cursor.ItemNumber)
+	for _, raw := range []string{"2024-01-15T12:00:00Z|1|pr", "2024-01-15T12:00:00Z|x|pr|1", "2024-01-15T12:00:00Z|1|pr|x"} {
+		_, err := DecodeActivitySubjectCursor(base64.RawURLEncoding.EncodeToString([]byte(raw)))
+		require.Error(t, err, raw)
+	}
+	_, err = DecodeActivitySubjectCursor("invalid=")
+	require.Error(t, err)
+}
+
+func TestListActivitySubjectsSearchAndKeyRestriction(t *testing.T) {
 	t.Parallel()
 
 	require := require.New(t)
@@ -1470,25 +1891,19 @@ func TestListActivitySubjectsIncludesParentsWhoseEventsMatchSearch(t *testing.T)
 	now := baseTime()
 	repoID := insertTestRepo(t, d, "alice", "alpha")
 
-	insertTestMRWithOptions(t, d, testMR(repoID, 1,
+	firstID := insertTestMRWithOptions(t, d, testMR(repoID, 1,
 		withMRTitle("Unrelated parent matched through an event"),
 		withMRActivity(now.Add(-time.Hour)),
 	))
+	require.NoError(d.UpsertMREvents(ctx, []MREvent{{MergeRequestID: firstID, EventType: "issue_comment", Author: "reviewer", Body: "needle", CreatedAt: now, DedupeKey: "match"}}))
 	insertTestMRWithOptions(t, d, testMR(repoID, 2,
 		withMRTitle("Needle in the parent title"),
 		withMRActivity(now.Add(-2*time.Hour)),
 	))
-	insertTestMRWithOptions(t, d, testMR(repoID, 3,
-		withMRTitle("Unrelated parent without a matching event"),
-		withMRActivity(now.Add(-3*time.Hour)),
-	))
+	insertTestMRWithOptions(t, d, testMR(repoID, 4, withMRTitle("Unrelated parent without a matching event"), withMRActivity(now.Add(-4*time.Hour))))
 
 	subjects, err := d.ListActivitySubjects(ctx, ListActivitySubjectsOpts{
-		Search: "needle",
-		SearchMatchedSubjectKeys: []WorkspaceSubjectKey{
-			{RepoID: repoID, ItemType: "pr", ItemNumber: 1},
-		},
-		Limit: 50,
+		Search: "needle", SearchEventOpts: &ListActivityOpts{Search: "needle"}, Limit: 50,
 	})
 	require.NoError(err)
 	require.Len(subjects, 2)
@@ -1496,6 +1911,14 @@ func TestListActivitySubjectsIncludesParentsWhoseEventsMatchSearch(t *testing.T)
 		subjects[0].Subject.Key.ItemNumber,
 		subjects[1].Subject.Key.ItemNumber,
 	})
+
+	subjects, err = d.ListActivitySubjects(ctx, ListActivitySubjectsOpts{
+		Search: "needle", SearchEventOpts: &ListActivityOpts{Search: "needle"}, Limit: 50,
+		Keys: []WorkspaceSubjectKey{{RepoID: repoID, ItemType: "pr", ItemNumber: 1}, {RepoID: repoID, ItemType: "issue", ItemNumber: 2}},
+	})
+	require.NoError(err)
+	require.Len(subjects, 1)
+	assert.Equal(1, subjects[0].Subject.Key.ItemNumber)
 }
 
 func TestListActivitySearchExcludesNegatedItemAuthor(t *testing.T) {
@@ -1531,7 +1954,7 @@ func TestListActivitySearchExcludesNegatedItemAuthor(t *testing.T) {
 	}
 }
 
-func TestListActivitySubjectsExcludedTermOverridesMatchedEvents(t *testing.T) {
+func TestListActivitySubjectsExcludesNegatedParentAuthor(t *testing.T) {
 	t.Parallel()
 
 	require := require.New(t)
@@ -1539,17 +1962,17 @@ func TestListActivitySubjectsExcludedTermOverridesMatchedEvents(t *testing.T) {
 	d := openTestDB(t)
 	now := baseTime()
 	repoID := insertTestRepo(t, d, "alice", "alpha")
-	insertTestMRWithOptions(t, d, testMR(repoID, 1,
-		withMRTitle("Needle work"), withMRAuthor("excluded-author"), withMRActivity(now.Add(-time.Hour))))
+	excludedID := insertTestMRWithOptions(t, d, testMR(repoID, 1,
+		withMRTitle("Other work"), withMRAuthor("excluded-author"), withMRActivity(now.Add(-time.Hour))))
+	require.NoError(d.UpsertMREvents(t.Context(), []MREvent{{
+		MergeRequestID: excludedID, EventType: "issue_comment", Author: "reviewer",
+		Body: "needle", CreatedAt: now, DedupeKey: "match",
+	}}))
 	insertTestMRWithOptions(t, d, testMR(repoID, 2,
 		withMRTitle("Needle work"), withMRAuthor("kept-author"), withMRActivity(now.Add(-2*time.Hour))))
 
 	subjects, err := d.ListActivitySubjects(t.Context(), ListActivitySubjectsOpts{
-		Search: "needle NOT excluded-author",
-		SearchMatchedSubjectKeys: []WorkspaceSubjectKey{
-			{RepoID: repoID, ItemType: "pr", ItemNumber: 1},
-		},
-		Limit: 50,
+		Search: "needle NOT excluded-author", SearchEventOpts: &ListActivityOpts{Search: "needle"}, Limit: 50,
 	})
 	require.NoError(err)
 	require.Len(subjects, 1)
@@ -1608,7 +2031,6 @@ func activityBodies(items []ActivityItem) []string {
 func TestParseDBTime(t *testing.T) {
 	t.Parallel()
 
-	assert := assert.New(t)
 	tests := []struct {
 		name  string
 		input string
@@ -1652,6 +2074,8 @@ func TestParseDBTime(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
 			got, err := parseDBTime(tc.input)
 			require.NoError(t, err)
 			assert.True(tc.want.Equal(got),
@@ -1660,6 +2084,8 @@ func TestParseDBTime(t *testing.T) {
 	}
 
 	t.Run("parsed values use UTC location", func(t *testing.T) {
+		t.Parallel()
+		assert := assert.New(t)
 		got, err := parseDBTime("2026-04-10 18:48:35 -0400 EDT")
 		require.NoError(t, err)
 		assert.Equal(time.UTC, got.Location())
@@ -1670,6 +2096,8 @@ func TestParseDBTime(t *testing.T) {
 	})
 
 	t.Run("invalid format returns error", func(t *testing.T) {
+		t.Parallel()
+		assert := assert.New(t)
 		_, err := parseDBTime("not-a-date")
 		assert.Error(err)
 	})
@@ -2057,7 +2485,7 @@ func TestListActivityAuthors(t *testing.T) {
 	require.Empty(authors, "explicit repo scope must intersect the allowed repo scope")
 }
 
-func TestListActivityAuthorsRankLatestRenderedParentActivity(t *testing.T) {
+func TestListActivityAuthorsRankLatestRenderedParentActivity(t *testing.T) { //nolint:tparallel // subtests share the seeded parent-activity database and its statement cache.
 	t.Parallel()
 
 	d := openTestDB(t)
@@ -2371,6 +2799,7 @@ func TestListActivityNotificationUsesLinkedParentMetadata(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			require := require.New(t)
 			assert := assert.New(t)
 			d := openTestDB(t)
@@ -2574,4 +3003,896 @@ func TestListActivityAuthorsIncludeParentsRecentOnlyByCloseOrMerge(t *testing.T)
 	require.NoError(err)
 	assert.Equal([]string{"Merger", "Closer", "Reopener"}, authors,
 		"every parent visible in Activity must offer its author as a filter candidate")
+}
+
+func TestListActivityCachedCommitAuthor(t *testing.T) {
+	t.Parallel()
+	const sha = "1234567890abcdef1234567890abcdef12345678"
+	for _, tc := range []struct {
+		name, provider, metadata, actor, gitName, summary, prCommitAuthor, branchCommitAuthor string
+		otherRepo, sharedSHA                                                                  bool
+	}{
+		{name: "original author", metadata: `{"commit_author":"original-login"}`, actor: "integrator", gitName: "A. Person", prCommitAuthor: "original-login", branchCommitAuthor: "original-login"},
+		{name: "same author and committer", actor: "alice", gitName: "Alice Example", prCommitAuthor: "alice", branchCommitAuthor: "alice"},
+		{name: "committer without git signature", actor: "integrator", prCommitAuthor: "integrator"},
+		{name: "linked author without git signature", metadata: `{"commit_author":"original-login"}`, actor: "integrator", prCommitAuthor: "original-login", branchCommitAuthor: "original-login"},
+		{name: "rewritten sha", metadata: `{"commit_author":"original-login"}`, actor: "integrator", gitName: "Git Author", summary: sha[:12] + "ffffffffffffffffffffffffffff", prCommitAuthor: "original-login", branchCommitAuthor: ""},
+		{name: "other repository", metadata: `{"commit_author":"original-login"}`, actor: "integrator", gitName: "Git Author", otherRepo: true, prCommitAuthor: "original-login", branchCommitAuthor: ""},
+		{name: "other provider", provider: "gitlab", actor: "integrator", gitName: "Git Author", prCommitAuthor: "", branchCommitAuthor: ""},
+		{name: "shared SHA keeps PR authors and prefers latest detail sync", metadata: `{"commit_author":"original-login"}`, actor: "integrator", gitName: "Git Author", sharedSHA: true, prCommitAuthor: "original-login", branchCommitAuthor: "original-login"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := openTestDB(t)
+			provider := tc.provider
+			if provider == "" {
+				provider = "github"
+			}
+			repoID, err := seedTestRepo(t.Context(), d, verifiedTestRepoIdentity(provider, provider+".com", "acme", "widgets"))
+			require.NoError(t, err)
+			eventRepo := repoID
+			if tc.otherRepo {
+				eventRepo = insertTestRepo(t, d, "acme", "other")
+			}
+			mrID := insertTestMR(t, d, eventRepo, 1, "Cached pull", baseTime())
+			summary := tc.summary
+			if summary == "" {
+				summary = sha
+			}
+			event := MREvent{MergeRequestID: mrID, EventType: "commit", Summary: summary, Author: tc.actor, MetadataJSON: tc.metadata, CreatedAt: baseTime(), DedupeKey: "commit-" + sha[:12]}
+			require.NoError(t, d.UpsertMREvents(t.Context(), []MREvent{event}))
+			if tc.sharedSHA {
+				otherMR := insertTestMR(t, d, repoID, 2, "Second pull", baseTime())
+				require.NoError(t, d.UpsertMREvents(t.Context(), []MREvent{
+					{MergeRequestID: otherMR, EventType: "commit", Summary: sha, Author: "other-integrator", MetadataJSON: `{"commit_author":"previous-login"}`, CreatedAt: baseTime(), DedupeKey: sha},
+				}))
+				// The lower-ID pull was synced later, despite its older event ID.
+				_, err = d.WriteDB().ExecContext(t.Context(), `UPDATE forge_merge_requests SET detail_fetched_at = CASE WHEN id = ? THEN '2026-10-22 12:00:00' ELSE '2026-10-21 12:00:00' END WHERE id IN (?, ?)`, mrID, mrID, otherMR)
+				require.NoError(t, err)
+			}
+			branch := testBranchCommit(repoID, "main", sha, "Landed change", baseTime())
+			branch.AuthorName = tc.gitName
+			branch.CommitterName = "Different Committer"
+			require.NoError(t, d.UpsertBranchCommits(t.Context(), []BranchCommit{branch}))
+			opts := ListActivityOpts{Types: []string{"commit", "comment", "default_branch_commit"}, Limit: 50}
+			items, err := d.ListActivity(t.Context(), opts)
+			require.NoError(t, err)
+			if tc.sharedSHA {
+				require.Len(t, items, 3)
+			} else {
+				require.Len(t, items, 2)
+			}
+			for _, item := range items {
+				if item.Source == "bc" {
+					assert.Equal(t, tc.gitName, item.Author)
+					assert.Equal(t, tc.gitName, item.AuthorName)
+					assert.Equal(t, tc.branchCommitAuthor, item.CommitAuthor)
+					assert.Equal(t, "Different Committer", item.CommitterName)
+				}
+				if item.Source == "pre" && item.ItemNumber == 2 {
+					assert.Equal(t, "previous-login", item.CommitAuthor)
+					assert.Equal(t, "other-integrator", item.Author)
+				}
+				if item.Source == "pre" && item.ItemNumber == 1 {
+					assert.Equal(t, tc.actor, item.Author)
+					assert.Equal(t, tc.prCommitAuthor, item.CommitAuthor)
+				}
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name, metadata, actor, gitName string
+		sharedSHA                      bool
+		searchCounts                   map[string]int
+	}{
+		{name: "original author", metadata: `{"commit_author":"original-login"}`, actor: "integrator", gitName: "A. Person", searchCounts: map[string]int{"original-login": 2, "!original-login": 0, "integrator": 1, `"A. Person"`: 1}},
+		{name: "same linked author and committer without git signature", metadata: `{"commit_author":"alice"}`, actor: "alice", searchCounts: map[string]int{"alice": 2}},
+		{name: "shared SHA", metadata: `{"commit_author":"original-login"}`, actor: "integrator", gitName: "Git Author", sharedSHA: true, searchCounts: map[string]int{"original-login": 2, "!original-login": 1}},
+	} {
+		t.Run("search/"+tc.name, func(t *testing.T) {
+			t.Parallel()
+			d := openTestDB(t)
+			repoID := insertTestRepo(t, d, "acme", "widgets")
+			mrID := insertTestMR(t, d, repoID, 1, "Cached pull", baseTime())
+			require.NoError(t, d.UpsertMREvents(t.Context(), []MREvent{
+				{MergeRequestID: mrID, EventType: "commit", Summary: sha, Author: tc.actor, MetadataJSON: tc.metadata, CreatedAt: baseTime(), DedupeKey: "commit-" + sha[:12]},
+			}))
+			if tc.sharedSHA {
+				otherMR := insertTestMR(t, d, repoID, 2, "Second pull", baseTime())
+				require.NoError(t, d.UpsertMREvents(t.Context(), []MREvent{
+					{MergeRequestID: otherMR, EventType: "commit", Summary: sha, Author: "other-integrator", MetadataJSON: `{"commit_author":"previous-login"}`, CreatedAt: baseTime(), DedupeKey: sha},
+				}))
+				_, err := d.WriteDB().ExecContext(t.Context(), `UPDATE forge_merge_requests SET detail_fetched_at = CASE WHEN id = ? THEN '2026-10-22 12:00:00' ELSE '2026-10-21 12:00:00' END WHERE id IN (?, ?)`, mrID, mrID, otherMR)
+				require.NoError(t, err)
+			}
+			branch := testBranchCommit(repoID, "main", sha, "Landed change", baseTime())
+			branch.AuthorName = tc.gitName
+			require.NoError(t, d.UpsertBranchCommits(t.Context(), []BranchCommit{branch}))
+			for search, count := range tc.searchCounts {
+				matches, err := d.ListActivity(t.Context(), ListActivityOpts{Types: []string{"commit", "default_branch_commit"}, Search: search, Limit: 50})
+				require.NoError(t, err)
+				assert.Len(t, matches, count, search)
+				if search == "original-login" {
+					assert.ElementsMatch(t, []string{"pre", "bc"}, activitySources(matches))
+				}
+				if search == "!original-login" {
+					for _, item := range matches {
+						assert.NotEqual(t, "original-login", item.CommitAuthor)
+					}
+				}
+			}
+			if tc.sharedSHA {
+				matches, err := d.ListActivity(t.Context(), ListActivityOpts{Types: []string{"commit", "default_branch_commit"}, Search: "previous-login", Limit: 50})
+				require.NoError(t, err)
+				require.Len(t, matches, 1)
+				assert.Equal(t, "pre", matches[0].Source)
+				assert.Equal(t, 2, matches[0].ItemNumber)
+				assert.Equal(t, "previous-login", matches[0].CommitAuthor)
+			}
+		})
+	}
+}
+
+func TestListActivityNewestDay(t *testing.T) { //nolint:tparallel // subtests share the seeded activity database and prepared-query fixture.
+	t.Parallel()
+	d := openTestDB(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	cut := now.Add(-24 * time.Hour)
+	repo := insertTestRepo(t, d, "alice", "alpha")
+	for i, at := range []time.Time{now.Add(time.Hour), now.Add(-30 * time.Minute), cut.Add(time.Minute), cut, now.Add(-3 * 24 * time.Hour), now.Add(-20 * 24 * time.Hour)} {
+		insertTestMR(t, d, repo, i+1, "Activity", at)
+	}
+	insertTestIssue(t, d, repo, 10, "Tied activity", cut)
+
+	for _, limit := range []int{2, 51} {
+		for _, cursor := range []string{"none", "before", "at-or-before", "after"} {
+			t.Run(fmt.Sprintf("30d/%d/%s", limit, cursor), func(t *testing.T) {
+				opts := ListActivityOpts{Since: new(now.Add(-30 * 24 * time.Hour)), Limit: limit}
+				switch cursor {
+				case "before":
+					opts.BeforeTime, opts.BeforeSource, opts.BeforeSourceID = &cut, "pr", 4
+				case "at-or-before":
+					opts.AtOrBeforeTime, opts.AtOrBeforeSource, opts.AtOrBeforeSourceID = &cut, "pr", 4
+				case "after":
+					opts.AfterTime, opts.AfterSource, opts.AfterSourceID = &cut, "pr", 4
+				}
+				want, err := queryActivityWithQueryer(ctx, d.roStmts, opts)
+				require.NoError(t, err)
+				got, err := d.ListActivity(ctx, opts)
+				require.NoError(t, err)
+				assert.Equal(t, want, got)
+				wantCursor := ""
+				if len(want) > 0 {
+					wantCursor = EncodeCursor(want[0].CreatedAt, want[0].Source, want[0].SourceID)
+				}
+				gotCursor, err := activityEventCursorWithQueryer(ctx, d.roStmts, opts)
+				require.NoError(t, err)
+				assert.Equal(t, wantCursor, gotCursor)
+			})
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		opts        ListActivityOpts
+		keys        []string
+		reads       int
+		cursorReads int
+	}{
+		{"day fills page", ListActivityOpts{Limit: 2}, []string{"pr:2", "pr:3"}, 1, 1},
+		{"default limit", ListActivityOpts{}, []string{"pr:2", "pr:3", "pr:4", "issue:1", "pr:5", "pr:6"}, 2, 1},
+		{"thread", ListActivityOpts{ParentRepoID: repo, ParentItemType: "pr", ParentItemNumber: 5}, []string{"pr:5"}, 1, 1},
+		{"short window", ListActivityOpts{Since: new(cut.Add(time.Minute))}, []string{"pr:2", "pr:3"}, 1, 1},
+		{"after boundary", ListActivityOpts{AfterTime: &cut, AfterSource: "pr", AfterSourceID: 4}, []string{"pr:2", "pr:3"}, 1, 1},
+		{"absent author", ListActivityOpts{Author: "absent"}, nil, 2, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert := assert.New(t)
+			// Fix the upper cursor so the split falls exactly on the tied rows.
+			tc.opts.AtOrBeforeTime, tc.opts.AtOrBeforeSource, tc.opts.AtOrBeforeSourceID = &now, "pr", 100
+			q := &activityRecordingQueryer{queryer: d.roStmts, t: t, ro: d.ReadDB()}
+			got, err := listActivityWithQueryer(ctx, q, tc.opts)
+			require.NoError(t, err)
+			var keys []string
+			for _, item := range got {
+				keys = append(keys, activityKey(item))
+			}
+			assert.Equal(tc.keys, keys)
+			assert.Len(q.plans, tc.reads)
+			q.plans = nil
+			cursor, err := activityEventCursorWithQueryer(ctx, q, tc.opts)
+			require.NoError(t, err)
+			assert.Len(q.plans, tc.cursorReads)
+			if len(got) == 0 {
+				assert.Empty(cursor)
+			} else {
+				assert.Equal(EncodeCursor(got[0].CreatedAt, got[0].Source, got[0].SourceID), cursor)
+			}
+		})
+	}
+}
+
+func TestListActivitySubjectsNewestDay(t *testing.T) { //nolint:tparallel // subtests share the seeded activity database and prepared-query fixture.
+	t.Parallel()
+	d := openTestDB(t)
+	ctx := t.Context()
+	now := time.Now().UTC().Truncate(time.Second)
+	cut := now.Add(-24 * time.Hour)
+	repo := insertTestRepo(t, d, "alice", "alpha")
+	insertTestMRWithOptions(t, d, testMR(repo, 1, withMRAuthor("alice"), withMRActivity(now.Add(-time.Hour))))
+	insertTestMR(t, d, repo, 2, "Two hours", now.Add(-2*time.Hour))
+	insertTestMR(t, d, repo, 3, "Three days", now.Add(-3*24*time.Hour))
+	insertTestMRWithOptions(t, d, testMR(repo, 4, withMRAuthor("alice"), withMRTitle("Ten days"), withMRActivity(now.Add(-10*24*time.Hour))))
+	insertTestMR(t, d, repo, 5, "At cut", cut)
+	insertTestIssue(t, d, repo, 5, "Tied at cut", cut)
+	raisedPR := insertTestMR(t, d, repo, 7, "Raised by comment", now.Add(-20*24*time.Hour))
+	require.NoError(t, d.UpsertMREvents(ctx, []MREvent{{
+		MergeRequestID: raisedPR, EventType: "issue_comment", Author: "reviewer",
+		CreatedAt: now.Add(-30 * time.Minute), DedupeKey: "raised-comment",
+	}}))
+	insertTestIssue(t, d, repo, 8, "Raised by notification", now.Add(-20*24*time.Hour))
+	notifiedAt := now.Add(-40 * time.Minute)
+	require.NoError(t, d.UpsertNotifications(ctx, []Notification{{
+		Platform: "github", PlatformHost: "github.com", PlatformNotificationID: "raised-issue",
+		RepoOwner: "alice", RepoName: "alpha", SubjectType: "Issue", SubjectTitle: "Raised by notification",
+		ItemNumber: new(8), ItemType: "issue", ItemAuthor: "author", Reason: "mention", Unread: true,
+		SourceUpdatedAt: notifiedAt, SyncedAt: notifiedAt,
+	}}))
+	insertTestMR(t, d, repo, 9, "Under a day", now.Add(-23*time.Hour))
+	insertTestIssue(t, d, repo, 10, "At now", now)
+
+	keys := func(subjects []ActivitySubject) []string {
+		var out []string
+		for _, s := range subjects {
+			out = append(out, fmt.Sprintf("%s:%d", s.Subject.Key.ItemType, s.Subject.Key.ItemNumber))
+		}
+		return out
+	}
+	month := now.Add(-30 * 24 * time.Hour)
+
+	all, err := queryActivitySubjects(ctx, d.roStmts, ListActivitySubjectsOpts{Limit: 50})
+	require.NoError(t, err)
+	cursorAt := func(number int) *ActivitySubjectCursor {
+		for _, s := range all {
+			if s.Subject.Key.ItemNumber == number {
+				return &ActivitySubjectCursor{ActivityAt: s.activityAtRaw, RepoID: s.Subject.Key.RepoID, ItemType: s.Subject.Key.ItemType, ItemNumber: number}
+			}
+		}
+		require.Failf(t, "subject not found", "no subject %d", number)
+		return nil
+	}
+	// The cursor at now fixes the split exactly on the tied rows.
+	atNow := cursorAt(10)
+	for _, tc := range []struct {
+		name  string
+		opts  ListActivitySubjectsOpts
+		keys  []string
+		reads int
+	}{
+		{"no cursor", ListActivitySubjectsOpts{Since: &month, Limit: 2}, []string{"issue:10", "pr:7"}, 1},
+		{"exclude notification recency", ListActivitySubjectsOpts{Since: &month, Before: atNow, Limit: 4, ExcludeNotificationRecency: true}, []string{"pr:7", "pr:1", "pr:2", "pr:9"}, 1},
+		{"workspace filter", ListActivitySubjectsOpts{Since: &month, Before: atNow, Limit: 3, PullAttributes: []string{"has_workspace"}, WorkspaceItems: []RepoItemNumber{{RepoID: repo, Number: 1}}}, []string{"issue:8", "pr:1", "issue:5"}, 1},
+		{"tie split at the cut", ListActivitySubjectsOpts{Since: &month, Before: atNow, Limit: 6}, []string{"pr:7", "issue:8", "pr:1", "pr:2", "pr:9", "pr:5"}, 1},
+		{"sparse day", ListActivitySubjectsOpts{Since: &month, Before: atNow, Limit: 8}, []string{"pr:7", "issue:8", "pr:1", "pr:2", "pr:9", "pr:5", "issue:5", "pr:3"}, 2},
+		{"sparse by author", ListActivitySubjectsOpts{Since: &month, Before: atNow, Author: "alice", Limit: 2}, []string{"pr:1", "pr:4"}, 2},
+		{"older page", ListActivitySubjectsOpts{Since: &month, Before: cursorAt(2), Limit: 2}, []string{"pr:9", "pr:5"}, 1},
+		{"short window", ListActivitySubjectsOpts{Since: new(now.Add(-12 * time.Hour)), Before: atNow, Limit: 50}, []string{"pr:7", "issue:8", "pr:1", "pr:2"}, 1},
+		{"nil since", ListActivitySubjectsOpts{Before: atNow, Limit: 1}, []string{"pr:7"}, 1},
+		{"unparseable cursor", ListActivitySubjectsOpts{Since: new(time.Date(-1, 1, 1, 0, 0, 0, 0, time.UTC)), Before: &ActivitySubjectCursor{ActivityAt: "not a time"}, Limit: 1}, nil, 1},
+		{"search", ListActivitySubjectsOpts{Since: &month, Before: atNow, Search: "ten days", Limit: 1}, []string{"pr:4"}, 1},
+		//nolint:forbidigo // This case exercises a non-UTC since value.
+		{"non-UTC since", ListActivitySubjectsOpts{Since: new(now.Add(-25 * time.Hour).In(time.FixedZone("", 14*60*60))), Before: atNow, Limit: 50}, nil, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := queryActivitySubjects(ctx, d.roStmts, tc.opts)
+			require.NoError(t, err)
+			q := &activityRecordingQueryer{queryer: d.roStmts, t: t, ro: d.ReadDB()}
+			got, err := listActivitySubjectsWithQueryer(ctx, q, tc.opts)
+			require.NoError(t, err)
+			assert.Equal(t, want, got)
+			if tc.keys != nil {
+				assert.Equal(t, tc.keys, keys(got))
+			}
+			assert.Len(t, q.args, tc.reads)
+			if tc.name == "unparseable cursor" {
+				require.NotEmpty(t, q.args)
+				assert.Contains(t, q.args[0], *tc.opts.Since)
+			}
+			if tc.name == "no cursor" || tc.name == "exclude notification recency" || tc.name == "workspace filter" || tc.name == "sparse by author" {
+				require.NotEmpty(t, q.args)
+				foundCut := false
+				for _, arg := range q.args[0] {
+					if bound, ok := arg.(time.Time); ok && bound.Sub(cut).Abs() < time.Minute {
+						foundCut = true
+					}
+				}
+				assert.True(t, foundCut, "query should include the newest-day cut")
+			}
+		})
+	}
+
+	t.Run("pages across the cut match one read", func(t *testing.T) {
+		want, err := queryActivitySubjects(ctx, d.roStmts, ListActivitySubjectsOpts{Since: &month, Before: atNow, Limit: 50})
+		require.NoError(t, err)
+		var got []ActivitySubject
+		opts := ListActivitySubjectsOpts{Since: &month, Before: atNow, Limit: 3}
+		for {
+			page, err := listActivitySubjectsWithQueryer(ctx, d.roStmts, opts)
+			require.NoError(t, err)
+			got = append(got, page...)
+			if len(page) < opts.Limit {
+				break
+			}
+			last := page[len(page)-1]
+			opts.Before = &ActivitySubjectCursor{ActivityAt: last.activityAtRaw, RepoID: last.Subject.Key.RepoID, ItemType: last.Subject.Key.ItemType, ItemNumber: last.Subject.Key.ItemNumber}
+		}
+		assert.Equal(t, keys(want), keys(got))
+	})
+}
+
+func TestActivityOlderReadAvoidsCursorORPlan(t *testing.T) { //nolint:tparallel // subtests share the seeded activity database and prepared-query fixture.
+	t.Parallel()
+	d := openTestDB(t)
+	now := time.Now().UTC()
+	for _, filter := range []string{"author", "search"} {
+		t.Run(filter, func(t *testing.T) {
+			// Notification identity matching has its own unrelated OR plan.
+			opts := ListActivityOpts{Since: new(now.Add(-30 * 24 * time.Hour)), Limit: 51, ExcludeNotifications: true}
+			if filter == "author" {
+				opts.Author = "absent"
+			} else {
+				opts.Search = "absent"
+			}
+			q := &activityRecordingQueryer{queryer: d.roStmts, t: t, ro: d.ReadDB()}
+			items, err := listActivityWithQueryer(t.Context(), q, opts)
+			require.NoError(t, err)
+			assert.Empty(t, items)
+			// Guard plans[1]; TestListActivityNewestDay covers the read count.
+			require.Len(t, q.plans, 2)
+			assert.NotContains(t, strings.Join(q.plans[1], "\n"), "MULTI-INDEX OR")
+		})
+	}
+}
+
+type activityRecordingQueryer struct {
+	queryer
+	t     *testing.T
+	ro    *sql.DB
+	plans [][]string
+	args  [][]any
+}
+
+func (q *activityRecordingQueryer) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	q.plans = append(q.plans, explainQueryPlan(q.t, q.ro, query, args...))
+	q.args = append(q.args, args)
+	return q.queryer.QueryContext(ctx, query, args...)
+}
+
+// Inspect the actual Activity SQL while retaining its real database execution.
+type activityPlanQueryer struct {
+	queryer
+	t           *testing.T
+	ro          *sql.DB
+	search      bool
+	involvement bool
+	signal      bool
+}
+
+func (q activityPlanQueryer) QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error) {
+	plan := explainQueryPlan(q.t, q.ro, query, args...)
+	if q.signal {
+		joined := strings.Join(plan, "\n")
+		assert.Contains(q.t, joined, "SEARCH p USING INDEX idx_mr_repo_signal (repo_id=? AND activity_signal_at>?)")
+		assert.Contains(q.t, joined, "SEARCH i USING INDEX idx_issues_repo_signal (repo_id=? AND activity_signal_at>?)")
+		for _, step := range plan {
+			assert.False(q.t, step == "SCAN p" || strings.HasPrefix(step, "SCAN p "), step)
+			assert.False(q.t, step == "SCAN i" || strings.HasPrefix(step, "SCAN i "), step)
+		}
+		return q.queryer.QueryContext(ctx, query, args...)
+	}
+	if q.involvement {
+		steps := 0
+		for _, step := range plan {
+			if strings.Contains(step, "involvement_event") {
+				steps++
+				assert.Contains(q.t, step, "SEARCH involvement_event")
+				assert.True(q.t, strings.Contains(step, "merge_request_id=? AND <expr>=?") || strings.Contains(step, "issue_id=? AND <expr>=?"), "involvement must seek both subject and author: %s", step)
+			}
+		}
+		require.GreaterOrEqual(q.t, steps, 2, "must check both PR and issue involvement")
+		return q.queryer.QueryContext(ctx, query, args...)
+	}
+	if q.search {
+		for _, step := range plan {
+			assert.False(q.t, strings.HasPrefix(step, "SCAN e"), "search must not scan every cached commit event: %s", step)
+			assert.False(q.t, strings.HasPrefix(step, "SCAN ce"), "search must not scan every cached commit event: %s", step)
+		}
+	}
+
+	indexPosition, parentPosition, pagePosition, eventPosition := -1, -1, -1, -1
+	searchIndexPosition := -1
+	for i, step := range plan {
+		if step == "SCAN page" {
+			pagePosition = i
+		}
+		if strings.Contains(step, "idx_mr_events_commit_summary (summary=?)") {
+			indexPosition = i
+			if pagePosition < 0 {
+				searchIndexPosition = i
+			}
+		}
+		if strings.Contains(step, "SEARCH e USING INTEGER PRIMARY KEY") {
+			eventPosition = i
+		}
+		if pagePosition >= 0 && indexPosition > pagePosition && strings.Contains(step, "SEARCH p USING INTEGER PRIMARY KEY") {
+			parentPosition = i
+		}
+	}
+	require.GreaterOrEqual(q.t, pagePosition, 0, "query must scan the materialized page")
+	if q.search {
+		require.GreaterOrEqual(q.t, searchIndexPosition, 0, "branch search must use the exact-SHA index before pagination")
+	} else {
+		require.Equal(q.t, -1, searchIndexPosition, "queries without parsed terms skip candidate identity lookups")
+	}
+	require.Greater(q.t, indexPosition, pagePosition, "commit identity lookup must follow pagination")
+	require.Greater(q.t, parentPosition, indexPosition, "parent repository check must follow the SHA lookup")
+	require.Greater(q.t, eventPosition, pagePosition, "PR commit identity lookup must follow pagination")
+	return q.queryer.QueryContext(ctx, query, args...)
+}
+
+func TestListActivityExcludesEventsWithParentsOnRetiredDuplicate(t *testing.T) {
+	d := openTestDB(t)
+	seedRetiredDuplicateWithConflictingWorkspace(t, d)
+	observeCatalogRepository(t, d, 1001, "org-a", "project-a")
+
+	opts := ListActivityOpts{Since: new(baseTime().Add(time.Minute)), Limit: 50}
+	items, err := d.ListActivity(t.Context(), opts)
+	require.NoError(t, err)
+	assert.Empty(t, items)
+}
+
+func TestActivityEventsSeekTheWindow(t *testing.T) {
+	t.Parallel()
+	d := openTestDB(t)
+	ctx := t.Context()
+	var repoID int64
+	for _, name := range []string{"project-a", "project-b"} {
+		repoID = insertTestRepo(t, d, "org-a", name)
+		for number := 1; number <= 20; number++ {
+			insertTestMR(t, d, repoID, number, "Pull", baseTime())
+			insertTestIssue(t, d, repoID, number, "Issue", baseTime())
+		}
+		// Pin event-window seeks before parent lookups even with a long history.
+		for _, table := range []struct{ events, parent, parentID string }{
+			{"forge_mr_events", "forge_merge_requests", "merge_request_id"},
+			{"forge_issue_events", "forge_issues", "issue_id"},
+		} {
+			execPageFixtureNumbers(t, d, 200, fmt.Sprintf(`
+				INSERT INTO %s (%s, repo_id, event_type, author, created_at, dedupe_key)
+				SELECT parent.id, parent.repo_id, 'issue_comment', 'alice',
+				       datetime('2024-01-15 12:00:00', '+' || (n - 1) || ' hours') || ' +0000 UTC', 'comment-' || (n - 1)
+				FROM %s parent CROSS JOIN numbers WHERE parent.repo_id = ?1`, table.events, table.parentID, table.parent), repoID)
+		}
+	}
+	require.NoError(t, d.Optimize(ctx))
+	opts := ListActivityOpts{Since: new(baseTime().Add(197 * time.Hour)), Limit: 1}
+	fromSQL, args := activityEventsQuery(opts)
+	plan := strings.Join(explainQueryPlan(t, d.ReadDB(), "SELECT created_at, source, source_id "+fromSQL, args...), "\n")
+	assert := assert.New(t)
+	for _, leg := range []struct {
+		eventIndex string
+		parent     string
+	}{
+		{"idx_mr_events_repo_created", "p"},
+		{"idx_issue_events_repo_created", "i"},
+	} {
+		eventPosition := strings.Index(plan, "SEARCH e USING INDEX "+leg.eventIndex+" (repo_id=? AND created_at>?)")
+		parentPosition := strings.Index(plan, "SEARCH "+leg.parent+" USING INTEGER PRIMARY KEY (rowid=?)")
+		assert.GreaterOrEqual(eventPosition, 0, "events must seek the repository's time window: %s", plan)
+		assert.Greater(parentPosition, eventPosition, "event seek must precede parent lookup: %s", plan)
+	}
+	assert.Contains(plan, "idx_issues_repo_created (repo_id=? AND created_at>?)")
+	assert.NotContains(plan, "idx_mr_repo_activity (repo_id=?)")
+
+	opts.ParentRepoID, opts.ParentItemType, opts.ParentItemNumber = repoID, "pr", 12
+	fromSQL, args = activityEventsQuery(opts)
+	plan = strings.Join(explainQueryPlan(t, d.ReadDB(), "SELECT created_at, source, source_id "+fromSQL, args...), "\n")
+	assert.Contains(plan, "idx_mr_events_created (merge_request_id=? AND created_at>?)")
+}
+
+func TestActivityCommitIdentityQueryPlan(t *testing.T) {
+	d := openTestDB(t)
+	repoID := insertTestRepo(t, d, "acme", "widgets")
+	var events []MREvent
+	for i := range 50 {
+		mrID := insertTestMR(t, d, repoID, i+1, "Pull", baseTime())
+		for j := range 20 {
+			sha := fmt.Sprintf("%040d", i*20+j)
+			events = append(events, MREvent{MergeRequestID: mrID, EventType: "commit", Summary: sha, Author: "integrator", MetadataJSON: `{"commit_author":"alice"}`, CreatedAt: baseTime(), DedupeKey: sha})
+		}
+	}
+	require.NoError(t, d.UpsertMREvents(t.Context(), events))
+	var commits []BranchCommit
+	for i := range 1000 {
+		commits = append(commits, testBranchCommit(repoID, "main", fmt.Sprintf("%040d", i), "Landed", baseTime().Add(time.Duration(i)*time.Second)))
+	}
+	require.NoError(t, d.UpsertBranchCommits(t.Context(), commits))
+	require.NoError(t, d.Optimize(t.Context()))
+	_, err := listActivityWithQueryer(t.Context(), activityPlanQueryer{queryer: d.roStmts, t: t, ro: d.ReadDB()}, ListActivityOpts{Types: []string{"default_branch_commit"}, Limit: 1})
+	require.NoError(t, err)
+	_, err = listActivityWithQueryer(t.Context(), activityPlanQueryer{queryer: d.roStmts, t: t, ro: d.ReadDB()}, ListActivityOpts{Types: []string{"commit"}, Limit: 1})
+	require.NoError(t, err)
+	// A standalone negation operator has no parsed terms.
+	for _, search := range []string{"alice", "NOT"} {
+		_, err = listActivityWithQueryer(t.Context(), activityPlanQueryer{queryer: d.roStmts, t: t, ro: d.ReadDB(), search: search == "alice"}, ListActivityOpts{Types: []string{"commit", "default_branch_commit"}, Search: search, Limit: 1})
+		require.NoError(t, err)
+	}
+}
+
+func TestActivityRowsCarryReportedRepositoryPrivacy(t *testing.T) {
+	t.Parallel()
+
+	assert := assert.New(t)
+	require := require.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+	base := baseTime()
+
+	privateRepo := insertTestRepo(t, d, "acme", "private")
+	publicRepo := insertTestRepo(t, d, "acme", "public")
+	unknownRepo := insertTestRepo(t, d, "acme", "unknown")
+	require.NoError(d.UpdateRepoProviderObservation(
+		ctx, privateRepo, RepoProviderMetadata{Private: new(true)}, nil, nil,
+	))
+	require.NoError(d.UpdateRepoProviderObservation(
+		ctx, publicRepo, RepoProviderMetadata{Private: new(false)}, nil, nil,
+	))
+	want := map[int64]*bool{privateRepo: new(true), publicRepo: new(false), unknownRepo: nil}
+	for repoID := range want {
+		insertTestMR(t, d, repoID, 1, "Change", base)
+	}
+
+	items, err := d.ListActivity(ctx, ListActivityOpts{Limit: 10})
+	require.NoError(err)
+	require.Len(items, 3)
+	for _, item := range items {
+		assert.Equal(want[item.RepoID], item.RepoPrivate, item.RepoName)
+	}
+
+	subjects, err := d.ListActivitySubjects(ctx, ListActivitySubjectsOpts{Limit: 10})
+	require.NoError(err)
+	require.Len(subjects, 3)
+	for _, subject := range subjects {
+		assert.Equal(want[subject.Subject.Key.RepoID], subject.Subject.RepoPrivate, subject.Subject.RepoName)
+	}
+
+	metadata, err := d.ListWorkspaceSubjectMetadata(ctx, []WorkspaceSubjectKey{
+		{RepoID: privateRepo, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 1},
+		{RepoID: unknownRepo, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 1},
+	})
+	require.NoError(err)
+	assert.Equal(new(true), metadata[WorkspaceSubjectKey{RepoID: privateRepo, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 1}].RepoPrivate)
+	assert.Nil(metadata[WorkspaceSubjectKey{RepoID: unknownRepo, ItemType: WorkspaceItemTypePullRequest, ItemNumber: 1}].RepoPrivate)
+}
+
+func TestActivityWindowAfterDuplicateRepositoryConversion(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"pr", "issue"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			require := require.New(t)
+			d := openTestDB(t)
+			ctx := t.Context()
+			since := baseTime()
+			old := since.Add(-30 * 24 * time.Hour)
+			keptID := insertPendingGitHubRepository(t, d, "MDEwOlJlcG9zaXRvcnkxMDAx", "org-a", "project-a")
+			duplicateID := insertPendingGitHubRepository(t, d, "R_kgDNA-k", "org-a", "project-a")
+			require.NoError(d.CompleteGitHubRepositoryConversion(ctx, keptID, 1001))
+			if kind == "pr" {
+				insertTestMRWithOptions(t, d, testMR(duplicateID, 1, withMRActivity(old)))
+			} else {
+				insertTestIssueWithOptions(t, d, testIssue(duplicateID, 1, withIssueActivity(old)))
+			}
+			require.NoError(d.UpsertNotifications(ctx, []Notification{{
+				Platform: "github", PlatformHost: "github.com", PlatformNotificationID: "recent",
+				RepoID: &keptID, RepoOwner: "org-a", RepoName: "project-a",
+				ItemNumber: new(1), ItemType: kind, ItemAuthor: "author", Reason: "mention",
+				SourceUpdatedAt: since, SyncedAt: since,
+			}}))
+			require.NoError(d.CompleteGitHubRepositoryConversion(ctx, duplicateID, 1001))
+			observeCatalogRepository(t, d, 1001, "org-a", "project-a")
+
+			opts := ListActivityProjectionOpts{Limit: 10, SubjectLimit: 10}
+			all, err := d.ListCollapsedActivityProjection(ctx, opts)
+			require.NoError(err)
+			require.Len(all.Subjects, 1)
+			require.Equal(keptID, all.Subjects[0].Subject.Key.RepoID)
+			require.Equal(since, all.Subjects[0].ActivityAt)
+			opts.Since = &since
+			window, err := d.ListCollapsedActivityProjection(ctx, opts)
+			require.NoError(err)
+			require.Len(window.Subjects, 1, "recent notification must keep the converted subject in the window")
+			require.Equal(all.Subjects, window.Subjects)
+		})
+	}
+}
+
+func TestActivitySubjectsSeekSignalWithStaleStatistics(t *testing.T) {
+	t.Parallel()
+	require := require.New(t)
+	d := openTestDB(t)
+	repoID := insertTestRepo(t, d, "example", "widget")
+	since := baseTime()
+	require.NoError(d.Optimize(t.Context()))
+	insertTestMRWithOptions(t, d, testMR(repoID, 1))
+	insertTestIssueWithOptions(t, d, testIssue(repoID, 1))
+	q := activityPlanQueryer{queryer: d.roStmts, t: t, ro: d.ReadDB(), signal: true}
+	_, err := listActivitySubjectsWithQueryer(t.Context(), q, ListActivitySubjectsOpts{Since: &since})
+	require.NoError(err)
+	_, err = listActivityAuthorsWithQueryer(t.Context(), q, ListActivityAuthorsOpts{Since: &since})
+	require.NoError(err)
+}
+
+func TestListCollapsedActivityProjectionSignalMatchesExactWindow(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{"pr", "issue"} {
+		for _, signal := range []string{"opening", "merge", "close", "issue_comment", "review", "reopened", "event-update", "unrendered", "notification", "legacy", "before-parent", "reason-change", "rename", "deleted"} {
+			if kind == "issue" && (signal == "merge" || signal == "review") {
+				continue
+			}
+			t.Run(kind+"/"+signal, func(t *testing.T) {
+				t.Parallel()
+				require := require.New(t)
+				assert := assert.New(t)
+				d := openTestDB(t)
+				ctx := t.Context()
+				repoID := insertTestRepo(t, d, "example", "widget")
+				since := baseTime()
+				old := since.Add(-30 * 24 * time.Hour)
+				n := Notification{
+					Platform: "github", PlatformHost: "github.com", PlatformNotificationID: "signal",
+					RepoOwner: "example", RepoName: "widget", ItemNumber: new(1), ItemType: kind,
+					ItemAuthor: "author", Reason: "mention", SourceUpdatedAt: since, SyncedAt: since,
+				}
+				if signal == "before-parent" {
+					require.NoError(d.UpsertNotifications(ctx, []Notification{n}))
+				}
+				mr := testMR(repoID, 1, withMRActivity(old))
+				issue := testIssue(repoID, 1, withIssueActivity(old))
+				if signal == "opening" {
+					mr.CreatedAt, issue.CreatedAt = since, since
+				}
+				var id int64
+				if kind == "pr" {
+					id = insertTestMRWithOptions(t, d, mr)
+				} else {
+					id = insertTestIssueWithOptions(t, d, issue)
+				}
+				table := "forge_merge_requests"
+				if kind == "issue" {
+					table = "forge_issues"
+				}
+				switch signal {
+				case "merge":
+					mr.MergedAt = &since
+					insertTestMRWithOptions(t, d, mr)
+				case "close":
+					if kind == "pr" {
+						mr.ClosedAt = &since
+						insertTestMRWithOptions(t, d, mr)
+					} else {
+						issue.ClosedAt = &since
+						insertTestIssueWithOptions(t, d, issue)
+					}
+				case "notification", "legacy", "reason-change", "rename":
+					if signal == "legacy" || signal == "rename" {
+						n.RepoName = "renamed"
+					}
+					if signal == "reason-change" {
+						n.Reason = "author"
+					}
+					require.NoError(d.UpsertNotifications(ctx, []Notification{n}))
+					if signal == "reason-change" {
+						var bound time.Time
+						require.NoError(d.ReadDB().QueryRowContext(ctx, "SELECT activity_signal_at FROM "+table+" WHERE id = ?", id).Scan(&bound))
+						assert.Equal(old, bound, "author notification insert must leave the bound unchanged")
+						_, err := d.rwExecContext(ctx, `UPDATE forge_notification_items SET unread = 1 WHERE platform_notification_id = 'signal'`)
+						require.NoError(err)
+						require.NoError(d.ReadDB().QueryRowContext(ctx, "SELECT activity_signal_at FROM "+table+" WHERE id = ?", id).Scan(&bound))
+						assert.Equal(old, bound, "author notification update must leave the bound unchanged")
+						_, err = d.rwExecContext(ctx, `UPDATE forge_notification_items SET reason = 'mention' WHERE platform_notification_id = 'signal'`)
+						require.NoError(err)
+					}
+					if signal == "legacy" {
+						// A legacy row keeps its null ID when its route is corrected.
+						_, err := d.rwExecContext(ctx, `UPDATE forge_notification_items SET repo_name = 'widget'`)
+						require.NoError(err)
+					}
+					if signal == "rename" {
+						identity := verifiedTestRepoIdentity("github", "github.com", "example", "widget")
+						identity.Name = "renamed"
+						_, err := seedTestRepo(ctx, d, identity)
+						require.NoError(err)
+					}
+				case "opening", "before-parent":
+				default:
+					eventType := signal
+					if signal == "event-update" {
+						eventType = "issue_comment"
+					}
+					if signal == "unrendered" {
+						eventType = "assigned"
+					}
+					if signal == "deleted" {
+						eventType = "issue_comment"
+					}
+					if kind == "pr" {
+						events := []MREvent{{MergeRequestID: id, EventType: eventType, Author: "author", CreatedAt: since, DedupeKey: "signal"}}
+						if signal == "event-update" {
+							events[0].CreatedAt = old
+							require.NoError(d.UpsertMREvents(ctx, events))
+							events[0].CreatedAt = since
+						}
+						require.NoError(d.UpsertMREvents(ctx, events))
+					} else {
+						events := []IssueEvent{{IssueID: id, EventType: eventType, Author: "author", CreatedAt: since, DedupeKey: "signal"}}
+						if signal == "event-update" {
+							events[0].CreatedAt = old
+							require.NoError(d.UpsertIssueEvents(ctx, events))
+							events[0].CreatedAt = since
+						}
+						require.NoError(d.UpsertIssueEvents(ctx, events))
+					}
+					var bound time.Time
+					require.NoError(d.ReadDB().QueryRowContext(ctx, "SELECT activity_signal_at FROM "+table+" WHERE id = ?", id).Scan(&bound))
+					assert.Equal(since, bound, "event must raise the bound before projection or deletion")
+					if signal == "deleted" {
+						table := "forge_mr_events"
+						if kind == "issue" {
+							table = "forge_issue_events"
+						}
+						_, err := d.rwExecContext(ctx, "DELETE FROM "+table)
+						require.NoError(err)
+					}
+				}
+				for _, exclude := range []bool{false, true} {
+					opts := ListActivityProjectionOpts{ExcludeNotifications: exclude, Limit: 100, SubjectLimit: 100}
+					all, err := d.ListCollapsedActivityProjection(ctx, opts)
+					require.NoError(err)
+					var expected []ActivitySubject
+					for _, subject := range all.Subjects {
+						if !subject.ActivityAt.Before(since) {
+							expected = append(expected, subject)
+						}
+					}
+					opts.Since = &since
+					projection, err := d.ListCollapsedActivityProjection(ctx, opts)
+					require.NoError(err)
+					window := projection.Subjects
+					assert.Equal(expected, window)
+					visible := signal != "unrendered" && signal != "deleted"
+					if exclude {
+						switch signal {
+						case "notification", "legacy", "before-parent", "reason-change", "rename":
+							visible = false
+						}
+					}
+					if visible {
+						require.Len(window, 1)
+						assert.Equal(since, window[0].ActivityAt)
+					} else {
+						assert.Empty(window)
+					}
+				}
+				// Unchanged parent resyncs cannot lower an event or notification bound.
+				var before, after string
+				require.NoError(d.ReadDB().QueryRowContext(ctx, "SELECT activity_signal_at FROM "+table+" WHERE id = ?", id).Scan(&before))
+				if kind == "pr" {
+					insertTestMRWithOptions(t, d, mr)
+				} else {
+					insertTestIssueWithOptions(t, d, issue)
+				}
+				require.NoError(d.ReadDB().QueryRowContext(ctx, "SELECT activity_signal_at FROM "+table+" WHERE id = ?", id).Scan(&after))
+				assert.Equal(before, after)
+			})
+		}
+	}
+}
+
+// PR filters in Activity decide only which pull request rows show; issue rows
+// always pass. A notification for a pull request that has not synced cannot be
+// shown to match a required filter, so only exclusions keep it.
+func TestActivityPullFiltersLeaveIssuesAndOnlyDirectionsMirrorHide(t *testing.T) {
+	t.Parallel()
+	assert := assert.New(t)
+	require := require.New(t)
+	d := openTestDB(t)
+	ctx := t.Context()
+	now := baseTime()
+	since := now.Add(-24 * time.Hour)
+	repoID := insertTestRepo(t, d, "acme", "widget")
+
+	draftID := insertTestMRWithOptions(t, d, testMR(repoID, 1, withMRAuthor("ann"), withMRActivity(now.Add(-time.Hour)),
+		func(mr *MergeRequest) { mr.IsDraft = true }))
+	insertTestMRWithOptions(t, d, testMR(repoID, 2, withMRAuthor("bob"), withMRActivity(now.Add(-2*time.Hour)),
+		func(mr *MergeRequest) { mr.ReviewDecision = "APPROVED" }))
+	merged := testMR(repoID, 3, withMRAuthor("cy"), withMRState(MergeRequestStateMerged), withMRActivity(now.Add(-3*time.Hour)))
+	merged.MergedAt = &merged.LastActivityAt
+	insertTestMRWithOptions(t, d, merged)
+	insertTestMRWithOptions(t, d, testMR(repoID, 4, withMRAuthor("renovate[bot]"), withMRActivity(now.Add(-4*time.Hour))))
+	require.NoError(d.UpsertMREvents(ctx, []MREvent{{
+		MergeRequestID: draftID, EventType: "issue_comment", Author: "dependabot[bot]",
+		CreatedAt: now.Add(-30 * time.Minute), DedupeKey: "bot-on-human",
+	}}))
+	insertTestIssueWithOptions(t, d, testIssue(repoID, 5, withIssueAuthor("eve"), withIssueActivity(now.Add(-5*time.Hour))))
+	closedIssue := testIssue(repoID, 6, withIssueAuthor("fay"), withIssueActivity(now.Add(-6*time.Hour)))
+	closedIssue.State = "closed"
+	closedIssue.ClosedAt = &closedIssue.LastActivityAt
+	insertTestIssueWithOptions(t, d, closedIssue)
+	unsyncedPull := 7
+	require.NoError(d.UpsertNotifications(ctx, []Notification{{
+		Platform: "github", PlatformHost: "github.com", PlatformNotificationID: "unsynced-pull",
+		RepoOwner: "acme", RepoName: "widget", SubjectType: "PullRequest", SubjectTitle: "PR 7",
+		WebURL: "https://github.com/acme/widget/pull/7", ItemNumber: &unsyncedPull, ItemType: "pr",
+		ItemAuthor: "gil", Reason: "mention", Unread: true,
+		SourceUpdatedAt: now.Add(-7 * time.Hour), SyncedAt: now.Add(-7 * time.Hour),
+	}}))
+
+	feed := func(opts ListActivityOpts) []string {
+		opts.Since, opts.Limit = &since, 50
+		items, err := d.ListActivity(ctx, opts)
+		require.NoError(err)
+		keys := []string{}
+		for _, item := range items {
+			key := fmt.Sprintf("%s:%d", item.ItemType, item.ItemNumber)
+			if !slices.Contains(keys, key) {
+				keys = append(keys, key)
+			}
+		}
+		return keys
+	}
+	subjects := func(opts ListActivitySubjectsOpts) []string {
+		opts.Since, opts.Limit = &since, 50
+		rows, err := d.ListActivitySubjects(ctx, opts)
+		require.NoError(err)
+		keys := []string{}
+		for _, row := range rows {
+			keys = append(keys, fmt.Sprintf("%s:%d", row.Subject.Key.ItemType, row.Subject.Key.ItemNumber))
+		}
+		return keys
+	}
+
+	issues := []string{"issue:5", "issue:6"}
+	assert.ElementsMatch(append([]string{"pr:1"}, issues...), feed(ListActivityOpts{PullAttributes: []string{"draft"}}))
+	assert.ElementsMatch(append([]string{"pr:2", "pr:3", "pr:4", "pr:7"}, issues...), feed(ListActivityOpts{HideDrafts: true}))
+	assert.ElementsMatch(append([]string{"pr:1"}, issues...),
+		feed(ListActivityOpts{HideDrafts: true, PullAttributes: []string{"draft"}}), "a required draft choice wins over the saved hide")
+	assert.ElementsMatch(append([]string{"pr:2"}, issues...), feed(ListActivityOpts{PullAttributes: []string{"approved"}}))
+	assert.ElementsMatch(append([]string{"pr:1", "pr:3", "pr:4", "pr:7"}, issues...), feed(ListActivityOpts{PullAttributes: []string{"not_approved"}}))
+	assert.ElementsMatch(issues, feed(ListActivityOpts{OnlyMergeQueued: true}), "no PR is queued, and issues still show")
+	assert.ElementsMatch([]string{"pr:3", "issue:6"}, feed(ListActivityOpts{OnlyClosedMerged: true, HideClosedMerged: true}))
+	assert.ElementsMatch([]string{"pr:1", "pr:4"}, feed(ListActivityOpts{OnlyBots: true, HideBots: true}),
+		"only bot-authored rows: the bot PR and the bot comment on a human PR")
+
+	assert.ElementsMatch(append([]string{"pr:1"}, issues...), subjects(ListActivitySubjectsOpts{PullAttributes: []string{"draft"}}))
+	assert.ElementsMatch(append([]string{"pr:2", "pr:3", "pr:4"}, issues...), subjects(ListActivitySubjectsOpts{HideDrafts: true}))
+	assert.ElementsMatch([]string{"pr:3", "issue:6"}, subjects(ListActivitySubjectsOpts{OnlyClosedMerged: true}))
+	assert.ElementsMatch([]string{"pr:4"}, subjects(ListActivitySubjectsOpts{OnlyBots: true}))
+
+	projection, err := d.ListCollapsedActivityProjection(ctx, ListActivityProjectionOpts{
+		OnlyBots: true, Since: &since, Limit: 50, SubjectLimit: 50,
+	})
+	require.NoError(err)
+	parents := []string{}
+	for _, subject := range projection.Subjects {
+		parents = append(parents, fmt.Sprintf("%s:%d", subject.Subject.Key.ItemType, subject.Subject.Key.ItemNumber))
+	}
+	assert.Equal([]string{"pr:4"}, parents)
+	direct := []string{}
+	for _, row := range projection.DirectRows {
+		direct = append(direct, fmt.Sprintf("%s:%d:%s", row.ItemType, row.ItemNumber, row.Author))
+	}
+	assert.Equal([]string{"pr:1:dependabot[bot]"}, direct, "a bot event on a hidden human parent stays direct")
 }

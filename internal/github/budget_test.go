@@ -30,14 +30,55 @@ func TestSyncBudgetBasics(t *testing.T) {
 	assert.Equal(100, b.Remaining())
 }
 
-func TestSyncBudgetWorstCase(t *testing.T) {
+func TestSyncBudgetPacesOptionalAdmissionThroughTheWindow(t *testing.T) {
 	t.Parallel()
-
-	b := NewSyncBudget(10)
-	b.Spend(5)
-	assert.Equal(t, 10, PRDetailWorstCase)
-	assert.False(t, b.CanSpend(PRDetailWorstCase))   // 10 > 5 remaining
-	assert.True(t, b.CanSpend(IssueDetailWorstCase)) // 2 <= 5 remaining
+	for _, tc := range []struct {
+		name              string
+		elapsed, lead     time.Duration
+		reset             bool
+		spent             int
+		admitted, refused int
+	}{
+		{"start", 0, 10 * time.Minute, false, 0, 18, 19},
+		{"spent", 0, 10 * time.Minute, false, 10, 8, 9},
+		{"half hour", 30 * time.Minute, 10 * time.Minute, false, 0, 72, 73},
+		{"local roll", time.Hour, 10 * time.Minute, false, 0, 18, 19},
+		{"provider reset", 30 * time.Minute, 10 * time.Minute, true, 0, 18, 19},
+		{"lead cap", 0, time.Hour, false, 0, 54, 55},
+		{"lead floor", 0, 0, false, 0, 9, 10},
+	} {
+		b := NewSyncBudgetWithEssentialReserve(120)
+		now := b.windowStart.Add(tc.elapsed)
+		b.now = func() time.Time { return now }
+		b.setPaceLead(tc.lead)
+		if tc.reset {
+			b.Reset()
+		}
+		b.trySpendForTransport(tc.spent, SyncSpendWatchedPRRefresh, false, 0)
+		assert.True(t, b.CanSpendPaced(tc.admitted), tc.name)
+		assert.False(t, b.CanSpendPaced(tc.refused), tc.name)
+	}
+	for _, tc := range []struct {
+		name  string
+		spend func(*SyncBudget, int) (BudgetWindow, bool)
+	}{
+		{"discovery", (*SyncBudget).TrySpendEssential},
+		{"archive", (*SyncBudget).TrySpendArchive},
+	} {
+		t.Run(tc.name+" spend preserves live pace and flat ceiling", func(t *testing.T) {
+			t.Parallel()
+			assert := assert.New(t)
+			b := NewSyncBudgetWithEssentialReserve(500)
+			now := b.windowStart.Add(10 * time.Minute)
+			b.now = func() time.Time { return now }
+			b.setPaceLead(time.Hour)
+			_, ok := tc.spend(b, 300)
+			assert.True(ok)
+			assert.True(b.CanSpendPaced(22), "other work leaves the live pace available")
+			assert.True(b.CanSpendPaced(150))
+			assert.False(b.CanSpendPaced(151), "total spend still respects the optional ceiling")
+		})
+	}
 }
 
 func TestSyncBudgetEssentialReserve(t *testing.T) {
@@ -121,7 +162,7 @@ func TestArchiveLiveFloorReservesWorstCaseWireAttempts(t *testing.T) {
 	t.Parallel()
 
 	assert := assert.New(t)
-	assert.Equal(24, archiveLiveFloor(platform.KindGitHub))
+	assert.Equal(30, archiveLiveFloor(platform.KindGitHub))
 	assert.Equal(24, archiveLiveFloor(platform.KindGitLab))
 	assert.Equal(22, archiveLiveFloor(platform.KindGitea))
 	assert.Equal(22, archiveLiveFloor(platform.KindForgejo))
@@ -141,7 +182,7 @@ func TestLocalArchiveSpendAvailablePreservesLiveFloor(t *testing.T) {
 	assert.Equal(22, budget.Remaining())
 }
 
-func TestSyncBudgetArchiveAdmissionRampsTowardReset(t *testing.T) {
+func TestSyncBudgetArchiveAdmissionRampsTowardReset(t *testing.T) { //nolint:tparallel // Subtests spend one shared budget in order before the parent checks its accumulated total.
 	t.Parallel()
 
 	assert := assert.New(t)
@@ -206,15 +247,18 @@ func TestSyncBudgetArchiveAdmissionRequiresPlausibleReset(t *testing.T) {
 	assert.False(budget.CanSpendArchive(1, now, nil, 20))
 }
 
-func TestSyncBudgetResetClearsArchiveSpend(t *testing.T) {
+func TestSyncBudgetResetClearsSpendByKind(t *testing.T) {
 	t.Parallel()
 
 	budget := NewSyncBudget(100)
-	budget.SpendArchive(12)
+	for kind := range numSyncSpendKinds {
+		_, ok, _ := budget.trySpendForTransport(1, kind, false, 0)
+		assert.True(t, ok)
+	}
 	budget.Reset()
+	assert.Equal(t, SyncSpendByKind{}, budget.Snapshot().SpentByKind)
 
 	assert.Zero(t, budget.Spent())
-	assert.Zero(t, budget.ArchiveSpent())
 }
 
 func TestSyncBudgetRollsWindowWithoutProviderResponse(t *testing.T) {
@@ -307,37 +351,18 @@ func TestSyncBudgetDropsRefundFromElapsedWindow(t *testing.T) {
 	assert.Equal(2, budget.Spent())
 
 	// The old window's 304 lands now. It must be ignored.
-	budget.Refund(stale, 1)
+	budget.refundKind(stale, 1, SyncSpendDetail)
 	assert.Equal(2, budget.Spent())
+	assert.Equal(SyncSpendByKind{Detail: 2}, budget.Snapshot().SpentByKind)
 	_, ok = budget.TrySpend(1)
 	assert.False(ok)
 
 	// A refund from the current window still applies.
 	current, ok := budget.TrySpend(0)
 	assert.True(ok)
-	budget.Refund(current, 1)
+	budget.refundKind(current, 1, SyncSpendDetail)
 	assert.Equal(1, budget.Spent())
-}
-
-func TestSyncBudgetDropsArchiveRefundFromElapsedWindow(t *testing.T) {
-	t.Parallel()
-
-	assert := assert.New(t)
-	budget := NewSyncBudget(4)
-	clock := time.Date(2026, 7, 24, 12, 0, 0, 0, time.UTC)
-	budget.now = func() time.Time { return clock }
-	budget.windowStart = clock
-
-	stale, ok := budget.TrySpendArchive(1)
-	assert.True(ok)
-
-	clock = clock.Add(time.Hour)
-	_, ok = budget.TrySpendArchive(2)
-	assert.True(ok)
-
-	budget.RefundArchive(stale, 1)
-	assert.Equal(2, budget.ArchiveSpent())
-	assert.Equal(2, budget.Spent())
+	assert.Equal(SyncSpendByKind{Detail: 1}, budget.Snapshot().SpentByKind)
 }
 
 // Reset starts a fresh window too, so an in-flight reservation from before a
@@ -354,7 +379,7 @@ func TestSyncBudgetResetDropsInFlightRefund(t *testing.T) {
 	_, ok = budget.TrySpend(2)
 	assert.True(ok)
 
-	budget.Refund(stale, 1)
+	budget.refundKind(stale, 1, SyncSpendDetail)
 	assert.Equal(2, budget.Spent())
 }
 

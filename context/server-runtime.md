@@ -1,353 +1,91 @@
 # Server Runtime
 
-- Startup liveness and ready health probes expose the same running build identity
-  without a workspace bearer. Builds without VCS metadata must stamp the full
-  commit (`internal/server/routepolicy/health_routes.go::HealthyResponse`).
+Use this document for daemon startup, locks, discovery, Host/CSRF boundaries,
+SSE replay, OpenTelemetry tracing, activity relay, and execution workers.
+Federation peers live in [`fleet-architecture.md`](./fleet-architecture.md).
+
 - Telemetry requires explicit environment opt-in; either generic or prefixed
   opt-out vetoes it, including browser-originated events
   (`internal/telemetry/telemetry.go::EnabledFromEnv`).
-- Screen telemetry uses Kit's durable claims per installation and UTC day;
-  preserve existing claims during upgrades
-  (`internal/telemetry/daily.go::initializeDailyClaims`).
-- Add screen names to both the daemon allowlist and the SPA list; the daemon rejects
-  unknown screens
-  (`frontend/src/lib/app/telemetry.ts::SCREEN_NAMES`).
 
-## Package layout
+## Package Layout, Startup, And Locks
 
-- `internal/server` keeps the `Server` type, its constructors, and route
-  wiring; handler areas live in sibling packages (`settingsapi`, `activityapi`,
-  `syncevents`, ...). A moved `Server` method becomes a method on that package's
-  `Handlers`, which `wireHandlers` builds right after allocating the server.
-  Mutable `Server` fields are shared by pointer, never copied, so reloads and
-  locks stay global (`internal/server/handler_wiring.go::Server.wireHandlers`).
-- A `Server` literal outside `newServer` must go through `wiredServer`, or its
-  handler fields stay nil (`internal/server/handler_wiring.go::wiredServer`).
+- `internal/server` owns `Server`, constructors, and wiring; handler domains
+  live in sibling `*api` packages receiving shared mutable fields by pointer
+  (`wiredServer` / `wireHandlers`). Health probes (`/healthz`, `/livez`) expose
+  build commit without a bearer.
+- Bare `kenn-forge` is help-only; `serve` runs foreground; `daemon start|status|
+  stop|restart` manages background lifecycle. Until full routes swap in,
+  `SwitchHandler` serves probes and holds other requests without spending body
+  read budgets. `base_path` cannot start with `api`, `healthz`, or `livez`.
+- Hub readiness does not wait for repo discovery (runs in background under
+  `configReloadMu`). Provider host failures never take down the local UI:
+  transient failures recover in place under `configReloadMu` via copy-on-write
+  per-host state (`providerHostRecovery`); auth/config-wiring failures stay
+  down until restart, reporting `provider_unavailable` (not
+  `unsupported_capability`).
+- **Locks & discovery (`daemon_lifecycle.go`, `runtimelock`):**
+  - Canonicalize config and `data_dir` paths before hashing/locking. Lock order:
+    canonical config identity -> sorted `data_dir` identities (never unlink
+    `kenn-forge.lock`; only lock acquisition proves liveness).
+  - Mint API tokens under the data-dir lock. Publish `daemon.<pid>.json` only
+    after listening; discovery verifies live PID and direct loopback challenge
+    proof before reuse.
+  - Stop/restart prove the exact record before sending one SIGTERM (within
+    caller's PID namespace) and wait for exit; never force-kill (PID reuse).
+- **Dev & assets:** `process-compose.yml` is the sole local backend restart
+  owner (no nested Air loops; watch exclusions keep generated files out; allow
+  full `shutdownbudget.Total`). Restart Vite after lockfile/manifest changes.
+  Precompress final assets and embed Brotli only (`serveCompressedAsset`).
 
-## Frontend assets
+## Host, Origin, And Transport Trust Boundaries
 
-- Vite routes live at root even when the backend has a base path; login redirects
-  must translate back to that namespace. The static dev-auth proxy check requires
-  the tested helper (`frontend/src/lib/dev/authBootstrapProxy.ts::authBootstrapProxy`).
-- Precompress final emitted assets after Vite rewrites preload URLs; encoded
-  responses must decode to the exact bytes served for the same asset identity
-  (`frontend/vite.config.ts::precompressAssets`).
-- Embed only Brotli asset copies to limit distribution size; other accepted
-  encodings remain available through on-demand compression
-  (`internal/server/compression/spa_handler.go::serveCompressedAsset`).
+- **Host validation runs first** (DNS-rebinding boundary, before API auth,
+  CSRF, and routing). Trusted forwarded-host validation adds to, never
+  replaces, raw `Host` validation (`CheckHost`). Mutation CSRF uses
+  `http.CrossOriginProtection` against the public authority.
+- Never put mutation identity in `DELETE` request bodies (native desktop
+  transport drops them). Loopback TCP is the cross-platform daemon transport;
+  background startup rejects non-loopback listeners.
+- Browser WebSocket origins must be HTTPS and match the Forge authority.
+  `forge_auth` sets `Secure` and HSTS emits only on verified HTTPS.
+- `[api.tailscale_serve]` requires API auth plus allowlisted login or
+  `app_capability` header (trusted hosts only; restart-bound). Direct loopback
+  bearer with no forwarding headers is the sole bypass of proxy Host handling.
+- Register every new Huma operation in `providerRouteIndex` and
+  `NewTransportInventory`; streaming proxy responses require explicit `Accept`
+  match (`ValidateTransportAccept`).
 
-## Activity relay boundary
+## Tracing, Activity Relay, And Execution Workers
 
-- Protocol metadata must be additive; a version check never authorizes breaking existing clients.
-  Keep fixed producer and consumer wire fixtures independent of shared Go types.
-  (`internal/activityrelay/protocol.go::Open`)
-- Build the relay as a separate binary in this module so CI can test it with Forge; it must not
-  import the SPA or depend on a running Forge daemon. (`cmd/kenn-forge-relay/main.go`)
-- Public ingress authenticates GitHub signatures; private feed authorization belongs to the
-  transport. Never put the feed behind the public proxy. (`internal/activityrelay/http.go::Handlers`)
-- The relay is stateless and best effort: a hint is offered to every open subscription and
-  discarded. No database, cursor, retention, or replay; a disconnected or lagging subscriber
-  relies on ordinary syncing. Do not reintroduce durable resume, and do not document delivery as
-  guaranteed. (`internal/activityrelay/broadcast.go::Broadcaster`)
-- The feed is one SSE stream per Forge with a 20-second keepalive comment; a subscriber that
-  stops reading drops hints rather than blocking webhook ingress, and a subscriber that hears
-  nothing for three keepalive intervals treats the stream as stalled and reconnects. Graceful
-  relay shutdown cancels open streams before waiting on the HTTP server.
-  (`internal/activityrelay/http.go::serveStream`, `internal/activityrelay/protocol.go::Stream.Read`)
-- Retain only routing metadata in transit, never raw webhooks, names, content, actors, refs,
-  hashes, or secrets; this also applies to proxy and diagnostic logging. (`internal/activityrelay/http.go::reduce`)
+- **OpenTelemetry (`internal/tracing`):** opt-in via standard `OTEL_*` env
+  (set service name only if unset, because agents inherit daemon env).
+  Subprocess spans record executable/git subcommand only (never args/secrets).
+  Wrap outgoing HTTP transports beneath ETag/budget/auth with
+  `tracing.HTTPTransport` (`PeerHTTPTransport` for Forge peers only, never
+  third-party APIs; never replace `http.DefaultTransport` or leave `Transport`
+  nil; skip streaming `Upgrade`/`SSE`/`NDJSON` and `TraceRelay`). Browser
+  exports OTLP/HTTP JSON only through the daemon `TraceRelay`.
+- **Activity relay (`cmd/kenn-forge-relay`):** separate binary (no SPA/daemon
+  imports), stateless and best-effort (no DB/replay; drop hints for slow
+  subscribers; 20s keepalive, reconnect after 3 silent intervals). Public
+  ingress verifies GitHub signatures; private feed auth stays off the public
+  proxy. Keep only routing metadata (never webhook payloads/actors/secrets) and
+  never break the wire format.
+- **Execution workers (`devbox_worker.go`, `internal/devbox/broker.go`):**
+  worker bearer authorizes execution routes only (never Serve headers or
+  provider/fleet admin). The Linux GitHub broker checks Unix peer UIDs and
+  current per-user/service-account repository-ID grants before minting
+  single-repo tokens (developer forks get git-only creds from parent org;
+  service accounts get no fork creds; wrapper closes/reopens only App-authored
+  PRs).
 
-Use this document for daemon startup, discovery, request-origin validation,
-and the root event stream.
+## Event Replay (`EventHub`)
 
-## Execution workers
-
-- An execution worker owns one Unix account's worktrees and runtimes; its unscoped bearer
-  authorizes only the registered execution routes. Never enable Serve-header authentication
-  or provider/fleet administration in this role. (`internal/server/devbox_worker.go`)
-- The Linux GitHub broker authenticates Unix peer UIDs, narrows App tokens to admitted repositories,
-  and keeps personal GitHub credentials off workers. Human commit identity and the App push actor
-  are distinct; GitHub rulesets enforce protected-branch restrictions. (`internal/devbox/broker.go`)
-
-## Startup Contracts
-
-- Until the full server swaps in, the primary listener answers only startup
-  probes (`/livez`, the not-ready `/healthz`, and the discovery ping) and holds
-  every other request for the full server instead of serving partial routes.
-  Waiting must not spend a held request's body read budget, and bodyless
-  requests keep net/http's own deadline handling so held streams survive
-  (`internal/server/hostapi/startup_handler.go::SwitchHandler.hold`).
-- Trailing slashes never change routing: the server serves `/base` as `/base/`
-  and the frontend router maps `/base`, `/base?…`, and `/base#…` to the app
-  root. `base_path` cannot start with a root-served segment (`api`, `healthz`,
-  `livez`), which would make that route ambiguous
-  (`internal/server/server.go::serveBareBasePath`,
-  `frontend/src/lib/stores/router.svelte.ts::stripBase`,
-  `internal/config/config.go::rootRouteSegments`).
-- Hub readiness must not wait for repository discovery: restore the verified catalog
-  locally, then resolve current configuration and start sync in the background
-  (`cmd/kenn-forge/main.go::resolveStartupRepos`). Background discovery holds
-  `configReloadMu` while it replaces the tracked set, so repository add, import,
-  refresh, and delete handlers take that lock before applying their change
-  (`internal/server/config_reload.go::InitializeProviderRepositories`).
-
-- Bare `kenn-forge` is help-only, `serve` is foreground, and background
-  lifecycle management is under `daemon start|status|stop|restart`
-  (`cmd/kenn-forge/cli.go::newRootCommand`).
-- Foreground listener flags belong only to `serve`; preserve explicit changed-state
-  above environment values and redact endpoint credentials from startup source logs
-  (`internal/cli/serve/serve.go::NewCommand`, `cmd/kenn-forge/main.go::logRuntimeConfig`).
-- The locally built image starts the binary directly with authenticated wildcard defaults;
-  persist its uid-1000 home and keep deployment-owned agent CLIs and Roborev separate
-  (`Dockerfile`).
-- The image's listener is plain HTTP: publish it only on host loopback or a private
-  proxy network, and use HTTPS for external browser access and token bootstrap
-  (`Dockerfile`, `docs/configuration.md::Container startup`).
-- `daemon start` is idempotent: reuse requires verified identity for the same
-  resolved `data_dir`; incompatible versions require `daemon restart`
-  (`internal/daemonruntime/lifecycle.go::NewManager`).
-- Lifecycle startup mints the API token under the authoritative data-directory
-  lock; atomic serialized publication makes concurrent paths retain one
-  credential (`internal/runtimelock/token.go::EnsureAuthToken`).
-- Each data directory owns one random 128-bit node ID. Startup serializes its
-  first write, rejects malformed existing identity, and validates it before a
-  daemon replacement can stop the old process (`internal/runtimelock/node_id.go::EnsureNodeID`,
-  `cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.prepareConfigMutation`).
-- Lifecycle commands retain caller-spelled paths for initial default migration,
-  then freeze canonical identity for locks, reloads, runtime records, and
-  comparisons (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.lockMutationConfig`).
-- Default-home upgrades copy the legacy config and its referenced credential
-  files before marking completion and relocating the database; explicit config
-  paths and `KENN_FORGE_HOME` never relocate config
-  (`internal/config/legacy_migration.go::migrateLegacyConfig`).
-- Sync-enabled startup keeps the local UI available when provider credentials or
-  identity initialization is unavailable. Failures attributable to one provider
-  host drop only that host while healthy hosts keep syncing; unattributable
-  failures degrade to no provider sync. Dropped hosts serve cached data until a
-  later restart (`cmd/kenn-forge/provider_startup.go::buildProviderControlPlaneOrDegraded`).
-- A fully sealed active spoke never requires hub reachability at process start;
-  its event lifecycle owns reconnection after transient network or DNS outages
-  (`cmd/kenn-forge/spoke_startup.go::activateFederationSpokeAtStartup`).
-- Provider API origins and cleartext acknowledgements are startup-bound. Config
-  reload reports `restart_required` when either changes instead of claiming the
-  boot-time client and clone policy were updated
-  (`internal/server/configreload/config_reload.go::startupPlatformTransports`).
-- Every role gets lazy Git routing; only hubs construct provider API,
-  accounting, sync, archive, notification, and deferred-work machinery.
-  `--disable-sync` suppresses hub refresh and never weakens spoke absence
-  (`cmd/kenn-forge/provider_startup.go::buildServeControlPlanes`,
-  `cmd/kenn-forge/main.go::run`).
-
-## Startup Lock
-
-- Config identity must converge across relative, symlinked, and filesystem-equivalent
-  name aliases before hashing or comparison
-  (`internal/daemonruntime/runtime.go::CanonicalConfigPath`).
-- Data-directory identity must converge across symlinked and filesystem-equivalent
-  name aliases before hashing, comparison, or runtime publication
-  (`internal/config/data_dir.go::CanonicalDataDir`).
-- Linux without procfs retains the already symlink-resolved spelling instead of
-  making all config-backed commands fail
-  (`internal/pathidentity/canonical_linux.go::CanonicalExisting`).
-- Background lifecycle mutations lock canonical config identity before sorted
-  resolved `data_dir` identities; release but never unlink the stable
-  cross-process paths (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.prepareConfigMutation`).
-- Mutations reload config after locking and retry if `data_dir` changed;
-  detached children reject a config that differs from the locked identity
-  (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.prepareConfigMutation`, `cmd/kenn-forge/start_background.go::validateBackgroundLaunchConfig`).
-- Start, stop, and restart use canonical config identity to lock both prior and
-  current `data_dir` before reusing, replacing, or stopping a moved daemon
-  (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.prepareConfigMutation`).
-- Lifecycle mutations proof-authenticate config-attributed candidates individually;
-  multiple records require one authoritative lock-metadata match before shadows
-  are removed (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.runtimeForConfig`).
-- An unauthenticated record is removable only while its authoritative lock is
-  free or its former `data_dir` no longer exists
-  (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.readCleanupRuntimeStatus`).
-- Config-identified records take precedence over legacy records; a live legacy
-  record remains attributable only while its `data_dir` matches current config
-  (`internal/daemonruntime/runtime.go::ConfigRuntimes`).
-- Authenticate moved legacy candidates before rejection; discard an unauthenticated
-  stale record only when its authoritative data-directory lock is free
-  (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.runtimeForConfig`).
-- An authenticated pre-config-identity daemon matches authoritative status only
-  when both discovery and status omit `config_path`; current-directory attribution
-  above remains the boundary (`cmd/kenn-forge/daemon_lifecycle.go::runtimeStatusMatches`).
-- Stop and restart prove the exact candidate record before signaling; moved
-  candidates must also match authoritative config path and PID, while version
-  differences remain stoppable
-  (`internal/daemonruntime/lifecycle.go::FindVerifiedRecord`).
-- Stop prefers authenticated config-identified runtime state under lifecycle locks;
-  malformed TOML is consulted only when no attributable daemon exists
-  (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.loadMutationConfigOrRuntime`).
-- Daemon stop waits through the sum of every bounded shutdown phase plus process
-  exit margin (`internal/shutdownbudget/budget.go::Total`).
-- Unix sends one SIGTERM before requiring manual recovery; force-kill escalation
-  cannot rule out PID reuse
-  (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.stopLocked`).
-- `kenn-forge.lock` is a stable lock target, not a disposable liveness sentinel.
-  Never delete it: unlinking a held file lets another daemon lock a different
-  inode and use the same data directory concurrently
-  (`internal/runtimelock/lock.go::Acquire`).
-- Release the OS lock while leaving the file in place. A file's existence says
-  nothing about daemon liveness; only lock acquisition does
-  (`internal/runtimelock/lock.go::Handle.Release`).
-
-## Config Reload
-
-- A server with no in-memory config reports reload disabled before reading a
-  changed config file; inspect the pointer under `CfgMu` before computing runtime
-  overrides (`internal/server/configreload/config_reload.go::Handlers.ApplyConfigChange`).
-
-## Discovery And Readiness
-
-- Every ready server publishes the standard `daemon.<pid>.json` record in
-  config home, even when `config.toml` changes `data_dir`; the record is a
-  discovery surface and does not replace the authoritative data-directory
-  lock/status (`internal/daemonruntime/runtime.go::Publish`).
-- Publish a runtime record only after the startup handler is installed and the
-  HTTP server enters its listener accept loop; lifecycle discovery still proves
-  the published loopback identity exactly before reuse (`cmd/kenn-forge/main.go::serveReadyListener.Accept`).
-- Early identity proof establishes the startup owner, not application readiness;
-  background lifecycle success requires `/healthz` and then re-proves the exact
-  runtime record (`cmd/kenn-forge/start_background.go::waitForBackgroundReadiness`).
-- Status uses authenticated config identity before TOML, including for moved runtimes;
-  invalid config cannot strand an attributable daemon, while proof-unavailable state
-  may report only the configured `data_dir` lock
-  (`cmd/kenn-forge/daemon_lifecycle.go::daemonLifecycle.Status`).
-- Record metadata is string-valued `node_id`, `host`, `port`, `read_only=false`,
-  `require_auth`, `data_dir`, canonical `config_path`, and canonical
-  `base_path`; `auth_token_path` is present only when auth is enabled, and
-  `mcp_listen_addr` only when MCP is enabled. One typed owner builds and
-  validates it;
-  discovery still requires a live PID and a token-derived proof bound to the
-  record's service, version, PID, network, and address
-  (`internal/daemonruntime/runtime.go::Compatible`).
-- The ready handler exposes standard identity at `GET /api/ping`; its private
-  proof path binds the same identity to the published record and only accepts
-  direct loopback requests
-  (`internal/server/authapi/daemon_access.go::DaemonRequestPolicy.Admit`).
-- Spoke activation is part of startup readiness for federation, not for local
-  execution. A sealed spoke that cannot activate still serves local workspaces,
-  logs `action_required` or `incompatible` with a reason, and supplies that
-  reason to its local-only fleet projection. It must never construct a local
-  provider control plane as a fallback (`cmd/kenn-forge/spoke_startup.go`,
-  `cmd/kenn-forge/main.go`).
-
-## Transport Trust Boundary
-
-- Mutation identity must not depend on DELETE request bodies: the native desktop
-  transport drops them before requests reach the daemon. Use path or query identity
-  instead (`internal/server/activityapi/huma_routes.go::Handlers.UnsetStarred`).
-- Loopback TCP is the required cross-platform transport; Unix sockets and
-  named pipes are not lifecycle requirements. Background startup rejects
-  non-loopback listeners before launching
-  (`cmd/kenn-forge/start_background.go::validateBackgroundConfig`).
-- `[api.tailscale_serve]` requires API authentication and one allowlisted identity
-  header; browser WebSocket origins must use HTTPS and match the requested Forge
-  authority. Peer-issued `forge_session` cookies get the same origin check.
-  The startup-bound mode trusts local processes and suits only trusted hosts;
-  policy edits require restart and never change federation credentials
-  (`internal/server/authapi/api_auth.go::BrowserWebSocketOriginAllowed`,
-  `internal/config/config.go::Config.validate`,
-  `internal/server/authapi/daemon_access.go::DaemonRequestPolicy.AcceptsTailscaleServeUser`).
-- `fleet setup` keeps Forge on loopback with API auth; `--tailscale` owns one
-  Serve mapping, while `--origin` leaves ingress to the operator
-  (`internal/fleetsetup/setup.go::configureCandidate`).
-- Tailscale Serve identity is the tokenless path for people once a fleet is
-  wired; enrollment and peer traffic keep their tokens. `--tailscale` setup
-  keeps previously allowed logins and the existing origin's HTTPS port so a
-  re-run never locks a user out or moves an enrolled origin. `--origin` never
-  enables identity mode, because only Serve is known to replace client-supplied
-  identity headers (`internal/fleetsetup/setup.go::planTailscaleLogins`).
-- Setup services run as the selected current user and have no network-vendor or
-  shell dependency (`internal/fleetsetup/service.go`).
-- The daemon bearer and browser cookie remain full local-user credentials.
-  Federation bearers authenticate through a separate branch, attach an exact
-  node-ID principal to the request, and can dispatch only method/path pairs in
-  the closed peer-route inventory
-  (`internal/server/api_auth.go::Server.authorizeFederationRequest`,
-  `internal/federationauth/authenticator.go::Authenticator.RequiredScope`).
-- `forge_auth` is Secure only for direct TLS or trusted forwarded HTTPS
-  (`internal/server/authapi/api_auth.go::Handlers.HandleAuthBootstrap`).
-- HSTS is emitted after host validation only for verified HTTPS requests
-  (`internal/server/server.go::Server.ServeHTTP`).
-- An optional `X-Kenn-Forge-Node-ID` header is diagnostic only: the bearer
-  establishes identity, and a supplied header that differs from its subject is
-  rejected (`internal/server/api_auth.go::Server.authorizeFederationRequest`).
-- Only the startup-bound bearer with exact loopback authority/peer and no
-  forwarding headers bypasses proxy Host interpretation; cookies never qualify,
-  and the bearer remains available when general API auth is off
-  (`internal/server/authapi/daemon_access.go::DaemonRequestPolicy.Admit`).
-- Discovery sends only a random challenge until the endpoint proves the daemon
-  token and full runtime identity; the proof route requires the exact direct
-  loopback authority without forwarding headers
-  (`internal/daemonruntime/lifecycle.go::discovery.probe`).
-
-- Authenticated wildcard listeners publish a concrete loopback discovery identity;
-  direct proof/bearer admission still requires its exact authority and a local peer
-  with no forwarding headers (`internal/daemonruntime/runtime.go::NewIdentity`).
-
-## Host And Origin Boundary
-
-- Host validation is the DNS-rebinding boundary and runs before API auth,
-  cross-origin protection,
-  and route handling. Do not move it behind middleware that trusts request
-  credentials first (`internal/server/server.go::Server.ServeHTTP`).
-- Mutation CSRF protection uses `http.CrossOriginProtection`; requests without browser
-  origin metadata remain available to native and generated API clients, while Huma
-  operations enforce their own body media types (`internal/server/streamapi/server.go::CheckCrossOrigin`).
-- Trusted forwarded-host support adds validation of the canonical forwarded
-  authority; it never replaces validation of the raw backend `Host`
-  (`internal/server/hostapi/host_check.go::CheckHost`).
-- After trusted forwarded-host validation, mutation origin checks compare with
-  that public authority rather than the reverse proxy's backend `Host`
-  (`internal/server/streamapi/server.go::CheckCrossOrigin`).
-
-## Event Replay
-
-- Workflow dispatch progress belongs to the server and the returned run ID;
-  an accepted dispatch without an ID reports tracking unresolved and never starts a search
-  (`internal/server/workflowapi/dispatch_follow.go::Handler.followDispatch`).
-- SSE event IDs are process-scoped replay cursors, not durable sequence
-  numbers. Reconnects may replay only IDs retained by the current process's
-  ring (`internal/server/syncevents/event_hub.go::EventHub.ReplaySnapshotSince`).
-- A cursor older than the ring or ahead of the current process head emits
-  `reconnect.stale`; the client must discard incremental assumptions and perform
-  an authoritative refetch (`internal/server/streamapi/server.go::Handlers.HandleSSE`).
-- The frontend checkpoint advances only after an event's Effect consequences succeed;
-  overlapping owners must keep it monotonic, and buffer pressure reconnects from the
-  last accepted ID (`frontend/src/lib/stores/provider-events-workflow.ts::providerEventsProgram`).
-- The hub's authenticated `/api/v1/federation/events` stream reuses the
-  same replay ring but emits only provider-owned event types. Workspace,
-  runtime, Docs, Kata, config, and spoke-connection events never cross that
-  boundary (`internal/server/federation_events.go::Server.streamFederationEvents`).
-- A spoke keeps the hub cursor private and republishes decoded provider
-  events through ordinary local `EventHub.Broadcast`. Remote IDs never advance
-  the browser's local replay floor; stale or undecodable remote state triggers
-  an authoritative provider refresh instead
-  (`internal/providerplane/events.go::EventClient`,
-  `internal/server/syncevents/federation_events.go::Handlers.ReceiveHubEvent`).
-- A federation-only SSE comment marks the replay/live boundary. Spokes remain
-  provider-unavailable while replay drains, then reconcile authoritative state
-  before announcing the hub connection; replayed status cannot
-  overwrite that recovery snapshot
-  (`internal/server/syncevents/federation_events.go::WriteFederationReplayComplete`).
-- `sync_status`, `config.changed`, and `hub_connection_changed` are
-  latest-value events cached in local ID order for fresh browser subscribers
-  (`internal/server/syncevents/event_hub.go::EventHub.enqueueCachedLocked`).
-
-## Long-Lived Transport Inventory
-
-- Register ownership for every new Huma operation, including host-scoped variants;
-  an omitted declaration breaks the shared route index for all requests
-  (`internal/server/provider_route_policy.go::providerRouteIndex`).
-- Long-lived HTTP and WebSocket contracts derive from the Huma registrations;
-  catch-all proxies declare finite streaming variants on their operation, and
-  tracing consumes the same inventory (`internal/server/transport_inventory.go::NewTransportInventory`).
-- Federation SSE clears the whole-request client timeout but retains bounded
-  dialing, TLS negotiation, response headers, header bytes, origin pinning, and
-  redirect refusal. Its request context owns the response lifetime
-  (`internal/providerplane/client.go::hardenedStreamingClient`).
-- An annotated proxy stream is served only when the request explicitly accepts
-  its declared media type (`internal/server/httpapi/transport.go::ValidateTransportAccept`).
+- SSE event IDs are process-scoped replay cursors; out-of-range cursors emit
+  `reconnect.stale` (clients drop incremental state and refetch). Frontend
+  checkpoints advance monotonically only after event effects succeed.
+- `sync_status`, `config.changed`, and `hub_connection_changed` replay latest
+  value to new subscribers. `Broadcast` coalesces `data_changed` bursts per
+  `DataChangedInterval` (unioning repository identities; unscoped stays
+  unscoped); `BroadcastBuild` never coalesces.

@@ -3,9 +3,12 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -13,14 +16,44 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// The Kata-enabled catalog measured 39,833 bytes on the base. Add 10%, rounded
+// up to the next 1,000 bytes; raising this budget requires review.
+const toolCatalogBudgetBytes = 44_000
+
+func toolCatalogSize(t *testing.T, cs *mcp.ClientSession) (*mcp.ListToolsResult, int, string) {
+	t.Helper()
+	jsonSize := func(value any) int {
+		var buf strings.Builder
+		encoder := json.NewEncoder(&buf)
+		encoder.SetEscapeHTML(false) // Match the SDK's JSON-RPC result encoding.
+		require.NoError(t, encoder.Encode(value))
+		return buf.Len() - 1 // Exclude the encoder's trailing newline.
+	}
+	tools, err := cs.ListTools(t.Context(), nil)
+	require.NoError(t, err)
+	n := jsonSize(tools)
+	if n <= toolCatalogBudgetBytes {
+		return tools, n, ""
+	}
+	var report strings.Builder
+	fmt.Fprintf(&report, "tools/list: %d bytes exceeds budget of %d bytes\n", n, toolCatalogBudgetBytes)
+	for _, tool := range tools.Tools {
+		fmt.Fprintf(&report, "%7d %s\n", jsonSize(tool), tool.Name)
+	}
+	return tools, n, report.String()
+}
+
 func TestRegisteredToolsResourcesAndPromptsAreCurated(t *testing.T) {
 	assert := assert.New(t)
 	require := require.New(t)
 	s := newMCPTestServer(t, &fakeBackend{})
 	cs := connectMCPTestSession(t, s)
-
 	tools, err := cs.ListTools(t.Context(), nil)
 	require.NoError(err)
+	kataServer := newMCPTestServer(t, &fakeBackend{kataTargetsAvailableFn: func() bool { return true }})
+	_, _, report := toolCatalogSize(t, connectMCPTestSession(t, kataServer))
+	assert.Empty(report)
+
 	var toolNames []string
 	for _, tool := range tools.Tools {
 		toolNames = append(toolNames, tool.Name)
@@ -28,22 +61,27 @@ func TestRegisteredToolsResourcesAndPromptsAreCurated(t *testing.T) {
 	slices.Sort(toolNames)
 	assert.Equal([]string{
 		"kenn_forge_add_workspace_target",
+		"kenn_forge_clear_worklist_marks",
+		"kenn_forge_dismiss_worklist",
 		"kenn_forge_find_review_candidates",
 		"kenn_forge_get_item_context",
 		"kenn_forge_get_item_diff",
 		"kenn_forge_get_stack_context",
+		"kenn_forge_get_worklist",
+		"kenn_forge_import_worklist",
 		"kenn_forge_list_activity",
 		"kenn_forge_list_agent_targets",
-		"kenn_forge_list_items_by_workflow_state",
 		"kenn_forge_list_pull_contexts",
 		"kenn_forge_list_repos",
+		"kenn_forge_list_worklists",
 		"kenn_forge_list_workspace_agent_sessions",
 		"kenn_forge_list_workspace_targets",
+		"kenn_forge_put_worklist",
 		"kenn_forge_remove_workspace_target",
 		"kenn_forge_render_app",
 		"kenn_forge_search_items",
 		"kenn_forge_send_agent_message",
-		"kenn_forge_set_item_workflow_state",
+		"kenn_forge_show_media",
 		"kenn_forge_spawn_workspace_with_agent",
 	}, toolNames)
 
@@ -65,7 +103,31 @@ func TestRegisteredToolsResourcesAndPromptsAreCurated(t *testing.T) {
 	content, ok := prompt.Messages[0].Content.(*mcp.TextContent)
 	require.True(ok)
 	assert.Contains(content.Text, "kenn_forge_get_item_diff")
-	assert.Contains(content.Text, "expected_status")
+}
+
+func TestToolCatalogBudgetFailsOneByteOver(t *testing.T) {
+	assert := assert.New(t)
+	s := &Server{mcp: mcp.NewServer(&mcp.Implementation{Name: "budget-fixture", Version: "test"}, nil)}
+	cs := connectMCPTestSession(t, s)
+	tool := &mcp.Tool{
+		Name: "kenn_forge_budget_fixture", Description: "x",
+		InputSchema: map[string]any{"type": "object"},
+	}
+	handler := func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return &mcp.CallToolResult{}, nil
+	}
+	s.mcp.AddTool(tool, handler)
+	_, n, _ := toolCatalogSize(t, cs)
+	tool.Description = "<>&" + strings.Repeat("x", 1+toolCatalogBudgetBytes-n-3)
+	s.mcp.AddTool(tool, handler)
+	_, n, report := toolCatalogSize(t, cs)
+	assert.Equal(toolCatalogBudgetBytes, n)
+	assert.Empty(report)
+	tool.Description += "x"
+	s.mcp.AddTool(tool, handler)
+	_, n, report = toolCatalogSize(t, cs)
+	assert.Equal(toolCatalogBudgetBytes+1, n)
+	assert.Contains(report, "kenn_forge_budget_fixture")
 }
 
 func TestServerUses20260728ProtocolCapabilities(t *testing.T) {
@@ -76,8 +138,6 @@ func TestServerUses20260728ProtocolCapabilities(t *testing.T) {
 	initialized := connectMCPTestSession(t, s).InitializeResult()
 
 	require.NotNil(initialized)
-	assert.Contains(initialized.Instructions, "Prefer Forge MCP over gh")
-	assert.Contains(initialized.Instructions, "kenn-forge://mcp/guidance")
 	assert.Equal("2026-07-28", initialized.ProtocolVersion)
 	//nolint:staticcheck // Verify the 2026-07-28 server does not advertise deprecated logging.
 	assert.Nil(initialized.Capabilities.Logging)
@@ -88,6 +148,24 @@ func TestServerUses20260728ProtocolCapabilities(t *testing.T) {
 	require.NotNil(initialized.Capabilities.Resources)
 	assert.False(initialized.Capabilities.Resources.ListChanged)
 	assert.False(initialized.Capabilities.Resources.Subscribe)
+}
+
+// Instructions reach every client session, so a tool they name must exist.
+func TestServerInstructionsNameOnlyRegisteredTools(t *testing.T) {
+	require := require.New(t)
+	cs := connectMCPTestSession(t, newMCPTestServer(t, &fakeBackend{}))
+	instructions := cs.InitializeResult().Instructions
+	tools, err := cs.ListTools(t.Context(), nil)
+	require.NoError(err)
+	registered := map[string]bool{}
+	for _, tool := range tools.Tools {
+		registered[tool.Name] = true
+	}
+	named := regexp.MustCompile(`kenn_forge_[a-z_]+`).FindAllString(instructions, -1)
+	require.NotEmpty(named)
+	for _, name := range named {
+		require.True(registered[name], "instructions name unregistered tool %s", name)
+	}
 }
 
 func TestToolErrorsPreserveStructuredEvidenceThroughClientSession(t *testing.T) {
@@ -192,21 +270,10 @@ func TestSpawnToolFailurePreservesPartialHandoffEvidenceThroughClientSession(t *
 	assert.Equal("ws-1", evidence.Details["workspace_id"])
 	assert.Equal("ready", evidence.Details["workspace_status"])
 
-	// The partial handoff output survives alongside the structured error so
-	// clients can locate the workspace that was already created.
-	structured, err := json.Marshal(result.StructuredContent)
-	require.NoError(err)
-	var partial struct {
-		Stage     string `json:"stage"`
-		Workspace struct {
-			ID     string `json:"id"`
-			Status string `json:"status"`
-		} `json:"workspace"`
-	}
-	require.NoError(json.Unmarshal(structured, &partial))
-	assert.Equal("workspace_ready", partial.Stage)
-	assert.Equal("ws-1", partial.Workspace.ID)
-	assert.Equal("ready", partial.Workspace.Status)
+	// The error details above locate the workspace that was already
+	// created; the result carries no structured output a client could read
+	// as a completed handoff.
+	assert.Nil(result.StructuredContent)
 }
 
 func TestHTTPHandlerServesOnlyStatelessMCPPath(t *testing.T) {

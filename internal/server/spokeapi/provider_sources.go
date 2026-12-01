@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
+	"uuid"
 
 	"go.kenn.io/forge/internal/apiclient/generated"
 	"go.kenn.io/forge/internal/db"
@@ -20,6 +22,7 @@ import (
 	"go.kenn.io/forge/internal/server/issueapi"
 	"go.kenn.io/forge/internal/server/itemapi"
 	"go.kenn.io/forge/internal/server/pullapi"
+	"go.kenn.io/forge/internal/server/worklistapi"
 	"go.kenn.io/forge/internal/server/workspaceapi"
 	"go.kenn.io/forge/internal/workspace"
 	"go.kenn.io/forge/platform"
@@ -133,7 +136,7 @@ func (s *HubProviderSource) observeWorkspaceLaunchSpec(
 		RepoPath: spec.Repository.Owner + "/" + spec.Repository.Name,
 	})
 	if err != nil {
-		return InvalidHubDescriptor(err)
+		return localCatalogWriteFailed(err)
 	}
 	if err := s.Db.UpdateRepoProviderObservation(
 		ctx, entry.Repository.ID,
@@ -142,7 +145,7 @@ func (s *HubProviderSource) observeWorkspaceLaunchSpec(
 			DefaultBranch: spec.Repository.DefaultBranch,
 		}, nil, nil,
 	); err != nil {
-		return InvalidHubDescriptor(err)
+		return localCatalogWriteFailed(err)
 	}
 	return nil
 }
@@ -190,15 +193,38 @@ func (s *HubProviderSource) ListOpenPullCandidates(
 	}
 	candidates := make([]db.MergeRequest, 0, len(rows))
 	for _, row := range rows {
-		if !strings.EqualFold(row.Repo.Provider, workspaceProviderName(local)) ||
-			!strings.EqualFold(row.PlatformHost, local.PlatformHost) ||
-			!strings.EqualFold(row.RepoOwner, local.RepoOwner) ||
-			!strings.EqualFold(row.RepoName, local.RepoName) {
+		if !pullCandidateMatchesWorkspace(row, local) {
 			continue
 		}
 		candidates = append(candidates, row.MergeRequest)
 	}
 	return candidates, nil
+}
+
+func (s *HubProviderSource) GetOpenPullCandidate(
+	ctx context.Context, local workspace.Workspace, number int,
+) (*db.MergeRequest, error) {
+	// The hub's listMergeRequests treats zero-padded numeric searches as exact number matches.
+	rows, err := s.ListPulls(ctx, pullapi.ListQuery{
+		Repo:  fmt.Sprintf("%s|%s/%s/%s", workspaceProviderName(local), local.PlatformHost, local.RepoOwner, local.RepoName),
+		State: string(db.MergeRequestStateOpen), Text: "0" + strconv.Itoa(number),
+	})
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		if row.Number == number && pullCandidateMatchesWorkspace(row, local) {
+			return &row.MergeRequest, nil
+		}
+	}
+	return nil, nil
+}
+
+func pullCandidateMatchesWorkspace(row pullapi.MergeRequestResponse, local workspace.Workspace) bool {
+	return strings.EqualFold(row.Repo.Provider, workspaceProviderName(local)) &&
+		strings.EqualFold(row.PlatformHost, local.PlatformHost) &&
+		strings.EqualFold(row.RepoOwner, local.RepoOwner) &&
+		strings.EqualFold(row.RepoName, local.RepoName)
 }
 
 func workspaceProviderName(local workspace.Workspace) string {
@@ -225,7 +251,7 @@ func (s *HubProviderSource) getRepositoryDescriptor(
 		)
 	}
 	var descriptor providerplane.RepositoryDescriptor
-	httpRequest, err := generated.NewFederationGetRepositoryDescriptorRequest(ctx, "/api/v1", &generated.FederationGetRepositoryDescriptorRequestOptions{Body: &generated.RepositoryDescriptorRequest{Provider: route.Provider, PlatformHost: route.PlatformHost, Owner: route.Owner, Name: route.Name, PlatformRepoID: optionalProviderQuery(wireRepoID(repoKey)), BitbucketRepositoryUUID: wireRepoUUID(repoKey)}})
+	httpRequest, err := generated.NewFederationGetRepositoryDescriptorRequest(ctx, "/api/v1", &generated.FederationGetRepositoryDescriptorRequestOptions{Body: &generated.RepositoryDescriptorRequest{Provider: route.Provider, PlatformHost: route.PlatformHost, Owner: optionalProviderQuery(route.Owner), Name: optionalProviderQuery(route.Name), PlatformRepoID: optionalProviderQuery(wireRepoID(repoKey)), BitbucketRepositoryUUID: wireRepoUUID(repoKey)}})
 	if err != nil {
 		return providerplane.RepositoryDescriptor{}, err
 	}
@@ -293,7 +319,7 @@ func (s *HubProviderSource) GetDiffDescriptor(
 	}
 	if descriptor.PullNumber != item.Number {
 		return providerplane.DiffDescriptor{}, InvalidHubDescriptor(
-			fmt.Errorf("diff descriptor does not match requested pull number"),
+			errors.New("diff descriptor does not match requested pull number"),
 		)
 	}
 	if err := s.ObserveRepositoryDescriptor(ctx, descriptor.Repository); err != nil {
@@ -322,25 +348,33 @@ func observeRepositoryDescriptor(
 		RepoPath: descriptor.Owner + "/" + descriptor.Name,
 	})
 	if err != nil {
-		return InvalidHubDescriptor(err)
+		return localCatalogWriteFailed(err)
 	}
 	if err := database.UpdateRepoProviderObservation(
 		ctx, entry.Repository.ID,
 		db.RepoProviderMetadata{
 			CloneURL:      descriptor.CloneURL,
 			DefaultBranch: descriptor.DefaultBranch,
+			Private:       descriptor.Private,
 		}, nil, nil,
 	); err != nil {
-		return InvalidHubDescriptor(err)
+		return localCatalogWriteFailed(err)
 	}
 	return nil
 }
 
-func InvalidHubDescriptor(error) error {
+// localCatalogWriteFailed reports a failure to record an already validated hub
+// repository in this daemon's database, such as a read-only database file.
+// The hub did nothing wrong, so it must not surface as a bad descriptor.
+func localCatalogWriteFailed(err error) error {
+	return httpapi.Internal("record hub repository in the local catalog: " + err.Error())
+}
+
+func InvalidHubDescriptor(err error) error {
 	return httpapi.NewProblem(
 		http.StatusBadGateway,
 		httpapi.CodeUpstreamError,
-		"hub returned an invalid repository descriptor",
+		"hub returned an invalid repository descriptor: "+err.Error(),
 		map[string]any{"reason": "invalidDescriptor"},
 	)
 }
@@ -382,36 +416,6 @@ func (s *HubProviderSource) AutoAssignWorkspaceItem(
 		return err
 	}
 	return s.exchangeMutation(ctx, federationauth.ScopeProviderWrite, httpRequest, &response)
-}
-
-func (s *HubProviderSource) ListWorkflowStates(
-	ctx context.Context, query mcpserver.WorkflowQuery,
-) (mcpserver.WorkflowPage, error) {
-	var response FederationWorkflowPage
-	httpRequest, err := generated.NewFederationListWorkflowStatesRequest(ctx, "/api/v1", &generated.FederationListWorkflowStatesRequestOptions{Body: &generated.FederationListWorkflowStatesBody{Repository: generated.FederationWorkflowRepositoryIdentity{Provider: query.Repository.Provider, PlatformHost: query.Repository.PlatformHost, PlatformRepoID: wireRepoID(query.Repository.Key), BitbucketRepositoryUUID: wireRepoUUID(query.Repository.Key), RepoPath: query.Repository.RepoPath, Owner: query.Repository.Owner, Name: query.Repository.Name}, ItemTypes: append([]string{}, query.ItemTypes...), States: append([]string{}, query.States...), IncludeClosed: query.IncludeClosed, Limit: int64(query.Limit), Cursor: query.Cursor}})
-	if err != nil {
-		return mcpserver.WorkflowPage{}, err
-	}
-	if err := s.exchange(ctx, federationauth.ScopeProviderRead, httpRequest, &response); err != nil {
-		return mcpserver.WorkflowPage{}, err
-	}
-	return response.mcp(), nil
-}
-
-func (s *HubProviderSource) SetWorkflowState(
-	ctx context.Context,
-	item mcpserver.ItemIdentity,
-	update mcpserver.WorkflowUpdate,
-) (mcpserver.WorkflowMutation, error) {
-	var response FederationWorkflowMutation
-	httpRequest, err := generated.NewFederationSetWorkflowStateRequest(ctx, "/api/v1", &generated.FederationSetWorkflowStateRequestOptions{Body: &generated.FederationSetWorkflowStateBody{Item: generated.FederationWorkflowItemIdentity{Type: item.Type, Provider: item.Provider, PlatformHost: item.PlatformHost, PlatformRepoID: wireRepoID(item.RepoKey), BitbucketRepositoryUUID: wireRepoUUID(item.RepoKey), Owner: item.Owner, Name: item.Name, Number: int64(item.Number)}, Update: generated.FederationWorkflowUpdate{Status: update.Status, ExpectedStatus: update.ExpectedStatus, Force: update.Force, Source: update.Source, Actor: update.Actor, Reason: update.Reason}}})
-	if err != nil {
-		return mcpserver.WorkflowMutation{}, err
-	}
-	if err := s.exchangeMutation(ctx, federationauth.ScopeProviderWrite, httpRequest, &response); err != nil {
-		return mcpserver.WorkflowMutation{}, err
-	}
-	return response.mcp(), nil
 }
 
 func (s *HubProviderSource) ListRepositorySummaries(
@@ -481,43 +485,47 @@ func (s *HubProviderSource) GetPullStack(
 			CIStatus: member.CIStatus, ReviewDecision: member.ReviewDecision,
 			MergeableState: member.MergeableState, Position: member.Position,
 			IsDraft: member.IsDraft, BaseBranch: member.BaseBranch,
-			BlockedBy: member.BlockedBy,
+			BlockedBy: member.BlockedBy, ReviewedHeadSHA: member.ReviewedHeadSHA,
 		})
 	}
 	return pullapi.StackContext{
 		ID: response.StackID, Name: response.StackName,
 		Position: response.Position, Size: response.Size,
-		Health: response.Health, Members: members,
+		Health: response.Health, Native: response.Native,
+		MidStackBlocker: response.MidStackBlocker, Members: members,
 	}, nil
 }
 
 type hubStackResponse struct {
-	StackID   int64                    `json:"stack_id"`
-	StackName string                   `json:"stack_name"`
-	Position  int                      `json:"position"`
-	Size      int                      `json:"size"`
-	Health    string                   `json:"health"`
-	Members   []hubStackMemberResponse `json:"members"`
+	StackID         int64                    `json:"stack_id"`
+	StackName       string                   `json:"stack_name"`
+	Position        int                      `json:"position"`
+	Size            int                      `json:"size"`
+	Health          string                   `json:"health"`
+	Native          bool                     `json:"native"`
+	MidStackBlocker int                      `json:"mid_stack_blocker"`
+	Members         []hubStackMemberResponse `json:"members"`
 }
 
 type hubStackMemberResponse struct {
-	Number         int    `json:"number"`
-	Title          string `json:"title"`
-	State          string `json:"state"`
-	CIStatus       string `json:"ci_status"`
-	ReviewDecision string `json:"review_decision"`
-	MergeableState string `json:"mergeable_state"`
-	Position       int    `json:"position"`
-	IsDraft        bool   `json:"is_draft"`
-	BaseBranch     string `json:"base_branch"`
-	BlockedBy      *int   `json:"blocked_by"`
+	Number          int    `json:"number"`
+	Title           string `json:"title"`
+	State           string `json:"state"`
+	CIStatus        string `json:"ci_status"`
+	ReviewDecision  string `json:"review_decision"`
+	MergeableState  string `json:"mergeable_state"`
+	Position        int    `json:"position"`
+	IsDraft         bool   `json:"is_draft"`
+	BaseBranch      string `json:"base_branch"`
+	BlockedBy       *int   `json:"blocked_by"`
+	ReviewedHeadSHA string `json:"reviewed_head_sha"`
 }
 
 func (s *HubProviderSource) ListPulls(
 	ctx context.Context, query pullapi.ListQuery,
 ) ([]pullapi.MergeRequestResponse, error) {
 	var rows []pullapi.MergeRequestResponse
-	httpRequest, err := generated.NewListPullsRequest(ctx, "/api/v1", &generated.ListPullsRequestOptions{Query: &generated.ListPullsQuery{Attributes: optionalProviderQuery(query.Attributes), Repo: optionalProviderQuery(query.Repo), State: optionalProviderQuery(query.State), Kanban: optionalProviderQuery(query.Kanban), Starred: optionalProviderQuery(query.Starred), InvolvesMe: optionalProviderQuery(query.InvolvesMe), Unassigned: optionalProviderQuery(query.Unassigned), Q: optionalProviderQuery(query.Text), Label: optionalProviderQuery(query.Label), Limit: optionalProviderQuery(int64(query.Limit)), Offset: optionalProviderQuery(int64(query.Offset))}})
+	httpRequest, err := generated.NewListPullsRequest(ctx, "/api/v1", &generated.ListPullsRequestOptions{Query: &generated.ListPullsQuery{Numbers: query.Numbers, Attributes: optionalProviderQuery(query.Attributes), Repo: optionalProviderQuery(query.Repo), State: optionalProviderQuery(query.State), Starred: optionalProviderQuery(query.Starred), InvolvesMe: optionalProviderQuery(query.InvolvesMe), Unassigned: optionalProviderQuery(query.Unassigned), NotInvolvesMe: optionalProviderQuery(query.NotInvolvesMe), Assigned: optionalProviderQuery(query.Assigned), Q: optionalProviderQuery(query.Text), Semantic: optionalProviderQuery(query.Semantic), Label: optionalProviderQuery(query.Label), Labels: query.Labels, ExcludeLabels: query.ExcludeLabels, Limit: optionalProviderQuery(int64(query.Limit)), Offset: optionalProviderQuery(int64(query.Offset))}})
 	if err != nil {
 		return nil, err
 	}
@@ -545,6 +553,29 @@ func (s *HubProviderSource) GetPull(
 		return pullapi.MergeRequestDetailResponse{}, err
 	}
 	return detail, nil
+}
+
+func (s *HubProviderSource) GetPulls(
+	ctx context.Context, items []pullapi.ItemIdentity,
+) ([]pullapi.MergeRequestDetailResponse, error) {
+	identities := make([]generated.ItemIdentity, 0, len(items))
+	for _, item := range items {
+		identities = append(identities, generated.ItemIdentity{
+			Provider: item.Provider, PlatformHost: item.PlatformHost,
+			Owner: item.Owner, Name: item.Name, Number: int64(item.Number),
+		})
+	}
+	request, err := generated.NewFederationGetPullsRequest(ctx, "/api/v1", &generated.FederationGetPullsRequestOptions{
+		Body: &generated.GetPullsInputBody{Items: identities},
+	})
+	if err != nil {
+		return nil, err
+	}
+	var details []pullapi.MergeRequestDetailResponse
+	if err := s.exchange(ctx, federationauth.ScopeProviderRead, request, &details); err != nil {
+		return nil, err
+	}
+	return details, nil
 }
 
 func (s *HubProviderSource) ResolveMergeRequestWorktreeFacts(
@@ -579,7 +610,7 @@ func (s *HubProviderSource) ListIssues(
 	ctx context.Context, query issueapi.ListQuery,
 ) ([]issueapi.IssueResponse, error) {
 	var rows []issueapi.IssueResponse
-	httpRequest, err := generated.NewListIssuesRequest(ctx, "/api/v1", &generated.ListIssuesRequestOptions{Query: &generated.ListIssuesQuery{Repo: optionalProviderQuery(query.Repo), State: optionalProviderQuery(query.State), Starred: optionalProviderQuery(query.Starred), InvolvesMe: optionalProviderQuery(query.InvolvesMe), Unassigned: optionalProviderQuery(query.Unassigned), ReferencedByPr: optionalProviderQuery(query.ReferencedByPR), Q: optionalProviderQuery(query.Text), Assignee: optionalProviderQuery(query.Assignee), Limit: optionalProviderQuery(int64(query.Limit)), Offset: optionalProviderQuery(int64(query.Offset))}})
+	httpRequest, err := generated.NewListIssuesRequest(ctx, "/api/v1", &generated.ListIssuesRequestOptions{Query: &generated.ListIssuesQuery{Numbers: query.Numbers, Repo: optionalProviderQuery(query.Repo), State: optionalProviderQuery(query.State), Starred: optionalProviderQuery(query.Starred), InvolvesMe: optionalProviderQuery(query.InvolvesMe), Unassigned: optionalProviderQuery(query.Unassigned), ReferencedByPr: optionalProviderQuery(query.ReferencedByPR), NotInvolvesMe: optionalProviderQuery(query.NotInvolvesMe), Assigned: optionalProviderQuery(query.Assigned), NotReferencedByPr: optionalProviderQuery(query.NotReferencedByPR), Q: optionalProviderQuery(query.Text), Semantic: optionalProviderQuery(query.Semantic), Assignee: optionalProviderQuery(query.Assignee), Labels: query.Labels, ExcludeLabels: query.ExcludeLabels, HideBots: optionalProviderQuery(query.HideBots), Limit: optionalProviderQuery(int64(query.Limit)), Offset: optionalProviderQuery(int64(query.Offset))}})
 	if err != nil {
 		return nil, err
 	}
@@ -613,7 +644,7 @@ func (s *HubProviderSource) ListActivity(
 	ctx context.Context, input *itemapi.ListActivityInput,
 ) (itemapi.ActivityResponse, error) {
 	var response itemapi.ActivityResponse
-	httpRequest, err := generated.NewListActivityRequest(ctx, "/api/v1", &generated.ListActivityRequestOptions{Query: &generated.ListActivityQuery{Repo: optionalProviderQuery(input.Repo), Search: optionalProviderQuery(input.Search), Author: optionalProviderQuery(input.Author), InvolvesMe: optionalProviderQuery(input.InvolvesMe), Unassigned: optionalProviderQuery(input.Unassigned), After: optionalProviderQuery(input.After), Before: optionalProviderQuery(input.Before), AtOrBefore: optionalProviderQuery(input.AtOrBefore), Since: optionalProviderQuery(input.Since), Projection: optionalProviderQuery(generated.ListActivityQueryProjection(input.Projection)), Limit: optionalProviderQuery(int64(input.Limit)), HideClosedMerged: optionalProviderQuery(input.HideClosedMerged), HideBots: optionalProviderQuery(input.HideBots), HideDefaultBranch: optionalProviderQuery(input.HideDefaultBranch), Types: input.Types, ItemTypes: input.ItemTypes}})
+	httpRequest, err := generated.NewListActivityRequest(ctx, "/api/v1", &generated.ListActivityRequestOptions{Query: &generated.ListActivityQuery{Repo: optionalProviderQuery(input.Repo), Search: optionalProviderQuery(input.Search), Author: optionalProviderQuery(input.Author), InvolvesMe: optionalProviderQuery(input.InvolvesMe), Unassigned: optionalProviderQuery(input.Unassigned), NotInvolvesMe: optionalProviderQuery(input.NotInvolvesMe), Assigned: optionalProviderQuery(input.Assigned), After: optionalProviderQuery(input.After), Before: optionalProviderQuery(input.Before), SubjectBefore: optionalProviderQuery(input.SubjectBefore), AtOrBefore: optionalProviderQuery(input.AtOrBefore), Since: optionalProviderQuery(input.Since), Projection: optionalProviderQuery(generated.ListActivityQueryProjection(input.Projection)), Limit: optionalProviderQuery(int64(input.Limit)), HideClosedMerged: optionalProviderQuery(input.HideClosedMerged), ClosedMerged: optionalProviderQuery(input.ClosedMerged), HideBots: optionalProviderQuery(input.HideBots), Bots: optionalProviderQuery(input.Bots), HideDrafts: optionalProviderQuery(input.HideDrafts), HideMergeQueued: optionalProviderQuery(input.HideMergeQueued), MergeQueued: optionalProviderQuery(input.MergeQueued), Attributes: optionalProviderQuery(input.Attributes), HideDefaultBranch: optionalProviderQuery(input.HideDefaultBranch), Labels: input.Labels, ExcludeLabels: input.ExcludeLabels, HideBotAuthoredIssues: optionalProviderQuery(input.HideBotAuthoredIssues), Starred: optionalProviderQuery(input.Starred), ReferencedByPr: optionalProviderQuery(input.ReferencedByPR), NotReferencedByPr: optionalProviderQuery(input.NotReferencedByPR), Types: input.Types, ItemTypes: input.ItemTypes}})
 	if err != nil {
 		return itemapi.ActivityResponse{}, err
 	}
@@ -671,15 +702,22 @@ type workspaceProviderStateResponse struct {
 }
 
 type workspaceProviderState struct {
-	ID                 string  `json:"id"`
-	ItemLastActivityAt *string `json:"item_last_activity_at,omitempty"`
-	MRTitle            *string `json:"mr_title,omitempty"`
-	MRState            *string `json:"mr_state,omitempty"`
-	MRIsDraft          *bool   `json:"mr_is_draft,omitempty"`
-	MRCIStatus         *string `json:"mr_ci_status,omitempty"`
-	MRReviewDecision   *string `json:"mr_review_decision,omitempty"`
-	MRAdditions        *int    `json:"mr_additions,omitempty"`
-	MRDeletions        *int    `json:"mr_deletions,omitempty"`
+	ID                     string              `json:"id"`
+	RepoPrivate            *bool               `json:"repo_private,omitempty"`
+	ItemAuthor             *string             `json:"item_author,omitempty"`
+	ItemLastActivityAt     *string             `json:"item_last_activity_at,omitempty"`
+	MRTitle                *string             `json:"mr_title,omitempty"`
+	MRState                *string             `json:"mr_state,omitempty"`
+	MRIsDraft              *bool               `json:"mr_is_draft,omitempty"`
+	MRMergeQueued          *bool               `json:"mr_merge_queued,omitempty"`
+	MRCIStatus             *string             `json:"mr_ci_status,omitempty"`
+	MRReviewDecision       *string             `json:"mr_review_decision,omitempty"`
+	MRAdditions            *int                `json:"mr_additions,omitempty"`
+	MRDeletions            *int                `json:"mr_deletions,omitempty"`
+	MRDeferredMergePending *bool               `json:"mr_deferred_merge_pending,omitempty"`
+	MRMergeableState       *string             `json:"mr_mergeable_state,omitempty"`
+	MRCommentCount         *int                `json:"mr_comment_count,omitempty"`
+	MRChecks               []fleet.CheckDetail `json:"mr_checks,omitempty"`
 }
 
 // WorkspaceProviderState returns a copy of workspaces with the hub's provider
@@ -731,11 +769,20 @@ func (s *HubProviderSource) WorkspaceProviderState(
 			continue
 		}
 		workspace := &out[index]
+		if state.RepoPrivate != nil {
+			workspace.RepoPrivate = state.RepoPrivate
+		}
+		workspace.ItemAuthor = state.ItemAuthor
 		workspace.ItemLastActivityAt = state.ItemLastActivityAt
 		workspace.MRTitle, workspace.MRState = state.MRTitle, state.MRState
 		workspace.MRIsDraft, workspace.MRCIStatus = state.MRIsDraft, state.MRCIStatus
+		workspace.MRMergeQueued = state.MRMergeQueued
 		workspace.MRReviewDecision = state.MRReviewDecision
 		workspace.MRAdditions, workspace.MRDeletions = state.MRAdditions, state.MRDeletions
+		workspace.MRDeferredMergePending = state.MRDeferredMergePending
+		workspace.MRMergeableState = state.MRMergeableState
+		workspace.MRCommentCount = state.MRCommentCount
+		workspace.MRChecks = state.MRChecks
 	}
 	return out, nil
 }
@@ -848,12 +895,12 @@ func wireRepoID(key platform.RepositoryKey) int64 {
 	return id
 }
 
-func wireRepoUUID(key platform.RepositoryKey) *string {
+func wireRepoUUID(key platform.RepositoryKey) *uuid.UUID {
 	repositoryUUID, ok := key.UUID()
 	if !ok {
 		return nil
 	}
-	return new(repositoryUUID.String())
+	return &repositoryUUID
 }
 
 func optionalProviderQuery[T comparable](value T) *T {
@@ -879,7 +926,7 @@ func providerSettingsRequestBody(update UpdateSettingsRequest) *generated.Provid
 		body.Activity = &generated.Activity{
 			CollapseThreads: value.CollapseThreads, DefaultBranchMaxCommits: int64(value.DefaultBranchMaxCommits),
 			DefaultBranchRetentionDays: int64(value.DefaultBranchRetentionDays), HideBots: value.HideBots, HideClosed: value.HideClosed,
-			ItemTypes: value.ItemTypes, EventTypes: value.EventTypes,
+			ItemTypes: value.ItemTypes, EventTypes: value.EventTypes, HideDrafts: value.HideDrafts, HideMergeQueued: value.HideMergeQueued,
 			HideNotifications: value.HideNotifications, HideDefaultBranch: value.HideDefaultBranch, RollUpCommits: value.RollUpCommits,
 			TimeRange: generated.ActivityTimeRange(value.TimeRange), ViewMode: generated.ActivityViewMode(value.ViewMode),
 			UseWorkspaceActivityForRecency: value.UseWorkspaceActivityForRecency,
@@ -889,7 +936,7 @@ func providerSettingsRequestBody(update UpdateSettingsRequest) *generated.Provid
 		body.Detail = &generated.Detail{CollapseSingleLineBreaks: value.CollapseSingleLineBreaks, InitialTimelineEntryLimit: int64(value.InitialTimelineEntryLimit), RenderCommitMessagesAsMarkdown: value.RenderCommitMessagesAsMarkdown}
 	}
 	if value := update.PullRequests; value != nil {
-		body.PullRequests = &generated.PullRequests{AllowMidStackMerges: value.AllowMidStackMerges, PreferGithubNativeStacks: value.PreferGitHubNativeStacks}
+		body.PullRequests = &generated.PullRequests{AllowMidStackMerges: value.AllowMidStackMerges, PreferGithubNativeStacks: value.GitHubNativeStacksEnabled()}
 	}
 	if value := update.Issues; value != nil {
 		body.Issues = new(generated.Issues(*value))
@@ -898,6 +945,29 @@ func providerSettingsRequestBody(update UpdateSettingsRequest) *generated.Provid
 		body.Sync = &generated.SyncSettingsUpdate{BudgetPerHour: new(int64(*value.BudgetPerHour))}
 	}
 	return body
+}
+
+// ObserveWorkspaceTargetRepository imports only the selected hub repository into
+// the spoke's sparse catalog, retaining the caller's stable provider identity.
+func (s *HubProviderSource) ObserveWorkspaceTargetRepository(ctx context.Context, identity platform.RepositoryIdentity) error {
+	request, err := generated.NewFederationGetRepositoryDescriptorRequest(ctx, "/api/v1", &generated.FederationGetRepositoryDescriptorRequestOptions{Body: &generated.RepositoryDescriptorRequest{
+		Provider: identity.Provider, PlatformHost: identity.PlatformHost,
+		PlatformRepoID: optionalProviderQuery(wireRepoID(identity.Key)), BitbucketRepositoryUUID: wireRepoUUID(identity.Key),
+	}})
+	if err != nil {
+		return err
+	}
+	var descriptor providerplane.RepositoryDescriptor
+	if err := s.exchange(ctx, federationauth.ScopeProviderRead, request, &descriptor); err != nil {
+		return err
+	}
+	if err := descriptor.Validate(); err != nil {
+		return InvalidHubDescriptor(err)
+	}
+	if descriptor.Identity() != identity.Canonical() {
+		return InvalidHubDescriptor(errors.New("repository descriptor does not match selected repository"))
+	}
+	return s.ObserveRepositoryDescriptor(ctx, descriptor)
 }
 
 func (s *HubProviderSource) ReadWorkspaceTarget(ctx context.Context, repo db.Repo, kind string, number int) (workspaceapi.WorkspaceTargetMetadata, error) {
@@ -919,4 +989,119 @@ func (s *HubProviderSource) ReadWorkspaceTarget(ctx context.Context, repo db.Rep
 		return workspaceapi.WorkspaceTargetMetadata{}, InvalidHubDescriptor(errors.New("workspace target repository identity changed"))
 	}
 	return workspaceapi.WorkspaceTargetMetadata{URL: detail.Issue.URL, Title: detail.Issue.Title, State: detail.Issue.State}, nil
+}
+
+func (s *HubProviderSource) PutWorklist(
+	ctx context.Context, put mcpserver.WorklistPut,
+) (mcpserver.WorklistPutResult, error) {
+	items := make([]generated.FederationWorklistPutItem, 0, len(put.Items))
+	for _, item := range put.Items {
+		var score *int64
+		if item.Score != nil {
+			score = new(int64(*item.Score))
+		}
+		wire := generated.FederationWorklistPutItem{
+			Item: generated.FederationWorkflowItemIdentity{
+				Type: item.Item.Type, Provider: item.Item.Provider, PlatformHost: item.Item.PlatformHost,
+				PlatformRepoID: wireRepoID(item.Item.RepoKey), BitbucketRepositoryUUID: wireRepoUUID(item.Item.RepoKey),
+				Owner: item.Item.Owner, Name: item.Item.Name, Number: int64(item.Item.Number),
+			},
+			Score: score, Section: item.Section, Note: item.Note, Caveat: item.Caveat,
+		}
+		if item.CaveatLevel != "" {
+			wire.CaveatLevel = new(generated.FederationWorklistPutItemCaveatLevel(item.CaveatLevel))
+		}
+		items = append(items, wire)
+	}
+	body := generated.FederationPutWorklistBody{
+		Title: put.Title, Recipe: put.Recipe, CreatedBy: put.CreatedBy,
+		WorkspaceID: put.WorkspaceID, Items: items,
+	}
+	if put.WorklistID != 0 {
+		body.WorklistID = new(put.WorklistID)
+	}
+	httpRequest, err := generated.NewFederationPutWorklistRequest(ctx, "/api/v1", &generated.FederationPutWorklistRequestOptions{Body: &body})
+	if err != nil {
+		return mcpserver.WorklistPutResult{}, err
+	}
+	var response mcpserver.WorklistPutResult
+	if err := s.exchangeMutation(ctx, federationauth.ScopeProviderWrite, httpRequest, &response); err != nil {
+		return mcpserver.WorklistPutResult{}, err
+	}
+	return response, nil
+}
+
+// ImportWorklist imports a worklist link on the hub, as the hub's import
+// page does.
+func (s *HubProviderSource) ImportWorklist(
+	ctx context.Context, fragment string,
+) (worklistapi.WorklistImportResponse, error) {
+	httpRequest, err := generated.NewImportWorklistRequest(ctx, "/api/v1", &generated.ImportWorklistRequestOptions{Body: &generated.ImportWorklistBody{Fragment: fragment}})
+	if err != nil {
+		return worklistapi.WorklistImportResponse{}, err
+	}
+	var response worklistapi.WorklistImportResponse
+	if err := s.exchangeMutation(ctx, federationauth.ScopeProviderWrite, httpRequest, &response); err != nil {
+		return worklistapi.WorklistImportResponse{}, err
+	}
+	return response, nil
+}
+
+func (s *HubProviderSource) GetWorklist(
+	ctx context.Context, id int64, involvesMe bool,
+) (worklistapi.WorklistResponse, error) {
+	httpRequest, err := generated.NewGetWorklistRequest(ctx, "/api/v1", &generated.GetWorklistRequestOptions{
+		PathParams: &generated.GetWorklistPath{ID: id},
+		Query:      &generated.GetWorklistQuery{InvolvesMe: new(involvesMe)},
+	})
+	if err != nil {
+		return worklistapi.WorklistResponse{}, err
+	}
+	var response worklistapi.WorklistResponse
+	if err := s.exchange(ctx, federationauth.ScopeProviderRead, httpRequest, &response); err != nil {
+		return worklistapi.WorklistResponse{}, err
+	}
+	return response, nil
+}
+
+func (s *HubProviderSource) ListWorklists(
+	ctx context.Context, includeDismissed bool,
+) ([]worklistapi.WorklistSummaryResponse, error) {
+	httpRequest, err := generated.NewListWorklistsRequest(ctx, "/api/v1", &generated.ListWorklistsRequestOptions{Query: &generated.ListWorklistsQuery{IncludeDismissed: new(includeDismissed)}})
+	if err != nil {
+		return nil, err
+	}
+	var response worklistapi.ListWorklistsResponse
+	if err := s.exchange(ctx, federationauth.ScopeProviderRead, httpRequest, &response); err != nil {
+		return nil, err
+	}
+	return response.Worklists, nil
+}
+
+func (s *HubProviderSource) DismissWorklist(
+	ctx context.Context, id int64,
+) (worklistapi.WorklistSummaryResponse, error) {
+	httpRequest, err := generated.NewDismissWorklistRequest(ctx, "/api/v1", &generated.DismissWorklistRequestOptions{PathParams: &generated.DismissWorklistPath{ID: id}})
+	if err != nil {
+		return worklistapi.WorklistSummaryResponse{}, err
+	}
+	var response worklistapi.WorklistSummaryResponse
+	if err := s.exchangeMutation(ctx, federationauth.ScopeProviderWrite, httpRequest, &response); err != nil {
+		return worklistapi.WorklistSummaryResponse{}, err
+	}
+	return response, nil
+}
+
+func (s *HubProviderSource) ClearWorklistMarks(
+	ctx context.Context, id int64,
+) (mcpserver.WorklistMarksCleared, error) {
+	httpRequest, err := generated.NewFederationClearWorklistMarksRequest(ctx, "/api/v1", &generated.FederationClearWorklistMarksRequestOptions{PathParams: &generated.FederationClearWorklistMarksPath{ID: id}})
+	if err != nil {
+		return mcpserver.WorklistMarksCleared{}, err
+	}
+	var response mcpserver.WorklistMarksCleared
+	if err := s.exchangeMutation(ctx, federationauth.ScopeProviderWrite, httpRequest, &response); err != nil {
+		return mcpserver.WorklistMarksCleared{}, err
+	}
+	return response, nil
 }
