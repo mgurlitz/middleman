@@ -18,14 +18,18 @@ const (
 )
 
 type ViewerLoginCacheEntry struct {
-	login     string
-	FetchedAt time.Time
+	login       string
+	displayName string
+	userID      string
+	FetchedAt   time.Time
 }
 
 type ViewerLoginCall struct {
-	done  chan struct{}
-	login string
-	err   error
+	done        chan struct{}
+	login       string
+	displayName string
+	userID      string
+	err         error
 }
 
 func (s *Handlers) CachedAuthenticatedViewerLogin(ctx context.Context, repo db.Repo) (string, bool) {
@@ -38,7 +42,8 @@ func (s *Handlers) CachedAuthenticatedViewerLogin(ctx context.Context, repo db.R
 	cacheKey := authenticatedViewerCacheKey(kind, host, repo, resolver)
 	s.ViewerLoginMu.Lock()
 	defer s.ViewerLoginMu.Unlock()
-	return s.readAuthenticatedViewerLogin(ctx, cacheKey, repo, resolver, true)
+	entry, ok := s.readAuthenticatedViewerEntry(ctx, cacheKey, repo, resolver, true)
+	return entry.login, ok
 }
 
 func (s *Handlers) ResolveAuthenticatedViewerLogins(
@@ -65,11 +70,16 @@ func (s *Handlers) ResolveAuthenticatedViewerLogins(
 			continue
 		}
 		cacheKey := authenticatedViewerCacheKey(kind, host, repo, resolver)
-		login, err := s.authenticatedViewerLogin(ctx, cacheKey, repo, resolver)
+		entry, err := s.authenticatedViewerEntry(ctx, cacheKey, repo, resolver)
 		if err != nil {
 			continue
 		}
-		viewers = append(viewers, db.RepoViewerLogin{RepoID: repo.ID, Login: login})
+		viewers = append(viewers, db.RepoViewerLogin{
+			RepoID:      repo.ID,
+			Login:       entry.login,
+			DisplayName: entry.displayName,
+			UserID:      entry.userID,
+		})
 	}
 	return viewers, nil
 }
@@ -133,24 +143,28 @@ func authenticatedViewerCacheKey(
 	return strings.Join([]string{string(kind), strings.ToLower(host), credentialKey}, "\x00")
 }
 
-func (s *Handlers) authenticatedViewerLogin(
+func (s *Handlers) authenticatedViewerEntry(
 	ctx context.Context,
 	cacheKey string,
 	repo db.Repo,
 	resolver platform.AuthenticatedUserResolver,
-) (string, error) {
+) (ViewerLoginCacheEntry, error) {
 	s.ViewerLoginMu.Lock()
-	if login, ok := s.readAuthenticatedViewerLogin(ctx, cacheKey, repo, resolver, false); ok {
+	if entry, ok := s.readAuthenticatedViewerEntry(ctx, cacheKey, repo, resolver, false); ok {
 		s.ViewerLoginMu.Unlock()
-		return login, nil
+		return entry, nil
 	}
 	if call, ok := (*s.ViewerLoginInFlight)[cacheKey]; ok {
 		s.ViewerLoginMu.Unlock()
 		select {
 		case <-call.done:
-			return call.login, call.err
+			return ViewerLoginCacheEntry{
+				login:       call.login,
+				displayName: call.displayName,
+				userID:      call.userID,
+			}, call.err
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return ViewerLoginCacheEntry{}, ctx.Err()
 		}
 	}
 	if (*s.ViewerLoginInFlight) == nil {
@@ -160,17 +174,21 @@ func (s *Handlers) authenticatedViewerLogin(
 	(*s.ViewerLoginInFlight)[cacheKey] = call
 	s.ViewerLoginMu.Unlock()
 	s.resolveAuthenticatedViewerLogin(ctx, cacheKey, repo, resolver, call)
-	return call.login, call.err
+	return ViewerLoginCacheEntry{
+		login:       call.login,
+		displayName: call.displayName,
+		userID:      call.userID,
+	}, call.err
 }
 
-// readAuthenticatedViewerLogin requires ViewerLoginMu to be held.
-func (s *Handlers) readAuthenticatedViewerLogin(
+// readAuthenticatedViewerEntry requires ViewerLoginMu to be held.
+func (s *Handlers) readAuthenticatedViewerEntry(
 	ctx context.Context,
 	cacheKey string,
 	repo db.Repo,
 	resolver platform.AuthenticatedUserResolver,
 	refreshOnMiss bool,
-) (string, bool) {
+) (ViewerLoginCacheEntry, bool) {
 	if (*s.ViewerLoginCache) == nil {
 		(*s.ViewerLoginCache) = make(map[string]ViewerLoginCacheEntry)
 	}
@@ -178,7 +196,7 @@ func (s *Handlers) readAuthenticatedViewerLogin(
 	if (ok && time.Since(entry.FetchedAt) >= AuthenticatedViewerLoginTTL) || (!ok && refreshOnMiss) {
 		s.refreshAuthenticatedViewerLogin(ctx, cacheKey, repo, resolver)
 	}
-	return entry.login, ok
+	return entry, ok
 }
 
 func (s *Handlers) refreshAuthenticatedViewerLogin(
@@ -214,8 +232,16 @@ func (s *Handlers) resolveAuthenticatedViewerLogin(
 	kind := httpapi.ProviderKind(repo)
 	host := httpapi.ProviderHost(repo)
 	var err error
-	call.login, err = resolver.AuthenticatedUser(ctx, httpapi.PlatformRepoRef(repo))
-	call.login = strings.TrimSpace(call.login)
+	if idResolver, ok := resolver.(platform.AuthenticatedUserIdentityResolver); ok {
+		identity, resolveErr := idResolver.AuthenticatedUserIdentity(ctx, httpapi.PlatformRepoRef(repo))
+		err = resolveErr
+		call.login = strings.TrimSpace(identity.Login)
+		call.displayName = strings.TrimSpace(identity.DisplayName)
+		call.userID = strings.TrimSpace(identity.ID)
+	} else {
+		call.login, err = resolver.AuthenticatedUser(ctx, httpapi.PlatformRepoRef(repo))
+		call.login = strings.TrimSpace(call.login)
+	}
 	if err == nil && call.login == "" {
 		err = errors.New("provider returned an empty authenticated login")
 	}
@@ -227,7 +253,10 @@ func (s *Handlers) resolveAuthenticatedViewerLogin(
 	delete((*s.ViewerLoginInFlight), cacheKey)
 	if call.err == nil {
 		(*s.ViewerLoginCache)[cacheKey] = ViewerLoginCacheEntry{
-			login: call.login, FetchedAt: time.Now(),
+			login:       call.login,
+			displayName: call.displayName,
+			userID:      call.userID,
+			FetchedAt:   time.Now(),
 		}
 	}
 	close(call.done)

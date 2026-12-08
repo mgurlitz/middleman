@@ -22,5 +22,6 @@ export interface CommentThreadItemDTO {
   status: string;
   thread_id: string;
   updated_at: string;
+  viewer_mentioned: boolean;
   viewer_participated: boolean;
 }

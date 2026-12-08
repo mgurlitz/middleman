@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 type CommentThreadListOptions struct {
@@ -15,7 +17,7 @@ type CommentThreadListOptions struct {
 	RepoFilters    []RepoFilter
 	PRState        string // "open" (default), "closed", "merged", "all"
 	ThreadStatus   string // "all" (default), "unresolved", "resolved"
-	Scope          string // "all" (default), "my_prs", "participated"
+	Scope          string // "all" (default), "my_prs", "participated", "mentioned"
 	NeedsAttention bool
 	IncludeDrafts  bool
 	Search         string
@@ -43,6 +45,7 @@ type CommentThreadItem struct {
 	UpdatedAt               time.Time
 	CommentCount            int
 	ViewerParticipated      bool
+	ViewerMentioned         bool
 	LatestAuthor            string
 	LatestAuthorDisplayName string
 	LatestAuthorIsViewer    bool
@@ -102,6 +105,7 @@ func (d *DB) ListCommentThreadGroups(
 	opts CommentThreadListOptions,
 ) ([]CommentThreadPRGroup, error) {
 	viewerByRepo := make(map[int64]string, len(opts.ViewerLogins))
+	viewerInfoByRepo := make(map[int64]RepoViewerLogin, len(opts.ViewerLogins))
 	repoIDs := make([]int64, 0, len(opts.ViewerLogins))
 	for _, viewer := range opts.ViewerLogins {
 		login := strings.TrimSpace(viewer.Login)
@@ -112,6 +116,12 @@ func (d *DB) ListCommentThreadGroups(
 			repoIDs = append(repoIDs, viewer.RepoID)
 		}
 		viewerByRepo[viewer.RepoID] = login
+		viewerInfoByRepo[viewer.RepoID] = RepoViewerLogin{
+			RepoID:      viewer.RepoID,
+			Login:       login,
+			DisplayName: strings.TrimSpace(viewer.DisplayName),
+			UserID:      strings.TrimSpace(viewer.UserID),
+		}
 	}
 	if len(repoIDs) == 0 {
 		return []CommentThreadPRGroup{}, nil
@@ -200,6 +210,7 @@ func (d *DB) ListCommentThreadGroups(
 
 	prBuckets := make(map[int64]*rawPRBucket)
 	mrIDSet := make(map[int64]struct{})
+	extraDisplayNamesByRepo := make(map[int64][]string)
 
 	rows, err := d.roQueryContext(ctx, query, args...)
 	if err != nil {
@@ -300,6 +311,15 @@ func (d *DB) ListCommentThreadGroups(
 			}
 		}
 
+		if viewerLogin := viewerByRepo[repo.ID]; viewerLogin != "" {
+			if strings.EqualFold(strings.TrimSpace(mrAuthor), viewerLogin) && strings.TrimSpace(mrAuthorDisplay) != "" {
+				extraDisplayNamesByRepo[repo.ID] = append(extraDisplayNamesByRepo[repo.ID], mrAuthorDisplay)
+			}
+			if strings.EqualFold(strings.TrimSpace(eventAuthor), viewerLogin) && strings.TrimSpace(meta.AuthorDisplayName) != "" {
+				extraDisplayNamesByRepo[repo.ID] = append(extraDisplayNamesByRepo[repo.ID], meta.AuthorDisplayName)
+			}
+		}
+
 		isBot := meta.AuthorIsBot || isBotAuthorName(eventAuthor) || isBotAuthorName(meta.AuthorDisplayName)
 		tb.comments = append(tb.comments, CommentThreadMessage{
 			EventID:           eventID,
@@ -331,9 +351,15 @@ func (d *DB) ListCommentThreadGroups(
 		return nil, err
 	}
 
+	mentionTargetsByRepo := make(map[int64][]string, len(viewerInfoByRepo))
+	for repoID, info := range viewerInfoByRepo {
+		mentionTargetsByRepo[repoID] = buildViewerMentionTargets(info, extraDisplayNamesByRepo[repoID]...)
+	}
+
 	groups := make([]CommentThreadPRGroup, 0, len(prBuckets))
 	for _, prBucket := range prBuckets {
 		viewerLogin := viewerByRepo[prBucket.repo.ID]
+		viewerMentionTargets := mentionTargetsByRepo[prBucket.repo.ID]
 		viewerIsPRAuthor := strings.EqualFold(strings.TrimSpace(prBucket.author), viewerLogin)
 
 		threads := make([]CommentThreadItem, 0, len(prBucket.threadOrder))
@@ -348,10 +374,14 @@ func (d *DB) ListCommentThreadGroups(
 			}
 
 			viewerParticipated := false
+			viewerMentioned := false
 			hasHumanReply := false
 			for i, msg := range tb.comments {
-				if strings.EqualFold(strings.TrimSpace(msg.Author), viewerLogin) {
+				isViewer := strings.EqualFold(strings.TrimSpace(msg.Author), viewerLogin)
+				if isViewer {
 					viewerParticipated = true
+				} else if !msg.AuthorIsBot && bodyMentionsAnyTarget(msg.Body, viewerMentionTargets) {
+					viewerMentioned = true
 				}
 				if i > 0 && !msg.AuthorIsBot {
 					hasHumanReply = true
@@ -362,6 +392,7 @@ func (d *DB) ListCommentThreadGroups(
 			// Inclusion rule:
 			// - Always include threads the viewer commented in.
 			// - On PRs the viewer authored, include threads unless started by a bot with no human reply.
+			// - Include threads where another non-bot user mentions the viewer (@Name or @<Name>).
 			includeForMyPR := viewerIsPRAuthor && (!rootIsBot || hasHumanReply)
 			switch scope {
 			case "my_prs":
@@ -372,8 +403,12 @@ func (d *DB) ListCommentThreadGroups(
 				if !viewerParticipated {
 					continue
 				}
+			case "mentioned":
+				if !viewerMentioned {
+					continue
+				}
 			default:
-				if !viewerParticipated && !includeForMyPR {
+				if !viewerParticipated && !includeForMyPR && !viewerMentioned {
 					continue
 				}
 			}
@@ -434,6 +469,7 @@ func (d *DB) ListCommentThreadGroups(
 				UpdatedAt:               tb.updatedAt.UTC(),
 				CommentCount:            len(tb.comments),
 				ViewerParticipated:      viewerParticipated,
+				ViewerMentioned:         viewerMentioned,
 				LatestAuthor:            lastMsg.Author,
 				LatestAuthorDisplayName: lastMsg.AuthorDisplayName,
 				LatestAuthorIsViewer:    latestAuthorIsViewer,
@@ -880,4 +916,99 @@ func threadMatchesSearch(
 		}
 	}
 	return false
+}
+
+func buildViewerMentionTargets(viewer RepoViewerLogin, extraDisplayNames ...string) []string {
+	seen := make(map[string]struct{}, 4+len(extraDisplayNames))
+	out := make([]string, 0, 4+len(extraDisplayNames))
+	add := func(raw string) {
+		normalized := strings.ToLower(strings.TrimSpace(raw))
+		if normalized == "" {
+			return
+		}
+		if _, exists := seen[normalized]; exists {
+			return
+		}
+		seen[normalized] = struct{}{}
+		out = append(out, normalized)
+	}
+
+	add(viewer.Login)
+	if local, _, hasAt := strings.Cut(strings.TrimSpace(viewer.Login), "@"); hasAt {
+		add(local)
+	}
+	add(viewer.DisplayName)
+	add(viewer.UserID)
+	for _, name := range extraDisplayNames {
+		add(name)
+	}
+	return out
+}
+
+func bodyMentionsAnyTarget(body string, lowerTargets []string) bool {
+	if len(lowerTargets) == 0 || !strings.Contains(body, "@") {
+		return false
+	}
+	lowerBody := strings.ToLower(body)
+	for offset := 0; offset < len(lowerBody); {
+		rel := strings.IndexByte(lowerBody[offset:], '@')
+		if rel < 0 {
+			return false
+		}
+		idx := offset + rel
+		offset = idx + 1
+
+		if idx > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(lowerBody[:idx])
+			if isMentionLeadingBlocker(prev) {
+				continue
+			}
+		}
+
+		rest := lowerBody[idx+1:]
+		if strings.HasPrefix(rest, "<") {
+			if closeIdx := strings.IndexByte(rest, '>'); closeIdx > 1 {
+				inner := strings.TrimSpace(rest[1:closeIdx])
+				for _, target := range lowerTargets {
+					if inner == target {
+						return true
+					}
+				}
+			}
+			continue
+		}
+
+		for _, target := range lowerTargets {
+			if !strings.HasPrefix(rest, target) {
+				continue
+			}
+			after := rest[len(target):]
+			if isMentionTrailingBoundary(after) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isMentionLeadingBlocker(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) ||
+		r == '_' || r == '.' || r == '-' || r == '+' || r == '%'
+}
+
+func isMentionTrailingBoundary(after string) bool {
+	if after == "" {
+		return true
+	}
+	next, nextSize := utf8.DecodeRuneInString(after)
+	if unicode.IsLetter(next) || unicode.IsDigit(next) || next == '_' || next == '-' || next == '@' {
+		return false
+	}
+	if next == '.' && len(after) > nextSize {
+		afterDot, _ := utf8.DecodeRuneInString(after[nextSize:])
+		if unicode.IsLetter(afterDot) || unicode.IsDigit(afterDot) {
+			return false
+		}
+	}
+	return true
 }

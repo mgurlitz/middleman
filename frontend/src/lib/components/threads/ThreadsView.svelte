@@ -24,7 +24,7 @@
 
   type PRStateFilter = "open" | "merged" | "closed" | "all";
   type ThreadStatusFilter = "all" | "unresolved" | "resolved";
-  type ScopeFilter = "all" | "my_prs" | "participated";
+  type ScopeFilter = "all" | "my_prs" | "participated" | "mentioned";
 
   const navigate = getNavigate();
   const { events } = getStores();
@@ -318,6 +318,14 @@
         >
           Participated
         </button>
+        <button
+          type="button"
+          class={["seg-btn", scope === "mentioned" && "active"]}
+          aria-pressed={scope === "mentioned"}
+          onclick={() => (scope = "mentioned")}
+        >
+          Mentioned
+        </button>
       </div>
 
       <div class="segmented" role="group" aria-label="Thread status">
@@ -403,7 +411,7 @@
     {:else if groups.length === 0}
       <EmptyState
         title="No matching comment threads"
-        description="Threads from your pull requests (excluding top-level bot comments) and threads you have commented in will appear here after syncing."
+        description="Threads from your pull requests (excluding top-level bot comments), threads you have commented in, and threads where someone mentioned you will appear here after syncing."
       />
     {:else}
       <div class="pr-groups">
@@ -493,6 +501,9 @@
                       <span class={["thread-status-chip", thread.resolved ? "resolved" : "active"]}>
                         {statusLabel(thread.status)}
                       </span>
+                      {#if thread.viewer_mentioned}
+                        <span class="mentioned-chip">Mentioned</span>
+                      {/if}
                       {#if thread.needs_attention}
                         <span class="attention-reason-chip">
                           {attentionBadgeLabel(thread)}
@@ -824,6 +835,7 @@
   .state-pill,
   .meta-pill,
   .thread-status-chip,
+  .mentioned-chip,
   .attention-reason-chip,
   .bot-chip {
     font-size: var(--font-size-xs);
@@ -959,6 +971,13 @@
   .thread-status-chip.resolved {
     background: color-mix(in srgb, var(--text-muted) 16%, transparent);
     color: var(--text-muted);
+  }
+
+  .mentioned-chip {
+    background: color-mix(in srgb, var(--accent-purple) 16%, transparent);
+    color: var(--accent-purple);
+    font-weight: 600;
+    text-transform: none;
   }
 
   .attention-reason-chip {

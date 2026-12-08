@@ -555,12 +555,20 @@ type connectionDataDTO struct {
 }
 
 func (c *Client) AuthenticatedUser(ctx context.Context, ref platform.RepoRef) (string, error) {
+	identity, err := c.AuthenticatedUserIdentity(ctx, ref)
+	if err != nil {
+		return "", err
+	}
+	return identity.Login, nil
+}
+
+func (c *Client) AuthenticatedUserIdentity(ctx context.Context, ref platform.RepoRef) (platform.AuthenticatedUserIdentity, error) {
 	scope, err := parseRepoScope(ref)
 	if err != nil {
 		if projectScope, pErr := parseProjectScope(ref.Owner); pErr == nil {
 			scope = projectScope
 		} else {
-			return "", err
+			return platform.AuthenticatedUserIdentity{}, err
 		}
 	}
 	query := url.Values{}
@@ -569,20 +577,28 @@ func (c *Client) AuthenticatedUser(ctx context.Context, ref platform.RepoRef) (s
 	if err := c.requestJSON(ctx, http.MethodGet, []string{
 		scope.Org, "_apis", "connectionData",
 	}, query, &data); err != nil {
-		return "", err
+		return platform.AuthenticatedUserIdentity{}, err
 	}
-	if account := strings.TrimSpace(data.AuthenticatedUser.Properties.Account.Value); account != "" {
-		return account, nil
+	account := strings.TrimSpace(data.AuthenticatedUser.Properties.Account.Value)
+	display := strings.TrimSpace(data.AuthenticatedUser.ProviderDisplayName)
+	id := strings.TrimSpace(data.AuthenticatedUser.ID)
+	login := account
+	if login == "" {
+		login = display
 	}
-	if display := strings.TrimSpace(data.AuthenticatedUser.ProviderDisplayName); display != "" {
-		return display, nil
+	if login == "" {
+		return platform.AuthenticatedUserIdentity{}, &platform.Error{
+			Code:         platform.ErrCodePermissionDenied,
+			Provider:     platform.KindAzureDevOps,
+			PlatformHost: c.host,
+			Err:          errors.New("azure devops connectionData returned an empty authenticated user"),
+		}
 	}
-	return "", &platform.Error{
-		Code:         platform.ErrCodePermissionDenied,
-		Provider:     platform.KindAzureDevOps,
-		PlatformHost: c.host,
-		Err:          errors.New("azure devops connectionData returned an empty authenticated user"),
-	}
+	return platform.AuthenticatedUserIdentity{
+		Login:       login,
+		DisplayName: display,
+		ID:          id,
+	}, nil
 }
 
 func (c *Client) AuthenticatedUserCacheKey(ref platform.RepoRef) string {
@@ -599,5 +615,6 @@ var (
 	_ platform.RepositoryReader                  = (*Client)(nil)
 	_ platform.MergeRequestReader                = (*Client)(nil)
 	_ platform.AuthenticatedUserResolver         = (*Client)(nil)
+	_ platform.AuthenticatedUserIdentityResolver = (*Client)(nil)
 	_ platform.AuthenticatedUserCacheKeyResolver = (*Client)(nil)
 )

@@ -20,7 +20,7 @@ type ListCommentThreadsInput struct {
 	Repo           string `query:"repo" doc:"Filter by repository (comma-separated)."`
 	PRState        string `query:"pr_state" enum:"open,closed,merged,all" default:"open" doc:"Filter by pull request state."`
 	ThreadStatus   string `query:"thread_status" enum:"all,unresolved,resolved" default:"all" doc:"Filter by thread resolution status."`
-	Scope          string `query:"scope" enum:"all,my_prs,participated" default:"all" doc:"Filter by thread ownership/participation."`
+	Scope          string `query:"scope" enum:"all,my_prs,participated,mentioned" default:"all" doc:"Filter by thread ownership/participation."`
 	NeedsAttention bool   `query:"needs_attention" doc:"Only include threads with unread replies or status changes."`
 	IncludeDrafts  bool   `query:"include_drafts" doc:"Include draft pull requests."`
 	Search         string `query:"search" doc:"Filter by PR title, repository, file path, or comment text."`
@@ -48,6 +48,7 @@ type CommentThreadItemDTO struct {
 	UpdatedAt               string                    `json:"updated_at"`
 	CommentCount            int                       `json:"comment_count"`
 	ViewerParticipated      bool                      `json:"viewer_participated"`
+	ViewerMentioned         bool                      `json:"viewer_mentioned"`
 	LatestAuthor            string                    `json:"latest_author"`
 	LatestAuthorDisplayName string                    `json:"latest_author_display_name,omitempty"`
 	LatestAuthorIsViewer    bool                      `json:"latest_author_is_viewer"`
@@ -187,6 +188,7 @@ func (h *Handlers) ListCommentThreads(
 				UpdatedAt:               t.UpdatedAt.UTC().Format(time.RFC3339),
 				CommentCount:            t.CommentCount,
 				ViewerParticipated:      t.ViewerParticipated,
+				ViewerMentioned:         t.ViewerMentioned,
 				LatestAuthor:            t.LatestAuthor,
 				LatestAuthorDisplayName: t.LatestAuthorDisplayName,
 				LatestAuthorIsViewer:    t.LatestAuthorIsViewer,

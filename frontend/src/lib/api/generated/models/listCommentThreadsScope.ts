@@ -8,4 +8,5 @@ export const ListCommentThreadsScope = {
   all: "all",
   my_prs: "my_prs",
   participated: "participated",
+  mentioned: "mentioned",
 } as const;

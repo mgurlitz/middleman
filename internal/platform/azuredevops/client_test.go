@@ -530,5 +530,12 @@ func TestClientAuthenticatedUserUsesConnectionData(t *testing.T) {
 	user, err := client.AuthenticatedUser(t.Context(), ref)
 	require.NoError(err)
 	assert.Equal("ada@example.com", user)
+	identity, err := client.AuthenticatedUserIdentity(t.Context(), ref)
+	require.NoError(err)
+	assert.Equal(platform.AuthenticatedUserIdentity{
+		Login:       "ada@example.com",
+		DisplayName: "Ada Lovelace",
+		ID:          "user-1",
+	}, identity)
 	assert.Equal("org:acmeorg", client.AuthenticatedUserCacheKey(ref))
 }

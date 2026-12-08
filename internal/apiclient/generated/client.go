@@ -59817,6 +59817,7 @@ type ListCommentThreadsQueryScope string
 
 const (
 	ListCommentThreadsQueryScopeAll          ListCommentThreadsQueryScope = "all"
+	ListCommentThreadsQueryScopeMentioned    ListCommentThreadsQueryScope = "mentioned"
 	ListCommentThreadsQueryScopeMyPrs        ListCommentThreadsQueryScope = "my_prs"
 	ListCommentThreadsQueryScopeParticipated ListCommentThreadsQueryScope = "participated"
 )
@@ -69600,6 +69601,7 @@ type CommentThreadItemDTO struct {
 	Status                  string                    `json:"status"`
 	ThreadID                string                    `json:"thread_id"`
 	UpdatedAt               string                    `json:"updated_at"`
+	ViewerMentioned         bool                      `json:"viewer_mentioned"`
 	ViewerParticipated      bool                      `json:"viewer_participated"`
 }
 

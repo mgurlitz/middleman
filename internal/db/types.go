@@ -976,8 +976,10 @@ type WorkspaceSubjectMetadata struct {
 // RepoViewerLogin binds a provider-authenticated login to the stable local
 // repository identity whose credentials produced it.
 type RepoViewerLogin struct {
-	RepoID int64
-	Login  string
+	RepoID      int64
+	Login       string
+	DisplayName string
+	UserID      string
 }
 
 type RepoFilter struct {

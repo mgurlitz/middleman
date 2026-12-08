@@ -1862,6 +1862,8 @@ components:
           type: string
         updated_at:
           type: string
+        viewer_mentioned:
+          type: boolean
         viewer_participated:
           type: boolean
       required:
@@ -1873,6 +1875,7 @@ components:
         - updated_at
         - comment_count
         - viewer_participated
+        - viewer_mentioned
         - latest_author
         - latest_author_is_viewer
         - needs_attention
@@ -30504,6 +30507,7 @@ paths:
               - all
               - my_prs
               - participated
+              - mentioned
             type: string
         - description: Only include threads with unread replies or status changes.
           explode: false

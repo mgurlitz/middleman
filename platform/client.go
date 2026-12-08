@@ -100,6 +100,20 @@ type AuthenticatedUserResolver interface {
 	AuthenticatedUser(ctx context.Context, ref RepoRef) (string, error)
 }
 
+// AuthenticatedUserIdentity captures the authenticated user's primary login
+// alongside optional provider-specific aliases (such as display name or ID).
+type AuthenticatedUserIdentity struct {
+	Login       string
+	DisplayName string
+	ID          string
+}
+
+// AuthenticatedUserIdentityResolver optionally returns richer identity fields
+// for the authenticated user beyond the primary login string.
+type AuthenticatedUserIdentityResolver interface {
+	AuthenticatedUserIdentity(ctx context.Context, ref RepoRef) (AuthenticatedUserIdentity, error)
+}
+
 // AuthenticatedUserCacheKeyResolver identifies the effective credential used
 // for a repository without exposing credential material. Repositories with the
 // same non-empty key share one authenticated-user lookup for the process.

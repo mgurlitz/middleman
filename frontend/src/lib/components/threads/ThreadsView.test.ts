@@ -62,6 +62,7 @@ const sampleResponse = {
           updated_at: "2026-05-21T14:00:00Z",
           comment_count: 2,
           viewer_participated: true,
+          viewer_mentioned: true,
           latest_author: "alice@example.com",
           latest_author_display_name: "Alice",
           latest_author_is_viewer: false,
@@ -113,6 +114,7 @@ describe("ThreadsView", () => {
     expect(screen.getByText("Approved by you")).toBeTruthy();
     expect(screen.getByText("src/checkout.go:42")).toBeTruthy();
     expect(screen.getByText("active → won't fix")).toBeTruthy();
+    expect(screen.getByText("Mentioned", { selector: ".mentioned-chip" })).toBeTruthy();
 
     const threadLink = screen.getByRole("link", { name: "Open thread in provider" });
     expect(threadLink.getAttribute("href")).toBe(
@@ -152,23 +154,22 @@ describe("ThreadsView", () => {
 
     await fireEvent.click(screen.getByRole("button", { name: "Needs attention" }));
     await waitFor(() => {
-      expect(listCommentThreadsMock).toHaveBeenLastCalledWith(
-        expect.objectContaining({ needs_attention: true }),
-      );
+      expect(listCommentThreadsMock).toHaveBeenLastCalledWith(expect.objectContaining({ needs_attention: true }));
     });
 
     await fireEvent.click(screen.getByRole("button", { name: "My PRs" }));
     await waitFor(() => {
-      expect(listCommentThreadsMock).toHaveBeenLastCalledWith(
-        expect.objectContaining({ scope: "my_prs" }),
-      );
+      expect(listCommentThreadsMock).toHaveBeenLastCalledWith(expect.objectContaining({ scope: "my_prs" }));
+    });
+
+    await fireEvent.click(screen.getByRole("button", { name: "Mentioned" }));
+    await waitFor(() => {
+      expect(listCommentThreadsMock).toHaveBeenLastCalledWith(expect.objectContaining({ scope: "mentioned" }));
     });
 
     await fireEvent.click(screen.getByRole("button", { name: "Include drafts" }));
     await waitFor(() => {
-      expect(listCommentThreadsMock).toHaveBeenLastCalledWith(
-        expect.objectContaining({ include_drafts: true }),
-      );
+      expect(listCommentThreadsMock).toHaveBeenLastCalledWith(expect.objectContaining({ include_drafts: true }));
     });
   });
 });
