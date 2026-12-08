@@ -130,5 +130,4 @@ Read only the smallest relevant set of topic documents before changing an area.
   body). Types: `feat`, `fix`, `perf`, `refactor`, `test`, `docs`, `build`,
   `ci`, `chore`; `!` + `BREAKING CHANGE:` for breaking changes. Explain *why*.
 - Write PRs and issues in English. State the user-facing or developer-experience
-  benefit. End every commit with a `Co-authored-by:` trailer, and end every PR
-  description with `Model used: <model>` plus `Co-authored-by:`.
+  benefit.
