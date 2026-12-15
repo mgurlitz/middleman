@@ -6159,3 +6159,25 @@ describe("PullDetail task body saves", () => {
     );
   });
 });
+
+describe("PullDetail read-only header", () => {
+  afterEach(() => {
+    cleanup();
+  });
+
+  it("renders the title, star button, and external link when state_mutation is disabled", () => {
+    const detail = pullDetail();
+    detail.repo.capabilities = { ...detail.repo.capabilities, state_mutation: false };
+    detail.merge_request.Title = "Read-only Azure DevOps PR";
+    detail.merge_request.URL = "https://dev.azure.com/AcmeOrg/Payments/_git/Service/pullrequest/42";
+    const view = renderPullDetail(detail);
+
+    expect(screen.getByRole("heading", { name: "Read-only Azure DevOps PR" })).toBeTruthy();
+    expect(view.container.querySelector(".edit-title-btn")).toBeNull();
+    expect(view.container.querySelector(".star-btn")).toBeTruthy();
+    const externalLink = view.container.querySelector<HTMLAnchorElement>(".gh-link");
+    expect(externalLink?.getAttribute("href")).toBe(
+      "https://dev.azure.com/AcmeOrg/Payments/_git/Service/pullrequest/42",
+    );
+  });
+});

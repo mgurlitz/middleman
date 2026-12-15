@@ -2696,10 +2696,10 @@
               Cancel
             </button>
           </div>
-        {:else if capabilities.state_mutation}
+        {:else}
           <div class="title-line">
             <h2 class="detail-title">{pr.Title}</h2>
-            {#if !stalePR}
+            {#if !stalePR && capabilities.state_mutation}
               <button
                 class="edit-title-btn"
                 onclick={startEditTitle}
