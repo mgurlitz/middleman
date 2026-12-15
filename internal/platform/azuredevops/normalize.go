@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"net/url"
 	"regexp"
 	"sort"
 	"strconv"
@@ -223,7 +224,7 @@ func NormalizePullRequest(host string, scope repoScope, fallback platform.RepoRe
 	repoRef := fallback
 	if strings.TrimSpace(pr.Repository.ID) != "" || strings.TrimSpace(pr.Repository.Name) != "" {
 		repo := NormalizeRepository(host, scope.Org, scope.Project, pr.Repository)
-		repoRef = repo.Ref
+		repoRef = mergeRepoRefFallback(repo.Ref, fallback)
 	}
 	createdAt := parseAzureTime(pr.CreationDate)
 	closedAt := timePtr(parseAzureTime(pr.ClosedDate))
@@ -238,7 +239,7 @@ func NormalizePullRequest(host string, scope repoScope, fallback platform.RepoRe
 		PlatformID:         int64(pr.PullRequestID),
 		PlatformExternalID: strconv.Itoa(pr.PullRequestID),
 		Number:             pr.PullRequestID,
-		URL:                pullRequestWebURL(pr, repoRef),
+		URL:                pullRequestWebURL(host, scope, pr, repoRef),
 		Title:              pr.Title,
 		Author:             author,
 		AuthorDisplayName:  authorDisplay,
@@ -677,14 +678,67 @@ func normalizeMergeStatus(status string) string {
 	}
 }
 
-func pullRequestWebURL(pr pullRequestDTO, repo platform.RepoRef) string {
+func mergeRepoRefFallback(primary, fallback platform.RepoRef) platform.RepoRef {
+	if primary.Key.IsZero() {
+		primary.Key = fallback.Key
+	}
+	if primary.Host == "" {
+		primary.Host = fallback.Host
+	}
+	if primary.Name == "" && fallback.Name != "" {
+		primary.Name = fallback.Name
+		if primary.Owner != "" {
+			primary.RepoPath = primary.Owner + "/" + primary.Name
+		}
+	}
+	if primary.WebURL == "" {
+		primary.WebURL = fallback.WebURL
+	}
+	if primary.CloneURL == "" {
+		primary.CloneURL = fallback.CloneURL
+	}
+	if primary.DefaultBranch == "" {
+		primary.DefaultBranch = fallback.DefaultBranch
+	}
+	return primary
+}
+
+func pullRequestWebURL(host string, scope repoScope, pr pullRequestDTO, repo platform.RepoRef) string {
 	if href := strings.TrimSpace(pr.Links.Web.Href); href != "" {
 		return href
 	}
-	if repo.WebURL != "" {
-		return strings.TrimRight(repo.WebURL, "/") + "/pullrequest/" + strconv.Itoa(pr.PullRequestID)
+	if pr.PullRequestID <= 0 {
+		return ""
 	}
-	return ""
+	webURL := strings.TrimRight(strings.TrimSpace(repo.WebURL), "/")
+	if webURL == "" {
+		webURL = defaultRepoWebURL(host, scope, repo)
+	}
+	if webURL == "" {
+		return ""
+	}
+	return webURL + "/pullrequest/" + strconv.Itoa(pr.PullRequestID)
+}
+
+func defaultRepoWebURL(host string, scope repoScope, repo platform.RepoRef) string {
+	host = strings.TrimRight(strings.TrimSpace(host), "/")
+	if host == "" {
+		host = strings.TrimRight(strings.TrimSpace(repo.Host), "/")
+	}
+	org := strings.TrimSpace(scope.Org)
+	project := strings.TrimSpace(scope.Project)
+	if ownerScope, err := parseProjectScope(repo.Owner); err == nil {
+		org = ownerScope.Org
+		project = ownerScope.Project
+	}
+	repoName := strings.TrimSpace(repo.Name)
+	if repoName == "" {
+		repoName = strings.TrimSpace(scope.Repo)
+	}
+	if host == "" || org == "" || project == "" || repoName == "" {
+		return ""
+	}
+	return "https://" + host + "/" + url.PathEscape(org) + "/" + url.PathEscape(project) + "/_git/" + url.PathEscape(repoName)
 }
 
 func trimRefPrefix(ref string) string {

@@ -539,3 +539,107 @@ func TestClientAuthenticatedUserUsesConnectionData(t *testing.T) {
 	}, identity)
 	assert.Equal("org:acmeorg", client.AuthenticatedUserCacheKey(ref))
 }
+
+func TestNormalizePullRequestPreservesFallbackURLsAndBuildsDeterministicWebURL(t *testing.T) {
+	t.Run("preserves fallback web and clone URLs when embedded repository stub omits them", func(t *testing.T) {
+		assert := assert.New(t)
+		ref := platform.RepoRef{
+			Platform:      platform.KindAzureDevOps,
+			Host:          "dev.azure.com",
+			Owner:         "AcmeOrg/Payments",
+			Name:          "Service",
+			RepoPath:      "AcmeOrg/Payments/Service",
+			WebURL:        "https://dev.azure.com/AcmeOrg/Payments/_git/Service",
+			CloneURL:      "https://dev.azure.com/AcmeOrg/Payments/_git/Service",
+			DefaultBranch: "main",
+		}
+		scope := repoScope{Org: "AcmeOrg", Project: "Payments", Repo: "Service"}
+		mr := NormalizePullRequest("dev.azure.com", scope, ref, pullRequestDTO{
+			PullRequestID: 42,
+			Status:        "active",
+			Title:         "List payload without links or repo URLs",
+			Repository: repositoryDTO{
+				ID:      "11111111-2222-4333-8444-555555555555",
+				Name:    "Service",
+				Project: projectRefDTO{Name: "Payments"},
+			},
+		})
+		assert.Equal("https://dev.azure.com/AcmeOrg/Payments/_git/Service/pullrequest/42", mr.URL)
+		assert.Equal("https://dev.azure.com/AcmeOrg/Payments/_git/Service", mr.Repo.WebURL)
+		assert.Equal("https://dev.azure.com/AcmeOrg/Payments/_git/Service", mr.HeadRepoCloneURL)
+		assert.Equal("main", mr.Repo.DefaultBranch)
+		assert.Equal("{11111111-2222-4333-8444-555555555555}", mr.Repo.Key.String())
+	})
+
+	t.Run("constructs deterministic PR URL when neither links nor webUrl are present", func(t *testing.T) {
+		assert := assert.New(t)
+		ref := platform.RepoRef{
+			Platform: platform.KindAzureDevOps,
+			Host:     "dev.azure.com",
+			Owner:    "Acme Org/Payments Team",
+			Name:     "Space Repo",
+			RepoPath: "Acme Org/Payments Team/Space Repo",
+		}
+		scope := repoScope{Org: "Acme Org", Project: "Payments Team", Repo: "Space Repo"}
+		mr := NormalizePullRequest("dev.azure.com", scope, ref, pullRequestDTO{
+			PullRequestID: 99,
+			Status:        "active",
+			Title:         "No links and no repo webUrl",
+			Repository: repositoryDTO{
+				ID:      "11111111-2222-4333-8444-555555555555",
+				Name:    "Space Repo",
+				Project: projectRefDTO{Name: "Payments Team"},
+			},
+		})
+		assert.Equal("https://dev.azure.com/Acme%20Org/Payments%20Team/_git/Space%20Repo/pullrequest/99", mr.URL)
+	})
+}
+
+func TestListOpenMergeRequestsPopulatesPRURLWithoutLinks(t *testing.T) {
+	assert := assert.New(t)
+	require := require.New(t)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"count": 1,
+			"value": [{
+				"pullRequestId": 123,
+				"status": "active",
+				"title": "Add widget",
+				"creationDate": "2026-05-21T11:00:00Z",
+				"createdBy": {"displayName": "Ada Lovelace", "uniqueName": "ada@example.com"},
+				"sourceRefName": "refs/heads/feature/widget",
+				"targetRefName": "refs/heads/main",
+				"repository": {
+					"id": "11111111-2222-4333-8444-555555555555",
+					"name": "Service",
+					"project": {"name": "Payments"}
+				}
+			}]
+		}`))
+	}))
+	defer srv.Close()
+
+	client, err := NewClient(
+		"dev.azure.com",
+		WithBaseURLForTesting(srv.URL),
+		WithHTTPClientForTesting(srv.Client()),
+		WithTokenSourceForTesting(staticTokenSource("token-1")),
+	)
+	require.NoError(err)
+
+	mrs, err := client.ListOpenMergeRequests(t.Context(), platform.RepoRef{
+		Platform: platform.KindAzureDevOps,
+		Host:     "dev.azure.com",
+		Owner:    "AcmeOrg/Payments",
+		Name:     "Service",
+		RepoPath: "AcmeOrg/Payments/Service",
+		WebURL:   "https://dev.azure.com/AcmeOrg/Payments/_git/Service",
+		CloneURL: "https://dev.azure.com/AcmeOrg/Payments/_git/Service",
+	})
+	require.NoError(err)
+	require.Len(mrs, 1)
+	assert.Equal("https://dev.azure.com/AcmeOrg/Payments/_git/Service/pullrequest/123", mrs[0].URL)
+	assert.Equal("https://dev.azure.com/AcmeOrg/Payments/_git/Service", mrs[0].HeadRepoCloneURL)
+}
